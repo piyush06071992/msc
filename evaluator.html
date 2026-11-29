@@ -4398,7 +4398,9 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                                 }
                             }
                             subjectScores[sec.subject] = (subjectScores[sec.subject] || 0) + secScore;
-                            subjectBreakdown[sec.subject] = { attempted, correct, incorrect };
+                            // a subject can have several ranges (e.g. MCQ + numeric): add them up
+                            const pb = subjectBreakdown[sec.subject] || { attempted: 0, correct: 0, incorrect: 0 };
+                            subjectBreakdown[sec.subject] = { attempted: pb.attempted + attempted, correct: pb.correct + correct, incorrect: pb.incorrect + incorrect };
                             totalObtained += secScore;
                         });
                     }
@@ -4419,6 +4421,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                         rawResponses: isDirectImport ? directScores : studentResponses, 
                         subjectScores: subjectScores,
                         subjectBreakdown: subjectBreakdown,
+                        totalBreakdown: Object.values(subjectBreakdown).reduce((a, b) => ({ attempted: a.attempted + b.attempted, correct: a.correct + b.correct, incorrect: a.incorrect + b.incorrect }), { attempted: 0, correct: 0, incorrect: 0 }),
                         bonusAwarded: bonusMarksAwarded,
                         totalScore: totalObtained,
                         maxMarks: totalMax,
@@ -4550,7 +4553,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                             return `<td class="p-3.5 text-center font-mono font-black ${tdClass}">${score}</td>`;
                         }).join('')}
                         <td class="p-3.5 text-center font-mono font-bold text-amber-600">${stu.isCancelled ? '—' : (stu.hasSubmission ? `+${stu.bonusAwarded}` : '—')}</td>
-                        <td class="p-3.5 text-center font-mono font-black text-blue-600 text-sm ${sortBy === 'total' ? 'bg-indigo-50/80 font-black' : ''}">${stu.isCancelled ? '<span class="text-[10px] text-rose-600">CANCELLED</span>' : (stu.hasSubmission ? stu.averageScore : '—')}</td>
+                        <td class="p-3.5 text-center font-mono font-black text-blue-600 text-sm ${sortBy === 'total' ? 'bg-indigo-50/80 font-black' : ''}">${stu.isCancelled ? '<span class="text-[10px] text-rose-600">CANCELLED</span>' : (stu.hasSubmission ? stu.averageScore : '—')}${(stu.hasSubmission && !stu.isCancelled && isDetailedViewActive && !stu.isDirectImport && stu.totalBreakdown) ? `<div class="text-[9px] font-bold uppercase bg-slate-50 p-1.5 rounded-lg border border-slate-200 mt-1 space-y-0.5 text-left"><div class="flex justify-between gap-2"><span class="text-slate-500">Attempted:</span><span class="text-blue-700">${stu.totalBreakdown.attempted}</span></div><div class="flex justify-between gap-2"><span class="text-slate-500">Correct:</span><span class="text-emerald-700">${stu.totalBreakdown.correct}</span></div><div class="flex justify-between gap-2"><span class="text-slate-500">Incorrect:</span><span class="text-rose-700">${stu.totalBreakdown.incorrect}</span></div></div>` : ''}</td>
                         <td class="p-3.5 text-center font-mono font-black">${stu.isCancelled ? '—' : (stu.hasSubmission ? `${stu.percentage}%` : '—')}</td>
                       <td class="p-3.5 text-center flex flex-col sm:flex-row gap-1 justify-center items-center">
                             <button onclick="openStudentAnalytics('${stu.rollNo}', '${stu.name.replace(/'/g, "\\'")}')" class="w-full bg-blue-600 hover:bg-blue-500 text-white px-2 py-1.5 rounded text-[9px] font-black uppercase tracking-wider shadow-sm transition-transform active:scale-95 text-center" title="View Performance Trend">📈 Trend</button>
@@ -5064,7 +5067,33 @@ const promises = subSnap.docs.map(async (doc) => {
             const table = document.getElementById('dom-results-table');
             if (!table) return;
 
-            const wb = XLSX.utils.table_to_book(table, { sheet: "Scorecard" });
+            let wb;
+            const omrRows = currentExamResults.filter(r => r.hasSubmission && !r.isDirectImport && !r.isCancelled);
+            if (omrRows.length) {
+                // answer-sheet results: per subject Attempted / Correct / Wrong / Marks, then the totals
+                const subjects = [];
+                currentExamResults.forEach(r => Object.keys(r.subjectScores || {}).forEach(k => { if (!subjects.includes(k)) subjects.push(k); }));
+                const head = ['Rank', 'Roll No', 'Name', 'Class', 'Section', 'Attendance'];
+                subjects.forEach(su => head.push(`${su} Attempted`, `${su} Correct`, `${su} Wrong`, `${su} Marks`));
+                head.push('Total Attempted', 'Total Correct', 'Total Wrong', 'Total Marks', 'Max Marks', 'Percentage');
+                const rows = currentExamResults.map((r, i) => {
+                    const row = [i + 1, r.rollNo, r.name, r.className, r.section, r.attendanceStatus];
+                    subjects.forEach(su => {
+                        const b = (r.subjectBreakdown || {})[su], sc = (r.subjectScores || {})[su];
+                        if (r.isCancelled) row.push('', '', '', 'CANCELLED');
+                        else if (!r.hasSubmission) row.push('', '', '', '');
+                        else row.push(b ? b.attempted : '', b ? b.correct : '', b ? b.incorrect : '', sc === undefined ? '' : sc);
+                    });
+                    const t = r.totalBreakdown || {};
+                    if (!r.hasSubmission || r.isCancelled) row.push('', '', '', r.isCancelled ? 'CANCELLED' : 'NOT SUBMITTED', '', '');
+                    else row.push(t.attempted ?? '', t.correct ?? '', t.incorrect ?? '', r.totalScore, r.maxMarks, Number(r.percentage));
+                    return row;
+                });
+                wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([head, ...rows]), 'Scorecard');
+            } else {
+                wb = XLSX.utils.table_to_book(table, { sheet: "Scorecard" });
+            }
             const code = currentGroupData ? currentGroupData.combinedCode : "Exam";
             XLSX.writeFile(wb, `Evaluation_Results_${code}_${new Date().toISOString().slice(0,10)}.xlsx`);
         }
@@ -5385,12 +5414,13 @@ const promises = subSnap.docs.map(async (doc) => {
 
                             examObt += secScore;
                             examMax += secMax;
-                            subjectBreakdown[upperSub] = { obt: secScore, max: secMax };
+                            const firstRange = !subjectBreakdown[upperSub];
+                            subjectBreakdown[upperSub] = firstRange ? { obt: secScore, max: secMax } : { obt: subjectBreakdown[upperSub].obt + secScore, max: subjectBreakdown[upperSub].max + secMax };
 
                             if (!subjectPerformanceMap[upperSub]) subjectPerformanceMap[upperSub] = { obt: 0, max: 0, exams: 0 };
                             subjectPerformanceMap[upperSub].obt += secScore;
                             subjectPerformanceMap[upperSub].max += secMax;
-                            subjectPerformanceMap[upperSub].exams++;
+                            if (firstRange) subjectPerformanceMap[upperSub].exams++;
                         });
                     }
 

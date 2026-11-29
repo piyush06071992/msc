@@ -11,12 +11,16 @@
     const MM_MARK_CENTERS = [[11, 11], [199, 11], [11, 286], [199, 286]];   // centres of the 4 markers (omr-sheet.js)
 
     // ---------- images ----------
-    async function fileToImages(file, onPage) {
+    // onlyPages: optional list of page numbers to render again (retry of failed pages)
+    async function fileToImages(file, onPage, onlyPages) {
         const name = (file.name || '').toLowerCase();
         const out = [];
         if (file.type === 'application/pdf' || name.endsWith('.pdf')) {
             const pdf = await global.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+            try {
+            if (onPage && onPage.total) onPage.total(pdf.numPages);
             for (let p = 1; p <= pdf.numPages; p++) {
+                if (onlyPages && !onlyPages.includes(p)) continue;
                 const page = await pdf.getPage(p);
                 const vp0 = page.getViewport({ scale: 1 });
                 const scale = 1654 / vp0.width;                       // about 200 DPI for A4
@@ -25,16 +29,20 @@
                 const ctx = c.getContext('2d', { willReadFrequently: true });
                 ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
                 await page.render({ canvasContext: ctx, viewport: vp }).promise;
-                const img = { canvas: c, label: `${file.name} · page ${p}` };
+                const img = { canvas: c, label: `${file.name} · page ${p}`, file, page: p };
+                page.cleanup();
                 if (onPage) await onPage(img, p, pdf.numPages); else out.push(img);
             }
+            } finally { pdf.destroy(); }
         } else {
             const bmp = await createImageBitmap(file);
             const scale = Math.min(1, 1800 / Math.max(bmp.width, bmp.height) * 1.414);   // keep ~200 DPI, shrink huge photos
             const c = document.createElement('canvas'); c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
             const ctx = c.getContext('2d', { willReadFrequently: true });
             ctx.drawImage(bmp, 0, 0, c.width, c.height);
-            const img = { canvas: c, label: file.name };
+            if (onPage && onPage.total) onPage.total(1);
+            if (bmp.close) bmp.close();
+            const img = { canvas: c, label: file.name, file, page: 1 };
             if (onPage) await onPage(img, 1, 1); else out.push(img);
         }
         return out;
@@ -287,7 +295,7 @@
         const out = { obt: 0, max: 0, right: 0, wrong: 0, blank: 0, subjects: {} };
         (key.structure || []).forEach(st => {
             const sub = (st.subject || 'PAPER').toUpperCase();
-            const S = out.subjects[sub] || (out.subjects[sub] = { obt: 0, max: 0 });
+            const S = out.subjects[sub] || (out.subjects[sub] = { obt: 0, max: 0, attempted: 0, correct: 0, wrong: 0 });
             const pos = st.correctMarks !== undefined ? Number(st.correctMarks) : 4;
             const neg = st.wrongMarks !== undefined ? Number(st.wrongMarks) : -1;
             const un = st.unattemptedMarks !== undefined ? Number(st.unattemptedMarks) : 0;
@@ -299,7 +307,7 @@
                 if (b === 'ALL') m = pos;
                 else if (b === 'ATTEMPTED') m = att ? pos : un;
                 else m = !att ? un : (ok ? pos : neg);
-                if (!att) out.blank++; else if (ok) out.right++; else out.wrong++;
+                if (!att) out.blank++; else { S.attempted++; if (ok) { out.right++; S.correct++; } else { out.wrong++; S.wrong++; } }
                 S.obt += m; S.max += pos; out.obt += m; out.max += pos;
             }
         });
