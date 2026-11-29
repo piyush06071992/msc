@@ -631,3 +631,12 @@ exports.applicantPortal = onRequest({
     const r = await portal(req.body || {});
     res.status(r.status).send(r.json);
 });
+
+// ============================================================================
+// OMR CHECKING: delete sheet pictures older than 7 days (see omr-cleanup.js).
+// Triggered by OMR Checking room saves (both branches), at most every 6 hours.
+// ============================================================================
+const { cleanOldScans } = require("./omr-cleanup");
+const omrCleanupOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "256MiB", timeoutSeconds: 120, retry: false });
+exports.omrScanCleanup = onDocumentWritten(omrCleanupOpts("omr_checkers/{date}"), async () => { await cleanOldScans(admin); });
+exports.omrScanCleanupDharamshala = onDocumentWritten(omrCleanupOpts("dharamshala_omr_checkers/{date}"), async () => { await cleanOldScans(admin); });
