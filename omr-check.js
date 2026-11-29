@@ -166,7 +166,7 @@
             const mine = me().email;
             OC.rooms = OC.mode === 'checker' ? OC.allRooms.filter(r => (OC.assign.rooms[r.id] || {}).email === mine) : OC.allRooms;
             await loadAttendance(date);
-            OC.missingKeys = OC.mode === 'admin' ? await papersWithoutKey(date) : [];
+            OC.missingKeys = OC.mode === 'admin' ? await papersWithoutKey(date) : { none: [], old: [] };
             renderDate();
         } catch (e) { console.error(e); body.innerHTML = `<div class="text-center py-16 text-rose-600 font-bold text-sm">Could not load: ${esc(e.message)}</div>`; }
     };
@@ -197,18 +197,23 @@
     const attOf = (stu) => { const v = OC.att[stu.id]; return !v ? 'NM' : (v === 'P' ? 'P' : 'A'); };
 
     // papers of this date whose OMR answer key is not uploaded yet (shown to admin as a warning)
+    // papers of this date whose OMR answer key is not ready (shown to admin as a warning).
+    // Uploads with no question paper (old "OMR PDF only" uploads) are not papers and are skipped.
     async function papersWithoutKey(date) {
         try {
             const qp = await getCollection('question_papers').where('date', '==', date).get();
-            const out = [];
-            qp.forEach(d => {
-                const x = d.data();
+            const none = [], old = [];
+            const docs = qp.docs.map(d => d.data()).filter(x => x.storagePath || x.url);
+            for (const x of docs) {
                 const gk = btoa(encodeURIComponent((x.storagePath || 'NO_QP') + '|||' + (x.omrStoragePath || 'NO_OMR'))).replace(/=/g, '');
-                const k = OC.keys[gk];
-                if (!(k && k.omr && k.omr.version >= 2)) out.push(`${x.className} ${x.section} ${x.subject || ''}`.trim());
-            });
-            return [...new Set(out)];
-        } catch (e) { return []; }
+                let k = OC.keys[gk];
+                if (k === undefined) k = await getKey(gk);           // key saved without a date: read it once
+                const label = `${x.className} ${x.section} ${x.subject || ''}`.trim();
+                if (!k) none.push(label);
+                else if (!(k.omr && k.omr.version >= 2)) old.push(label);
+            }
+            return { none: [...new Set(none)], old: [...new Set(old)] };
+        } catch (e) { return { none: [], old: [] }; }
     }
 
     function roomCounts(r) {
@@ -267,7 +272,8 @@
             ${card('Rooms', OC.rooms.length, 'text-slate-800', '🏫')}${card('Seated', tot.seated, 'text-slate-800', '💺')}${card('Present', tot.P, 'text-emerald-600', '✅')}${card('Absent', tot.A, 'text-rose-600', '❌')}${card('Not marked', tot.NM, tot.NM ? 'text-amber-600' : 'text-slate-300', '⚠️')}
             ${card('Saved rooms', `${saved}/${OC.rooms.length}`, saved === OC.rooms.length ? 'text-emerald-600' : 'text-slate-800', '💾')}${card(OC.mode === 'checker' ? 'In progress' : 'Checkers set', OC.mode === 'checker' ? prog : `${assigned}/${OC.rooms.length}`, 'text-indigo-600', OC.mode === 'checker' ? '🟡' : '👤')}
           </div>
-          ${(OC.missingKeys || []).length ? `<div class="mb-3 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">🔑 No OMR answer key yet for: ${esc(OC.missingKeys.slice(0, 12).join(', '))}${OC.missingKeys.length > 12 ? ` and ${OC.missingKeys.length - 12} more` : ''}. Their sheets cannot be checked until the key is uploaded (Manage Uploads → 🔑 Answer Key).</div>` : ''}
+          ${(OC.missingKeys && OC.missingKeys.none.length) ? `<div class="mb-3 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">🔑 No answer key uploaded yet for: ${esc(OC.missingKeys.none.slice(0, 12).join(', '))}${OC.missingKeys.none.length > 12 ? ` and ${OC.missingKeys.none.length - 12} more` : ''}. Upload it in Manage Uploads → 🔑 Answer Key.</div>` : ''}
+          ${(OC.missingKeys && OC.missingKeys.old.length) ? `<div class="mb-3 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">🔑 Answer key saved in the old format (no OMR settings) for: ${esc(OC.missingKeys.old.slice(0, 12).join(', '))}${OC.missingKeys.old.length > 12 ? ` and ${OC.missingKeys.old.length - 12} more` : ''}. Open it in Manage Uploads → 🔑 Answer Key, check step 4 and save again.</div>` : ''}
           ${tot.NM ? `<div class="mb-3 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">⚠️ ${tot.NM} seated student(s) have no exam room attendance for this date yet. Ask the invigilators to mark it, so the sheet count can be verified.</div>` : ''}
           <div class="hidden md:block oc-card overflow-x-auto"><table class="oc-t w-full text-xs"><thead class="text-[10px] uppercase tracking-widest text-slate-500"><tr>
             <th class="p-3 text-left">Room</th><th class="p-3">Seated</th><th class="p-3">Present</th><th class="p-3">Absent</th><th class="p-3">Not marked</th><th class="p-3 text-left">Checker</th><th class="p-3 text-left">Status</th><th></th></tr></thead>
@@ -601,6 +607,7 @@
               ${(sh.warnings || []).concat(sh.notes || []).length ? `<div class="mb-2 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">${(sh.warnings || []).concat(sh.notes || []).map(esc).join('<br>')}</div>` : ''}
               <label class="block text-[10px] font-black uppercase text-slate-500">Student</label>
               <select id="oc-assign-stu" ${ro ? 'disabled' : ''} class="w-full border rounded px-2 py-1.5 text-xs font-bold mb-1"><option value="">— not matched —</option>${opts}</select>
+              <div id="oc-paper-check" class="hidden mb-2 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded p-2"></div>
               <div class="text-[11px] text-slate-500 mb-3">Bubbled roll: <b class="font-mono">${esc(sh.roll || (sh.rollStatus ? '(' + sh.rollStatus + ')' : '—'))}</b>${sh.qr ? ` · Printed (QR) roll: <b class="font-mono">${esc(sh.qr.roll)}</b>` : ' · QR not read'}</div>
               ${sh.keyId ? '' : '<div class="text-xs font-bold text-rose-700 mb-2">This sheet could not be read (no answer key matched), so answers cannot be checked. Check it by hand.</div>'}
               ${sh.doubts.length ? `<div class="text-xs font-black uppercase text-amber-700 mb-1">Doubtful answers — look at the picture and choose</div><table class="w-full mb-3">${doubtRows}</table>` : (sh.keyId ? '<div class="text-xs font-bold text-emerald-700 mb-3">No doubtful answers.</div>' : '')}
@@ -610,6 +617,19 @@
               ${ro ? '' : `<button onclick="ocReviewSave('${sh.id}')" class="mt-3 w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-lg text-xs font-black uppercase">Apply</button>`}
             </div></div></div>`;
         document.body.appendChild(m);
+        // the chosen student must write this sheet's paper (checked when the review opens and when the student changes)
+        const check = async () => {
+            const box = document.getElementById('oc-paper-check'); if (!box) return;
+            const sel = document.getElementById('oc-assign-stu').value;
+            const st = room.students.find(x => x.id === sel);
+            if (!st || !key) { box.classList.add('hidden'); return; }
+            const gid = await groupFor(key, st);
+            if (gid) { box.classList.add('hidden'); return; }
+            box.textContent = `⚠️ This sheet is printed for a different paper than ${st.name}'s (${classLabel(st)}). The marks above are for the sheet's paper; it will not be saved to ${st.name}. Choose the right student, or collect a new sheet.`;
+            box.classList.remove('hidden');
+        };
+        document.getElementById('oc-assign-stu').addEventListener('change', check);
+        check();
     };
     window.ocReviewSave = function (id) {
         const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
@@ -679,7 +699,8 @@
         const want = [activeCenter, stu.className, stu.section].map(nm).join('|');
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want));
         if (hit) return hit.id;
-        return gs.length === 1 ? gs[0].id : null;
+        // one paper group without a section list (old data): use it; otherwise this sheet belongs to another paper
+        return (gs.length === 1 && !(gs[0].sectionKeys || []).length) ? gs[0].id : null;
     }
     const isLocked = (ex) => {
         if (!ex || !ex.updatedAt) return false;
@@ -717,7 +738,7 @@
                 it.docId = it.groupId ? `${it.groupId}_${ROLL(it.stu.rollNo)}` : '';
             }
             const todo = items.filter(it => it.groupId);
-            if (noGroup.length && !confirm(`${noGroup.length} student(s) have no paper group in the evaluator (answer key not linked — save the answer key again in Manage Uploads):\n${noGroup.slice(0, 10).join('\n')}\n\nSave the others?`)) { go.disabled = false; msg(''); return; }
+            if (noGroup.length && !confirm(`${noGroup.length} sheet(s) cannot be saved — the sheet's paper is not this student's paper (wrong student chosen), or the answer key is not linked to a paper group:\n${noGroup.slice(0, 10).join('\n')}\n\nSave the others?`)) { go.disabled = false; msg(''); return; }
             // 2. results already there?
             msg('Checking results already saved…');
             const existing = {};

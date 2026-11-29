@@ -123,7 +123,14 @@
                 x += wdt;
             });
         };
-        strip(9, [['ROOM', roomName, 74], ['TIMING', timing, 60], ['SEAT', d.seat, 44]]);
+        strip(9, [['ROOM', roomName, 56], ['TIMING', timing, 46], ['SEAT', d.seat, 36], ['ROLL NO.', d.rollNo, 40]]);
+        // a thin frame of small light-grey text around the page, between the paper edge and the
+        // black corner squares (inside the printable margin; light grey, so the reader ignores it)
+        const brand = (len) => { const unit = 'MINERVA STUDY CIRCLE   •   '; let t = ''; while ((t + unit).length * 1.6 * 0.6 < len) t += unit; return t.replace(/[\s•]+$/, ''); };
+        fixed.push({ t: 'text', x: 105, y: 5.6, s: brand(178), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 180 });
+        fixed.push({ t: 'text', x: 105, y: 293.0, s: brand(178), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 180 });
+        fixed.push({ t: 'text', x: 4.4, y: 148.5, s: brand(262), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 264, rot: -90 });
+        fixed.push({ t: 'text', x: 205.6, y: 148.5, s: brand(262), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 264, rot: 90 });
         // written fields, pre-printed with the student's details
         const field = (label, x, y, w, h, val) => {
             fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });
@@ -200,7 +207,7 @@
             case 'text': {
                 if (!o.s) return '';
                 const sq = o.maxW && o.s.length * o.size * 0.58 > o.maxW ? ` textLength="${f(o.maxW)}" lengthAdjust="spacingAndGlyphs"` : '';
-                return `<text x="${f(o.x)}" y="${f(o.y)}" font-size="${f(o.size)}"${o.bold ? ' font-weight="bold"' : ''}${o.anchor === 'middle' ? ' text-anchor="middle"' : ''} fill="${o.fill || '#000'}"${sq}>${esc(o.s)}</text>`;
+                return `<text x="${f(o.x)}" y="${f(o.y)}" font-size="${f(o.size)}"${o.bold ? ' font-weight="bold"' : ''}${o.anchor === 'middle' ? ' text-anchor="middle"' : ''}${o.rot ? ` transform="rotate(${o.rot} ${f(o.x)} ${f(o.y)})"` : ''} fill="${o.fill || '#000'}"${sq}>${esc(o.s)}</text>`;
             }
             case 'qr': {
                 const q = qrModules(o.text);
@@ -239,7 +246,10 @@
                 let size = o.size * K;
                 if (o.maxW) { const w = font.widthOfTextAtSize(s, size); if (w > o.maxW * K) size = size * (o.maxW * K) / w; }
                 const w = font.widthOfTextAtSize(s, size);
-                page.drawText(s, { x: o.x * K - (o.anchor === 'middle' ? w / 2 : 0), y: PH - o.y * K, size, font, color: col(o.fill) });
+                if (o.rot) {   // SVG rot is clockwise (y down); PDF rotation is anticlockwise (y up)
+                    const a = -o.rot * Math.PI / 180, half = o.anchor === 'middle' ? w / 2 : 0;
+                    page.drawText(s, { x: o.x * K - Math.cos(a) * half, y: PH - o.y * K - Math.sin(a) * half, size, font, color: col(o.fill), rotate: L.degrees(-o.rot) });
+                } else page.drawText(s, { x: o.x * K - (o.anchor === 'middle' ? w / 2 : 0), y: PH - o.y * K, size, font, color: col(o.fill) });
             } else if (o.t === 'qr') {
                 const q = qrModules(o.text); if (!q) return;
                 const cell = o.size / q.n * K, dark = new Set(q.m.map(([r, c]) => r * q.n + c));
