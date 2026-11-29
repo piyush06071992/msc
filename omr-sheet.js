@@ -7,7 +7,7 @@
 //   -> { fits, pitch, items: [{ q, type, x, y, w, h, bubbles: [{ cx, cy, r, value, col }], boxes }],
 //        roll: { boxes, bubbles }, qr: { x, y, size }, markers: [...] }
 // render(lay, data, fill) -> SVG string
-//   data: { name, rollNo, className, section, classLabel, room "Lh1 [08:50 - 12:00]", seat, date, dateISO, paperCode, qrText }
+//   data: { name, rollNo, className, section, classLabel, room "Lh1 [08:50 - 12:00]", seat, date, dateISO, paperCode, qrText, branchName }
 // toPdf(sheets [{layout,data}], onProgress) -> PDF bytes (fixed part drawn once per paper, so files stay small)
 //   fill: { answers: { q: 'A' | '25' } } to show a filled key, or null for a blank sheet
 // =====================================================================================
@@ -126,11 +126,25 @@
         strip(9, [['ROOM', roomName, 56], ['TIMING', timing, 46], ['SEAT', d.seat, 36], ['ROLL NO.', d.rollNo, 40]]);
         // a thin frame of small light-grey text around the page, between the paper edge and the
         // black corner squares (inside the printable margin; light grey, so the reader ignores it)
-        const brand = (len) => { const unit = 'MINERVA STUDY CIRCLE   •   '; let t = ''; while ((t + unit).length * 1.6 * 0.6 < len) t += unit; return t.replace(/[\s•]+$/, ''); };
-        fixed.push({ t: 'text', x: 105, y: 5.6, s: brand(178), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 180 });
-        fixed.push({ t: 'text', x: 105, y: 293.0, s: brand(178), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 180 });
-        fixed.push({ t: 'text', x: 4.4, y: 148.5, s: brand(262), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 264, rot: -90 });
-        fixed.push({ t: 'text', x: 205.6, y: 148.5, s: brand(262), size: 1.6, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: 264, rot: 90 });
+        // frame: the same words evenly spaced along each side, the top / bottom lines running exactly
+        // between the two side lines, a dot where the lines meet, so the text flows round the page
+        const brandText = 'MINERVA STUDY CIRCLE' + (d.branchName ? ', ' + String(d.branchName).toUpperCase() : '');
+        const BS = 1.6, unitW = brandText.length * BS * 0.62 + 6;      // one copy + its gap (mm)
+        const SX0 = 4.4, SX1 = 205.6, SY0 = 5.6, SY1 = 293.0;          // the four lines
+        const run = (from, to, at, rot) => {
+            const len = to - from, n = Math.max(1, Math.floor(len / unitW)), slot = len / n;
+            for (let k = 0; k < n; k++) {
+                const c = from + slot * (k + 0.5);
+                fixed.push(rot ? { t: 'text', x: at, y: c, s: brandText, size: BS, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: slot - 4, rot }
+                               : { t: 'text', x: c, y: at, s: brandText, size: BS, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: slot - 4 });
+                if (k < n - 1) { const dot = from + slot * (k + 1); fixed.push(rot ? { t: 'circle', cx: at - (rot < 0 ? 0.55 : -0.55), cy: dot, r: 0.35, fill: '#9ca3af' } : { t: 'circle', cx: dot, cy: at - 0.55, r: 0.35, fill: '#9ca3af' }); }
+            }
+        };
+        run(SX0 + 2, SX1 - 2, SY0, 0);            // top: between the side lines
+        run(SX0 + 2, SX1 - 2, SY1, 0);            // bottom
+        run(SY0 + 2, SY1 - 2, SX0, -90);          // left (reads bottom to top)
+        run(SY0 + 2, SY1 - 2, SX1, 90);           // right (reads top to bottom)
+        [[SX0, SY0 - 0.55], [SX1, SY0 - 0.55], [SX0, SY1 - 0.55], [SX1, SY1 - 0.55]].forEach(([x, y]) => fixed.push({ t: 'circle', cx: x, cy: y, r: 0.45, fill: '#9ca3af' }));
         // written fields, pre-printed with the student's details
         const field = (label, x, y, w, h, val) => {
             fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });
