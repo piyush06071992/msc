@@ -1,0 +1,332 @@
+// =====================================================================================
+// MINERVA OMR READER (browser) — reads sheets drawn by omr-sheet.js
+// 1. image -> one grey value per pixel (colour scans: red channel, so the red print disappears)
+// 2. find the 4 black corner markers -> map page millimetres to image pixels (homography)
+// 3. read the QR: MSC1|branch|answer key id|roll|student id|roll digits
+// 4. rebuild that sheet's layout (MinervaOMR.layout) and measure every bubble against the
+//    paper right around it; decide answers; anything unclear becomes a "doubt" (never guessed)
+// Numeric answers and roll numbers are read whether the student filled from the left or right.
+// =====================================================================================
+(function (global) {
+    const MM_MARK_CENTERS = [[11, 11], [199, 11], [11, 286], [199, 286]];   // centres of the 4 markers (omr-sheet.js)
+
+    // ---------- images ----------
+    async function fileToImages(file, onPage) {
+        const name = (file.name || '').toLowerCase();
+        const out = [];
+        if (file.type === 'application/pdf' || name.endsWith('.pdf')) {
+            const pdf = await global.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+            for (let p = 1; p <= pdf.numPages; p++) {
+                const page = await pdf.getPage(p);
+                const vp0 = page.getViewport({ scale: 1 });
+                const scale = 1654 / vp0.width;                       // about 200 DPI for A4
+                const vp = page.getViewport({ scale });
+                const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+                const ctx = c.getContext('2d', { willReadFrequently: true });
+                ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+                await page.render({ canvasContext: ctx, viewport: vp }).promise;
+                const img = { canvas: c, label: `${file.name} · page ${p}` };
+                if (onPage) await onPage(img, p, pdf.numPages); else out.push(img);
+            }
+        } else {
+            const bmp = await createImageBitmap(file);
+            const scale = Math.min(1, 1800 / Math.max(bmp.width, bmp.height) * 1.414);   // keep ~200 DPI, shrink huge photos
+            const c = document.createElement('canvas'); c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            ctx.drawImage(bmp, 0, 0, c.width, c.height);
+            const img = { canvas: c, label: file.name };
+            if (onPage) await onPage(img, 1, 1); else out.push(img);
+        }
+        return out;
+    }
+
+    function toGrey(canvas) {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const { width: W, height: H } = canvas;
+        const rgba = ctx.getImageData(0, 0, W, H).data;
+        // colour or grey scan?
+        let colourful = 0, n = 0;
+        for (let i = 0; i < rgba.length; i += 4 * 97) { const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2]; if (r - Math.max(g, b) > 40) colourful++; n++; }
+        const useRed = colourful / n > 0.002;                          // red print visible -> drop it out with the red channel
+        const grey = new Uint8Array(W * H);
+        for (let i = 0, j = 0; j < grey.length; i += 4, j++) grey[j] = useRed ? rgba[i] : (rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114);
+        return { grey, W, H, rgba, useRed };
+    }
+
+    // ---------- corner markers ----------
+    function findMarker(G, corner) {
+        const { grey, W, H } = G;
+        const wx = Math.round(W * 0.2), wy = Math.round(H * 0.15);
+        const x0 = corner[0] ? W - wx : 0, y0 = corner[1] ? H - wy : 0;
+        const pxmm = W / 210;
+        const expect = 6 * pxmm;
+        const seen = new Uint8Array(wx * wy);
+        let best = null;
+        const T = 110;
+        for (let yy = 0; yy < wy; yy++) for (let xx = 0; xx < wx; xx++) {
+            const idx = yy * wx + xx;
+            if (seen[idx] || grey[(y0 + yy) * W + x0 + xx] > T) continue;
+            // flood fill this dark blob
+            const stack = [idx]; seen[idx] = 1;
+            let cnt = 0, sx = 0, sy = 0, minx = xx, maxx = xx, miny = yy, maxy = yy;
+            while (stack.length) {
+                const k = stack.pop(); const kx = k % wx, ky = (k - kx) / wx;
+                cnt++; sx += kx; sy += ky;
+                if (kx < minx) minx = kx; if (kx > maxx) maxx = kx; if (ky < miny) miny = ky; if (ky > maxy) maxy = ky;
+                if (cnt > 40000) break;
+                const nb = [k - 1, k + 1, k - wx, k + wx];
+                for (let t = 0; t < 4; t++) {
+                    const q = nb[t]; if (q < 0 || q >= seen.length) continue;
+                    if ((t === 0 && kx === 0) || (t === 1 && kx === wx - 1)) continue;
+                    if (seen[q]) continue;
+                    const qx = q % wx, qy = (q - qx) / wx;
+                    if (grey[(y0 + qy) * W + x0 + qx] > T) continue;
+                    seen[q] = 1; stack.push(q);
+                }
+            }
+            const bw = maxx - minx + 1, bh = maxy - miny + 1;
+            if (bw < expect * 0.45 || bh < expect * 0.45 || bw > expect * 2.4 || bh > expect * 2.4) continue;
+            if (Math.abs(bw - bh) / Math.max(bw, bh) > 0.35) continue;
+            if (cnt / (bw * bh) < 0.7) continue;
+            const cx = x0 + sx / cnt, cy = y0 + sy / cnt;
+            const dx = (corner[0] ? W - cx : cx), dy = (corner[1] ? H - cy : cy);
+            const d = dx * dx + dy * dy;
+            if (!best || d < best.d) best = { x: cx, y: cy, d, size: (bw + bh) / 2 };
+        }
+        return best;
+    }
+
+    // homography from 4 point pairs (page mm -> image px)
+    function homography(src, dst) {
+        const A = [], b = [];
+        for (let i = 0; i < 4; i++) {
+            const [x, y] = src[i], [u, v] = dst[i];
+            A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+            A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+        }
+        // Gaussian elimination
+        for (let c = 0; c < 8; c++) {
+            let p = c; for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+            [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+            for (let r = 0; r < 8; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let k = c; k < 8; k++) A[r][k] -= f * A[c][k]; b[r] -= f * b[c]; }
+        }
+        const h = b.map((v, i) => v / A[i][i]);
+        return (x, y) => { const w = h[6] * x + h[7] * y + 1; return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; };
+    }
+
+    function readQR(G, map, lay) {
+        if (typeof global.jsQR !== 'function') return null;
+        const { rgba, W, H } = G;
+        const tryRect = (x0, y0, x1, y1) => {
+            x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(W, Math.ceil(x1)); y1 = Math.min(H, Math.ceil(y1));
+            const w = x1 - x0, h = y1 - y0; if (w < 20 || h < 20) return null;
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (let y = 0; y < h; y++) data.set(rgba.subarray(((y0 + y) * W + x0) * 4, ((y0 + y) * W + x1) * 4), y * w * 4);
+            const r = global.jsQR(data, w, h, { inversionAttempts: 'dontInvert' });
+            return r && r.data ? r.data : null;
+        };
+        const q = lay.qr, m = 4;
+        const pts = [[q.x - m, q.y - m], [q.x + q.size + m, q.y - m], [q.x - m, q.y + q.size + m], [q.x + q.size + m, q.y + q.size + m]].map(([x, y]) => map(x, y));
+        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+        return tryRect(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys))
+            || tryRect(W * 0.5, 0, W, H * 0.35);                         // wider look in the top-right area
+    }
+
+    // darkness of a bubble compared with the paper just around it (0 = empty paper, 1 = black)
+    function bubbleScore(G, map, pxmm, b) {
+        const { grey, W, H } = G;
+        const [cx, cy] = map(b.cx, b.cy);
+        const r = b.r * pxmm;
+        const rin = r * 0.62, ro1 = r * 1.3, ro2 = r * 1.75;
+        let s = 0, n = 0; const ring = [];
+        const R = Math.ceil(ro2);
+        for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+            const d = Math.sqrt(dx * dx + dy * dy);
+            const x = Math.round(cx + dx), y = Math.round(cy + dy);
+            if (x < 0 || y < 0 || x >= W || y >= H) continue;
+            const v = grey[y * W + x];
+            if (d <= rin) { s += v; n++; }
+            else if (d >= ro1 && d <= ro2) ring.push(v);
+        }
+        if (!n || !ring.length) return 0;
+        ring.sort((a, c) => a - c);
+        const paper = Math.max(60, ring[Math.floor(ring.length * 0.8)]);
+        return Math.max(0, Math.min(1, 1 - (s / n) / paper));
+    }
+
+    // one choice from several bubbles; returns { value, status: 'ok' | 'blank' | 'multi' | 'faint', suggestion }
+    function decide(scores, values, T) {
+        const order = scores.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0]);
+        const [s1, i1] = order[0], s2 = order[1] ? order[1][0] : 0;
+        const filled = order.filter(([s]) => s >= T.filled);
+        if (filled.length === 1) {
+            if (s2 >= T.faint && s1 - s2 < 0.25) return { value: '', status: 'multi', suggestion: values[i1] };   // a second, rubbed-out looking mark
+            return { value: values[i1], status: 'ok' };
+        }
+        if (filled.length > 1) return { value: '', status: 'multi', suggestion: s1 - s2 >= 0.3 ? values[i1] : '' };
+        if (s1 >= T.faint) return { value: '', status: 'faint', suggestion: values[i1] };
+        return { value: '', status: 'blank' };
+    }
+
+    // digit columns (numeric answers, roll numbers): filled from the left or the right both work
+    function readDigits(cols, T) {
+        const digits = cols.map(c => decide(c.scores, c.values, T));
+        const doubtful = digits.find(d => d.status === 'multi' || d.status === 'faint');
+        const used = digits.map((d, i) => d.status === 'ok' ? i : -1).filter(i => i >= 0);
+        if (!used.length && !doubtful) return { value: '', status: 'blank' };
+        if (doubtful) return { value: '', status: doubtful.status, suggestion: digits.map(d => d.value || d.suggestion || '').join('') };
+        const gap = used[used.length - 1] - used[0] + 1 !== used.length;
+        const joined = used.map(i => digits[i].value).join('');
+        if (gap) return { value: '', status: 'gap', suggestion: joined };
+        return { value: joined, status: 'ok' };
+    }
+
+    function parseQR(text) {
+        const p = String(text || '').split('|');
+        if (p[0] !== 'MSC1' || p.length < 6) return null;
+        return { branch: p[1], keyId: p[2], roll: p[3], studentId: p[4], rollDigits: parseInt(p[5], 10) || 10 };
+    }
+
+    // ---------- one page ----------
+    // getKey(keyId) -> answer key doc (with omr settings); guess -> optional fallback when the QR cannot be read:
+    //   { candidates: [{ keyId, rollDigits }] } tried in turn, matched by the bubbled roll number.
+    function rotate180(canvas) {
+        const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height;
+        const x = c.getContext('2d', { willReadFrequently: true }); x.translate(c.width, c.height); x.rotate(Math.PI); x.drawImage(canvas, 0, 0); return c;
+    }
+
+    async function readSheet(canvas, getKey, guess) {
+        // landscape photo -> turn it upright first
+        if (canvas.width > canvas.height * 1.15) {
+            const c = document.createElement('canvas'); c.width = canvas.height; c.height = canvas.width;
+            const x = c.getContext('2d', { willReadFrequently: true }); x.translate(c.width, 0); x.rotate(Math.PI / 2); x.drawImage(canvas, 0, 0); canvas = c;
+        }
+        let res = await readOnce(canvas, getKey, guess);
+        if (!res.qr) {                                                   // maybe fed upside down
+            const flipped = rotate180(canvas);
+            const res2 = await readOnce(flipped, getKey, guess);
+            if (res2.qr) { res2.warnings.push('Sheet was upside down (turned automatically)'); res2.canvas = flipped; return res2; }
+        }
+        res.canvas = canvas;
+        return res;
+    }
+
+    async function readOnce(canvas, getKey, guess) {
+        const G = toGrey(canvas);
+        const res = { warnings: [], doubts: [], answers: {}, roll: '', qr: null, colourScan: G.useRed };
+        const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(c => findMarker(G, c));
+        if (corners.some(c => !c)) { res.error = 'Corner markers not found (sheet cut, folded or not our OMR)'; return res; }
+        const map = homography(MM_MARK_CENTERS, corners.map(c => [c.x, c.y]));
+        const pxmm = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y) / 188;
+        res.map = map; res.pxmm = pxmm;
+        // QR position is the same on every sheet, so a temporary layout is enough to find it
+        const probe = global.MinervaOMR.layout({ questions: [{ q: 1, type: 'MCQ' }], rollDigits: 10 });
+        const qrText = readQR(G, map, probe);
+        res.qr = parseQR(qrText);
+        if (qrText && !res.qr) res.warnings.push('QR is not from a Minerva OMR sheet');
+        let attempts = [];
+        if (res.qr) attempts = [{ keyId: res.qr.keyId, rollDigits: res.qr.rollDigits }];
+        else { res.warnings.push('QR could not be read'); attempts = (guess && guess.candidates) || []; }
+        for (const at of attempts) {
+            const key = await getKey(at.keyId);
+            if (!key || !key.omr) { res.error = `Answer key ${at.keyId.slice(0, 12)}… not found`; continue; }
+            const num = new Set((key.omr.numericQuestions || []).map(Number));
+            const qs = []; for (let q = 1; q <= key.omr.total; q++) qs.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' });
+            const lay = global.MinervaOMR.layout({ questions: qs, numericDigits: key.omr.numericDigits, rollDigits: at.rollDigits, mcqLabels: key.omr.mcqLabels });
+            // sheet-wide thresholds from how dark an empty bubble is on this scan
+            const all = [];
+            const itemScores = lay.items.map(it => it.bubbles.map(b => { const s = bubbleScore(G, map, pxmm, b); all.push(s); return s; }));
+            const rollScores = lay.roll.bubbles.map(b => bubbleScore(G, map, pxmm, b));
+            const sorted = all.concat(rollScores).sort((a, b) => a - b);
+            const base = sorted[Math.floor(sorted.length * 0.5)] || 0;
+            const T = { faint: base + 0.16, filled: base + 0.32 };
+            res.thresholds = T;
+            // roll number
+            const rollCols = [];
+            for (let d = 0; d < lay.roll.digits; d++) rollCols.push({ scores: [], values: [] });
+            lay.roll.bubbles.forEach((b, i) => { rollCols[b.col].scores.push(rollScores[i]); rollCols[b.col].values.push(b.value); });
+            const roll = readDigits(rollCols, T);
+            res.roll = roll.value; res.rollStatus = roll.status; res.rollSuggestion = roll.suggestion || '';
+            if (!res.qr) {                                              // no QR: accept only if the bubbled roll belongs to this paper
+                if (!roll.value || !(guess.matchRoll && guess.matchRoll(roll.value, at.keyId))) { res.error = 'QR could not be read and the roll number bubbles do not match a student of this room'; continue; }
+                res.error = null; res.matchedByRoll = true;
+            }
+            res.keyId = at.keyId; res.layout = lay; res.key = key;
+            res.filled = [];                                            // every bubble seen as filled (for the review picture)
+            lay.items.forEach((it, k) => it.bubbles.forEach((b, i) => { if (itemScores[k][i] >= T.filled) res.filled.push(b); }));
+            lay.roll.bubbles.forEach((b, i) => { if (rollScores[i] >= T.filled) res.filled.push(b); });
+            lay.items.forEach((it, k) => {
+                const sc = itemScores[k];
+                let r;
+                if (it.type === 'MCQ') r = decide(sc, lay.labels, T);
+                else {
+                    const cols = []; for (let d = 0; d < lay.numericDigits; d++) cols.push({ scores: [], values: [] });
+                    it.bubbles.forEach((b, i) => { cols[b.col].scores.push(sc[i]); cols[b.col].values.push(b.value); });
+                    r = readDigits(cols, T);
+                    if (r.value) r.value = String(parseInt(r.value, 10));
+                }
+                if (r.status === 'ok') res.answers[it.q] = r.value;
+                else if (r.status !== 'blank') res.doubts.push({ q: it.q, type: it.type, reason: r.status, suggestion: r.suggestion || '' });
+            });
+            break;
+        }
+        return res;
+    }
+
+    // small picture of the sheet for the review screen
+    function thumbnail(canvas, width) {
+        const w = width || 900, h = Math.round(canvas.height * w / canvas.width);
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(canvas, 0, 0, w, h);
+        return { url: c.toDataURL('image/jpeg', 0.7), w, h, scale: w / canvas.width };
+    }
+
+    // marks, same rules as the evaluator: per range correct / wrong / unattempted marks, bonus questions
+    function score(key, answers, bonusConfig) {
+        const ans = key.answers || {}, bonus = bonusConfig || key.bonusConfig || {};
+        const out = { obt: 0, max: 0, right: 0, wrong: 0, blank: 0, subjects: {} };
+        (key.structure || []).forEach(st => {
+            const sub = (st.subject || 'PAPER').toUpperCase();
+            const S = out.subjects[sub] || (out.subjects[sub] = { obt: 0, max: 0 });
+            const pos = st.correctMarks !== undefined ? Number(st.correctMarks) : 4;
+            const neg = st.wrongMarks !== undefined ? Number(st.wrongMarks) : -1;
+            const un = st.unattemptedMarks !== undefined ? Number(st.unattemptedMarks) : 0;
+            for (let q = st.start; q <= st.end; q++) {
+                const r = answers[q], att = r !== undefined && r !== '';
+                const ok = att && String(r).trim() === String(ans[q]).trim();
+                const b = bonus[q] || 'NONE';
+                let m;
+                if (b === 'ALL') m = pos;
+                else if (b === 'ATTEMPTED') m = att ? pos : un;
+                else m = !att ? un : (ok ? pos : neg);
+                if (!att) out.blank++; else if (ok) out.right++; else out.wrong++;
+                S.obt += m; S.max += pos; out.obt += m; out.max += pos;
+            }
+        });
+        return out;
+    }
+
+    // draw what was read on a small copy of the sheet (green = read, orange = doubt)
+    function annotate(res, width) {
+        const src = res.canvas; if (!src) return null;
+        const w = width || 1000, k = w / src.width, h = Math.round(src.height * k);
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        const x = c.getContext('2d'); x.drawImage(src, 0, 0, w, h);
+        if (res.layout && res.map) {
+            const lay = res.layout, P = (b) => { const [u, v] = res.map(b.cx, b.cy); return [u * k, v * k]; }, rad = (b) => b.r * res.pxmm * k * 1.25;
+            const ring = (b, col) => { const [u, v] = P(b); x.strokeStyle = col; x.lineWidth = Math.max(1.5, w / 600); x.beginPath(); x.arc(u, v, rad(b), 0, 7); x.stroke(); };
+            const doubtQ = new Set(res.doubts.map(d => d.q));
+            lay.items.forEach(it => {
+                if (!doubtQ.has(it.q)) return;
+                const xs = it.bubbles.map(b => P(b)), r0 = rad(it.bubbles[0]);
+                const minx = Math.min(...xs.map(p => p[0])) - r0, maxx = Math.max(...xs.map(p => p[0])) + r0;
+                const miny = Math.min(...xs.map(p => p[1])) - r0, maxy = Math.max(...xs.map(p => p[1])) + r0;
+                x.fillStyle = 'rgba(245,158,11,0.30)'; x.fillRect(minx - r0 * 2.2, miny, maxx - minx + r0 * 2.2, maxy - miny);
+            });
+            (res.filled || []).forEach(b => ring(b, '#16a34a'));
+        }
+        return c.toDataURL('image/jpeg', 0.72);
+    }
+
+    global.MinervaOMRReader = { fileToImages, readSheet, thumbnail, parseQR, score, annotate, VERSION: 1 };
+})(typeof window !== 'undefined' ? window : globalThis);
