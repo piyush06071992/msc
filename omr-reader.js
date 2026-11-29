@@ -189,10 +189,12 @@
         return { value: joined, status: 'ok' };
     }
 
+    // MSC3|G|<short key>|<roll>|<digits>  (v3 sheets)   ·   MSC1|<branch>|<key id>|<roll>|<student id>|<digits>  (v2)
     function parseQR(text) {
         const p = String(text || '').split('|');
-        if (p[0] !== 'MSC1' || p.length < 6) return null;
-        return { branch: p[1], keyId: p[2], roll: p[3], studentId: p[4], rollDigits: parseInt(p[5], 10) || 10 };
+        if (p[0] === 'MSC3' && p.length >= 5) return { version: 3, branch: ({ G: 'GHUMARWIN', D: 'DHARAMSHALA' })[p[1]] || p[1], keyId: p[2], short: true, roll: p[3], studentId: '', rollDigits: parseInt(p[4], 10) || 10 };
+        if (p[0] === 'MSC1' && p.length >= 6) return { version: 2, branch: p[1], keyId: p[2], roll: p[3], studentId: p[4], rollDigits: parseInt(p[5], 10) || 10 };
+        return null;
     }
 
     // ---------- one page ----------
@@ -233,14 +235,14 @@
         res.qr = parseQR(qrText);
         if (qrText && !res.qr) res.warnings.push('QR is not from a Minerva OMR sheet');
         let attempts = [];
-        if (res.qr) attempts = [{ keyId: res.qr.keyId, rollDigits: res.qr.rollDigits }];
+        if (res.qr) attempts = [{ keyId: res.qr.keyId, rollDigits: res.qr.rollDigits, version: res.qr.version }];
         else { res.warnings.push('QR could not be read'); attempts = (guess && guess.candidates) || []; }
         for (const at of attempts) {
             const key = await getKey(at.keyId);
             if (!key || !key.omr) { res.error = `Answer key ${at.keyId.slice(0, 12)}… not found`; continue; }
             const num = new Set((key.omr.numericQuestions || []).map(Number));
             const qs = []; for (let q = 1; q <= key.omr.total; q++) qs.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' });
-            const lay = global.MinervaOMR.layout({ questions: qs, numericDigits: key.omr.numericDigits, rollDigits: at.rollDigits, mcqLabels: key.omr.mcqLabels });
+            const lay = global.MinervaOMR.layout({ questions: qs, numericDigits: key.omr.numericDigits, rollDigits: at.rollDigits, mcqLabels: key.omr.mcqLabels, version: at.version || 3 });
             // sheet-wide thresholds from how dark an empty bubble is on this scan
             const all = [];
             const itemScores = lay.items.map(it => it.bubbles.map(b => { const s = bubbleScore(G, map, pxmm, b); all.push(s); return s; }));
@@ -259,7 +261,7 @@
                 if (!roll.value || !(guess.matchRoll && guess.matchRoll(roll.value, at.keyId))) { res.error = 'QR could not be read and the roll number bubbles do not match a student of this room'; continue; }
                 res.error = null; res.matchedByRoll = true;
             }
-            res.keyId = at.keyId; res.layout = lay; res.key = key;
+            res.keyId = key.__id || at.keyId; res.layout = lay; res.key = key;
             res.filled = [];                                            // every bubble seen as filled (for the review picture)
             lay.items.forEach((it, k) => it.bubbles.forEach((b, i) => { if (itemScores[k][i] >= T.filled) res.filled.push(b); }));
             lay.roll.bubbles.forEach((b, i) => { if (rollScores[i] >= T.filled) res.filled.push(b); });

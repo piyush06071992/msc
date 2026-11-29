@@ -16,26 +16,32 @@
     const MARK = 6;                          // corner marker size
     const MARKERS = [[8, 8], [PAGE.w - 8 - MARK, 8], [8, PAGE.h - 8 - MARK], [PAGE.w - 8 - MARK, PAGE.h - 8 - MARK]];
     const LEFT = 16, RIGHT = PAGE.w - 16;   // usable width between the markers
-    const AREA_TOP = 92, AREA_BOTTOM = 268; // question area
     const QLABEL = 7.5;                      // width of the question number
+    // Sheet geometry by version. v2 = sheets printed until Nov 2026 (kept so they can still be read);
+    // v3 = one top strip, compact header, taller answer area, bigger bubbles, short QR.
+    const GEO = {
+        2: { areaTop: 92, areaBottom: 268, pitches: [4.6, 4.3, 4.0, 3.8], rr: 0.36, roll: { x: 100, y: 30, p: 4.2 }, qr: { y: 27, size: 28 } },
+        3: { areaTop: 76, areaBottom: 280, pitches: [5.2, 4.9, 4.6, 4.3, 4.0, 3.8], rr: 0.38, roll: { x: 100, y: 24, p: 3.9 }, qr: { y: 22, size: 25 } }
+    };
+    const CURRENT = 3;
 
-    function layoutQuestions(questions, nd, nOpt, pitch) {
+    function layoutQuestions(questions, nd, nOpt, pitch, G) {
         const colGap = 3;
         const mcqW = QLABEL + nOpt * pitch * 1.05;
         const numW = QLABEL + nd * pitch;
         const hasNum = questions.some(q => q.type === 'NUM'), hasMcq = questions.some(q => q.type !== 'NUM');
         const colW = Math.max(hasMcq ? mcqW : 0, hasNum ? numW : 0) + colGap;
         const nCols = Math.max(1, Math.floor((RIGHT - LEFT + colGap) / colW));
-        const rows = Math.floor((AREA_TOP > 0 ? AREA_BOTTOM - AREA_TOP : 0) / pitch);
+        const rows = Math.floor((G.areaBottom - G.areaTop) / pitch);
         const numUnits = 12;                 // write row + 10 digit rows + a little space
-        const r = pitch * 0.36;
+        const r = pitch * G.rr;
         let col = 0, row = 0;
         const items = [];
         for (const qq of questions) {
             const need = qq.type === 'NUM' ? numUnits : 1;
             if (row + need > rows) { col++; row = 0; }
             if (col >= nCols) return { fits: false };
-            const x = LEFT + col * colW, y = AREA_TOP + row * pitch;
+            const x = LEFT + col * colW, y = G.areaTop + row * pitch;
             const it = { q: qq.q, type: qq.type === 'NUM' ? 'NUM' : 'MCQ', x, y, bubbles: [], boxes: [] };
             if (it.type === 'MCQ') {
                 for (let k = 0; k < nOpt; k++) it.bubbles.push({ cx: x + QLABEL + pitch * 1.05 * k + pitch / 2, cy: y + pitch / 2, r, k });
@@ -60,17 +66,18 @@
         const rd = Math.max(1, Math.min(14, parseInt(o.rollDigits, 10) || 10));
         const labels = (o.mcqLabels === '1234') ? ['1', '2', '3', '4'] : ['A', 'B', 'C', 'D'];
         let qs = null, pitch = 0;
-        for (const p of [4.6, 4.3, 4.0, 3.8]) { qs = layoutQuestions(questions, nd, labels.length, p); pitch = p; if (qs.fits) break; }
+        const version = GEO[o.version] ? +o.version : CURRENT, G = GEO[version];
+        for (const p of G.pitches) { qs = layoutQuestions(questions, nd, labels.length, p, G); pitch = p; if (qs.fits) break; }   // biggest bubbles that fit
         // roll number: written boxes + 0-9 bubbles per digit
-        const rp = 4.2, rx = 100, ry = 30, rr = rp * 0.36;
+        const rp = G.roll.p, rx = G.roll.x, ry = G.roll.y, rr = rp * 0.36;
         const roll = { boxes: [], bubbles: [], x: rx, y: ry, digits: rd, pitch: rp };
         for (let d = 0; d < rd; d++) {
             roll.boxes.push({ x: rx + d * rp + 0.2, y: ry, w: rp - 0.4, h: rp * 1.1 });
             for (let v = 0; v <= 9; v++) roll.bubbles.push({ cx: rx + d * rp + rp / 2, cy: ry + rp * 1.3 + v * rp + rp / 2, r: rr, col: d, value: String(v) });
         }
-        const qrSize = 28;
-        const qr = { x: RIGHT - qrSize, y: 27, size: qrSize };
-        const lay = { version: 2, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [] };
+        const qrSize = G.qr.size;
+        const qr = { x: RIGHT - qrSize, y: G.qr.y, size: qrSize };
+        const lay = { version, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [] };
         if (!qs.fits) lay.reason = `${questions.length} questions do not fit on one A4 sheet with ${nd}-digit numeric grids`;
         if (rx + rd * rp > qr.x - 3) { lay.fits = false; lay.reason = `Roll number of ${rd} digits does not fit in the header`; }
         return lay;
@@ -78,7 +85,7 @@
 
     const esc = (v) => String(v === undefined || v === null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const f = (n) => Math.round(n * 100) / 100;
-    const INK = '#c0182f';
+    const INK = '#ea7080';   // light red: disappears on colour scans, prints as light grey in black & white
 
     // ---------------------------------------------------------------------------------
     // The sheet as a list of drawing steps (mm). "fixed" steps are the same for every
@@ -105,49 +112,49 @@
         fixed.push({ t: 'rect', x: 0, y: 0, w: 210, h: 297, fill: '#fff' });
         lay.markers.forEach(m => fixed.push({ t: 'rect', x: m.x, y: m.y, w: m.size, h: m.size, fill: '#000' }));
         const [roomName, timing] = splitRoom(d.room);
-        // strips: top = paper (mapping) code, date, timing ; bottom = room, seat
+        // one strip at the top: room, timing, seat (name / class / section / date are in their boxes,
+        // the paper code is under the QR)
         const strip = (y, parts) => {
             fixed.push({ t: 'rect', x: LEFT, y, w: RIGHT - LEFT, h: 8, fill: '#f3f4f6', stroke: '#111', sw: 0.25 });
             let x = LEFT + 2;
             parts.forEach(([k, v, wdt], i) => {
                 fixed.push({ t: 'text', x, y: y + 3, s: k, size: 1.9, bold: true, fill: '#555' });
-                own.push({ t: 'text', x, y: y + 6.6, s: String(v || ''), size: 2.9, bold: true, fill: '#000', maxW: wdt - (i === parts.length - 1 ? 4 : 2) });
+                own.push({ t: 'text', x, y: y + 6.6, s: String(v || ''), size: 3.2, bold: true, fill: '#000', maxW: wdt - (i === parts.length - 1 ? 4 : 2) });
                 x += wdt;
             });
         };
-        strip(9, [['PAPER', d.paperCode, 98], ['DATE', d.date, 36], ['TIMING', timing, 44]]);
-        strip(272, [['ROOM', roomName, 110], ['SEAT', d.seat, 68]]);
+        strip(9, [['ROOM', roomName, 74], ['TIMING', timing, 60], ['SEAT', d.seat, 44]]);
         // written fields, pre-printed with the student's details
         const field = (label, x, y, w, h, val) => {
             fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });
             fixed.push({ t: 'rect', x, y, w, h, stroke: '#111', sw: 0.25 });
             if (val) own.push({ t: 'text', x: x + 1.5, y: y + h * 0.68, s: String(val), size: 3.4, bold: true, fill: '#000', maxW: w - 3 });
         };
-        field("STUDENT'S NAME", LEFT, 24, 80, 7, d.name);
-        field('CLASS', LEFT, 37, 24, 7, d.className);
-        field('SECTION', LEFT + 28, 37, 24, 7, d.classLabel || d.section);
-        fixed.push({ t: 'text', x: LEFT + 56, y: 36.2, s: 'DATE', size: 2.1, bold: true, fill: '#333' });
+        field("STUDENT'S NAME", LEFT, 23, 80, 7, d.name);
+        field('CLASS', LEFT, 35, 24, 7, d.className);
+        field('SECTION', LEFT + 28, 35, 24, 7, d.classLabel || d.section);
+        fixed.push({ t: 'text', x: LEFT + 56, y: 34.2, s: 'DATE', size: 2.1, bold: true, fill: '#333' });
         const dd = dateDigits(d.dateISO || d.date);
         for (let i = 0; i < 8; i++) {
             const bx = LEFT + 56 + i * 3.1 + (i >= 2 ? 1 : 0) + (i >= 4 ? 1 : 0);
-            fixed.push({ t: 'rect', x: bx, y: 37, w: 2.8, h: 7, stroke: '#111', sw: 0.25 });
-            if (dd[i]) own.push({ t: 'text', x: bx + 1.4, y: 42.2, s: dd[i], size: 3.4, bold: true, fill: '#000', anchor: 'middle' });
+            fixed.push({ t: 'rect', x: bx, y: 35, w: 2.8, h: 7, stroke: '#111', sw: 0.25 });
+            if (dd[i]) own.push({ t: 'text', x: bx + 1.4, y: 40.2, s: dd[i], size: 3.4, bold: true, fill: '#000', anchor: 'middle' });
         }
-        fixed.push({ t: 'text', x: LEFT + 56, y: 46.5, s: 'D D  M M  Y Y Y Y', size: 1.6, fill: '#777' });
-        field("STUDENT'S SIGNATURE", LEFT, 52, 80, 9);
-        field("INVIGILATOR'S SIGNATURE", LEFT, 66, 80, 9);
+        fixed.push({ t: 'text', x: LEFT + 56, y: 44.4, s: 'D D  M M  Y Y Y Y', size: 1.6, fill: '#777' });
+        field("STUDENT'S SIGNATURE", LEFT, 50, 39, 10);
+        field("INVIGILATOR'S SIGNATURE", LEFT + 41, 50, 39, 10);
         // roll number: the student writes it and fills the bubbles
         const R = lay.roll;
         fixed.push({ t: 'text', x: R.x, y: R.y - 1.5, s: 'ROLL NUMBER (write and fill)', size: 2.1, bold: true, fill: '#333' });
         R.boxes.forEach(b => fixed.push({ t: 'rect', x: b.x, y: b.y, w: b.w, h: b.h, stroke: '#111', sw: 0.25 }));
         R.bubbles.forEach(b => {
-            fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.2 });
+            fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
             fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
         });
         own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
-        own.push({ t: 'text', x: lay.qr.x + lay.qr.size / 2, y: lay.qr.y + lay.qr.size + 3.2, s: d.paperCode || '', size: 2, fill: '#333', anchor: 'middle', maxW: 60 });
-        fixed.push({ t: 'text', x: LEFT, y: 85.5, s: 'Use a dark pen or pencil. Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.', size: 2.2, bold: true, fill: INK, maxW: RIGHT - LEFT });
-        fixed.push({ t: 'line', x1: LEFT, y1: 88, x2: RIGHT, y2: 88, stroke: '#111', sw: 0.3 });
+        own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
+        fixed.push({ t: 'text', x: LEFT, y: lay.version >= 3 ? 72 : 85.5, s: 'Use a dark pen or pencil. Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.', size: 2.2, bold: true, fill: INK, maxW: RIGHT - LEFT });
+        fixed.push({ t: 'line', x1: LEFT, y1: lay.version >= 3 ? 74 : 88, x2: RIGHT, y2: lay.version >= 3 ? 74 : 88, stroke: '#111', sw: 0.3 });
         // questions
         lay.items.forEach(it => {
             const ans = answers[it.q] !== undefined ? String(answers[it.q]).trim().toUpperCase() : '';
@@ -155,7 +162,7 @@
             if (it.type === 'MCQ') {
                 it.bubbles.forEach(b => {
                     const lab = lay.labels[b.k], on = ans !== '' && ans === lab;
-                    fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.2 });
+                    fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.25 });
                     if (!on) fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: lab, size: b.r * 1.15, fill: INK, anchor: 'middle' });
                 });
             } else {
@@ -168,7 +175,7 @@
                 });
                 it.bubbles.forEach(b => {
                     const on = digits !== '' && digits[b.col] === b.value;
-                    fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.2 });
+                    fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.25 });
                     if (!on) fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
                 });
             }
@@ -270,5 +277,17 @@
         return doc.save();
     }
 
-    global.MinervaOMR = { layout, render, toPdf, steps, PAGE, VERSION: 3 };
+    // Short code of an answer key id (6 letters/digits) so the QR stays small and easy to read.
+    function shortKey(id) {
+        let h = 0x811c9dc5; const s = String(id || '');
+        for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+        return h.toString(36).toUpperCase().padStart(7, '0').slice(-6);
+    }
+    // QR of a v3 sheet: MSC3|<branch letter>|<short key>|<roll>|<roll digits>   (read only by OMR Checking)
+    function qrText(o) {
+        const b = String(o.center || '').toUpperCase().charAt(0) || 'G';
+        return ['MSC3', b, shortKey(o.keyId), String(o.roll || ''), o.rollDigits || ''].join('|');
+    }
+
+    global.MinervaOMR = { layout, render, toPdf, steps, shortKey, qrText, PAGE, VERSION: 3 };
 })(typeof window !== 'undefined' ? window : globalThis);
