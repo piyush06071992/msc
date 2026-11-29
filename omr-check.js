@@ -313,7 +313,7 @@
         try {
             const st = await staffList();
             const br = document.getElementById('oc-as-branch'), dp = document.getElementById('oc-as-dept'), sf = document.getElementById('oc-as-staff');
-            const centers = [...new Set(st.map(s => s.center))].sort();
+            const centers = [...new Set([...((window.ExamCtx && ExamCtx.branches) || []).map(b => MinervaContext.branchCode(b)), ...st.map(s => s.center)])].filter(Boolean).sort();   // branches from admin-branches
             br.innerHTML = centers.map(c => `<option ${c === activeCenter ? 'selected' : ''}>${esc(c)}</option>`).join('');
             const fillDept = () => { const ds = [...new Set(st.filter(s => s.center === br.value).flatMap(s => s.depts))].sort(); dp.innerHTML = ds.map(d => `<option>${esc(d)}</option>`).join(''); fillStaff(); };
             const fillStaff = () => { const ss = st.filter(s => s.center === br.value && s.depts.includes(dp.value)); sf.innerHTML = ss.map(s => `<option value="${esc(s.email)}" ${cur && cur.email === s.email ? 'selected' : ''}>${esc(s.name)} · ${esc(s.email)}</option>`).join('') || '<option value="">No staff</option>'; };
@@ -585,6 +585,8 @@
         const stu = room.students.find(s => s.id === sh.stuId);
         const taken = new Set(R.sheets.filter(s => s.stuId && s.id !== sh.id).map(s => s.stuId));
         const opts = room.students.map(s => `<option value="${esc(s.id)}" ${s.id === sh.stuId ? 'selected' : ''}>${esc(s.rollNo)} · ${esc(s.name)} · ${esc(classLabel(s))}${taken.has(s.id) ? ' (has a sheet)' : ''}${attOf(s) === 'A' ? ' (absent)' : ''}</option>`).join('');
+        const sheetByStu = {}; R.sheets.forEach(x => { if (x.stuId && !sheetByStu[x.stuId]) sheetByStu[x.stuId] = x; });
+        const navOpts = (sh.stuId ? '' : `<option value="" selected>— this sheet (not matched) —</option>`) + room.students.map(st => `<option value="${esc(st.id)}" ${st.id === sh.stuId ? 'selected' : ''}>${esc(st.rollNo)} · ${esc(st.name)} · ${esc(classLabel(st))}${sheetByStu[st.id] ? '' : '  — no sheet'}</option>`).join('');
         const doubtRows = sh.doubts.map(d => {
             const why = { multi: 'more than one mark', faint: 'very light mark', gap: 'digits with a gap', blank: 'blank' }[d.reason] || d.reason;
             const input = numSet.has(d.q) || d.type === 'NUM'
@@ -605,8 +607,15 @@
             <div class="md:w-1/2 overflow-auto p-3 text-slate-800">
               ${sh.error ? `<div class="mb-2 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">${esc(sh.error)}</div>` : ''}
               ${(sh.warnings || []).concat(sh.notes || []).length ? `<div class="mb-2 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">${(sh.warnings || []).concat(sh.notes || []).map(esc).join('<br>')}</div>` : ''}
-              <label class="block text-[10px] font-black uppercase text-slate-500">Student</label>
-              <select id="oc-assign-stu" ${ro ? 'disabled' : ''} class="w-full border rounded px-2 py-1.5 text-xs font-bold mb-1"><option value="">— not matched —</option>${opts}</select>
+              <label class="block text-[10px] font-black uppercase text-slate-500">Show the sheet of</label>
+              <div class="flex gap-1 mb-1">
+                <button onclick="ocReviewStep('${sh.id}', -1)" class="px-2 rounded border bg-slate-50 font-black" title="Previous student">◀</button>
+                <select id="oc-nav-stu" onchange="ocReviewGo(this.value)" class="flex-1 border rounded px-2 py-1.5 text-xs font-bold">${navOpts}</select>
+                <button onclick="ocReviewStep('${sh.id}', 1)" class="px-2 rounded border bg-slate-50 font-black" title="Next student">▶</button>
+              </div>
+              <details class="mb-1 text-[11px]" ${sh.stuId ? '' : 'open'}><summary class="cursor-pointer font-black text-slate-500">${sh.stuId ? 'Wrong student on this sheet? Re-assign it' : 'This sheet is not matched — give it to a student'}</summary>
+                <select id="oc-assign-stu" ${ro ? 'disabled' : ''} class="w-full border rounded px-2 py-1.5 text-xs font-bold mt-1"><option value="">— not matched —</option>${opts}</select>
+                <div class="text-[10px] text-slate-400 mt-0.5">Then press Apply. The marks stay those of the paper printed on this sheet.</div></details>
               <div id="oc-paper-check" class="hidden mb-2 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded p-2"></div>
               <div class="text-[11px] text-slate-500 mb-3">Bubbled roll: <b class="font-mono">${esc(sh.roll || (sh.rollStatus ? '(' + sh.rollStatus + ')' : '—'))}</b>${sh.qr ? ` · Printed (QR) roll: <b class="font-mono">${esc(sh.qr.roll)}</b>` : ' · QR not read'}</div>
               ${sh.keyId ? '' : '<div class="text-xs font-bold text-rose-700 mb-2">This sheet could not be read (no answer key matched), so answers cannot be checked. Check it by hand.</div>'}
@@ -630,6 +639,23 @@
         };
         document.getElementById('oc-assign-stu').addEventListener('change', check);
         check();
+    };
+    // show another student's sheet (picture + result) in the review window
+    window.ocReviewGo = function (stuId) {
+        const R = OC.byRoom[OC.roomId]; if (!R) return;
+        const target = R.sheets.find(x => x.stuId === stuId);
+        if (!target) { const st = curRoom().students.find(x => x.id === stuId); alert(`No sheet uploaded for ${st ? st.name : 'this student'}.`); return; }
+        const w = document.getElementById('oc-review'); if (w) w.remove();
+        ocReview(target.id);
+    };
+    window.ocReviewStep = function (fromId, dir) {
+        const room = curRoom(), R = OC.byRoom[room.id];
+        const order = room.students.map(st => R.sheets.find(x => x.stuId === st.id)).filter(Boolean).concat(R.sheets.filter(x => !x.stuId));
+        const i = order.findIndex(x => x.id === fromId);
+        const next = order[(i + dir + order.length) % order.length];
+        if (!next || next.id === fromId) return;
+        const w = document.getElementById('oc-review'); if (w) w.remove();
+        ocReview(next.id);
     };
     window.ocReviewSave = function (id) {
         const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
