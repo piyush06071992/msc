@@ -355,11 +355,25 @@
     };
     const curRoom = () => OC.rooms.find(r => r.id === OC.roomId);
 
+    // id = full answer key id, or the 6-letter short code printed in the QR of v3 sheets
     async function getKey(id) {
         if (!id) return null;
+        if (String(id).length <= 8) {
+            const find = () => Object.keys(OC.keys).find(k => OC.keys[k] && MinervaOMR.shortKey(k) === id);
+            let full = find();
+            if (!full && OC.date && !OC._dateKeysLoaded) {
+                OC._dateKeysLoaded = true;
+                try { (await getCollection('answer_keys').where('date', '==', OC.date).get()).forEach(d => { OC.keys[d.id] = d.data(); }); } catch (e) { }
+                full = find();
+            }
+            if (!full) return null;
+            OC.keys[full].__id = full;
+            return OC.keys[full];
+        }
         if (OC.keys[id] === undefined) {
             try { const d = await getCollection('answer_keys').doc(id).get(); OC.keys[id] = d.exists ? d.data() : null; } catch (e) { OC.keys[id] = null; }
         }
+        if (OC.keys[id]) OC.keys[id].__id = id;
         return OC.keys[id];
     }
     // answer keys of this date's papers (used only for sheets whose QR can't be read)
@@ -414,7 +428,7 @@
             for (const p of pending) {
                 i++; say(`Re-checking ${i} sheet(s) without a readable QR…`, 100);
                 try {
-                    const res = await MinervaOMRReader.readSheet(p.img.canvas, getKey, { candidates: cands.map(k => ({ keyId: k, rollDigits: rd })), matchRoll: (roll) => rollSet.has(roll) });
+                    const res = await MinervaOMRReader.readSheet(p.img.canvas, getKey, { candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]), matchRoll: (roll) => rollSet.has(roll) });
                     if (!res.layout && !res.error) res.error = 'QR could not be read';
                     addSheet(R, p.img, res);
                 } catch (e) { R.failed.push({ file: p.img.file, page: p.img.page, label: p.img.label, why: e.message }); }
