@@ -277,6 +277,22 @@
                     <div><label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Exam date</label>
                         <input type="date" id="ok-date" onchange="okLoadPapers()" class="p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold"></div>
                     <p class="text-[11px] font-bold text-slate-500 flex-1 min-w-[200px]">Each paper (code) gets one OMR layout and one answer key, used for all its sections and branches.</p>
+                    <label class="ok-edit-list cursor-pointer bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl font-black text-[11px] uppercase tracking-widest shadow-md">📥 Import mp PDFs
+                        <input type="file" id="ok-mp-files" accept="application/pdf,.pdf" multiple class="hidden" onchange="okImportMpPdfs(this)"></label>
+                </div>
+                <div id="ok-import" class="hidden bg-white border-2 border-rose-200 rounded-2xl p-4 shadow-sm space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h4 class="text-xs font-black text-rose-800 uppercase tracking-widest">📥 Import from mp exam PDFs</h4>
+                        <button type="button" onclick="document.getElementById('ok-import').classList.add('hidden')" class="text-[10px] font-black text-slate-500 uppercase">Close</button>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-3 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                        <span class="font-black uppercase tracking-widest text-[10px] text-slate-500">Marks for all:</span>
+                        <span>MCQ + <input id="ok-imp-mcq-c" type="number" step="any" value="4" class="w-14 p-1 border border-slate-300 rounded"> / <input id="ok-imp-mcq-w" type="number" step="any" value="-1" class="w-14 p-1 border border-slate-300 rounded"></span>
+                        <span>Numeric + <input id="ok-imp-num-c" type="number" step="any" value="4" class="w-14 p-1 border border-slate-300 rounded"> / <input id="ok-imp-num-w" type="number" step="any" value="-1" class="w-14 p-1 border border-slate-300 rounded"></span>
+                        <span class="text-slate-500">Numeric answers get up to 6 digits, decimal and negative allowed (change per paper later if needed).</span>
+                    </div>
+                    <div id="ok-import-rows" class="space-y-2"></div>
+                    <div class="flex justify-end"><button type="button" id="ok-import-save" onclick="okSaveImports()" class="px-6 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs uppercase tracking-widest shadow-lg">💾 Save selected</button></div>
                 </div>
                 <div id="ok-papers" class="space-y-2"></div>
             </div>
@@ -512,6 +528,7 @@
             document.getElementById('omr-key-modal').classList.replace('hidden', 'flex');
             const dateEl = document.getElementById('ok-date');
             if (!dateEl.value) dateEl.value = okTodayIso();
+            document.querySelectorAll('#omr-key-modal .ok-edit-list').forEach(el => el.classList.toggle('hidden', !okCanEdit));
             okShowList();
             okLoadPapers();
         }
@@ -704,6 +721,200 @@
             });
             okRenderAnswers();
             document.getElementById('ok-paste-result').textContent = `✓ ${ok} answers filled` + (bad.length ? ` · could not use: Q${[...new Set(bad)].slice(0, 15).join(', Q')}${bad.length > 15 ? '…' : ''}` : '');
+        }
+
+// Reads an mp (Acadwin) exam PDF: exam name, subjects, answer key, MCQ count.
+async function mpReadPdf(arrayBuffer) {
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const lines = [];   // text lines in reading order per page (left to right inside a line)
+    for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const tc = await page.getTextContent();
+        const rows = [];
+        tc.items.forEach(it => {
+            if (!it.str || !it.str.trim()) return;
+            const x = it.transform[4], y = it.transform[5], w = it.width || 0;
+            let row = rows.find(r => Math.abs(r.y - y) < 3);
+            if (!row) { row = { y, items: [] }; rows.push(row); }
+            row.items.push({ x, w, s: it.str });
+        });
+        rows.sort((a, b) => b.y - a.y);
+        rows.forEach(r => {
+            r.items.sort((a, b) => a.x - b.x);
+            let text = '', end = null;
+            r.items.forEach(it => { if (end !== null && it.x - end > 1.5) text += ' '; text += it.s; end = it.x + it.w; });
+            lines.push(text.replace(/\s+/g, ' ').trim());
+        });
+    }
+    const all = lines.join('\n');
+    const keyAt = all.search(/Answer\s*Key/i);
+    const body = keyAt >= 0 ? all.slice(0, keyAt) : all;
+    const keyText = keyAt >= 0 ? all.slice(keyAt) : '';
+    const examName = ((all.match(/Exam\s*Name\s*:\s*(\S+)/i) || [])[1] || '').trim();
+    const totalQ = parseInt((all.match(/Total\s*Ques\w*\s*:\s*(\d+)/i) || [])[1] || '0', 10);
+    const marks = parseFloat((all.match(/Marks\s*:\s*([\d.]+)/i) || [])[1] || '0');
+    // subject sections like "Mathematics (Q1 to 25)"
+    const sections = [];
+    const secRe = /([A-Za-z][A-Za-z .&-]{1,40}?)\s*\(\s*Q\s*(\d+)\s*to\s*(\d+)\s*\)/g; let m;
+    while ((m = secRe.exec(body))) sections.push({ name: m[1].trim(), from: +m[2], to: +m[3], at: m.index });
+    // a subject that restarts at Q1 continues after the previous one (our OMR numbers 1..N)
+    { let shift = 0, prevLocalTo = 0, prevTo = 0;
+      sections.forEach(sct => { if (sct.from <= prevLocalTo) shift = prevTo; prevLocalTo = sct.to; sct.from += shift; sct.to += shift; prevTo = sct.to; }); }
+    // answer key: "Q. No ..." rows followed by "Answer ..." rows, possibly several, grouped by "Subject:" lines
+    const answers = {}; const problems = [];
+    const keyLines = keyText.split('\n');
+    let pendingQ = null, kOffset = 0, kLastLocal = 0, kLastGlobal = 0;
+    keyLines.forEach(l => {
+        const q = l.match(/^Q\.?\s*No\.?\s+(.*)$/i), a = l.match(/^Answer\s+(.*)$/i);
+        if (q) pendingQ = q[1].trim().split(/\s+/);
+        else if (a && pendingQ) {
+            const vals = a[1].trim().split(/\s+/);
+            if (vals.length !== pendingQ.length) problems.push(`answer row for Q${pendingQ[0]}–${pendingQ[pendingQ.length - 1]} has ${vals.length} values for ${pendingQ.length} questions`);
+            const firstLocal = parseInt(pendingQ[0], 10);
+            if (firstLocal <= kLastLocal) kOffset = kLastGlobal;       // numbering restarted (next subject)
+            pendingQ.forEach((qq, i) => { if (/^\d+$/.test(qq) && vals[i] !== undefined) { const g = +qq + kOffset; answers[g] = vals[i]; kLastLocal = +qq; kLastGlobal = Math.max(kLastGlobal, g); } });
+            pendingQ = null;
+        }
+    });
+    // MCQ count per section: every MCQ prints option "4)" once
+    const count4 = (txt) => (txt.match(/(?:^|\s)4\)\s/g) || []).length;
+    if (!sections.length) sections.push({ name: '', from: 1, to: totalQ || Math.max(0, ...Object.keys(answers).map(Number)), at: 0 });
+    sections.forEach((s, i) => {
+        const txt = body.slice(s.at, i + 1 < sections.length ? sections[i + 1].at : body.length);
+        s.mcq = Math.min(s.to - s.from + 1, count4(txt));
+    });
+    return { examName, totalQ, marks, sections, answers, problems, pages: pdf.numPages };
+}
+
+        // ---------- bulk import from mp PDFs ----------
+        let okImports = [];
+        function okLoadScript(src) {
+            window.__okScripts = window.__okScripts || {};
+            if (!window.__okScripts[src]) window.__okScripts[src] = new Promise((res, rej) => { const el = document.createElement('script'); el.src = src; el.onload = res; el.onerror = () => rej(new Error('Could not load ' + src)); document.head.appendChild(el); });
+            return window.__okScripts[src];
+        }
+        // paper code -> comparable parts: first part (subject), last part (date), the rest as a set (order does not matter)
+        function okCodeParts(code) {
+            const parts = String(code || '').toUpperCase().split('/').map(x => x.replace(/[^A-Z0-9]/g, '')).filter(Boolean);
+            return { first: parts[0] || '', last: parts[parts.length - 1] || '', mid: parts.slice(1, -1).sort().join('|'), all: new Set(parts) };
+        }
+        function okMatchPaper(examName) {
+            const a = okCodeParts(examName); let best = null, bestScore = 0;
+            okPapers.forEach(p => {
+                const b = okCodeParts(p.combinedCode || p.groupKey || '');
+                if (!b.all.size) return;
+                if (a.first === b.first && a.last === b.last && a.mid === b.mid) { if (bestScore < 2) { best = p; bestScore = 2; } return; }
+                const inter = [...a.all].filter(x => b.all.has(x)).length, uni = new Set([...a.all, ...b.all]).size;
+                const j = uni ? inter / uni : 0;
+                if (j >= 0.6 && j > bestScore) { best = p; bestScore = j; }
+            });
+            return { paper: best, sure: bestScore === 2 };
+        }
+        function okBuildFromMp(r, paper) {
+            const subs = (paper && paper.subjects && paper.subjects.length) ? paper.subjects : ['GENERAL'];
+            const nrm = (x) => String(x || '').replace(/[^a-z]/gi, '').toLowerCase();
+            const mc = Number(document.getElementById('ok-imp-mcq-c').value), mw = Number(document.getElementById('ok-imp-mcq-w').value);
+            const nc = Number(document.getElementById('ok-imp-num-c').value), nw = Number(document.getElementById('ok-imp-num-w').value);
+            const structure = [], problems = [...(r.problems || [])];
+            let start = 1;
+            r.sections.forEach(sec => {
+                const size = sec.to - sec.from + 1; if (size <= 0) return;
+                const subject = subs.find(su => nrm(su) && (nrm(su) === nrm(sec.name) || nrm(su).startsWith(nrm(sec.name).slice(0, 4)) || nrm(sec.name).startsWith(nrm(su).slice(0, 4)))) || subs[0];
+                const mcq = Math.max(0, Math.min(size, sec.mcq)), num = size - mcq;
+                if (mcq) structure.push({ subject, start, end: start + mcq - 1, type: 'MCQ', correctMarks: mc, wrongMarks: mw, unattemptedMarks: 0, options: 4, labels: '1,2,3,4' });
+                if (num) structure.push({ subject, start: start + mcq, end: start + size - 1, type: 'Numeric', correctMarks: nc, wrongMarks: nw, unattemptedMarks: 0, digits: 6, decimal: true, negative: true });
+                start += size;
+            });
+            const total = start - 1;
+            if (r.totalQ && r.totalQ !== total) problems.push(`PDF says ${r.totalQ} questions, sections add up to ${total}`);
+            // answers in our continuous numbering (a section that restarts at Q1 is shifted after the previous ones)
+            const answers = {}; let missing = 0;
+            structure.forEach(s => {
+                for (let q = s.start; q <= s.end; q++) {
+                    const raw = r.answers[q];
+                    if (raw === undefined || raw === '' || raw === '-') { missing++; continue; }
+                    if (s.type === 'MCQ') {
+                        if (/^[1-4]$/.test(raw)) answers[q] = raw;
+                        else problems.push(`Q${q} answer "${raw}" is not an option 1–4: check the MCQ / numeric split`);
+                    } else {
+                        const v = okNormNumeric(raw);
+                        if (v === '') problems.push(`Q${q} answer "${raw}" is not a number`); else answers[q] = v;
+                    }
+                }
+            });
+            if (missing) problems.push(`${missing} question(s) have no answer in the PDF`);
+            const mcqN = structure.filter(s => s.type === 'MCQ').reduce((a, s) => a + s.end - s.start + 1, 0);
+            return { structure, answers, total, layout: `${mcqN} MCQ + ${total - mcqN} Numeric`, problems };
+        }
+        async function okImportMpPdfs(input) {
+            const files = [...(input.files || [])]; input.value = '';
+            if (!files.length) return;
+            if (!okPapers.length) return alert('Pick the exam date first (papers of that date are matched by their code).');
+            const panel = document.getElementById('ok-import'); panel.classList.remove('hidden');
+            const rowsBox = document.getElementById('ok-import-rows');
+            rowsBox.innerHTML = `<div class="text-center py-6 text-xs font-bold text-slate-500">Reading ${files.length} PDF(s)…</div>`;
+            await okLoadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+            pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+            okImports = [];
+            for (const f of files) {
+                try {
+                    const r = await mpReadPdf(await f.arrayBuffer());
+                    const m = okMatchPaper(r.examName);
+                    okImports.push({ file: f.name, r, paperId: m.paper ? m.paper.id : '', sure: m.sure });
+                } catch (e) { okImports.push({ file: f.name, error: e.message }); }
+            }
+            okRenderImports();
+        }
+        function okRenderImports() {
+            const keysBox = {};
+            document.getElementById('ok-import-rows').innerHTML = okImports.map((it, i) => {
+                if (it.error) return `<div class="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs font-bold text-rose-700">${okEsc(it.file)}: could not read (${okEsc(it.error)})</div>`;
+                const paper = okPapers.find(p => p.id === it.paperId);
+                const built = okBuildFromMp(it.r, paper); it.built = built;
+                const opts = `<option value="">— choose paper —</option>` + okPapers.map(p => `<option value="${okEsc(p.id)}" ${p.id === it.paperId ? 'selected' : ''}>${okEsc(p.combinedCode || p.groupKey || p.id)}</option>`).join('');
+                const filled = Object.keys(built.answers).length;
+                const ok = paper && built.total && !built.problems.length && filled === built.total;
+                if (it.include === undefined) it.include = !!ok;
+                const matchNote = !paper ? '<span class="text-rose-600">no matching paper on this date — choose one</span>' : it.sure ? '<span class="text-emerald-700">✓ code matches</span>' : '<span class="text-amber-700">similar code — please check</span>';
+                return `<div class="border ${ok ? 'border-emerald-200 bg-emerald-50/40' : 'border-amber-200 bg-amber-50/40'} rounded-xl p-3 space-y-2">
+                    <div class="flex flex-wrap items-center gap-3">
+                        <label class="flex items-center gap-2 text-xs font-black text-slate-800"><input type="checkbox" ${it.include ? 'checked' : ''} onchange="okImports[${i}].include=this.checked" class="w-4 h-4 accent-rose-600"> ${okEsc(it.file)}</label>
+                        <span class="text-[11px] font-bold text-slate-500 break-all" style="font-family:monospace">${okEsc(it.r.examName || '(no exam name)')}</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-3 text-[11px] font-bold">
+                        <select onchange="okImports[${i}].paperId=this.value; okImports[${i}].sure=true; okImports[${i}].include=undefined; okRenderImports()" class="p-1.5 border border-slate-300 rounded-lg text-xs font-bold max-w-[320px]">${opts}</select>
+                        ${matchNote}
+                        <span class="bg-white border border-slate-200 px-2 py-1 rounded-lg">${okEsc(built.layout)}</span>
+                        <span class="bg-white border border-slate-200 px-2 py-1 rounded-lg ${filled === built.total ? 'text-emerald-700' : 'text-amber-700'}">key ${filled}/${built.total}</span>
+                    </div>
+                    ${built.problems.length ? `<ul class="text-[11px] font-bold text-amber-800 list-disc pl-5">${built.problems.slice(0, 6).map(x => `<li>${okEsc(x)}</li>`).join('')}</ul>` : ''}
+                </div>`;
+            }).join('');
+        }
+        async function okSaveImports() {
+            if (!okCanEdit) return;
+            const chosen = okImports.filter(it => it.include && !it.error && it.paperId && it.built && it.built.total);
+            if (!chosen.length) return alert('Tick at least one PDF that has a paper chosen.');
+            const ids = chosen.map(it => it.paperId);
+            const dup = ids.filter((x, i) => ids.indexOf(x) !== i);
+            if (dup.length) return alert('Two PDFs are matched to the same paper. Please fix the paper choice.');
+            const over = chosen.filter(it => /questions · key|key complete/.test((document.querySelector(`#ok-papers button[onclick*="'${it.paperId}'"]`) || {}).innerText || '')).length;
+            if (!confirm(`Save OMR layout and answer key for ${chosen.length} paper(s)?${over ? `\n\n${over} of them already have a key, which will be REPLACED.` : ''}`)) return;
+            const btn = document.getElementById('ok-import-save'); const orig = btn.innerHTML; btn.disabled = true; btn.innerHTML = 'Saving…';
+            try {
+                for (const it of chosen) {
+                    const paper = okPapers.find(p => p.id === it.paperId);
+                    const ref = db.collection('exam_answer_keys').doc(paper.id);
+                    const payload = { groupKey: paper.groupKey || '', combinedCode: paper.combinedCode || '', date: paper.date, structure: it.built.structure, answers: it.built.answers,
+                        omrVersion: 2, source: 'mp-pdf', sourceExamName: it.r.examName || '', updatedAt: Date.now(), updatedBy: (activeStaff && (activeStaff.name || activeStaff.email)) || 'Admin' };
+                    const ex = await ref.get();
+                    if (ex.exists) await ref.update(payload); else await ref.set(payload);
+                }
+                alert(`✅ Saved ${chosen.length} paper(s).`);
+                document.getElementById('ok-import').classList.add('hidden');
+                okLoadPapers();
+            } catch (e) { console.error(e); alert('Could not save: ' + e.message); }
+            finally { btn.disabled = false; btn.innerHTML = orig; }
         }
 
         async function okSave() {
