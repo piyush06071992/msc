@@ -7,7 +7,8 @@
 //   -> { fits, pitch, items: [{ q, type, x, y, w, h, bubbles: [{ cx, cy, r, value, col }], boxes }],
 //        roll: { boxes, bubbles }, qr: { x, y, size }, markers: [...] }
 // render(lay, data, fill) -> SVG string
-//   data: { name, rollNo, classLabel | className + section, room, seat, date, paperCode, qrText }   (pre-printed parts)
+//   data: { name, rollNo, className, section, classLabel, room "Lh1 [08:50 - 12:00]", seat, date, dateISO, paperCode, qrText }
+// toPdf(sheets [{layout,data}], onProgress) -> PDF bytes (fixed part drawn once per paper, so files stay small)
 //   fill: { answers: { q: 'A' | '25' } } to show a filled key, or null for a blank sheet
 // =====================================================================================
 (function (global) {
@@ -77,90 +78,197 @@
 
     const esc = (v) => String(v === undefined || v === null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const f = (n) => Math.round(n * 100) / 100;
+    const INK = '#c0182f';
 
-    function qrSvg(text, x, y, size) {
-        if (!text || typeof global.qrcode !== 'function') {
-            return `<rect x="${f(x)}" y="${f(y)}" width="${size}" height="${size}" fill="none" stroke="#999" stroke-width="0.3" stroke-dasharray="1 1"/><text x="${f(x + size / 2)}" y="${f(y + size / 2)}" font-size="2.4" text-anchor="middle" fill="#999">QR</text>`;
-        }
-        const qr = global.qrcode(0, 'M'); qr.addData(String(text)); qr.make();
-        const n = qr.getModuleCount(), cell = size / n;
-        let d = '';
-        for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${f(x + c * cell)} ${f(y + r * cell)}h${f(cell)}v${f(cell)}h${f(-cell)}z`;
-        return `<path d="${d}" fill="#000"/>`;
+    // ---------------------------------------------------------------------------------
+    // The sheet as a list of drawing steps (mm). "fixed" steps are the same for every
+    // student of a paper; "own" steps carry that student's details. The SVG preview draws
+    // both; the PDF draws the fixed part ONCE per paper and re-uses it on every page,
+    // which keeps a room's PDF small (fast to save and to print).
+    //   { t:'rect', x,y,w,h, fill, stroke, sw }  { t:'circle', cx,cy,r, fill, stroke, sw }
+    //   { t:'line', x1,y1,x2,y2, stroke, sw }    { t:'text', x,y, s, size, bold, fill, anchor, maxW }
+    //   { t:'qr', x,y,size, text }
+    // ---------------------------------------------------------------------------------
+    function splitRoom(room) {                 // "Lh1 [08:50 - 12:00]" -> ["Lh1", "08:50 - 12:00"]
+        const m = String(room || '').match(/^(.*?)\s*\[(.*)\]\s*$/);
+        return m ? [m[1], m[2]] : [String(room || ''), ''];
     }
-
-    function render(lay, data, fill) {
+    function dateDigits(d) {                   // any date text -> "DDMMYYYY" or ""
+        const s = String(d || '').trim();
+        let m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/); if (m) return m[3] + m[2] + m[1];
+        const t = Date.parse(s); if (!isNaN(t)) { const x = new Date(t); return String(x.getDate()).padStart(2, '0') + String(x.getMonth() + 1).padStart(2, '0') + x.getFullYear(); }
+        return '';
+    }
+    function steps(lay, data, fill) {
         const d = data || {}, answers = (fill && fill.answers) || {};
-        const out = [];
-        out.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 297" width="210mm" height="297mm" font-family="Arial, Helvetica, sans-serif" style="background:#fff">`);
-        out.push(`<rect x="0" y="0" width="210" height="297" fill="#fff"/>`);
-        lay.markers.forEach(m => out.push(`<rect x="${m.x}" y="${m.y}" width="${m.size}" height="${m.size}" fill="#000"/>`));
-        // pre-printed strips (top and bottom), as on the current sheets
-        // pre-printed details: half on the top strip, half on the bottom strip
+        const fixed = [], own = [];
+        fixed.push({ t: 'rect', x: 0, y: 0, w: 210, h: 297, fill: '#fff' });
+        lay.markers.forEach(m => fixed.push({ t: 'rect', x: m.x, y: m.y, w: m.size, h: m.size, fill: '#000' }));
+        const [roomName, timing] = splitRoom(d.room);
+        // strips: top = paper (mapping) code, date, timing ; bottom = room, seat
         const strip = (y, parts) => {
-            out.push(`<rect x="${LEFT}" y="${y}" width="${RIGHT - LEFT}" height="8" fill="#f3f4f6" stroke="#111" stroke-width="0.25"/>`);
+            fixed.push({ t: 'rect', x: LEFT, y, w: RIGHT - LEFT, h: 8, fill: '#f3f4f6', stroke: '#111', sw: 0.25 });
             let x = LEFT + 2;
             parts.forEach(([k, v, wdt], i) => {
-                const txt = String(v || ''), room = wdt - (i === parts.length - 1 ? 4 : 2);
-                const squeeze = txt.length * 2.9 * 0.58 > room ? ` textLength="${room}" lengthAdjust="spacingAndGlyphs"` : '';   // long values are narrowed to fit their box
-                out.push(`<text x="${f(x)}" y="${y + 3}" font-size="1.9" fill="#555" font-weight="bold">${k}</text><text x="${f(x)}" y="${y + 6.6}" font-size="2.9" font-weight="bold" fill="#000"${squeeze}>${esc(txt)}</text>`);
+                fixed.push({ t: 'text', x, y: y + 3, s: k, size: 1.9, bold: true, fill: '#555' });
+                own.push({ t: 'text', x, y: y + 6.6, s: String(v || ''), size: 2.9, bold: true, fill: '#000', maxW: wdt - (i === parts.length - 1 ? 4 : 2) });
                 x += wdt;
             });
         };
-        const classText = d.classLabel || [d.className, d.section].filter(Boolean).join(' - ');
-        strip(9, [['NAME', d.name, 92], ['ROLL', d.rollNo, 40], ['CLASS', classText, 46]]);
-        strip(272, [['ROOM', d.room, 52], ['SEAT', d.seat, 30], ['DATE', d.date, 30], ['PAPER', d.paperCode, 66]]);
-        // header: written fields
-        const field = (label, x, y, w, h) => { out.push(`<text x="${x}" y="${y - 0.8}" font-size="2.1" font-weight="bold" fill="#333">${label}</text><rect x="${x}" y="${y}" width="${w}" height="${h}" fill="none" stroke="#111" stroke-width="0.25"/>`); };
-        field("STUDENT'S NAME", LEFT, 24, 80, 7);
-        field('CLASS', LEFT, 37, 24, 7); field('SECTION', LEFT + 28, 37, 24, 7);
-        out.push(`<text x="${LEFT + 56}" y="36.2" font-size="2.1" font-weight="bold" fill="#333">DATE</text>`);
-        for (let i = 0; i < 8; i++) { const bx = LEFT + 56 + i * 3.1 + (i >= 2 ? 1 : 0) + (i >= 4 ? 1 : 0); out.push(`<rect x="${f(bx)}" y="37" width="2.8" height="7" fill="none" stroke="#111" stroke-width="0.25"/>`); }
-        out.push(`<text x="${LEFT + 56}" y="46.5" font-size="1.6" fill="#777">D D  M M  Y Y Y Y</text>`);
+        strip(9, [['PAPER', d.paperCode, 98], ['DATE', d.date, 36], ['TIMING', timing, 44]]);
+        strip(272, [['ROOM', roomName, 110], ['SEAT', d.seat, 68]]);
+        // written fields, pre-printed with the student's details
+        const field = (label, x, y, w, h, val) => {
+            fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });
+            fixed.push({ t: 'rect', x, y, w, h, stroke: '#111', sw: 0.25 });
+            if (val) own.push({ t: 'text', x: x + 1.5, y: y + h * 0.68, s: String(val), size: 3.4, bold: true, fill: '#000', maxW: w - 3 });
+        };
+        field("STUDENT'S NAME", LEFT, 24, 80, 7, d.name);
+        field('CLASS', LEFT, 37, 24, 7, d.className);
+        field('SECTION', LEFT + 28, 37, 24, 7, d.classLabel || d.section);
+        fixed.push({ t: 'text', x: LEFT + 56, y: 36.2, s: 'DATE', size: 2.1, bold: true, fill: '#333' });
+        const dd = dateDigits(d.dateISO || d.date);
+        for (let i = 0; i < 8; i++) {
+            const bx = LEFT + 56 + i * 3.1 + (i >= 2 ? 1 : 0) + (i >= 4 ? 1 : 0);
+            fixed.push({ t: 'rect', x: bx, y: 37, w: 2.8, h: 7, stroke: '#111', sw: 0.25 });
+            if (dd[i]) own.push({ t: 'text', x: bx + 1.4, y: 42.2, s: dd[i], size: 3.4, bold: true, fill: '#000', anchor: 'middle' });
+        }
+        fixed.push({ t: 'text', x: LEFT + 56, y: 46.5, s: 'D D  M M  Y Y Y Y', size: 1.6, fill: '#777' });
         field("STUDENT'S SIGNATURE", LEFT, 52, 80, 9);
         field("INVIGILATOR'S SIGNATURE", LEFT, 66, 80, 9);
-        // roll number
+        // roll number: the student writes it and fills the bubbles
         const R = lay.roll;
-        out.push(`<text x="${R.x}" y="${R.y - 1.5}" font-size="2.1" font-weight="bold" fill="#333">ROLL NUMBER (write and fill)</text>`);
-        R.boxes.forEach(b => out.push(`<rect x="${f(b.x)}" y="${f(b.y)}" width="${f(b.w)}" height="${f(b.h)}" fill="none" stroke="#111" stroke-width="0.25"/>`));
-        R.bubbles.forEach(b => out.push(`<circle cx="${f(b.cx)}" cy="${f(b.cy)}" r="${f(b.r)}" fill="#fff" stroke="#c0182f" stroke-width="0.2"/><text x="${f(b.cx)}" y="${f(b.cy + b.r * 0.42)}" font-size="${f(b.r * 1.15)}" text-anchor="middle" fill="#c0182f">${b.value}</text>`));
-        // QR + code
-        out.push(qrSvg(d.qrText, lay.qr.x, lay.qr.y, lay.qr.size));
-        out.push(`<text x="${f(lay.qr.x + lay.qr.size / 2)}" y="${f(lay.qr.y + lay.qr.size + 3.2)}" font-size="2" text-anchor="middle" fill="#333">${esc(d.paperCode || '')}</text>`);
-        // instructions
-        out.push(`<text x="${LEFT}" y="85.5" font-size="2.2" fill="#c0182f" font-weight="bold">Use a dark pen or pencil. Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.</text>`);
-        out.push(`<line x1="${LEFT}" y1="88" x2="${RIGHT}" y2="88" stroke="#111" stroke-width="0.3"/>`);
+        fixed.push({ t: 'text', x: R.x, y: R.y - 1.5, s: 'ROLL NUMBER (write and fill)', size: 2.1, bold: true, fill: '#333' });
+        R.boxes.forEach(b => fixed.push({ t: 'rect', x: b.x, y: b.y, w: b.w, h: b.h, stroke: '#111', sw: 0.25 }));
+        R.bubbles.forEach(b => {
+            fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.2 });
+            fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
+        });
+        own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
+        own.push({ t: 'text', x: lay.qr.x + lay.qr.size / 2, y: lay.qr.y + lay.qr.size + 3.2, s: d.paperCode || '', size: 2, fill: '#333', anchor: 'middle', maxW: 60 });
+        fixed.push({ t: 'text', x: LEFT, y: 85.5, s: 'Use a dark pen or pencil. Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.', size: 2.2, bold: true, fill: INK, maxW: RIGHT - LEFT });
+        fixed.push({ t: 'line', x1: LEFT, y1: 88, x2: RIGHT, y2: 88, stroke: '#111', sw: 0.3 });
         // questions
-        const ink = '#c0182f';
         lay.items.forEach(it => {
             const ans = answers[it.q] !== undefined ? String(answers[it.q]).trim().toUpperCase() : '';
-            out.push(`<text x="${f(it.x)}" y="${f(it.y + lay.pitch * 0.68)}" font-size="${f(lay.pitch * 0.62)}" font-weight="bold" fill="#000">${it.q}</text>`);
+            fixed.push({ t: 'text', x: it.x, y: it.y + lay.pitch * 0.68, s: String(it.q), size: lay.pitch * 0.62, bold: true, fill: '#000' });
             if (it.type === 'MCQ') {
                 it.bubbles.forEach(b => {
-                    const lab = lay.labels[b.k];
-                    const on = ans !== '' && ans === lab;
-                    out.push(`<circle cx="${f(b.cx)}" cy="${f(b.cy)}" r="${f(b.r)}" fill="${on ? '#000' : '#fff'}" stroke="${ink}" stroke-width="0.2"/>`);
-                    if (!on) out.push(`<text x="${f(b.cx)}" y="${f(b.cy + b.r * 0.42)}" font-size="${f(b.r * 1.15)}" text-anchor="middle" fill="${ink}">${lab}</text>`);
+                    const lab = lay.labels[b.k], on = ans !== '' && ans === lab;
+                    fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.2 });
+                    if (!on) fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: lab, size: b.r * 1.15, fill: INK, anchor: 'middle' });
                 });
             } else {
                 const nd = lay.numericDigits;
                 const digits = /^\d+$/.test(ans) ? ans.padStart(nd, ' ').slice(-nd) : '';
                 it.boxes.forEach(b => {
-                    out.push(`<rect x="${f(b.x)}" y="${f(b.y)}" width="${f(b.w)}" height="${f(b.h)}" fill="none" stroke="#111" stroke-width="0.25"/>`);
+                    fixed.push({ t: 'rect', x: b.x, y: b.y, w: b.w, h: b.h, stroke: '#111', sw: 0.25 });
                     const ch = digits[b.col];
-                    if (ch && ch !== ' ') out.push(`<text x="${f(b.x + b.w / 2)}" y="${f(b.y + b.h * 0.78)}" font-size="${f(b.h * 0.8)}" text-anchor="middle" font-weight="bold" fill="#000">${ch}</text>`);
+                    if (ch && ch !== ' ') fixed.push({ t: 'text', x: b.x + b.w / 2, y: b.y + b.h * 0.78, s: ch, size: b.h * 0.8, bold: true, fill: '#000', anchor: 'middle' });
                 });
                 it.bubbles.forEach(b => {
                     const on = digits !== '' && digits[b.col] === b.value;
-                    out.push(`<circle cx="${f(b.cx)}" cy="${f(b.cy)}" r="${f(b.r)}" fill="${on ? '#000' : '#fff'}" stroke="${ink}" stroke-width="0.2"/>`);
-                    if (!on) out.push(`<text x="${f(b.cx)}" y="${f(b.cy + b.r * 0.42)}" font-size="${f(b.r * 1.15)}" text-anchor="middle" fill="${ink}">${b.value}</text>`);
+                    fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.2 });
+                    if (!on) fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
                 });
             }
         });
-        if (!lay.fits) out.push(`<text x="105" y="180" font-size="5" text-anchor="middle" fill="#c0182f" font-weight="bold">${esc(lay.reason || 'Does not fit')}</text>`);
-        out.push(`</svg>`);
-        return out.join('');
+        if (!lay.fits) fixed.push({ t: 'text', x: 105, y: 180, s: lay.reason || 'Does not fit', size: 5, bold: true, fill: INK, anchor: 'middle' });
+        return { fixed, own };
     }
 
-    global.MinervaOMR = { layout, render, PAGE, VERSION: 2 };
+    function qrModules(text) {
+        if (!text || typeof global.qrcode !== 'function') return null;
+        const qr = global.qrcode(0, 'M'); qr.addData(String(text)); qr.make();
+        const n = qr.getModuleCount(), m = [];
+        for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) m.push([r, c]);
+        return { n, m };
+    }
+
+    function svgStep(o) {
+        switch (o.t) {
+            case 'rect': return `<rect x="${f(o.x)}" y="${f(o.y)}" width="${f(o.w)}" height="${f(o.h)}" fill="${o.fill || 'none'}"${o.stroke ? ` stroke="${o.stroke}" stroke-width="${o.sw}"` : ''}/>`;
+            case 'circle': return `<circle cx="${f(o.cx)}" cy="${f(o.cy)}" r="${f(o.r)}" fill="${o.fill || 'none'}"${o.stroke ? ` stroke="${o.stroke}" stroke-width="${o.sw}"` : ''}/>`;
+            case 'line': return `<line x1="${f(o.x1)}" y1="${f(o.y1)}" x2="${f(o.x2)}" y2="${f(o.y2)}" stroke="${o.stroke}" stroke-width="${o.sw}"/>`;
+            case 'text': {
+                if (!o.s) return '';
+                const sq = o.maxW && o.s.length * o.size * 0.58 > o.maxW ? ` textLength="${f(o.maxW)}" lengthAdjust="spacingAndGlyphs"` : '';
+                return `<text x="${f(o.x)}" y="${f(o.y)}" font-size="${f(o.size)}"${o.bold ? ' font-weight="bold"' : ''}${o.anchor === 'middle' ? ' text-anchor="middle"' : ''} fill="${o.fill || '#000'}"${sq}>${esc(o.s)}</text>`;
+            }
+            case 'qr': {
+                const q = qrModules(o.text);
+                if (!q) return `<rect x="${f(o.x)}" y="${f(o.y)}" width="${o.size}" height="${o.size}" fill="none" stroke="#999" stroke-width="0.3" stroke-dasharray="1 1"/><text x="${f(o.x + o.size / 2)}" y="${f(o.y + o.size / 2)}" font-size="2.4" text-anchor="middle" fill="#999">QR</text>`;
+                const cell = o.size / q.n;
+                return `<path d="${q.m.map(([r, c]) => `M${f(o.x + c * cell)} ${f(o.y + r * cell)}h${f(cell)}v${f(cell)}h${f(-cell)}z`).join('')}" fill="#000"/>`;
+            }
+        }
+        return '';
+    }
+
+    function render(lay, data, fill) {
+        const st = steps(lay, data, fill);
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 297" width="210mm" height="297mm" font-family="Arial, Helvetica, sans-serif" style="background:#fff">`
+            + st.fixed.map(svgStep).join('') + st.own.map(svgStep).join('') + `</svg>`;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // PDF of many sheets (needs pdf-lib as PDFLib). sheets: [{ layout, data }]
+    // Returns Uint8Array. onProgress(done, total) is called while building.
+    // ---------------------------------------------------------------------------------
+    async function toPdf(sheets, onProgress) {
+        const L = global.PDFLib; if (!L) throw new Error('pdf-lib not loaded');
+        const K = 72 / 25.4, PH = 297 * K;
+        const doc = await L.PDFDocument.create();
+        const fonts = { r: await doc.embedFont(L.StandardFonts.Helvetica), b: await doc.embedFont(L.StandardFonts.HelveticaBold) };
+        const col = (hex) => { const h = (hex || '#000').replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map(c => c + c).join('') : h, 16); return L.rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255); };
+        const safe = (font, s) => { let out = ''; for (const ch of String(s)) { try { font.encodeText(ch); out += ch; } catch (e) { out += '?'; } } return out; };
+        const draw = (page, o) => {
+            if (o.t === 'rect') page.drawRectangle({ x: o.x * K, y: PH - (o.y + o.h) * K, width: o.w * K, height: o.h * K, color: o.fill ? col(o.fill) : undefined, borderColor: o.stroke ? col(o.stroke) : undefined, borderWidth: o.stroke ? o.sw * K : 0 });
+            else if (o.t === 'circle') page.drawCircle({ x: o.cx * K, y: PH - o.cy * K, size: o.r * K, color: o.fill ? col(o.fill) : undefined, borderColor: o.stroke ? col(o.stroke) : undefined, borderWidth: o.stroke ? o.sw * K : 0 });
+            else if (o.t === 'line') page.drawLine({ start: { x: o.x1 * K, y: PH - o.y1 * K }, end: { x: o.x2 * K, y: PH - o.y2 * K }, thickness: o.sw * K, color: col(o.stroke) });
+            else if (o.t === 'text') {
+                if (!o.s) return;
+                const font = o.bold ? fonts.b : fonts.r, s = safe(font, o.s);
+                let size = o.size * K;
+                if (o.maxW) { const w = font.widthOfTextAtSize(s, size); if (w > o.maxW * K) size = size * (o.maxW * K) / w; }
+                const w = font.widthOfTextAtSize(s, size);
+                page.drawText(s, { x: o.x * K - (o.anchor === 'middle' ? w / 2 : 0), y: PH - o.y * K, size, font, color: col(o.fill) });
+            } else if (o.t === 'qr') {
+                const q = qrModules(o.text); if (!q) return;
+                const cell = o.size / q.n * K, dark = new Set(q.m.map(([r, c]) => r * q.n + c));
+                for (let r = 0; r < q.n; r++) {          // one rectangle per run of dark modules
+                    let c = 0;
+                    while (c < q.n) {
+                        if (!dark.has(r * q.n + c)) { c++; continue; }
+                        let e = c; while (e + 1 < q.n && dark.has(r * q.n + e + 1)) e++;
+                        page.drawRectangle({ x: o.x * K + c * cell, y: PH - o.y * K - (r + 1) * cell, width: (e - c + 1) * cell + 0.05, height: cell + 0.05, color: col('#000') });
+                        c = e + 1;
+                    }
+                }
+            }
+        };
+        const templates = new Map();             // layout -> embedded fixed part
+        for (let i = 0; i < sheets.length; i++) {
+            const sh = sheets[i];
+            const st = steps(sh.layout, sh.data, null);
+            let tpl = templates.get(sh.layout);
+            if (!tpl) {
+                const tdoc = await L.PDFDocument.create();
+                const tf = { r: await tdoc.embedFont(L.StandardFonts.Helvetica), b: await tdoc.embedFont(L.StandardFonts.HelveticaBold) };
+                const tp = tdoc.addPage([210 * K, PH]);
+                const save = fonts.r, saveB = fonts.b; fonts.r = tf.r; fonts.b = tf.b;
+                st.fixed.forEach(o => draw(tp, o));
+                fonts.r = save; fonts.b = saveB;
+                [tpl] = await doc.embedPdf(await tdoc.save(), [0]);
+                templates.set(sh.layout, tpl);
+            }
+            const page = doc.addPage([210 * K, PH]);
+            page.drawPage(tpl, { x: 0, y: 0, width: 210 * K, height: PH });
+            st.own.forEach(o => draw(page, o));
+            if (onProgress && (i % 5 === 4 || i === sheets.length - 1)) { onProgress(i + 1, sheets.length); await new Promise(r => setTimeout(r, 0)); }
+        }
+        return doc.save();
+    }
+
+    global.MinervaOMR = { layout, render, toPdf, steps, PAGE, VERSION: 3 };
 })(typeof window !== 'undefined' ? window : globalThis);

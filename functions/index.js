@@ -177,6 +177,31 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
     let pdfBytesCache = {};
 
+    // Each paper is put into the room PDF ONCE and every student's copy points to it
+    // (instead of a full copy of the paper per student), so a 48-student room is about the
+    // size of one paper and prints/spools fast. Unusual papers (rotated or offset pages)
+    // fall back to the old full copy.
+    const paperCache = {};
+    async function addPaperCopy(pdfUrl) {
+        if (!paperCache[pdfUrl]) {
+            if (!pdfBytesCache[pdfUrl]) pdfBytesCache[pdfUrl] = await loadPdfBytes(pdfUrl);
+            const src = await PDFDocument.load(pdfBytesCache[pdfUrl]);
+            const pages = src.getPages();
+            const plain = pages.every(pg => { const mb = pg.getMediaBox(), cb = pg.getCropBox(); return mb.x === 0 && mb.y === 0 && cb.x === mb.x && cb.y === mb.y && cb.width === mb.width && cb.height === mb.height; });
+            let embedded = null;
+            if (plain) { try { embedded = await mergedPdf.embedPdf(src, src.getPageIndices()); } catch (e) { embedded = null; } }
+            paperCache[pdfUrl] = { src, embedded, sizes: pages.map(pg => pg.getSize()), rot: pages.map(pg => pg.getRotation().angle || 0) };
+        }
+        const P = paperCache[pdfUrl];
+        if (!P.embedded) return (await mergedPdf.copyPages(P.src, P.src.getPageIndices())).map(pg => mergedPdf.addPage(pg));
+        return P.embedded.map((emb, i) => {
+            const pg = mergedPdf.addPage([P.sizes[i].width, P.sizes[i].height]);
+            pg.drawPage(emb, { x: 0, y: 0, width: P.sizes[i].width, height: P.sizes[i].height });
+            if (P.rot[i]) pg.setRotation(require("pdf-lib").degrees(P.rot[i]));
+            return pg;
+        });
+    }
+
     let seatSpecificTasks = [];
     let bulkSplitCounts = {}; 
     let subjectCounters = {};
@@ -269,17 +294,10 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         const copiesNeeded = Math.ceil(bulkData.count / 2); // 1 copy = 2 halves = 2 students
         
         try {
-            if (!pdfBytesCache[bulkData.pdfUrl]) {
-                pdfBytesCache[bulkData.pdfUrl] = await loadPdfBytes(bulkData.pdfUrl);
-            }
-            const originalBytes = pdfBytesCache[bulkData.pdfUrl];
-            const pdfDoc = await PDFDocument.load(originalBytes);
-            
             for (let c = 0; c < copiesNeeded; c++) {
-                const copiedPages = await mergedPdf.copyPages(pdfDoc, pdfDoc.getPageIndices());
+                const copiedPages = await addPaperCopy(bulkData.pdfUrl);
                 
-                copiedPages.forEach(p => {
-                    const page = mergedPdf.addPage(p);
+                copiedPages.forEach(page => {
                     const { width, height } = page.getSize();
                     const size = 9;
                     const color = rgb(0.2, 0.2, 0.2);
@@ -308,16 +326,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 // PASS 3: Render Seat Specific Tasks
     for (const task of seatSpecificTasks) {
         try {
-            if (!pdfBytesCache[task.pdfUrl]) {
-                pdfBytesCache[task.pdfUrl] = await loadPdfBytes(task.pdfUrl);
-            }
-            const originalBytes = pdfBytesCache[task.pdfUrl];
-            const pdfDoc = await PDFDocument.load(originalBytes);
-            
-            const copiedPages = await mergedPdf.copyPages(pdfDoc, pdfDoc.getPageIndices());
+            const copiedPages = await addPaperCopy(task.pdfUrl);
             
             copiedPages.forEach((page, pageIdx) => {
-                mergedPdf.addPage(page);
                 
                 const { width, height } = page.getSize();
                 const size = 9;
