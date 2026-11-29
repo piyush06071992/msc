@@ -43,7 +43,7 @@
         }
     </style>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=2"></script>
+    <script src="omr-sheet.js?v=3"></script>
     <script src="omr-reader.js?v=1"></script>
 </head>
 <body class="min-h-screen pb-24 relative overflow-x-hidden transition-colors duration-500">
@@ -3289,14 +3289,47 @@ function akRenderRules() {
         <button type="button" onclick="akRuleRows.splice(${i},1);akRenderRules();akRefresh()" class="text-rose-600 font-black px-1">✕</button></div>`).join('');
 }
 function akAddRule() { akRuleRows.push({ from: 1, to: 1, c: 4, w: 0, u: 0 }); akRenderRules(); akRefresh(); }
+// Subject ranges follow each other: each range starts right after the one above and the last one
+// ends at the last question, so there are never gaps or overlaps. Only the "to" boxes are typed.
+function akTotalQ() { const qs = Object.keys(window._tempGlobalAnswers || {}).map(Number).filter(n => n > 0); return qs.length ? Math.max(...qs) : 0; }
+function akSubjNormalize() {
+    const total = akTotalQ();
+    akSubjRows.forEach((r, i) => {
+        r.from = i === 0 ? 1 : akSubjRows[i - 1].to + 1;
+        if (i === akSubjRows.length - 1) r.to = Math.max(r.from, total);
+        else r.to = Math.max(r.from, Math.min(parseInt(r.to, 10) || r.from, total ? total - (akSubjRows.length - 1 - i) : 1e9));
+    });
+}
+function akSubjTyped(i, v) {
+    akSubjRows[i].to = parseInt(v, 10) || akSubjRows[i].from;
+    akSubjNormalize();
+    akSubjRows.forEach((r, k) => { const f = document.getElementById('ak-sr-from-' + k), t = document.getElementById('ak-sr-to-' + k); if (f) f.textContent = r.from; if (t && k !== i) t.value = r.to; });
+    akRefresh();
+}
 function akRenderSubjects() {
+    akSubjNormalize();
     const subs = akSubjectsOfGroup(); const opts = (cur) => [...new Set([...subs, cur].filter(Boolean))].map(su => `<option value="${akEsc(su)}" ${su === cur ? 'selected' : ''}>${akEsc(su)}</option>`).join('');
+    const last = akSubjRows.length - 1;
     document.getElementById('ak-subj-rows').innerHTML = akSubjRows.map((r, i) => `<div class="flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5">
         <select onchange="akSubjRows[${i}].subject=this.value;akRefresh()" class="p-1 border border-slate-300 rounded font-bold">${opts(r.subject)}</select>
-        Q <input type="number" value="${akEsc(r.from)}" oninput="akSubjRows[${i}].from=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> to <input type="number" value="${akEsc(r.to)}" oninput="akSubjRows[${i}].to=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded">
-        ${akSubjRows.length > 1 ? `<button type="button" onclick="akSubjRows.splice(${i},1);akRenderSubjects();akRefresh()" class="text-rose-600 font-black px-1">✕</button>` : ''}</div>`).join('');
+        Q <span id="ak-sr-from-${i}" class="inline-block w-12 p-1 text-center bg-white border border-slate-200 rounded text-slate-500">${akEsc(r.from)}</span> to
+        ${i === last ? `<span id="ak-sr-to-${i}" class="inline-block w-14 p-1 text-center bg-white border border-slate-200 rounded text-slate-500" title="The last subject always ends at the last question">${akEsc(r.to)}</span>`
+                     : `<input id="ak-sr-to-${i}" type="number" value="${akEsc(r.to)}" oninput="akSubjTyped(${i}, this.value)" onchange="akRenderSubjects()" class="w-14 p-1 border border-slate-300 rounded">`}
+        <span class="text-slate-400 font-bold">(${r.to - r.from + 1} Q)</span>
+        ${akSubjRows.length > 1 ? `<button type="button" onclick="akSubjRemove(${i})" class="text-rose-600 font-black px-1">✕</button>` : ''}</div>`).join('');
 }
-function akAddSubject() { const subs = akSubjectsOfGroup(); const last = akSubjRows[akSubjRows.length - 1]; akSubjRows.push({ subject: subs[akSubjRows.length] || subs[0] || 'GENERAL', from: last ? last.to + 1 : 1, to: last ? last.to + 1 : 1 }); akRenderSubjects(); akRefresh(); }
+// removing a range gives its questions to the range above (or below for the first one)
+function akSubjRemove(i) { if (i > 0) akSubjRows[i - 1].to = akSubjRows[i].to; akSubjRows.splice(i, 1); akRenderSubjects(); akRefresh(); }
+// a new range takes the second half of the last range
+function akAddSubject() {
+    const subs = akSubjectsOfGroup(), total = akTotalQ();
+    const last = akSubjRows[akSubjRows.length - 1];
+    if (last && total && last.to - last.from < 1) return alert('The last subject has only one question left to split.');
+    if (last) last.to = Math.floor((last.from + (total || last.to)) / 2);
+    const used = new Set(akSubjRows.map(r => r.subject));
+    akSubjRows.push({ subject: subs.find(x => !used.has(x)) || subs[0] || 'GENERAL', from: 0, to: total });
+    akRenderSubjects(); akRefresh();
+}
 
 function akCompute() {
     const raw = window._tempGlobalAnswers || {};
@@ -3331,6 +3364,7 @@ function akCompute() {
     const num = (id) => Number(document.getElementById(id).value);
     const marking = { mcq: { c: num('ak-mcq-c'), w: num('ak-mcq-w'), u: num('ak-mcq-u') }, num: { c: num('ak-num-c'), w: num('ak-num-w'), u: num('ak-num-u') }, rules: akRuleRows.map(r => ({ from: +r.from, to: +r.to, c: +r.c, w: +r.w, u: +r.u })) };
     marking.rules.forEach(r => { if (!(r.from >= 1 && r.to >= r.from && r.to <= total)) errors.push(`Marking rule Q${r.from}–${r.to} is outside Q1–${total}`); });
+    akSubjNormalize();
     const subjectRanges = akSubjRows.map(r => ({ subject: r.subject, from: +r.from, to: +r.to }));
     const subjOf = {}; subjectRanges.forEach(r => { if (!(r.from >= 1 && r.to >= r.from && r.to <= total)) errors.push(`Subject range ${r.subject} Q${r.from}–${r.to} is outside Q1–${total}`); for (let q = r.from; q <= r.to; q++) { if (subjOf[q]) errors.push(`Q${q} is in two subject ranges`); subjOf[q] = r.subject; } });
     const noSubj = []; for (let q = 1; q <= total; q++) if (!subjOf[q]) noSubj.push(q);

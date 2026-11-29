@@ -14,7 +14,7 @@
    <!-- JsBarcode for OMR Barcodes -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=2"></script>
+    <script src="omr-sheet.js?v=3"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <style>
@@ -3447,23 +3447,39 @@ async function omrBuildSheets(seatIds, date) {
         const classLabel = (st && (st.registerName || '').trim()) || `${it.stu.className} - ${it.stu.section}`;   // short register / ledger name from admin-classes
         const seatM = it.seatId.match(/^(.*)-(R\d+-S\d+)$/);
         sheets.push({ seatId: it.seatId, layout: layouts[gk], data: { name: it.stu.name || '', rollNo: String(it.stu.rollNo || ''), className: it.stu.className, section: it.stu.section, classLabel,
-            room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, paperCode: code,
+            room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date, paperCode: code,
             qrText: ['MSC1', activeCenter, gk, roll, it.stu.id || '', rd[gk]].join('|') } });
     });
     return { sheets, problems: [...new Set(problems)], useOld: false, skippedOnline: plan.length - offline.length };
 }
-function omrPrintSheets(sheets, title) {
-    const w = window.open('', '_blank'); if (!w) return alert('Please allow pop-ups to print the OMR sheets.');
-    const pages = sheets.map(sh => `<div class="pg">${MinervaOMR.render(sh.layout, sh.data, null)}</div>`).join('');
-    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>@page{size:A4;margin:0}html,body{margin:0;padding:0;background:#fff}.pg{width:210mm;height:297mm;overflow:hidden;page-break-after:always;break-after:page}.pg:last-child{page-break-after:auto;break-after:auto}svg{display:block}</style></head><body>${pages}</body></html>`);
-    w.document.close(); w.focus(); setTimeout(() => w.print(), 600);
+// The room's sheets as ONE small PDF (made here, no browser print): opens in a new tab to print or save.
+async function omrPrintSheets(sheets, title) {
+    const w = window.open('', '_blank');          // opened now so the pop-up blocker allows it
+    if (w) w.document.write(`<p style="font:16px sans-serif;padding:30px">Making the OMR PDF for ${sheets.length} student(s)…</p>`);
+    const modal = document.getElementById('cloud-loading-modal'), modalText = document.getElementById('cloud-loading-text');
+    if (modal) { modal.classList.replace('hidden', 'flex'); if (modalText) modalText.innerText = `Making OMR PDF: 0 / ${sheets.length}`; }
+    try {
+        const bytes = await MinervaOMR.toPdf(sheets, (done, total) => { if (modalText) modalText.innerText = `Making OMR PDF: ${done} / ${total}`; });
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        const fileName = String(title || 'OMR').replace(/[^a-zA-Z0-9_\- ]+/g, '_').trim() + '.pdf';
+        if (w) { w.document.title = fileName; w.location.href = url; }
+        const a = document.createElement('a'); a.href = url; a.download = fileName;
+        if (!w) { document.body.appendChild(a); a.click(); a.remove(); }
+        setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+    } catch (e) {
+        console.error(e); if (w) w.close();
+        alert('Could not make the OMR PDF: ' + e.message);
+    } finally {
+        if (modal) modal.classList.replace('flex', 'hidden');
+        if (modalText) modalText.innerText = 'Stamping student details onto the uploaded PDFs. This will take a few seconds.';
+    }
 }
 async function printRoomOMRsNew(seatIds, date, title) {
     const r = await omrBuildSheets(seatIds.slice().sort(omrSeatOrder), date);
     if (r.useOld) return 'OLD';
     if (r.problems.length) { alert(`🚨 CANNOT PRINT OMR SHEETS\n\n- ${r.problems.slice(0, 15).join('\n- ')}`); return 'DONE'; }
     if (!r.sheets.length) { alert('No paper (offline) OMR sheets to print here.'); return 'DONE'; }
-    omrPrintSheets(r.sheets, title);
+    await omrPrintSheets(r.sheets, title);
     if (r.skippedOnline) alert(`${r.skippedOnline} student(s) with an online exam were skipped.`);
     return 'DONE';
 }
