@@ -12,8 +12,11 @@
     <script src="minerva-context.js?v=1"></script>
     <style>
         .glass { background: rgba(255, 255, 255, 0.95); backdrop-filter: blur(10px); }
+        .cls-chip { display:inline-flex; align-items:center; gap:.15rem; padding:.15rem .45rem; border-radius:.4rem; font-size:.66rem; font-weight:900; text-transform:uppercase; letter-spacing:.03em; border-width:1px; white-space:nowrap; }
+        .cls-btn { display:inline-flex; align-items:center; gap:.25rem; padding:.35rem .6rem; border-radius:.55rem; font-size:.66rem; font-weight:900; text-transform:uppercase; letter-spacing:.05em; }
         .custom-checkbox { accent-color: #2563eb; width: 1.25rem; height: 1.25rem; cursor: pointer; }
     </style>
+    <link rel="stylesheet" href="ui-scale.css?v=1">
 </head>
 <body class="bg-slate-50 min-h-screen font-sans pb-20">
 
@@ -38,9 +41,9 @@
         </button>
     </header>
     
-    <main class="max-w-6xl mx-auto p-4 sm:p-8">
+    <main class="max-w-7xl mx-auto p-3 sm:p-6">
         <div id="session-banner" class="hidden"></div>
-        <div id="classes-container" class="space-y-12">
+        <div id="classes-container">
             <div class="text-center py-20 text-slate-300 font-bold uppercase text-xs animate-pulse tracking-widest">
                 Loading Institute Structure...
             </div>
@@ -482,8 +485,7 @@
 
             await setupContext();
             await fetchDepartmentsFromForm();
-            await fetchTeachers();
-            await loadStructure();
+            await loadStructure();          // staff list is read only when an incharge picker opens
         }
 
         async function fetchTeachers() {
@@ -609,6 +611,69 @@
             }
         }
 
+        // ---------------- view: summary, search / class filter, table (computers) and cards (phones) ----------------
+        const clsEsc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const clsArg = (v) => clsEsc(String(v == null ? '' : v).replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+        function subjectChips(sec, theme) {
+            const optionals = sec.optionalSubjects || [], exempts = sec.attendanceExempt || [];
+            return (sec.subjects || []).map(s => {
+                const ex = exempts.includes(s) ? ' <span class="text-rose-600" title="No subject attendance">📵</span>' : '';
+                return optionals.includes(s)
+                    ? `<span class="cls-chip bg-amber-50 text-amber-800 border-amber-200" title="Optional subject">${clsEsc(s)} <i class="not-italic text-amber-600">(opt)</i>${ex}</span>`
+                    : `<span class="cls-chip ${theme.bg} ${theme.text} border-transparent">${clsEsc(s)}${ex}</span>`;
+            }).join(' ');
+        }
+        function renderClassTable() {
+            const container = document.getElementById('classes-container');
+            const grouped = window._clsGrouped || {};
+            const q = ((document.getElementById('cls-search') || {}).value || '').trim().toLowerCase();
+            const onlyCls = (document.getElementById('cls-filter') || {}).value || '';
+            const classes = Object.keys(grouped).sort((x, y) => String(x).localeCompare(String(y), undefined, { numeric: true }));
+            // summary
+            const all = classes.flatMap(c => grouped[c]);
+            const noInch = all.filter(sec => !sec.secInchargeName).length;
+            const noClsInch = classes.filter(c => !(grouped[c][0] || {}).classInchargeName).length;
+            const subjects = new Set(all.flatMap(sec => sec.subjects || []));
+            const stat = (v, l, cls) => `<div class="bg-white border border-slate-200 rounded-2xl px-4 py-3"><div class="text-xl font-black ${cls || 'text-slate-800'}">${v}</div><div class="text-[10px] font-black uppercase tracking-widest text-slate-400">${l}</div></div>`;
+            let html = `<div class="grid grid-cols-2 md:grid-cols-5 gap-2 mb-4">${stat(classes.length, 'classes')}${stat(all.length, 'sections')}${stat(subjects.size, 'subjects')}${stat(noClsInch, 'classes without incharge', noClsInch ? 'text-amber-600' : 'text-emerald-600')}${stat(noInch, 'sections without incharge', noInch ? 'text-amber-600' : 'text-emerald-600')}</div>
+                <div class="flex flex-wrap gap-2 items-center mb-4">
+                    <input id="cls-search" value="${clsEsc(q)}" oninput="renderClassTable()" placeholder="🔍 Search section, code, register, incharge or subject" class="flex-1 min-w-[220px] bg-white border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:border-blue-400">
+                    <select id="cls-filter" onchange="renderClassTable()" class="bg-white border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold"><option value="">All classes</option>${classes.map(c => `<option ${c === onlyCls ? 'selected' : ''}>${clsEsc(c)}</option>`).join('')}</select>
+                </div>`;
+            const match = (sec) => !q || [sec.className, sec.sectionName, sec.shortCode, sec.registerName, sec.secInchargeName, ...(sec.subjects || [])].some(v => String(v || '').toLowerCase().includes(q));
+            let rows = '', cards = '', shown = 0;
+            classes.forEach((className, ti) => {
+                if (onlyCls && className !== onlyCls) return;
+                const theme = THEMES[ti % THEMES.length];
+                const sections = grouped[className].slice().sort((x, y) => String(x.sectionName).localeCompare(String(y.sectionName), undefined, { numeric: true }));
+                const list = sections.filter(match);
+                if (!list.length) return;
+                shown += list.length;
+                const head = sections[0];
+                const inchBtn = `<button onclick="openClassModal('${clsArg(className)}', '${clsArg(head.classInchargeDept || '')}', '${clsArg(head.classInchargeName || '')}', '${encodeURIComponent(head.registerHeader || '')}')" class="cls-btn bg-indigo-600 text-white">${head.classInchargeName ? 'Change' : 'Assign'}</button>`;
+                rows += `<tbody><tr class="bg-slate-50 border-t-2 border-slate-200"><td colspan="6" class="px-4 py-2.5"><div class="flex items-center gap-3 flex-wrap">
+                        <span class="w-2 h-6 rounded-full ${theme.bg} border ${theme.text.replace('text-', 'border-')}"></span><span class="text-base font-black text-slate-900 uppercase">${clsEsc(className)}</span>
+                        <span class="text-[11px] font-bold text-slate-500">${sections.length} section${sections.length === 1 ? '' : 's'}</span>
+                        <span class="ml-auto text-[11px] font-bold text-slate-500">👔 Class incharge: <b class="${head.classInchargeName ? 'text-indigo-800' : 'text-amber-600'}">${clsEsc(head.classInchargeName || 'Not assigned')}</b></span>${inchBtn}</div></td></tr>`
+                    + list.map(sec => `<tr class="border-t border-slate-100 hover:bg-blue-50/40 align-top">
+                        <td class="px-4 py-2.5 font-black text-slate-900 whitespace-nowrap">${clsEsc(sec.sectionName)}</td>
+                        <td class="px-3 py-2.5 text-xs font-bold text-slate-500 whitespace-nowrap">${clsEsc(sec.shortCode || '—')}</td>
+                        <td class="px-3 py-2.5 text-xs font-black text-blue-700 whitespace-nowrap">${clsEsc(sec.registerName || '—')}</td>
+                        <td class="px-3 py-2.5 text-xs font-bold ${sec.secInchargeName ? 'text-emerald-700' : 'text-amber-600'} whitespace-nowrap">${clsEsc(sec.secInchargeName || 'Not assigned')}</td>
+                        <td class="px-3 py-2.5"><div class="flex flex-wrap gap-1">${subjectChips(sec, theme)}</div></td>
+                        <td class="px-3 py-2.5 text-right whitespace-nowrap"><button onclick="openEditModal('${clsArg(sec.id)}')" class="cls-btn bg-white border border-slate-200 text-slate-700" title="Edit section">✏️ Edit</button> <button onclick="deleteStructure('${clsArg(sec.id)}')" class="cls-btn bg-white border border-rose-200 text-rose-600" title="Delete section">🗑️</button></td></tr>`).join('') + `</tbody>`;
+                cards += `<div class="bg-white rounded-2xl border border-slate-200 p-4"><div class="flex items-center gap-2 mb-2"><span class="w-2 h-6 rounded-full ${theme.bg}"></span><b class="text-lg uppercase">${clsEsc(className)}</b><span class="ml-auto text-[11px] font-bold text-slate-500 truncate">👔 ${clsEsc(head.classInchargeName || 'Not assigned')}</span>${inchBtn}</div>`
+                    + list.map(sec => `<div class="border-t border-slate-100 py-3"><div class="flex items-center gap-2"><b>Sec ${clsEsc(sec.sectionName)}</b>${sec.shortCode ? `<span class="text-[10px] bg-slate-100 px-1.5 py-0.5 rounded font-bold">${clsEsc(sec.shortCode)}</span>` : ''}<span class="ml-auto"></span><button onclick="openEditModal('${clsArg(sec.id)}')" class="cls-btn bg-white border border-slate-200">✏️</button><button onclick="deleteStructure('${clsArg(sec.id)}')" class="cls-btn bg-white border border-rose-200 text-rose-600">🗑️</button></div>
+                        ${sec.registerName ? `<div class="text-[11px] font-black text-blue-700 mt-0.5">${clsEsc(sec.registerName)}</div>` : ''}<div class="text-[11px] font-bold ${sec.secInchargeName ? 'text-emerald-700' : 'text-amber-600'} mt-0.5">🧑‍🏫 ${clsEsc(sec.secInchargeName || 'No section incharge')}</div>
+                        <div class="flex flex-wrap gap-1 mt-2">${subjectChips(sec, theme)}</div></div>`).join('') + `</div>`;
+            });
+            html += shown ? `<div class="hidden md:block bg-white rounded-2xl border border-slate-200 overflow-x-auto shadow-sm"><table class="w-full text-sm"><thead class="bg-slate-100 text-[10px] uppercase tracking-widest text-slate-500"><tr><th class="px-4 py-2.5 text-left">Section</th><th class="px-3 py-2.5 text-left">Short code</th><th class="px-3 py-2.5 text-left">Register name</th><th class="px-3 py-2.5 text-left">Section incharge</th><th class="px-3 py-2.5 text-left">Subjects <span class="normal-case tracking-normal font-bold">(opt = optional · 📵 no attendance)</span></th><th></th></tr></thead>${rows}</table></div><div class="md:hidden space-y-3">${cards}</div>`
+                : '<div class="py-14 text-center text-slate-400 font-bold text-sm">No section matches the search.</div>';
+            const keepFocus = document.activeElement && document.activeElement.id === 'cls-search';
+            container.innerHTML = html;
+            if (keepFocus) { const i = document.getElementById('cls-search'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+        }
+
         async function loadStructure() {
             const container = document.getElementById('classes-container');
             const snap = await getCollection("institute_structure").orderBy("className").get();
@@ -633,82 +698,8 @@
                 allSectionsData.push(secData); 
             });
 
-            container.innerHTML = "";
-            let themeIndex = 0;
-            
-            Object.keys(groupedData).sort().forEach(className => {
-                const theme = THEMES[themeIndex % THEMES.length];
-                const sections = groupedData[className];
-                const classInchName = sections[0].classInchargeName;
-
-                let groupHtml = `
-                    <div class="mb-8 bg-white p-6 sm:p-8 rounded-[2rem] shadow-sm border border-slate-100">
-                        <div class="flex flex-col sm:flex-row justify-between sm:items-center gap-4 mb-8 border-b border-slate-100 pb-6">
-                            <h2 class="text-2xl sm:text-3xl font-black text-slate-800 uppercase tracking-tighter flex items-center gap-3">
-                                <span class="w-3 h-8 rounded-full ${theme.bg}"></span>
-                                ${className}
-                            </h2>
-                            <div class="flex items-center gap-3 bg-indigo-50/50 p-2 sm:pr-4 rounded-2xl border border-indigo-100">
-                                <div class="w-10 h-10 bg-indigo-100 rounded-xl flex items-center justify-center text-lg shadow-inner shrink-0">👔</div>
-                                <div class="flex-1 min-w-[120px]">
-                                    <div class="text-[9px] font-black text-indigo-400 uppercase tracking-widest leading-none mb-1">Class Incharge</div>
-                                    <div class="text-xs font-black text-indigo-900 uppercase truncate">${classInchName || 'Not Assigned'}</div>
-                                </div>
-                                <button onclick="openClassModal('${className}', '${sections[0].classInchargeDept || ''}', '${classInchName || ''}', '${encodeURIComponent(sections[0].registerHeader || '')}')" class="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest shadow-md transition-all ml-2 active:scale-95 shrink-0">
-                                    ${classInchName ? 'Change' : 'Assign'}
-                                </button>
-                            </div>
-                        </div>
-                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                `;
-
-                sections.forEach(sec => {
-                    const optionals = sec.optionalSubjects || [];
-                    const exempts = sec.attendanceExempt || [];
-                    const subjectsHtml = sec.subjects.map(s => {
-                        const exTag = exempts.includes(s) ? ' <span class="text-[7px] text-rose-600 font-black ml-1" title="No subject attendance">📵</span>' : '';
-                        if (optionals.includes(s)) {
-                            return `<span class="px-2.5 py-1 bg-amber-50 text-amber-800 rounded-md text-[9px] font-black uppercase tracking-wider border border-amber-200 shadow-sm" title="Optional Subject">${s} <span class="text-[7px] text-amber-600 font-bold ml-1">(Opt)</span>${exTag}</span>`;
-                        } else {
-                            return `<span class="px-2 py-1 ${theme.bg} ${theme.text} rounded-md text-[9px] font-black uppercase tracking-wider shadow-sm">${s}${exTag}</span>`;
-                        }
-                    }).join('');
-                    
-                    groupHtml += `
-                        <div class="glass p-6 rounded-[2rem] border-2 border-transparent shadow-lg relative group transition-all ${theme.hover} hover:shadow-xl flex flex-col justify-between min-h-[160px]">
-                            
-                            <div class="absolute top-6 right-6 flex gap-2 opacity-0 group-hover:opacity-100 transition-all z-10">
-                                <button onclick="openEditModal('${sec.id}')" title="Edit Section" class="p-2 bg-slate-50 rounded-xl text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors">
-                                    ✏️
-                                </button>
-                                <button onclick="deleteStructure('${sec.id}')" title="Delete Section" class="p-2 bg-slate-50 rounded-xl text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors">
-                                    🗑️
-                                </button>
-                            </div>
-
-                    <div>
-                                <h3 class="text-2xl font-black text-slate-900 tracking-tighter pr-16 leading-tight break-words flex items-center gap-2">
-                                    Sec: ${sec.sectionName}
-                                    ${sec.shortCode ? `<span class="text-[10px] bg-slate-100 text-slate-500 px-2 py-1 rounded-lg border border-slate-200 tracking-widest uppercase">${sec.shortCode}</span>` : ''}
-                                </h3>
-                                ${sec.registerName ? `<div class="text-[10px] font-black text-blue-600 uppercase tracking-widest mt-1">${sec.registerName}</div>` : ''}
-                                ${sec.secInchargeName ? `
-                                <div class="flex flex-col gap-1.5 mt-3 pt-3 border-t border-slate-100">
-                                    <div class="text-[10px] font-black text-emerald-700 uppercase tracking-widest bg-emerald-50 px-2 py-1 rounded-md border border-emerald-100 inline-block w-fit">🧑‍🏫 Sec Inch: ${sec.secInchargeName}</div>
-                                </div>` : ''}
-                                <div class="flex flex-wrap gap-1.5 pt-4 mt-3 border-t border-slate-100">
-                                    ${subjectsHtml}
-                                </div>
-                            </div>
-                        </div>
-                    `;
-                });
-
-                groupHtml += `</div></div>`;
-                container.innerHTML += groupHtml;
-                themeIndex++; 
-            });
-            
+            window._clsGrouped = groupedData;
+            renderClassTable();
             populateClassDropdown();
         }
 
@@ -1013,6 +1004,17 @@ async function saveClassIncharge() {
         }
 
         init();
+    </script>
+    <script>
+        // staff (for the incharge pickers) is read only when a window that needs it opens
+        (function () {
+            let loaded = null;
+            const ensure = () => loaded || (loaded = fetchTeachers());
+            ['openModal', 'openEditModal', 'openClassModal'].forEach(name => {
+                const orig = window[name]; if (typeof orig !== 'function') return;
+                window[name] = async function (...a) { await ensure(); return orig.apply(this, a); };
+            });
+        })();
     </script>
 </body>
 </html>
