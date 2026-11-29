@@ -7,7 +7,7 @@
 //   -> { fits, pitch, items: [{ q, type, x, y, w, h, bubbles: [{ cx, cy, r, value, col }], boxes }],
 //        roll: { boxes, bubbles }, qr: { x, y, size }, markers: [...] }
 // render(lay, data, fill) -> SVG string
-//   data: { name, rollNo, className, section, seat, date, paperCode, qrText }   (pre-printed parts)
+//   data: { name, rollNo, classLabel | className + section, room, seat, date, paperCode, qrText }   (pre-printed parts)
 //   fill: { answers: { q: 'A' | '25' } } to show a filled key, or null for a blank sheet
 // =====================================================================================
 (function (global) {
@@ -96,19 +96,20 @@
         out.push(`<rect x="0" y="0" width="210" height="297" fill="#fff"/>`);
         lay.markers.forEach(m => out.push(`<rect x="${m.x}" y="${m.y}" width="${m.size}" height="${m.size}" fill="#000"/>`));
         // pre-printed strips (top and bottom), as on the current sheets
-        const strip = (y) => {
+        // pre-printed details: half on the top strip, half on the bottom strip
+        const strip = (y, parts) => {
             out.push(`<rect x="${LEFT}" y="${y}" width="${RIGHT - LEFT}" height="8" fill="#f3f4f6" stroke="#111" stroke-width="0.25"/>`);
-            const parts = [['NAME', d.name], ['ROLL', d.rollNo], ['CLASS', [d.className, d.section].filter(Boolean).join(' - ')], ['SEAT', d.seat], ['DATE', d.date], ['PAPER', d.paperCode]];
             let x = LEFT + 2;
-            const widths = [52, 30, 30, 18, 22, 26];
-            parts.forEach(([k, v], i) => {
-                const txt = String(v || ''), room = widths[i] - (i === parts.length - 1 ? 4 : 2);
+            parts.forEach(([k, v, wdt], i) => {
+                const txt = String(v || ''), room = wdt - (i === parts.length - 1 ? 4 : 2);
                 const squeeze = txt.length * 2.9 * 0.58 > room ? ` textLength="${room}" lengthAdjust="spacingAndGlyphs"` : '';   // long values are narrowed to fit their box
                 out.push(`<text x="${f(x)}" y="${y + 3}" font-size="1.9" fill="#555" font-weight="bold">${k}</text><text x="${f(x)}" y="${y + 6.6}" font-size="2.9" font-weight="bold" fill="#000"${squeeze}>${esc(txt)}</text>`);
-                x += widths[i];
+                x += wdt;
             });
         };
-        strip(9); strip(272);
+        const classText = d.classLabel || [d.className, d.section].filter(Boolean).join(' - ');
+        strip(9, [['NAME', d.name, 92], ['ROLL', d.rollNo, 40], ['CLASS', classText, 46]]);
+        strip(272, [['ROOM', d.room, 52], ['SEAT', d.seat, 30], ['DATE', d.date, 30], ['PAPER', d.paperCode, 66]]);
         // header: written fields
         const field = (label, x, y, w, h) => { out.push(`<text x="${x}" y="${y - 0.8}" font-size="2.1" font-weight="bold" fill="#333">${label}</text><rect x="${x}" y="${y}" width="${w}" height="${h}" fill="none" stroke="#111" stroke-width="0.25"/>`); };
         field("STUDENT'S NAME", LEFT, 24, 80, 7);
