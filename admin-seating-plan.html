@@ -13,6 +13,8 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
    <!-- JsBarcode for OMR Barcodes -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+    <script src="omr-sheet.js?v=1"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <style>
@@ -3315,6 +3317,7 @@ async function printSingleStudentOMR(seatId) {
     const stu = currentAllocations[seatId];
     const date = document.getElementById('seating-exam-date').value;
     if (!stu || !date) return alert("Student allocation or exam date missing.");
+    if ((await printRoomOMRsNew([seatId], date, `OMR ${stu.name || seatId}`)) === 'DONE') return;
 
     // Validate OMR exists before calling cloud function
     const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
@@ -3371,10 +3374,105 @@ async function printSingleStudentOMR(seatId) {
 
 window._onlineSeatIdsCache = [];
 
+// ======================================================================
+// NEW OMR SHEETS (omr-sheet.js), made from the answer key uploaded in admin-exam → Manage Uploads.
+// Each student gets the sheet of their own paper, in seat order, with their details and a QR:
+//   MSC1|<branch>|<answer key id>|<roll no>|<student id>|<roll digits>
+// The reader rebuilds exactly this sheet's layout from the QR + the answer key.
+// A room whose papers have no new-style key yet uses the old (uploaded PDF) print.
+// ======================================================================
+const omrNum = (x) => String(x || '').replace(/[^0-9]/g, '');
+function omrPaperForStudent(stu) {
+    const papers = sectionPaperMap[`${norm(stu.className)}|${norm(stu.section)}`] || [];
+    if (!papers.length) return null;
+    let p = null;
+    if (papers.length === 1) p = papers[0];
+    else {
+        const opt = norm(stu.optionalSubject || '');
+        if (opt) p = papers.find(x => { const sn = norm(x.subject); return sn === opt || sn.includes(opt) || opt.includes(sn); });
+        if (!p) p = papers.find(x => x.subject === 'FULL PAPER' || x.subject === 'UNMAPPED EXAM') || papers[0];
+    }
+    return p;
+}
+const omrKeyCache = {};
+async function omrGetKey(groupKey) {
+    if (!groupKey) return null;
+    if (omrKeyCache[groupKey] === undefined) {
+        try { const d = await getCollection('answer_keys').doc(groupKey).get(); omrKeyCache[groupKey] = d.exists ? d.data() : null; } catch (e) { omrKeyCache[groupKey] = null; }
+    }
+    return omrKeyCache[groupKey];
+}
+const omrIsNewKey = (k) => !!(k && k.omr && k.omr.version >= 2 && k.omr.total > 0);
+function omrQuestions(k) {
+    const num = new Set((k.omr.numericQuestions || []).map(Number));
+    const out = []; for (let q = 1; q <= k.omr.total; q++) out.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' });
+    return out;
+}
+function omrSeatOrder(a, b) {
+    const m = (id) => { const r = id.match(/-R(\d+)-S(\d+)$/); return r ? [+r[1], +r[2]] : [9999, 9999]; };
+    const x = m(a), y = m(b); return x[0] - y[0] || x[1] - y[1] || a.localeCompare(b);
+}
+// seats -> sheets. Returns { sheets, problems, useOld }
+async function omrBuildSheets(seatIds, date) {
+    const problems = [], plan = [];
+    for (const seatId of seatIds) {
+        const stu = currentAllocations[seatId]; if (!stu || !stu.className) continue;
+        const p = omrPaperForStudent(stu);
+        if (!p) { problems.push(`Seat ${seatId}: ${stu.name || stu.rollNo} — Class ${stu.className} ${stu.section} has no paper on this date`); continue; }
+        plan.push({ seatId, stu, paper: p });
+    }
+    const keys = {};
+    for (const it of plan) if (it.paper.groupKey && keys[it.paper.groupKey] === undefined) keys[it.paper.groupKey] = await omrGetKey(it.paper.groupKey);
+    const offline = plan.filter(it => it.paper.mode !== 'Online');
+    const newCount = offline.filter(it => omrIsNewKey(keys[it.paper.groupKey])).length;
+    if (offline.length && newCount === 0) return { sheets: [], problems, useOld: true };
+    offline.forEach(it => { if (!omrIsNewKey(keys[it.paper.groupKey])) problems.push(`Class ${it.stu.className} ${it.stu.section} (${it.paper.subject}): answer key with OMR settings not saved yet (admin-exam → Manage Uploads → Answer Key)`); });
+    // paper code for the sheets
+    let codes = {};
+    try { const g = await db.collection('admin_paper_groups').where('date', '==', date).get(); g.forEach(d => { codes[d.id] = d.data().combinedCode || d.data().groupKey || ''; }); } catch (e) {}
+    // roll grid width per paper: the longest roll number among this paper's students here
+    const rd = {};
+    offline.forEach(it => { const gk = it.paper.groupKey; rd[gk] = Math.max(rd[gk] || 1, omrNum(it.stu.rollNo).length || 1); });
+    const prettyDate = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+    const layouts = {};
+    const sheets = [];
+    offline.forEach(it => {
+        const k = keys[it.paper.groupKey]; if (!omrIsNewKey(k)) return;
+        const gk = it.paper.groupKey;
+        if (!layouts[gk]) layouts[gk] = MinervaOMR.layout({ questions: omrQuestions(k), numericDigits: k.omr.numericDigits, rollDigits: rd[gk], mcqLabels: k.omr.mcqLabels });
+        if (!layouts[gk].fits) problems.push(`${it.paper.subject}: ${layouts[gk].reason}`);
+        const code = ((k.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.subject;
+        const roll = omrNum(it.stu.rollNo);
+        sheets.push({ seatId: it.seatId, layout: layouts[gk], data: { name: it.stu.name || '', rollNo: String(it.stu.rollNo || ''), className: it.stu.className, section: it.stu.section, seat: it.seatId.replace(/^.*?-(R\d+-S\d+)$/, '$1'), date: prettyDate, paperCode: code,
+            qrText: ['MSC1', activeCenter, gk, roll, it.stu.id || '', rd[gk]].join('|') } });
+    });
+    return { sheets, problems: [...new Set(problems)], useOld: false, skippedOnline: plan.length - offline.length };
+}
+function omrPrintSheets(sheets, title) {
+    const w = window.open('', '_blank'); if (!w) return alert('Please allow pop-ups to print the OMR sheets.');
+    const pages = sheets.map(sh => `<div class="pg">${MinervaOMR.render(sh.layout, sh.data, null)}</div>`).join('');
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>@page{size:A4;margin:0}html,body{margin:0;padding:0;background:#fff}.pg{width:210mm;height:297mm;overflow:hidden;page-break-after:always;break-after:page}.pg:last-child{page-break-after:auto;break-after:auto}svg{display:block}</style></head><body>${pages}</body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => w.print(), 600);
+}
+async function printRoomOMRsNew(seatIds, date, title) {
+    const r = await omrBuildSheets(seatIds.slice().sort(omrSeatOrder), date);
+    if (r.useOld) return 'OLD';
+    if (r.problems.length) { alert(`🚨 CANNOT PRINT OMR SHEETS\n\n- ${r.problems.slice(0, 15).join('\n- ')}`); return 'DONE'; }
+    if (!r.sheets.length) { alert('No paper (offline) OMR sheets to print here.'); return 'DONE'; }
+    omrPrintSheets(r.sheets, title);
+    if (r.skippedOnline) alert(`${r.skippedOnline} student(s) with an online exam were skipped.`);
+    return 'DONE';
+}
+
 async function printRoomOMRsSeatWise() {
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
+    {
+        const prefix = `${getShiftedRoomName(room.name)}-`;
+        const seatIds = Object.keys(currentAllocations).filter(id => id.startsWith(prefix) && currentAllocations[id] && currentAllocations[id].className);
+        if (seatIds.length && (await printRoomOMRsNew(seatIds, date, `OMR ${room.name} ${date}`)) === 'DONE') return;
+    }
 
     let occupiedSeats = [];
     window._onlineSeatIdsCache = [];
