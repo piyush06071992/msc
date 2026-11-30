@@ -84,6 +84,7 @@
             <div>
                 <h1 class="text-xl sm:text-2xl font-black tracking-widest uppercase leading-none">Evaluator & Results</h1>
                 <p id="user-role-badge" class="text-[10px] sm:text-xs text-blue-300 font-bold uppercase tracking-widest mt-1">Authenticating...</p>
+                <div class="mt-1"><select id="ev-branch" onchange="ExamCtx.switchBranch(this.value)" title="Branch" class="text-[10px] font-black text-sky-900 bg-sky-100 border border-sky-200 outline-none rounded px-2 py-0.5 cursor-pointer uppercase tracking-widest"><option>📍 …</option></select></div>
             </div>
         </div>
      <div class="flex bg-white/10 p-1 rounded-xl gap-1 flex-wrap justify-end">
@@ -879,7 +880,15 @@ window.onload = async () => {
 
             const adminAuth = sessionStorage.getItem('minervaAdminAuth');
             const staffStr = localStorage.getItem('minervaActiveStaff');
-            
+
+            // branch + session first (admin can switch both; staff stay on their branch's current session)
+            try {
+                if (adminAuth === 'true') activeCenter = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
+                else if (staffStr) activeCenter = (JSON.parse(staffStr).center || "GHUMARWIN").toUpperCase();
+                await ExamCtx.init({ canSwitch: adminAuth === 'true', branchSelectId: 'ev-branch' });
+                evFillBranchSelects();
+            } catch (e) { console.warn('Branch / session list not loaded', e); }
+
             // --> FIX: Fetch routing and student data BEFORE rendering the views
             await fetchGlobalRoutingData();
             await fetchAllStudentsCrossBranch();
@@ -949,14 +958,11 @@ window.onload = async () => {
         function getCollection(name) {
             const globalCollections = ['configs', 'staff_applications', 'system_metadata', 'attendance_edit_requests'];
             if (globalCollections.includes(name)) return db.collection(name);
-            if (window.ExamCtx && ExamCtx.ready && String((ExamCtx.branch && MinervaContext.branchCode(ExamCtx.branch)) || '').toUpperCase() === String(activeCenter).toUpperCase()) return db.collection(ExamCtx.coll(name));
-            return db.collection(activeCenter === "GHUMARWIN" ? name : activeCenter.toLowerCase() + '_' + name);
+            return db.collection(evPrefix(activeCenter) + name);
         }
         async function evCtx() {
-            const code = window.ExamCtx && ExamCtx.branch ? String(MinervaContext.branchCode(ExamCtx.branch)).toUpperCase() : '';
-            if (window.ExamCtx && (!ExamCtx.ready || code !== String(activeCenter).toUpperCase())) {
-                try { await ExamCtx.init({ canSwitch: isAdmin, branchSelectId: '__ev_no_select__' }); } catch (e) { console.warn('Branch/session not loaded', e); }
-            }
+            // the OMR tools follow the branch + session chosen at the top of the page (set when the page opened)
+            if (window.ExamCtx && !ExamCtx.ready) { try { await ExamCtx.init({ canSwitch: isAdmin, branchSelectId: 'ev-branch' }); } catch (e) { console.warn('Branch/session not loaded', e); } }
         }
         async function evOpenOmr() { await evCtx(); openOmrCheck({ choose: true }); }
         async function evOpenLookup() { await evCtx(); openResultLookup(); }
@@ -1024,7 +1030,7 @@ window.onload = async () => {
             const center = document.getElementById('rc-center').value;
             const cls = document.getElementById('rc-class').value;
             const sec = document.getElementById('rc-sec').value;
-            const prefix = center === "GHUMARWIN" ? "" : center.toLowerCase() + "_";
+            const prefix = evPrefix(center);
             
             // Get today's date in YYYY-MM-DD
             const todayOffset = new Date().getTimezoneOffset() * 60000;
@@ -1099,7 +1105,7 @@ window.onload = async () => {
 
         async function populateRcClasses() {
             const center = document.getElementById('rc-center').value;
-            const prefix = center === "DHARAMSHALA" ? "dharamshala_" : "";
+            const prefix = evPrefix(center);
             try {
                 const snap = await db.collection(`${prefix}institute_structure`).get();
                 let classes = new Set();
@@ -1112,7 +1118,7 @@ window.onload = async () => {
    async function populateRcSections() {
             const center = document.getElementById('rc-center').value;
             const cls = document.getElementById('rc-class').value.toUpperCase();
-            const prefix = center === "DHARAMSHALA" ? "dharamshala_" : "";
+            const prefix = evPrefix(center);
             try {
                 // Fetch all and filter in javascript to bypass Firestore's strict case-sensitivity
                 const snap = await db.collection(`${prefix}institute_structure`).get();
@@ -1156,7 +1162,7 @@ window.onload = async () => {
             document.getElementById('btn-export-rc').classList.add('hidden');
 
             try {
-                const prefix = center === "GHUMARWIN" ? "" : center.toLowerCase() + "_";
+                const prefix = evPrefix(center);
                 
              // 1. Fetch relevant exam schedules (Filtered by date, class filtered in-memory to avoid Firebase Index errors)
                 const schSnap = await db.collection(prefix + "exam_schedules")
@@ -1253,8 +1259,7 @@ let globalSubjectsSet = new Set();
 
                     const attPromises = [];
                     Array.from(monthKeysToFetch).forEach(mKey => {
-                        attPromises.push(db.collection("attendance_records").where("monthKey", "==", mKey).where("className", "==", cls).get());
-                        attPromises.push(db.collection("dharamshala_attendance_records").where("monthKey", "==", mKey).where("className", "==", cls).get());
+                        evBranchCodes().forEach(c => attPromises.push(db.collection(evPrefix(c) + "attendance_records").where("monthKey", "==", mKey).where("className", "==", cls).get()));
                     });
                     
                    const attSnaps = await Promise.all(attPromises);
@@ -1924,38 +1929,60 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
             exportHTMLTableToBeautifulExcel(tableHtml, `${stu.name}_ReportCard.xls`);
         }
 
-        let globalGhumarwinStructure = [];
-        let globalDharamshalaStructure = [];
+        // ---------- BRANCH + SESSION (from admin-branches, same as admin-classes / admin-exam) ----------
+        // evPrefix(code): data prefix of a branch — the selected branch uses the selected session,
+        // other branches their current session. 2026-27: Ghumarwin "" / Dharamshala "dharamshala_";
+        // newer sessions e.g. "ghumarwin_2027_28_". Without the branch list it falls back to the old rule.
+        function evPrefix(center) {
+            const c = String(center || activeCenter || 'GHUMARWIN').toUpperCase();
+            if (window.ExamCtx && ExamCtx.ready) {
+                const cur = ExamCtx.branch ? String(MinervaContext.branchCode(ExamCtx.branch)).toUpperCase() : '';
+                if (c === cur) return ExamCtx.prefix();
+                if ((ExamCtx.branches || []).length) return ExamCtx.prefixOf(c);
+            }
+            return c === 'GHUMARWIN' ? '' : c.toLowerCase() + '_';
+        }
+        // every branch (active ones; the open branch always)
+        function evBranchCodes() {
+            const list = (window.ExamCtx && ExamCtx.branches && ExamCtx.branches.length)
+                ? ExamCtx.branches.filter(b => !(b.status && String(b.status).toUpperCase() === 'INACTIVE')).map(b => String(MinervaContext.branchCode(b)).toUpperCase())
+                : ['GHUMARWIN', 'DHARAMSHALA'];
+            const cur = String(activeCenter || '').toUpperCase();
+            if (cur && !list.includes(cur)) list.unshift(cur);
+            return list;
+        }
+        const evBranchName = (code) => { const b = (window.ExamCtx && ExamCtx.branches || []).find(x => String(MinervaContext.branchCode(x)).toUpperCase() === code); return b ? (b.name || code) : code.charAt(0) + code.slice(1).toLowerCase(); };
+        // the branch pickers inside the page (file import, results, report cards, delegations)
+        function evFillBranchSelects() {
+            const codes = evBranchCodes();
+            ['map-center', 'res-center-select', 'rc-center', 'exam-auth-center'].forEach(id => {
+                const el = document.getElementById(id); if (!el) return;
+                const keep = el.value || activeCenter;
+                el.innerHTML = codes.map(c => `<option value="${c}">${evBranchName(c)}</option>`).join('');
+                el.value = codes.includes(keep) ? keep : codes[0];
+            });
+        }
+
+        let globalStructByBranch = {};
         async function fetchGlobalRoutingData() {
             try {
-                const [gStruct, dStruct, gTime, dTime] = await Promise.all([
-                    db.collection("institute_structure").get(),
-                    db.collection("dharamshala_institute_structure").get(),
-                    db.collection("timetable").get(),
-                    db.collection("dharamshala_timetable").get()
-                ]);
-                globalGhumarwinStructure = gStruct.docs.map(d=>d.data());
-                globalDharamshalaStructure = dStruct.docs.map(d=>d.data());
-                globalInstituteStructure = [
-                    ...globalGhumarwinStructure,
-                    ...globalDharamshalaStructure
-                ];
-                globalTimetable = [
-                    ...gTime.docs.map(d=>d.data()),
-                    ...dTime.docs.map(d=>d.data())
-                ];
+                const codes = evBranchCodes();
+                const snaps = await Promise.all(codes.map(c => Promise.all([db.collection(evPrefix(c) + "institute_structure").get(), db.collection(evPrefix(c) + "timetable").get()])));
+                globalStructByBranch = {}; globalInstituteStructure = []; globalTimetable = [];
+                codes.forEach((c, i) => {
+                    globalStructByBranch[c] = snaps[i][0].docs.map(d => d.data());
+                    globalInstituteStructure.push(...globalStructByBranch[c]);
+                    globalTimetable.push(...snaps[i][1].docs.map(d => d.data()));
+                });
             } catch(e) { console.error("Error fetching routing data:", e); }
         }
 
         async function fetchAllStudentsCrossBranch() {
             try {
-                const [gSnap, dSnap] = await Promise.all([
-                    db.collection("students").where("admissionStatus", "!=", "PENDING").get(),
-                    db.collection("dharamshala_students").where("admissionStatus", "!=", "PENDING").get()
-                ]);
+                const codes = evBranchCodes();
+                const snaps = await Promise.all(codes.map(c => db.collection(evPrefix(c) + "students").where("admissionStatus", "!=", "PENDING").get()));
                 let stus = [];
-                gSnap.forEach(d => stus.push({id: d.id, ...d.data(), actualBranch: 'GHUMARWIN'}));
-                dSnap.forEach(d => stus.push({id: d.id, ...d.data(), actualBranch: 'DHARAMSHALA'}));
+                codes.forEach((c, i) => snaps[i].forEach(d => stus.push({ id: d.id, ...d.data(), actualBranch: c })));
                 globalStudentsData = stus;
             } catch(e) { console.error("Error fetching global students:", e); }
         }
@@ -2587,7 +2614,7 @@ function switchViewMode(mode) {
       async function populateEvalDates() {
             const sel = document.getElementById('eval-date-select');
             try {
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const snap = await db.collection(prefix + "exam_schedules").get();
                 let dates = new Set();
                 snap.forEach(d => { if (d.data().date) dates.add(d.data().date); });
@@ -2645,7 +2672,7 @@ function switchViewMode(mode) {
 
            try {
                 // 1. Fetch Exam Schedules for Date
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const grpSnap = await db.collection(prefix + "exam_schedules").where("date", "==", date).get();
                 activeDateGroups = grpSnap.docs.map(d => ({id: d.id, ...d.data()}));
 
@@ -2769,7 +2796,7 @@ function switchViewMode(mode) {
 
 function onMapCenterChange() {
             const center = document.getElementById('map-center').value;
-            const struct = center === "DHARAMSHALA" ? globalDharamshalaStructure : globalGhumarwinStructure;
+            const struct = (globalStructByBranch[String(center).toUpperCase()] || []);
             
             let classesSet = new Set();
             struct.forEach(item => {
@@ -2803,7 +2830,7 @@ function onMapCenterChange() {
 
      function updateMapSections() {
             const center = document.getElementById('map-center').value;
-            const struct = center === "DHARAMSHALA" ? globalDharamshalaStructure : globalGhumarwinStructure;
+            const struct = (globalStructByBranch[String(center).toUpperCase()] || []);
             const selectedClasses = Array.from(document.querySelectorAll('.map-class-cb:checked')).map(cb => cb.value);
 
             let sectionsSet = new Set();
@@ -2844,7 +2871,7 @@ function onMapCenterChange() {
             
             if (isLegacy) {
                 const center = document.getElementById('map-center').value;
-                const struct = center === "DHARAMSHALA" ? globalDharamshalaStructure : globalGhumarwinStructure;
+                const struct = (globalStructByBranch[String(center).toUpperCase()] || []);
                 struct.forEach(item => {
                     const cName = String(item.className || '').trim().toUpperCase();
                     const sName = String(item.sectionName || item.section || '').trim().toUpperCase();
@@ -3176,7 +3203,7 @@ function getGroupForStudent(stu, dateStr) {
             btn.innerText = "⏳ Saving..."; btn.disabled = true;
             
             const isLegacy = document.getElementById('legacy-import-toggle')?.checked;
-            const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+            const prefix = evPrefix(activeCenter);
 
             try {
                 const batch = db.batch();
@@ -3245,7 +3272,7 @@ function getGroupForStudent(stu, dateStr) {
       async function populateManualDates() {
             const sel = document.getElementById('manual-date-select');
             try {
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const snap = await db.collection(prefix + "exam_schedules").get();
                 let dates = new Set();
                 
@@ -3307,7 +3334,7 @@ function getGroupForStudent(stu, dateStr) {
             if (!date) return;
 
             try {
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const grpSnap = await db.collection(prefix + "exam_schedules").where("date", "==", date).get();
                 
                 const smartMatch = (val) => String(val || "").split('(')[0].replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
@@ -4007,7 +4034,7 @@ function closeManualGradingModal() {
             if (centerSel) centerSel.value = activeCenter;
 
             try {
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const snap = await db.collection(prefix + "exam_schedules").get();
                 let dates = new Set();
                 snap.forEach(d => { if (d.data().date) dates.add(d.data().date); });
@@ -4031,7 +4058,7 @@ function closeManualGradingModal() {
         let instituteClassesData = [];
         async function fetchInstituteStructureForCenter() {
             try {
-                const prefix = activeCenter === "DHARAMSHALA" ? "dharamshala_" : "";
+                const prefix = evPrefix(activeCenter);
                 const snap = await db.collection(`${prefix}institute_structure`).get();
                 instituteClassesData = [];
                 snap.forEach(doc => instituteClassesData.push(doc.data()));
@@ -4059,7 +4086,7 @@ function closeManualGradingModal() {
 
             if (!date) return;
             try {
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const [schSnap, pgSnap] = await Promise.all([
                     db.collection(prefix + "exam_schedules").where("date", "==", date).get(),
                     db.collection("admin_paper_groups").where("date", "==", date).get()
@@ -4157,7 +4184,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
         tableContainer.innerHTML = `<div class="text-center py-20"><span class="loader"></span><p class="text-xs font-bold text-slate-400 uppercase tracking-widest mt-2">Computing student scores and evaluating keys...</p></div>`;
 
         try {
-            const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+            const prefix = evPrefix(activeCenter);
             
             let gData = currentMatchedPG;
             let [gDoc] = await Promise.all([
@@ -4271,10 +4298,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
            // Fetch Attendance for Results Badges
             const date = gData.date;
             const [y, m] = date.split('-');
-            const [gAtt, dAtt] = await Promise.all([
-                db.collection("attendance_records").where("monthKey", "==", `${y}_${m}`).get(),
-                db.collection("dharamshala_attendance_records").where("monthKey", "==", `${y}_${m}`).get()
-            ]);
+            const attSnapsAll = await Promise.all(evBranchCodes().map(c => db.collection(evPrefix(c) + "attendance_records").where("monthKey", "==", `${y}_${m}`).get()));
             
             let resultsAttendanceMap = {};
             const processResAttendance = (snap) => {
@@ -4297,8 +4321,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                     }
                 });
             };
-            processResAttendance(gAtt);
-            processResAttendance(dAtt);
+            attSnapsAll.forEach(processResAttendance);
 
    let pooledStudents = globalStudentsData.filter(s => {
             const cNorm = String(s.className || '').trim().toUpperCase();
@@ -4648,7 +4671,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
 const promises = subSnap.docs.map(async (doc) => {
                     const subData = doc.data();
                     const gId = subData.groupId;
-                    const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                    const prefix = evPrefix(activeCenter);
                     const [gDoc, kDoc] = await Promise.all([
                         db.collection(prefix + "exam_schedules").doc(gId).get(),
                         db.collection("exam_answer_keys").doc(gId).get()
@@ -4802,7 +4825,7 @@ const promises = subSnap.docs.map(async (doc) => {
             if (activeChartInstance) activeChartInstance.destroy();
 
          try {
-                const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                const prefix = evPrefix(activeCenter);
                 const gSnap = await db.collection(prefix + "exam_schedules").where("className", "==", cls).where("section", "==", sec).get();
                 let relevantGroups = [];
                 gSnap.forEach(d => {
@@ -5348,7 +5371,7 @@ const promises = subSnap.docs.map(async (doc) => {
             body.innerHTML = `<div class="text-center py-20"><span class="loader border-t-indigo-600"></span><p class="text-xs font-bold text-slate-400 uppercase tracking-widest mt-2">Gathering all exam records across UT, OT, & Terminals...</p></div>`;
 
             try {
-                const prefix = branch === "GHUMARWIN" ? "" : "dharamshala_";
+                const prefix = evPrefix(branch);
                 const stu = globalStudentsData.find(s => String(s.rollNo).toUpperCase() === String(rollNo).toUpperCase() && (s.actualBranch || activeCenter) === branch);
                 if (!stu) throw new Error("Student record not found.");
 
@@ -6123,7 +6146,7 @@ function validateManualScore(inputEl) {
 
                 // 2. If CANCELLED, write to omr_submissions for all groupIds matching this date+class+section
                 if (decision === 'CANCELLED') {
-                    const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
+                    const prefix = evPrefix(activeCenter);
                     const schSnap = await db.collection(prefix + "exam_schedules").where("date", "==", date).get();
                     
                     let targetGroups = [];
