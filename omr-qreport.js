@@ -38,13 +38,13 @@
                 const ch = cm && cm[q];
                 if (ch && !ch.count) {           // choice: attempted beyond N (or not needed) -> not counted
                     if (at) { S.attempted++; out.attempted++; if (ok) { S.correct++; out.correct++; } else { S.wrong++; out.wrong++; } } else out.blank++;
-                    out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status: 'notcounted', marks: 0, max: 0 });
+                    out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status: 'notcounted', marks: 0, max: 0, at, ok });
                     continue;
                 }
                 if (ch && ch.mark !== undefined) m = ch.mark;
                 if (at) { S.attempted++; out.attempted++; if (ok) { S.correct++; out.correct++; } else { S.wrong++; out.wrong++; } } else out.blank++;
                 S.obt += m; S.max += pos; out.obt += m; out.max += pos;
-                out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status, marks: m, max: pos, auto: ov !== null ? (b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : (!at ? un : ok ? pos : neg)) : null });
+                out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status, marks: m, max: pos, at, ok, auto: ov !== null ? (b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : (!at ? un : ok ? pos : neg)) : null });
             }
         });
         out.rows.sort((a, b) => a.q - b.q);
