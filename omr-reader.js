@@ -310,6 +310,7 @@
     function score(key, answers, bonusConfig, overrides) {
         const ans = key.answers || {}, bonus = bonusConfig || key.bonusConfig || {}, ovr = overrides || {};
         const out = { obt: 0, max: 0, right: 0, wrong: 0, blank: 0, subjects: {} };
+        const cm = global.ExamScore ? global.ExamScore.choiceMap(bonusConfig ? { ...key, bonusConfig: bonus } : key, answers, ovr) : null;   // choice questions
         (key.structure || []).forEach(st => {
             const sub = (st.subject || 'PAPER').toUpperCase();
             const S = out.subjects[sub] || (out.subjects[sub] = { obt: 0, max: 0, attempted: 0, correct: 0, wrong: 0 });
@@ -327,6 +328,9 @@
                 else m = !att ? un : (ok ? pos : neg);
                 const ov = ovr[q];
                 if (ov !== undefined && ov !== null && String(ov).trim() !== '' && !isNaN(Number(ov))) m = Number(ov);
+                const ch = cm && cm[q];
+                if (ch && !ch.count) { if (!att) out.blank++; else { S.attempted++; if (ok) { out.right++; S.correct++; } else { out.wrong++; S.wrong++; } } continue; }
+                if (ch && ch.mark !== undefined) m = ch.mark;
                 if (!att) out.blank++; else { S.attempted++; if (ok) { out.right++; S.correct++; } else { out.wrong++; S.wrong++; } }
                 S.obt += m; S.max += pos; out.obt += m; out.max += pos;
             }

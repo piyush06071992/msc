@@ -77,7 +77,8 @@
         }
         const qrSize = G.qr.size;
         const qr = { x: RIGHT - qrSize, y: G.qr.y, size: qrSize };
-        const lay = { version, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [] };
+        const lay = { version, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [],
+            choiceNotes: (opts.choiceNotes || []).slice(0, 4) };      // "Q21–30: attempt any 6" lines (printed under the paper code; bubbles do not move)
         if (!qs.fits) lay.reason = `${questions.length} questions do not fit on one A4 sheet with ${nd}-digit numeric grids`;
         if (rx + rd * rp > qr.x - 3) { lay.fits = false; lay.reason = `Roll number of ${rd} digits does not fit in the header`; }
         return lay;
@@ -170,6 +171,10 @@
         });
         own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
         own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
+        (lay.choiceNotes || []).forEach((t, i) => {             // choice questions, same on every sheet of the paper
+            if (!i) fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 8, s: 'CHOICE QUESTIONS', size: 2.1, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });
+            fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 11.4 + i * 3.4, s: t, size: 2.2, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });   // right of the roll grid
+        });
         fixed.push({ t: 'text', x: LEFT, y: lay.version >= 3 ? 72 : 85.5, s: 'Use a dark pen or pencil. Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.', size: 2.2, bold: true, fill: INK, maxW: RIGHT - LEFT });
         fixed.push({ t: 'line', x1: LEFT, y1: lay.version >= 3 ? 74 : 88, x2: RIGHT, y2: lay.version >= 3 ? 74 : 88, stroke: '#111', sw: 0.3 });
         // questions

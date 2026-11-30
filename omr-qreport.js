@@ -20,6 +20,7 @@
         key = key || {}; resp = resp || {}; overrides = overrides || {};
         const ans = key.answers || {}, bonus = key.bonusConfig || {};
         const out = { obt: 0, max: 0, attempted: 0, correct: 0, wrong: 0, blank: 0, subjects: {}, rows: [] };
+        const cm = global.ExamScore ? global.ExamScore.choiceMap(key, resp, overrides) : null;   // choice questions
         (key.structure || []).forEach(st => {
             const sub = String(st.subject || 'PAPER').toUpperCase();
             const S = out.subjects[sub] || (out.subjects[sub] = { obt: 0, max: 0, attempted: 0, correct: 0, wrong: 0 });
@@ -34,6 +35,13 @@
                 else if (b === 'ATTEMPTED') { m = at ? pos : un; status = at ? 'bonus' : 'blank'; }
                 else { m = !at ? un : ok ? pos : neg; status = r === '?' ? 'doubt' : !at ? 'blank' : ok ? 'right' : 'wrong'; }
                 if (ov !== null) { m = ov; status = 'manual'; }
+                const ch = cm && cm[q];
+                if (ch && !ch.count) {           // choice: attempted beyond N (or not needed) -> not counted
+                    if (at) { S.attempted++; out.attempted++; if (ok) { S.correct++; out.correct++; } else { S.wrong++; out.wrong++; } } else out.blank++;
+                    out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status: 'notcounted', marks: 0, max: 0 });
+                    continue;
+                }
+                if (ch && ch.mark !== undefined) m = ch.mark;
                 if (at) { S.attempted++; out.attempted++; if (ok) { S.correct++; out.correct++; } else { S.wrong++; out.wrong++; } } else out.blank++;
                 S.obt += m; S.max += pos; out.obt += m; out.max += pos;
                 out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status, marks: m, max: pos, auto: ov !== null ? (b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : (!at ? un : ok ? pos : neg)) : null });
@@ -49,13 +57,13 @@
     }
 
     // ---------------- the table ----------------
-    const LABEL = { right: '✓ correct', wrong: '✗ wrong', blank: '— blank', bonus: '★ bonus', drop: 'dropped', manual: '✎ marks set', doubt: '? doubt' };
+    const LABEL = { right: '✓ correct', wrong: '✗ wrong', blank: '— blank', bonus: '★ bonus', drop: 'dropped', manual: '✎ marks set', doubt: '? doubt', notcounted: 'not counted (choice)' };
     function css() {
         if (document.getElementById('mq-css')) return;
         const s = document.createElement('style'); s.id = 'mq-css';
         s.textContent = `.mq-t{width:100%;border-collapse:collapse;font-size:12px}.mq-t th{position:sticky;top:0;background:#f8fafc;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:#64748b;text-align:left;padding:6px 8px;border-bottom:1px solid #e2e8f0;z-index:1}
         .mq-t td{padding:4px 8px;border-bottom:1px solid #f1f5f9;vertical-align:middle}.mq-t tr.mq-wrong td{background:#fff1f2}.mq-t tr.mq-right td:nth-child(5){color:#047857}.mq-t tr.mq-wrong td:nth-child(5){color:#be123c}
-        .mq-t tr.mq-manual td{background:#f5f3ff}.mq-t tr.mq-drop td{color:#94a3b8;text-decoration:line-through}.mq-t tr.mq-doubt td{background:#fffbeb}
+        .mq-t tr.mq-manual td{background:#f5f3ff}.mq-t tr.mq-drop td{color:#94a3b8;text-decoration:line-through}.mq-t tr.mq-notcounted td{color:#94a3b8;background:#f8fafc}.mq-t tr.mq-doubt td{background:#fffbeb}
         .mq-in{width:4.2rem;border:1px solid #cbd5e1;border-radius:6px;padding:2px 6px;font-weight:700;font-family:ui-monospace,monospace;text-transform:uppercase}.mq-in:focus{outline:2px solid #6366f1;border-color:#6366f1}
         .mq-f{font-size:11px;font-weight:800;padding:3px 10px;border-radius:999px;border:1px solid #e2e8f0;background:#fff;color:#475569}.mq-f.on{background:#1e293b;color:#fff;border-color:#1e293b}
         .mq-sum{width:100%;border-collapse:collapse;font-size:11px;margin-top:8px}.mq-sum td,.mq-sum th{padding:4px 8px;border:1px solid #e2e8f0;text-align:center}.mq-sum th{background:#f8fafc;font-size:10px;text-transform:uppercase;color:#64748b}`;
@@ -69,13 +77,13 @@
         const draw = () => {
             const sc = score(opts.key, st.resp, st.ov);
             const n = (f) => sc.rows.filter(r => f === 'all' || r.status === f || (f === 'wrong' && r.status === 'wrong')).length;
-            const filters = [['all', 'All'], ['wrong', 'Wrong'], ['blank', 'Blank'], ['doubt', 'Doubts'], ['manual', 'Marks set'], ['bonus', 'Bonus'], ['drop', 'Dropped']].filter(([f]) => f === 'all' || n(f));
+            const filters = [['all', 'All'], ['wrong', 'Wrong'], ['blank', 'Blank'], ['doubt', 'Doubts'], ['manual', 'Marks set'], ['bonus', 'Bonus'], ['drop', 'Dropped'], ['notcounted', 'Not counted']].filter(([f]) => f === 'all' || n(f));
             const rows = sc.rows.filter(r => st.filter === 'all' || r.status === st.filter).map(r => {
                 const ansCell = opts.canEditAnswers && r.status !== 'drop' ? `<input class="mq-in mq-a" data-q="${r.q}" value="${esc(r.resp === '?' ? '' : r.resp)}" placeholder="—">` : `<b class="font-mono">${esc(r.resp || '—')}</b>`;
-                const mk = opts.canOverride && r.status !== 'drop'
+                const mk = opts.canOverride && r.status !== 'drop' && r.status !== 'notcounted'
                     ? `<input class="mq-in mq-m" data-q="${r.q}" value="${esc(has(st.ov[r.q]) ? st.ov[r.q] : '')}" placeholder="${esc(r2(r.status === 'manual' ? r.auto : r.marks))}" title="Type marks to set them by hand; leave empty for automatic">`
-                    : `<b>${r.status === 'drop' ? '—' : (r.marks > 0 ? '+' : '') + r2(r.marks)}</b>`;
-                return `<tr class="mq-${r.status}"><td><b>${r.q}</b></td><td class="text-[11px]">${esc(r.subject)}</td><td>${ansCell}</td><td class="font-mono font-bold">${esc(r.key == null ? '' : r.key)}</td><td class="text-[11px] font-bold whitespace-nowrap">${LABEL[r.status] || ''}</td><td class="text-right whitespace-nowrap">${mk}${opts.canOverride && r.status !== 'drop' ? `<span class="text-[10px] text-slate-400 ml-1">/ ${r.max}</span>` : ''}</td></tr>`;
+                    : `<b>${r.status === 'drop' || r.status === 'notcounted' ? '—' : (r.marks > 0 ? '+' : '') + r2(r.marks)}</b>`;
+                return `<tr class="mq-${r.status}"><td><b>${r.q}</b></td><td class="text-[11px]">${esc(r.subject)}</td><td>${ansCell}</td><td class="font-mono font-bold">${esc(r.key == null ? '' : r.key)}</td><td class="text-[11px] font-bold whitespace-nowrap">${LABEL[r.status] || ''}</td><td class="text-right whitespace-nowrap">${mk}${opts.canOverride && r.status !== 'drop' && r.status !== 'notcounted' ? `<span class="text-[10px] text-slate-400 ml-1">/ ${r.max}</span>` : ''}</td></tr>`;
             }).join('');
             const subs = Object.keys(sc.subjects);
             el.innerHTML = `<div class="flex flex-wrap gap-1.5 mb-2">${filters.map(([f, l]) => `<button type="button" class="mq-f ${st.filter === f ? 'on' : ''}" data-f="${f}">${l} ${f === 'all' ? sc.rows.length : n(f)}</button>`).join('')}</div>
