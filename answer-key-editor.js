@@ -1,0 +1,789 @@
+// =====================================================================================
+// ANSWER KEY EDITOR — one editor for admin-exam (Manage Uploads → 🔑 Answer Key) and for paper
+// coordinators in teacher-exam (their merged paper → Paper & Key).
+//   Excel / edited answers -> MCQ / numeric, marking, subject ranges, bonus / drop, choice questions,
+//   OMR preview -> answer_keys (every branch of the paper) + exam_answer_keys (the evaluator's key),
+//   saved results worked out again.
+//   akOpen(group, savedKey, { readOnly, readOnlyText, onSaved })  ·  openAnswerKeyModal(groupKey) (admin list)
+// Needs page globals: db, activeCenter, getCollection (admin) or ExamCtx (both), MinervaOMR, XLSX.
+// =====================================================================================
+(function () {
+    const html = `   <!-- ANSWER KEY MODAL -->
+    <div id="omr-preview-modal" class="fixed inset-0 bg-slate-900/85 backdrop-blur-sm z-[470] hidden items-center justify-center p-2 sm:p-4">
+        <div class="bg-white rounded-2xl w-full max-w-4xl max-h-[96vh] overflow-hidden flex flex-col shadow-2xl">
+            <div class="p-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+                <h3 id="omr-preview-title" class="text-xs font-black uppercase tracking-widest">OMR preview</h3>
+                <div class="flex gap-2"><button type="button" onclick="akPrintPreview()" class="px-3 py-2 rounded-lg bg-white text-slate-900 font-black text-[10px] uppercase tracking-widest">🖨 Print</button>
+                <button type="button" onclick="document.getElementById('omr-preview-modal').classList.replace('flex','hidden')" class="w-9 h-9 rounded-full bg-white/15 hover:bg-rose-500 font-black">✕</button></div>
+            </div>
+            <div class="overflow-auto custom-scroll bg-slate-300 p-3"><div id="omr-preview-body" class="mx-auto bg-white shadow-lg" style="width:min(100%, 820px);"></div></div>
+        </div>
+    </div>
+
+    <div id="answer-key-modal" class="fixed inset-0 bg-slate-900/85 backdrop-blur-md z-[450] hidden items-center justify-center p-2 sm:p-4">
+        <div class="bg-white rounded-[2rem] w-full max-w-3xl shadow-2xl overflow-hidden flex flex-col max-h-[96vh]">
+            <div class="p-4 sm:p-5 bg-amber-500 border-b border-amber-600 flex justify-between items-center shrink-0 text-white">
+                <div>
+                    <h3 class="font-black text-lg uppercase tracking-tighter">Upload Excel Answer Key</h3>
+                    <p class="text-[9px] font-bold text-amber-100 uppercase tracking-widest mt-0.5">Map sheet name, start rows, and columns for automated import</p>
+                </div>
+                <button onclick="closeAnswerKeyModal()" class="bg-amber-600 text-amber-100 hover:bg-rose-500 hover:text-white w-8 h-8 rounded-full font-black text-base transition-colors flex items-center justify-center">✕</button>
+            </div>
+            
+            <div class="flex-1 overflow-y-auto custom-scroll flex flex-col p-6 space-y-5 bg-slate-50">
+                <!-- File Selector -->
+                <div id="ak-ro-note" class="hidden bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold rounded-2xl p-3"></div>
+                <div id="ak-file-step" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+                    <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">1. Select Answer Key Excel File (.xlsx / .xls)</label>
+                    <input type="file" id="ak-excel-file" accept=".xlsx, .xls" onchange="handleExcelFileSelect(event)" class="w-full text-xs file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-[10px] file:font-black file:uppercase file:bg-amber-50 file:text-amber-700 hover:file:bg-amber-100 cursor-pointer border border-slate-300 bg-slate-50 p-1.5 rounded-xl">
+                </div>
+
+                <!-- Sheet & Row Mapping Config -->
+                <div id="ak-excel-config" class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4 hidden">
+                    <h4 class="font-black text-slate-800 text-xs uppercase tracking-widest border-b pb-2">2. Map Table Coordinates</h4>
+                    
+                   <div class="grid grid-cols-1 gap-4">
+                        <div>
+                            <label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Subsheet / Tab Name</label>
+                            <select id="ak-sheet-select" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold outline-none cursor-pointer uppercase"></select>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+                        <div>
+                            <label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Start Row Number (e.g. 5)</label>
+                            <input type="number" id="ak-start-row" value="1" min="1" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-black text-center outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Q.No Column (e.g. A)</label>
+                            <input type="text" id="ak-q-col" value="A" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-black text-center uppercase outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Answer Column (e.g. B)</label>
+                            <input type="text" id="ak-ans-col" value="B" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-black text-center uppercase outline-none">
+                        </div>
+                    </div>
+
+                    <button onclick="parseExcelAnswerKey()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-3 rounded-xl font-black uppercase text-xs tracking-widest shadow-md transition-colors mt-2">📥 Extract & Preview Answers</button>
+                </div>
+
+                <!-- Preview Box -->
+                <div id="ak-preview-box" class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm hidden">
+                    <h4 class="font-black text-emerald-700 text-xs uppercase tracking-widest mb-3 border-b pb-2">3. Extracted Answers Preview</h4>
+                    <div id="ak-preview-content" class="max-h-48 overflow-y-auto custom-scroll text-xs font-bold text-slate-700 space-y-1 p-2 bg-slate-50 rounded-xl"></div>
+                </div>
+                <!-- OMR settings: types come from the key (A-D = MCQ, numbers = Numeric) -->
+                <div id="ak-omr-box" class="bg-white p-5 rounded-2xl border-2 border-rose-200 shadow-sm space-y-4 hidden">
+                    <h4 class="font-black text-rose-800 text-xs uppercase tracking-widest border-b pb-2">4. OMR sheet &amp; marking</h4>
+                    <div id="ak-omr-summary" class="text-xs font-bold text-slate-700"></div>
+                    <details id="ak-edit-wrap" class="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                        <summary class="text-[11px] font-black text-slate-800 uppercase tracking-widest cursor-pointer">✏️ Edit answers <span id="ak-edit-count" class="normal-case tracking-normal font-bold text-amber-700"></span></summary>
+                        <p class="text-[10px] font-bold text-slate-500 mt-2">Type A–D (or 1–4 for older keys) or a whole number. Changes are checked at once and saved with Save.</p>
+                        <div id="ak-edit-grid" class="mt-2 grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-1.5"></div>
+                    </details>
+                    <label class="flex items-start gap-2 text-[11px] font-bold text-slate-700 cursor-pointer"><input type="checkbox" id="ak-legacy-1234" onchange="akToggleLegacy()" class="mt-0.5 w-4 h-4 accent-rose-600">
+                        <span>MCQ answers in this key are written as <b>1 2 3 4</b> (older keys). Then list the numeric questions below.</span></label>
+                    <div id="ak-legacy-wrap" class="hidden">
+                        <label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Numeric questions (e.g. 21-25, 46-50, 71-75)</label>
+                        <input type="text" id="ak-num-ranges" oninput="akRefresh()" placeholder="leave empty if all are MCQ" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold">
+                    </div>
+                    <div class="flex flex-wrap items-end gap-4">
+                        <div><label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Highest numeric digits</label>
+                            <input type="number" id="ak-num-digits" min="1" max="8" oninput="akRefresh()" class="w-24 p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-black text-center"></div>
+                        <p class="text-[10px] font-bold text-slate-400 flex-1 min-w-[180px]">Every numeric question on the sheet gets this many digit columns (same for all, so the grid gives no hint).</p>
+                    </div>
+                    <div class="space-y-2">
+                        <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Marking for the whole paper</p>
+                        <div class="flex flex-wrap gap-4 text-[11px] font-bold text-slate-700">
+                            <span>MCQ: + <input id="ak-mcq-c" type="number" step="any" value="4" oninput="akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> wrong <input id="ak-mcq-w" type="number" step="any" value="-1" oninput="akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> blank <input id="ak-mcq-u" type="number" step="any" value="0" oninput="akRefresh()" class="w-12 p-1 border border-slate-300 rounded"></span>
+                            <span>Numeric: + <input id="ak-num-c" type="number" step="any" value="4" oninput="akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> wrong <input id="ak-num-w" type="number" step="any" value="-1" oninput="akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> blank <input id="ak-num-u" type="number" step="any" value="0" oninput="akRefresh()" class="w-12 p-1 border border-slate-300 rounded"></span>
+                        </div>
+                        <div id="ak-mark-rules" class="space-y-1.5"></div>
+                        <button type="button" onclick="akAddRule()" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-black text-[10px] uppercase tracking-widest">+ Different marking for a question range</button>
+                    </div>
+                    <div class="space-y-2">
+                        <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Subjects by question range <span class="normal-case tracking-normal font-bold text-slate-400">(for subject-wise results only, not printed on the OMR)</span></p>
+                        <div id="ak-subj-rows" class="space-y-1.5"></div>
+                        <button type="button" onclick="akAddSubject()" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-black text-[10px] uppercase tracking-widest">+ Add subject range</button>
+                    </div>
+                    <div class="space-y-2">
+                        <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Bonus / dropped questions <span class="normal-case tracking-normal font-bold text-slate-400">(for everyone; can be changed after the exam — saved results are worked out again)</span></p>
+                        <div class="grid sm:grid-cols-3 gap-2 text-[11px] font-bold text-slate-700">
+                            <label>★ Bonus to everyone<input id="ak-bonus-all" oninput="akRefresh()" placeholder="e.g. 12, 40-41" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
+                            <label>★ Bonus if attempted<input id="ak-bonus-att" oninput="akRefresh()" placeholder="e.g. 7" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
+                            <label>⨯ Drop (no marks, not in total)<input id="ak-drop" oninput="akRefresh()" placeholder="e.g. 30" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
+                        </div>
+                    </div>
+                    <div class="space-y-2">
+                        <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Choice questions <span class="normal-case tracking-normal font-bold text-slate-400">(e.g. Q21–30: attempt any 6 — printed on the OMR sheet)</span></p>
+                        <div id="ak-choice-rows" class="space-y-1.5"></div>
+                        <button type="button" onclick="akAddChoice()" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-black text-[10px] uppercase tracking-widest">+ Choice: attempt N of a question range</button>
+                    </div>
+                    <div class="flex flex-wrap gap-2 pt-1">
+                        <button type="button" onclick="akPreviewOmr(true)" class="px-4 py-2.5 rounded-xl bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest">👁 Answer-key OMR (filled)</button>
+                        <button type="button" onclick="akPreviewOmr(false)" class="px-4 py-2.5 rounded-xl bg-white border-2 border-slate-300 text-slate-800 font-black text-[10px] uppercase tracking-widest">👁 Blank student OMR</button>
+                    </div>
+                </div>
+            </div>
+            <div class="p-4 bg-white border-t border-slate-200 shrink-0">
+                <button onclick="saveAnswerKey()" id="btn-save-ak" class="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black uppercase text-xs tracking-widest shadow-md transition-all active:scale-95 hidden">💾 Save Answer Key to Database</button>
+            </div>
+        </div>
+    </div>`;
+    const mount = () => { if (!document.getElementById('answer-key-modal')) document.body.insertAdjacentHTML('beforeend', html); };
+    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
+})();
+
+// the paper's exam date: from the group, else the admin page's date list
+function akDate() {
+    const g = window._currentAkGroup || {};
+    const el = document.getElementById('manage-uploads-date');
+    return g.date || (g.targets && g.targets[0] && g.targets[0].date) || (el ? el.value : '') || '';
+}
+// refresh the admin "Manage Uploads" list when this page has it
+function akRefreshList() { if (typeof fetchMasterUploadsForDate === 'function' && document.getElementById('manage-uploads-date')) fetchMasterUploadsForDate(); }
+// a branch collection: the open branch -> its selected session; another branch -> its current session
+function akColl(name, branch) {
+    const cur = String(activeCenter || '').toUpperCase(), b = String(branch || cur).toUpperCase();
+    if (b === cur && typeof getCollection === 'function') return getCollection(name);
+    if (window.ExamCtx) return db.collection(ExamCtx.prefixOf(b) + name);
+    return db.collection((b === 'GHUMARWIN' ? '' : b.toLowerCase() + '_') + name);
+}
+// branches of the paper (a merged paper of two branches gets its key in both)
+function akBranches(group) {
+    const list = [...new Set((group.targets || []).map(t => String(t.branch || activeCenter || '').toUpperCase()).filter(Boolean))];
+    return list.length ? list : [String(activeCenter || 'GHUMARWIN').toUpperCase()];
+}
+
+function viewAnswerKeyModal(groupKey) {
+    const akData = window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null;
+    if (!akData || !akData.answers) return alert("No answer key found for this batch.");
+
+    let uniqueMap = new Map();
+    
+    // Check if the data is flat { "1": "A" } or nested by subject { "PHYSICS": { "1": "A" } }
+    const firstKey = Object.keys(akData.answers)[0];
+    const isNested = isNaN(parseInt(firstKey));
+
+    if (isNested) {
+        // Legacy Support: Nested by subject
+        Object.keys(akData.answers).forEach(sub => {
+            const qMap = akData.answers[sub];
+            Object.keys(qMap).forEach(qNum => {
+                const qInt = parseInt(qNum);
+                uniqueMap.set(qInt, { qNum: qInt, ans: qMap[qNum] });
+            });
+        });
+    } else {
+        // New Unified Support: Flat dictionary
+        Object.keys(akData.answers).forEach(qNum => {
+            const qInt = parseInt(qNum);
+            uniqueMap.set(qInt, { qNum: qInt, ans: akData.answers[qNum] });
+        });
+    }
+
+    let allQuestions = Array.from(uniqueMap.values()).sort((a, b) => a.qNum - b.qNum);
+
+    let gridHtml = '<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3">';
+    allQuestions.forEach(item => {
+        gridHtml += `
+            <div class="bg-white border border-slate-200 p-2.5 rounded-xl shadow-2xs flex flex-col items-center justify-center">
+                <span class="text-[9px] font-black text-slate-400 uppercase">Q${item.qNum}</span>
+                <span class="font-black text-teal-700 text-sm mt-0.5">${item.ans}</span>
+            </div>
+        `;
+    });
+    gridHtml += '</div>';
+
+    let viewer = document.getElementById('ak-viewer-modal');
+    if (!viewer) {
+        viewer = document.createElement('div');
+        viewer.id = 'ak-viewer-modal';
+        viewer.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[500] flex items-center justify-center p-4';
+        document.body.appendChild(viewer);
+    }
+    viewer.innerHTML = `
+        <div class="bg-white rounded-[2rem] w-full max-w-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div class="p-4 bg-amber-500 text-white font-black uppercase text-sm flex justify-between items-center shrink-0">
+                <span>View Saved Answer Key (Question Number-Wise)</span>
+                <button onclick="document.getElementById('ak-viewer-modal').remove(); openAnswerKeyModal('${groupKey}'); setTimeout(() => { const w = document.getElementById('ak-edit-wrap'); if (w) { w.open = true; w.scrollIntoView({ block: 'start' }); } }, 300);" class="ml-auto mr-2 bg-white text-amber-700 hover:bg-amber-50 px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">✏️ Edit</button>
+                <button onclick="document.getElementById('ak-viewer-modal').remove()" class="bg-amber-600 hover:bg-rose-500 w-8 h-8 rounded-full text-white font-black flex items-center justify-center">✕</button>
+            </div>
+            <div class="p-6 overflow-y-auto custom-scroll bg-slate-50 flex-1">
+                ${gridHtml}
+            </div>
+        </div>
+    `;
+}
+
+async function deleteAnswerKey(groupKey) {
+    if (!confirm("Are you sure you want to delete the Answer Key for this batch?")) return;
+    try {
+        await getCollection("answer_keys").doc(groupKey).delete();
+        alert("🗑️ Answer Key deleted successfully!");
+        if (akDate()) akRefreshList();
+    } catch (e) {
+        alert("Failed to delete answer key: " + e.message);
+    }
+}        
+async function deleteMasterUploadBatch(groupKey) {
+    const group = window._masterUploadGroups[groupKey];
+    if (!group) return;
+
+    if (!confirm(`Are you sure you want to delete this ENTIRE batch?\n\nThis will remove the PDF mapping for ALL ${group.targets.length} linked subjects, and permanently delete the physical file(s) from Firebase.`)) return;
+
+    try {
+        const batch = db.batch();
+        group.targets.forEach(t => {
+            batch.delete(getCollection("question_papers").doc(t.docId));
+        });
+        await batch.commit();
+
+        if (group.qpPath) await firebase.storage().ref(group.qpPath).delete().catch(e => console.log("Storage QP delete error:", e));
+        if (group.omrPath) await firebase.storage().ref(group.omrPath).delete().catch(e => console.log("Storage OMR delete error:", e));
+
+        alert("✅ Master batch and physical files successfully deleted.");
+        akRefreshList(); 
+    } catch (e) {
+        alert("Delete failed: " + e.message);
+    }
+}
+
+async function removeSingleTargetFromMaster(groupKey, docId) {
+    const group = window._masterUploadGroups[groupKey];
+    const targetInfo = group.targets.find(t => t.docId === docId);
+
+    if (!confirm(`Remove ${targetInfo.sub} (${targetInfo.cls} Sec ${targetInfo.sec}) from this package? \n\nThe physical PDF will remain available for the other subjects.`)) return;
+
+    try {
+        await getCollection("question_papers").doc(docId).delete();
+        alert("✅ Subject unlinked from Master PDF.");
+        akRefreshList(); 
+    } catch (e) {
+        alert("Failed to remove target: " + e.message);
+    }
+}
+
+// --- EXCEL ANSWER KEY ENGINE ---
+window._currentAkGroup = null;
+window._loadedWorkbook = null;
+window._tempGlobalAnswers = null;
+
+async function openAnswerKeyModal(groupKey) {
+    const group = window._masterUploadGroups[groupKey];
+    if (!group) return;
+    return akOpen(group, window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null, {});
+}
+// group: { groupKey, date, targets: [{ cls, sec, sub, date, branch }], subjects?, paperGroupIds? }
+// opts.readOnly -> view only (a coordinator once a key is saved); opts.onSaved -> called after saving
+async function akOpen(group, saved, opts) {
+    opts = opts || {};
+    window._currentAkGroup = group;
+    window._akOnSaved = opts.onSaved || null;
+
+    // Reset UI state cleanly so a new file forces a fresh read
+    document.getElementById('ak-excel-file').value = '';
+    document.getElementById('ak-excel-config').classList.add('hidden');
+    document.getElementById('ak-preview-box').classList.add('hidden');
+    document.getElementById('btn-save-ak').classList.add('hidden');
+    window._loadedWorkbook = null;
+    window._tempGlobalAnswers = null;
+    document.getElementById('ak-omr-box').classList.add('hidden');
+    const ro = !!opts.readOnly;
+    document.getElementById('ak-file-step').classList.toggle('hidden', ro);
+    const note = document.getElementById('ak-ro-note');
+    note.classList.toggle('hidden', !ro);
+    note.textContent = ro ? (opts.readOnlyText || 'The answer key is saved. Changes, bonus and dropped questions are made by the exam office (admin).') : '';
+    window._akReadOnly = ro;
+
+    document.getElementById('answer-key-modal').classList.replace('hidden', 'flex');
+    // a key saved earlier: open its OMR settings straight away (no new upload needed)
+    if (saved && saved.answers) {
+        const flat = {};
+        const firstKey = Object.keys(saved.answers)[0];
+        if (firstKey !== undefined && isNaN(parseInt(firstKey))) Object.values(saved.answers).forEach(m => Object.keys(m || {}).forEach(q => { flat[parseInt(q)] = String(m[q]).trim().toUpperCase(); }));
+        else Object.keys(saved.answers).forEach(q => { flat[parseInt(q)] = String(saved.answers[q]).trim().toUpperCase(); });
+        window._tempGlobalAnswers = flat;
+        akAfterParse(flat, saved);
+        if (!ro) document.getElementById('btn-save-ak').classList.remove('hidden');
+    }
+}
+
+function closeAnswerKeyModal() {
+    document.getElementById('answer-key-modal').classList.replace('flex', 'hidden');
+}
+
+function handleExcelFileSelect(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = function(evt) {
+        try {
+            const data = new Uint8Array(evt.target.result);
+            window._loadedWorkbook = XLSX.read(data, { type: 'array' });
+            
+            // Populate sheet select options
+            const sheetNames = window._loadedWorkbook.SheetNames;
+            const sheetSelect = document.getElementById('ak-sheet-select');
+            sheetSelect.innerHTML = sheetNames.map(s => `<option value="${s}">${s}</option>`).join('');
+
+            document.getElementById('ak-excel-config').classList.remove('hidden');
+            document.getElementById('ak-preview-box').classList.add('hidden');
+            document.getElementById('btn-save-ak').classList.add('hidden');
+        } catch (err) {
+            alert("Error reading Excel file: " + err.message);
+        }
+    };
+    reader.readAsArrayBuffer(file);
+}
+
+// Convert Excel column letter to 0-based index (e.g. 'A' -> 0, 'B' -> 1)
+function colLetterToIndex(letter) {
+    let col = 0;
+    const l = letter.toUpperCase().trim();
+    for (let i = 0; i < l.length; i++) {
+        col = col * 26 + (l.charCodeAt(i) - 64);
+    }
+    return col - 1;
+}
+
+function parseExcelAnswerKey() {
+    if (!window._loadedWorkbook) return alert("Please upload an Excel file first.");
+
+    const sheetName = document.getElementById('ak-sheet-select').value;
+    const startRow = parseInt(document.getElementById('ak-start-row').value) || 1;
+    const qColLetter = document.getElementById('ak-q-col').value;
+    const ansColLetter = document.getElementById('ak-ans-col').value;
+
+    const qColIdx = colLetterToIndex(qColLetter);
+    const ansColIdx = colLetterToIndex(ansColLetter);
+
+    const worksheet = window._loadedWorkbook.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+
+    let globalAnswers = {};
+    let count = 0;
+
+    for (let r = startRow - 1; r < rows.length; r++) {
+        const row = rows[r];
+        if (!row) continue;
+
+        const qVal = row[qColIdx];
+        const ansVal = row[ansColIdx];
+
+        if (qVal !== undefined && qVal !== '' && ansVal !== undefined && ansVal !== '') {
+            const cleanQ = parseInt(qVal);
+            const cleanAns = String(ansVal).trim().toUpperCase();
+
+            if (!isNaN(cleanQ) && cleanAns !== '') {
+                globalAnswers[cleanQ] = cleanAns;
+                count++;
+            }
+        }
+    }
+
+    if (count === 0) {
+        return alert("No valid answers found using these coordinates. Please check your start row and column letters.");
+    }
+
+    // Build Preview HTML numerically
+    let previewHtml = '';
+    Object.keys(globalAnswers).map(Number).sort((a,b)=>a-b).forEach(q => {
+        previewHtml += `<div class="flex justify-between border-b border-slate-100 py-1 px-2"><span class="font-black text-slate-500">Q${q}:</span> <span class="font-black text-teal-700">${globalAnswers[q]}</span></div>`;
+    });
+
+    // Save exactly as a flat dictionary, totally ignoring subjects
+    window._tempGlobalAnswers = globalAnswers;
+
+    document.getElementById('ak-preview-content').innerHTML = previewHtml;
+    document.getElementById('ak-preview-box').classList.remove('hidden');
+    document.getElementById('btn-save-ak').classList.remove('hidden');
+    akAfterParse(globalAnswers, null);
+    alert(`✅ Successfully parsed ${count} total answers!\nCheck the OMR settings below and click Save.`);
+}
+
+// ======================================================================
+// OMR FROM THE ANSWER KEY
+// A-D answers = MCQ, whole numbers = Numeric (or, for older keys written 1-4, the numeric
+// questions are listed). Marking, digit columns and subject ranges are chosen here; the
+// sheet itself is drawn by omr-sheet.js (same layout later used to read scans).
+// ======================================================================
+let akRuleRows = [], akSubjRows = [], akRollCache = {}, akChoiceRows = [];
+// choice questions: Q from–to, attempt N, which N are counted
+const AK_CHOICE_RULES = [['FIRST', 'First N attempted are checked (JEE style)'], ['BEST', 'Best N count (a wrong answer can count)'], ['BEST_POS', 'Best N count, wrong answers no minus']];
+function akRenderChoices() {
+    const el = document.getElementById('ak-choice-rows'); if (!el) return;
+    el.innerHTML = akChoiceRows.map((r, i) => `<div class="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-2">
+        Q <input type="number" min="1" value="${akEsc(r.from)}" oninput="akChoiceRows[${i}].from=+this.value;akRefresh()" class="w-16 p-1 border border-slate-300 rounded">
+        – <input type="number" min="1" value="${akEsc(r.to)}" oninput="akChoiceRows[${i}].to=+this.value;akRefresh()" class="w-16 p-1 border border-slate-300 rounded">
+        · attempt any <input type="number" min="1" value="${akEsc(r.attempt)}" oninput="akChoiceRows[${i}].attempt=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded">
+        <select onchange="akChoiceRows[${i}].rule=this.value;akRefresh()" class="p-1 border border-slate-300 rounded bg-white">${AK_CHOICE_RULES.map(([v, l]) => `<option value="${v}" ${r.rule === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button type="button" onclick="akChoiceRows.splice(${i},1);akRenderChoices();akRefresh()" class="ml-auto text-rose-600 font-black px-1">✕</button></div>`).join('');
+}
+function akAddChoice() { akChoiceRows.push({ from: 1, to: 10, attempt: 6, rule: 'FIRST' }); akRenderChoices(); akRefresh(); }
+const akEsc = (v) => String(v === undefined || v === null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function akParseRanges(text) {
+    const set = new Set();
+    String(text || '').split(/[,;\s]+/).filter(Boolean).forEach(part => {
+        const m = part.match(/^(\d+)(?:-(\d+))?$/); if (!m) return;
+        const a = +m[1], b = m[2] ? +m[2] : a;
+        for (let q = Math.min(a, b); q <= Math.max(a, b); q++) set.add(q);
+    });
+    return set;
+}
+function akSubjectsOfGroup() {
+    const g = window._currentAkGroup || { targets: [] };
+    if (Array.isArray(g.subjects) && g.subjects.length) return g.subjects.slice();      // the paper group's subjects, in order
+    return [...new Set(g.targets.map(t => String(t.sub || '').trim()).filter(Boolean))];
+}
+function akAfterParse(answers, saved) {
+    const qs = Object.keys(answers).map(Number).filter(n => !isNaN(n)).sort((a, b) => a - b);
+    const total = qs.length ? qs[qs.length - 1] : 0;
+    const vals = qs.map(q => String(answers[q]));
+    const hasLetters = vals.some(v => /^[A-D]$/.test(v));
+    const o = (saved && saved.omr) || null;
+    document.getElementById('ak-legacy-1234').checked = o ? o.mcqLabels === '1234' : (!hasLetters && vals.length > 0 && vals.filter(v => /^[1-4]$/.test(v)).length >= vals.length / 2);
+    document.getElementById('ak-num-ranges').value = o && o.numericQuestions && o.mcqLabels === '1234' ? akCompactRanges(o.numericQuestions) : '';
+    document.getElementById('ak-legacy-wrap').classList.toggle('hidden', !document.getElementById('ak-legacy-1234').checked);
+    const m = (saved && saved.marking) || null;
+    const setv = (id, v, d) => { document.getElementById(id).value = (v !== undefined && v !== null) ? v : d; };
+    setv('ak-mcq-c', m && m.mcq && m.mcq.c, 4); setv('ak-mcq-w', m && m.mcq && m.mcq.w, -1); setv('ak-mcq-u', m && m.mcq && m.mcq.u, 0);
+    setv('ak-num-c', m && m.num && m.num.c, 4); setv('ak-num-w', m && m.num && m.num.w, -1); setv('ak-num-u', m && m.num && m.num.u, 0);
+    akRuleRows = m && Array.isArray(m.rules) ? m.rules.map(r => ({ ...r })) : [];
+    const subs = akSubjectsOfGroup();
+    if (saved && Array.isArray(saved.subjectRanges) && saved.subjectRanges.length) akSubjRows = saved.subjectRanges.map(r => ({ ...r }));
+    else if (subs.length <= 1) akSubjRows = [{ subject: subs[0] || 'GENERAL', from: 1, to: total }];
+    else { const per = Math.ceil(total / subs.length); akSubjRows = subs.map((su, i) => ({ subject: su, from: i * per + 1, to: Math.min(total, (i + 1) * per) })); }
+    // digits: saved value, else the longest numeric answer
+    const numLens = vals.filter(v => AK_NUM_RE.test(v) && !/^[1-4]$/.test(v)).map(v => v.replace(/[^0-9]/g, '').length);
+    document.getElementById('ak-num-digits').value = (o && o.numericDigits) || Math.max(1, ...numLens, 1);
+    document.getElementById('ak-omr-box').classList.remove('hidden');
+    const bc = (saved && saved.bonusConfig) || {}, qsOf = (r) => Object.keys(bc).filter(q => bc[q] === r).map(Number);
+    document.getElementById('ak-bonus-all').value = akCompactRanges(qsOf('ALL'));
+    document.getElementById('ak-bonus-att').value = akCompactRanges(qsOf('ATTEMPTED'));
+    document.getElementById('ak-drop').value = akCompactRanges(qsOf('DROP'));
+    akChoiceRows = saved && Array.isArray(saved.choiceRules) ? saved.choiceRules.map(r => ({ ...r })) : [];
+    akRenderChoices();
+    akOriginalAnswers = { ...answers };
+    akRenderRules(); akRenderSubjects(); akRenderEditGrid(); akRefresh();
+}
+function akCompactRanges(list) {
+    const a = [...new Set(list)].sort((x, y) => x - y); const out = [];
+    for (let i = 0; i < a.length; i++) { let j = i; while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++; out.push(i === j ? `${a[i]}` : `${a[i]}-${a[j]}`); i = j; }
+    return out.join(', ');
+}
+// ---------- edit single answers after upload ----------
+let akOriginalAnswers = {};
+function akRenderEditGrid() {
+    const a = window._tempGlobalAnswers || {};
+    const qs = Object.keys(a).map(Number).filter(n => n > 0);
+    const total = qs.length ? Math.max(...qs) : 0;
+    let html = '';
+    for (let q = 1; q <= total; q++) {
+        const v = a[q] !== undefined ? String(a[q]) : '';
+        const changed = String(akOriginalAnswers[q] !== undefined ? akOriginalAnswers[q] : '') !== v;
+        html += `<label class="flex items-center gap-1 bg-white border ${changed ? 'border-amber-400 bg-amber-50' : 'border-slate-200'} rounded-lg px-1.5 py-1"><span class="text-[10px] font-black text-slate-500 w-7 shrink-0">Q${q}</span><input value="${akEsc(v)}" oninput="akEditAnswer(${q}, this)" class="w-full min-w-0 p-0.5 text-xs font-black text-slate-900 uppercase outline-none bg-transparent"></label>`;
+    }
+    document.getElementById('ak-edit-grid').innerHTML = html;
+    const n = Object.keys(a).filter(q => String(akOriginalAnswers[q] !== undefined ? akOriginalAnswers[q] : '') !== String(a[q])).length;
+    document.getElementById('ak-edit-count').textContent = n ? `(${n} changed)` : '';
+}
+function akEditAnswer(q, input) {
+    const v = String(input.value || '').trim().toUpperCase();
+    if (!window._tempGlobalAnswers) return;
+    window._tempGlobalAnswers[q] = v;
+    const lab = input.closest('label');
+    const changed = String(akOriginalAnswers[q] !== undefined ? akOriginalAnswers[q] : '') !== v;
+    lab.classList.toggle('border-amber-400', changed); lab.classList.toggle('bg-amber-50', changed); lab.classList.toggle('border-slate-200', !changed); lab.classList.toggle('bg-white', !changed);
+    const n = Object.keys(window._tempGlobalAnswers).filter(k => String(akOriginalAnswers[k] !== undefined ? akOriginalAnswers[k] : '') !== String(window._tempGlobalAnswers[k])).length;
+    document.getElementById('ak-edit-count').textContent = n ? `(${n} changed)` : '';
+    akRefresh();
+}
+
+function akToggleLegacy() { document.getElementById('ak-legacy-wrap').classList.toggle('hidden', !document.getElementById('ak-legacy-1234').checked); akRefresh(); }
+function akRenderRules() {
+    document.getElementById('ak-mark-rules').innerHTML = akRuleRows.map((r, i) => `<div class="flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5">
+        Q <input type="number" value="${akEsc(r.from)}" oninput="akRuleRows[${i}].from=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> to <input type="number" value="${akEsc(r.to)}" oninput="akRuleRows[${i}].to=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded">
+        + <input type="number" step="any" value="${akEsc(r.c)}" oninput="akRuleRows[${i}].c=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> wrong <input type="number" step="any" value="${akEsc(r.w)}" oninput="akRuleRows[${i}].w=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded"> blank <input type="number" step="any" value="${akEsc(r.u)}" oninput="akRuleRows[${i}].u=+this.value;akRefresh()" class="w-12 p-1 border border-slate-300 rounded">
+        <button type="button" onclick="akRuleRows.splice(${i},1);akRenderRules();akRefresh()" class="text-rose-600 font-black px-1">✕</button></div>`).join('');
+}
+function akAddRule() { akRuleRows.push({ from: 1, to: 1, c: 4, w: 0, u: 0 }); akRenderRules(); akRefresh(); }
+// Subject ranges follow each other: each range starts right after the one above and the last one
+// ends at the last question, so there are never gaps or overlaps. Only the "to" boxes are typed.
+function akTotalQ() { const qs = Object.keys(window._tempGlobalAnswers || {}).map(Number).filter(n => n > 0); return qs.length ? Math.max(...qs) : 0; }
+function akSubjNormalize() {
+    const total = akTotalQ();
+    akSubjRows.forEach((r, i) => {
+        r.from = i === 0 ? 1 : akSubjRows[i - 1].to + 1;
+        if (i === akSubjRows.length - 1) r.to = Math.max(r.from, total);
+        else r.to = Math.max(r.from, Math.min(parseInt(r.to, 10) || r.from, total ? total - (akSubjRows.length - 1 - i) : 1e9));
+    });
+}
+function akSubjTyped(i, v) {
+    akSubjRows[i].to = parseInt(v, 10) || akSubjRows[i].from;
+    akSubjNormalize();
+    akSubjRows.forEach((r, k) => { const f = document.getElementById('ak-sr-from-' + k), t = document.getElementById('ak-sr-to-' + k); if (f) f.textContent = r.from; if (t && k !== i) t.value = r.to; });
+    akRefresh();
+}
+function akRenderSubjects() {
+    akSubjNormalize();
+    const subs = akSubjectsOfGroup(); const opts = (cur) => [...new Set([...subs, cur].filter(Boolean))].map(su => `<option value="${akEsc(su)}" ${su === cur ? 'selected' : ''}>${akEsc(su)}</option>`).join('');
+    const last = akSubjRows.length - 1;
+    document.getElementById('ak-subj-rows').innerHTML = akSubjRows.map((r, i) => `<div class="flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5">
+        <select onchange="akSubjRows[${i}].subject=this.value;akRefresh()" class="p-1 border border-slate-300 rounded font-bold">${opts(r.subject)}</select>
+        Q <span id="ak-sr-from-${i}" class="inline-block w-12 p-1 text-center bg-white border border-slate-200 rounded text-slate-500">${akEsc(r.from)}</span> to
+        ${i === last ? `<span id="ak-sr-to-${i}" class="inline-block w-14 p-1 text-center bg-white border border-slate-200 rounded text-slate-500" title="The last subject always ends at the last question">${akEsc(r.to)}</span>`
+                     : `<input id="ak-sr-to-${i}" type="number" value="${akEsc(r.to)}" oninput="akSubjTyped(${i}, this.value)" onchange="akRenderSubjects()" class="w-14 p-1 border border-slate-300 rounded">`}
+        <span class="text-slate-400 font-bold">(${r.to - r.from + 1} Q)</span>
+        ${akSubjRows.length > 1 ? `<button type="button" onclick="akSubjRemove(${i})" class="text-rose-600 font-black px-1">✕</button>` : ''}</div>`).join('');
+}
+// removing a range gives its questions to the range above (or below for the first one)
+function akSubjRemove(i) { if (i > 0) akSubjRows[i - 1].to = akSubjRows[i].to; akSubjRows.splice(i, 1); akRenderSubjects(); akRefresh(); }
+// a new range takes the second half of the last range
+function akAddSubject() {
+    const subs = akSubjectsOfGroup(), total = akTotalQ();
+    const last = akSubjRows[akSubjRows.length - 1];
+    if (last && total && last.to - last.from < 1) return alert('The last subject has only one question left to split.');
+    if (last) last.to = Math.floor((last.from + (total || last.to)) / 2);
+    const used = new Set(akSubjRows.map(r => r.subject));
+    akSubjRows.push({ subject: subs.find(x => !used.has(x)) || subs[0] || 'GENERAL', from: 0, to: total });
+    akRenderSubjects(); akRefresh();
+}
+
+const AK_NUM_RE = /^-?(\d+\.?\d*|\.\d+)$/;     // 25, 2.5, 0.25, .5, -3
+function akCompute() {
+    const raw = window._tempGlobalAnswers || {};
+    const qs = Object.keys(raw).map(Number).filter(n => !isNaN(n) && n > 0).sort((a, b) => a - b);
+    const total = qs.length ? qs[qs.length - 1] : 0;
+    const errors = [], warnings = [];
+    const legacy = document.getElementById('ak-legacy-1234').checked;
+    const numSet = legacy ? akParseRanges(document.getElementById('ak-num-ranges').value) : null;
+    const nd = parseInt(document.getElementById('ak-num-digits').value, 10) || 0;
+    const missing = []; for (let q = 1; q <= total; q++) if (raw[q] === undefined || String(raw[q]).trim() === '') missing.push(q);
+    if (missing.length) errors.push(`No answer for Q${akCompactRanges(missing)}`);
+    const questions = [], answers = {}, decimals = [];
+    for (let q = 1; q <= total; q++) {
+        if (raw[q] === undefined) continue;
+        const v = String(raw[q]).trim().toUpperCase();
+        let type;
+        if (legacy) {
+            type = numSet.has(q) ? 'NUM' : 'MCQ';
+            if (type === 'MCQ' && !/^[1-4]$/.test(v)) errors.push(`Q${q}: "${v}" is not 1–4 (or list Q${q} as numeric)`);
+        } else if (/^[A-D]$/.test(v)) type = 'MCQ';
+        else if (AK_NUM_RE.test(v)) type = 'NUM';
+        else { errors.push(`Q${q}: "${v}" is neither A–D nor a number`); continue; }
+        if (type === 'NUM') {
+            if (!AK_NUM_RE.test(v)) { errors.push(`Q${q}: numeric answer "${v}" is not a number`); continue; }
+            // whole numbers as before ("007" -> "7"); decimals / negatives kept as typed in a clean form ("2.50" -> "2.5")
+            const clean = /^\d+$/.test(v) ? String(parseInt(v, 10)) : String(Number(v));
+            const nDig = clean.replace(/[^0-9]/g, '').length;
+            if (nd && nDig > nd) errors.push(`Q${q}: answer ${clean} has more than ${nd} digits (raise "Highest numeric digits")`);
+            if (!/^\d+$/.test(clean)) decimals.push(q);
+            answers[q] = clean;
+        } else answers[q] = v;
+        questions.push({ q, type });
+    }
+    if (!nd || nd < 1 || nd > 8) { if (questions.some(x => x.type === 'NUM')) errors.push('Set "Highest numeric digits" (1–8)'); }
+    if (decimals.length) warnings.push(`Q${akCompactRanges(decimals)}: decimal / negative answer. The OMR sheet has only digit bubbles (no "." or "−"), so OMR checking will mark these wrong — check them by hand or correct later in Student result.`);
+    const num = (id) => Number(document.getElementById(id).value);
+    const marking = { mcq: { c: num('ak-mcq-c'), w: num('ak-mcq-w'), u: num('ak-mcq-u') }, num: { c: num('ak-num-c'), w: num('ak-num-w'), u: num('ak-num-u') }, rules: akRuleRows.map(r => ({ from: +r.from, to: +r.to, c: +r.c, w: +r.w, u: +r.u })) };
+    marking.rules.forEach(r => { if (!(r.from >= 1 && r.to >= r.from && r.to <= total)) errors.push(`Marking rule Q${r.from}–${r.to} is outside Q1–${total}`); });
+    akSubjNormalize();
+    const subjectRanges = akSubjRows.map(r => ({ subject: r.subject, from: +r.from, to: +r.to }));
+    const subjOf = {}; subjectRanges.forEach(r => { if (!(r.from >= 1 && r.to >= r.from && r.to <= total)) errors.push(`Subject range ${r.subject} Q${r.from}–${r.to} is outside Q1–${total}`); for (let q = r.from; q <= r.to; q++) { if (subjOf[q]) errors.push(`Q${q} is in two subject ranges`); subjOf[q] = r.subject; } });
+    const noSubj = []; for (let q = 1; q <= total; q++) if (!subjOf[q]) noSubj.push(q);
+    if (noSubj.length) errors.push(`No subject for Q${akCompactRanges(noSubj)}`);
+    // per-question marks, then contiguous blocks for the evaluator structure
+    const markOf = (q, type) => { const rule = marking.rules.slice().reverse().find(r => q >= r.from && q <= r.to); const base = type === 'NUM' ? marking.num : marking.mcq; return rule ? { c: rule.c, w: rule.w, u: rule.u } : base; };
+    const structure = [];
+    questions.forEach(({ q, type }) => {
+        const mk = markOf(q, type), subject = subjOf[q] || 'GENERAL', t = type === 'NUM' ? 'Numeric' : 'MCQ';
+        const last = structure[structure.length - 1];
+        if (last && last.end === q - 1 && last.type === t && last.subject === subject && last.correctMarks === mk.c && last.wrongMarks === mk.w && last.unattemptedMarks === mk.u) last.end = q;
+        else structure.push({ subject, start: q, end: q, type: t, correctMarks: mk.c, wrongMarks: mk.w, unattemptedMarks: mk.u, ...(t === 'Numeric' ? { digits: nd } : { options: 4, labels: legacy ? '1,2,3,4' : 'A,B,C,D' }) });
+    });
+    const bonusConfig = {};
+    [['ak-bonus-all', 'ALL'], ['ak-bonus-att', 'ATTEMPTED'], ['ak-drop', 'DROP']].forEach(([id, rule]) => {
+        const el = document.getElementById(id); if (!el) return;
+        akParseRanges(el.value).forEach(q => {
+            if (q < 1 || q > total) errors.push(`${rule === 'DROP' ? 'Drop' : 'Bonus'}: Q${q} is outside Q1–${total}`);
+            else if (bonusConfig[q]) errors.push(`Q${q} is in two bonus / drop lists`);
+            else bonusConfig[q] = rule;
+        });
+    });
+    const choiceRules = akChoiceRows.map(r => ({ from: +r.from, to: +r.to, attempt: +r.attempt, rule: r.rule || 'FIRST' }));
+    choiceRules.forEach((r, i) => {
+        const tag = `Choice Q${r.from}–${r.to}`;
+        if (!(r.from >= 1 && r.to > r.from && r.to <= total)) errors.push(`${tag}: range must be inside Q1–${total}`);
+        else if (!(r.attempt >= 1 && r.attempt < r.to - r.from + 1)) errors.push(`${tag}: "attempt" must be less than the ${r.to - r.from + 1} questions in the range`);
+        choiceRules.forEach((o, j) => { if (j > i && r.from <= o.to && o.from <= r.to) errors.push(`${tag} overlaps choice Q${o.from}–${o.to}`); });
+    });
+    if (choiceRules.length) warnings.push('Choice: ' + choiceRules.map(r => `Q${r.from}–${r.to} attempt any ${r.attempt} (${(AK_CHOICE_RULES.find(x => x[0] === r.rule) || ['', ''])[1].toLowerCase()})`).join(' · ') + ' — printed on the OMR sheet.');
+    const nB = Object.values(bonusConfig).filter(r => r !== 'DROP').length, nD = Object.values(bonusConfig).filter(r => r === 'DROP').length;
+    if (nB || nD) warnings.push(`${nB ? nB + ' bonus question(s)' : ''}${nB && nD ? ' · ' : ''}${nD ? nD + ' dropped question(s)' : ''} — applied to every student's result.`);
+    return { total, questions, answers, bonusConfig, choiceRules, errors: [...new Set(errors)], warnings, mcqLabels: legacy ? '1234' : 'ABCD', numericDigits: nd || 1, marking, subjectRanges, structure };
+}
+function akRefresh() {
+    const c = akCompute();
+    const nMcq = c.questions.filter(q => q.type === 'MCQ').length, nNum = c.questions.length - nMcq;
+    const posOf = (q) => { const s = c.structure.find(x => q >= x.start && q <= x.end); return s ? +s.correctMarks : 0; };
+    let maxMarks = c.structure.reduce((a, s) => { let m = 0; for (let q = s.start; q <= s.end; q++) if ((c.bonusConfig || {})[q] !== 'DROP') m += s.correctMarks; return a + m; }, 0);
+    (c.choiceRules || []).forEach(r => {      // a choice range counts only N questions
+        const qs = []; for (let q = r.from; q <= r.to; q++) if ((c.bonusConfig || {})[q] !== 'DROP') qs.push(posOf(q));
+        qs.sort((a, b) => a - b).slice(0, Math.max(0, qs.length - r.attempt)).forEach(p => { maxMarks -= p; });
+    });
+    let fit = '';
+    try { const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: 10, mcqLabels: c.mcqLabels }); fit = L.fits ? '<span class="text-emerald-700">✓ fits one A4 sheet</span>' : `<span class="text-rose-600">✗ ${akEsc(L.reason)}</span>`; if (!L.fits) c.errors.push(L.reason); } catch (e) {}
+    document.getElementById('ak-omr-summary').innerHTML = `<div class="flex flex-wrap gap-2 items-center">
+        <span class="bg-slate-100 border border-slate-200 px-2 py-1 rounded-lg">${c.total} questions</span>
+        <span class="bg-indigo-50 border border-indigo-200 text-indigo-800 px-2 py-1 rounded-lg">${nMcq} MCQ (${c.mcqLabels === '1234' ? '1–4' : 'A–D'})</span>
+        <span class="bg-amber-50 border border-amber-200 text-amber-800 px-2 py-1 rounded-lg">${nNum} Numeric${nNum ? ` · ${c.numericDigits} digit${c.numericDigits === 1 ? '' : 's'}` : ''}</span>
+        <span class="bg-emerald-50 border border-emerald-200 text-emerald-800 px-2 py-1 rounded-lg">Max marks ${maxMarks}</span> ${fit}</div>
+        ${c.warnings.length ? `<ul class="mt-2 list-disc pl-5 text-amber-700 text-[11px]">${c.warnings.map(w => `<li>${akEsc(w)}</li>`).join('')}</ul>` : ''}
+        ${c.errors.length ? `<ul class="mt-2 list-disc pl-5 text-rose-700 text-[11px]">${c.errors.slice(0, 10).map(e => `<li>${akEsc(e)}</li>`).join('')}</ul>` : ''}`;
+    const btn = document.getElementById('btn-save-ak');
+    btn.disabled = c.errors.length > 0; btn.classList.toggle('opacity-50', c.errors.length > 0);
+}
+
+// admin_paper_groups (Paper Group Engine) that this upload belongs to: same date, a section + subject in common
+async function akFindPaperGroups() {
+    const g = window._currentAkGroup; if (!g) return [];
+    const date = akDate();
+    const n = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const want = g.targets.map(t => ({ key: `${n(t.branch || activeCenter)}|${n(t.cls)}|${n(t.sec)}`, sub: n(t.sub) }));
+    if (Array.isArray(g.paperGroupIds) && g.paperGroupIds.length) {          // the coordinator's own paper group(s)
+        const docs = await Promise.all(g.paperGroupIds.map(id => db.collection('admin_paper_groups').doc(id).get().catch(() => null)));
+        return docs.filter(d => d && d.exists).map(d => ({ id: d.id, ...d.data() }));
+    }
+    try {
+        const snap = await db.collection('admin_paper_groups').where('date', '==', date).get();
+        return snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => {
+            const keys = (pg.sectionKeys || []).map(k => String(k).split('|').map(n).join('|'));
+            const subs = (pg.subjects || []).map(n);
+            return want.some(w => keys.includes(w.key) && (!subs.length || subs.includes(w.sub)));
+        });
+    } catch (e) { console.warn(e); return []; }
+}
+// students of this paper's sections (current branch): longest roll number and a sample student
+async function akStudentsInfo() {
+    const g = window._currentAkGroup; if (!g) return { digits: 10, sample: null };
+    if (akRollCache[g.groupKey]) return akRollCache[g.groupKey];
+    const seen = new Set(); let digits = 0, sample = null;
+    for (const t of g.targets) {
+        const k = `${t.cls}|${t.sec}`; if (seen.has(k)) continue; seen.add(k);
+        try {
+            const snap = await akColl('students', t.branch).where('className', '==', t.cls).where('section', '==', t.sec).get();
+            snap.forEach(d => { const s = d.data(); const r = String(s.rollNo || '').replace(/\D/g, ''); if (r.length > digits) digits = r.length; if (!sample && s.isActive !== false) sample = { id: d.id, ...s }; });
+        } catch (e) { console.warn(e); }
+    }
+    return (akRollCache[g.groupKey] = { digits: digits || 10, sample, fromDb: digits > 0 });
+}
+let akPreviewSvg = '';
+async function akPreviewOmr(filled) {
+    const c = akCompute();
+    if (!c.questions.length) return alert('No questions to show.');
+    const info = await akStudentsInfo();
+    const pgs = await akFindPaperGroups();
+    const code = (pgs[0] && (pgs[0].combinedCode || pgs[0].groupKey)) || (window._currentAkGroup && window._currentAkGroup.qpName) || '';
+    const date = akDate();
+    const prettyDate = date ? new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
+    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: info.digits, mcqLabels: c.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
+    const s = info.sample;
+    const data = filled ? { name: 'ANSWER KEY', rollNo: '', className: s ? s.className : '', section: '', date: prettyDate, paperCode: code, qrText: '' }
+        : { name: s ? (s.name || '') : 'STUDENT NAME', rollNo: s ? String(s.rollNo || '') : '', className: s ? s.className : '', section: s ? s.section : '', seat: '', date: prettyDate, paperCode: code,
+            room: 'ROOM [TIMING]', seat: 'R1-S01', dateISO: date, branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
+            qrText: MinervaOMR.qrText({ center: activeCenter, keyId: (window._currentAkGroup && window._currentAkGroup.groupKey) || '', roll: s ? String(s.rollNo || '').replace(/[^0-9]/g, '') : '', rollDigits: info.digits }) };
+    akPreviewSvg = MinervaOMR.render(L, data, filled ? { answers: c.answers } : null);
+    document.getElementById('omr-preview-title').textContent = `${filled ? 'Answer-key OMR' : 'Blank student OMR (sample: ' + (s ? (s.name || s.rollNo) : 'no student found') + ')'} · roll grid ${info.digits} digits${info.fromDb ? '' : ' (default)'}`;
+    document.getElementById('omr-preview-body').innerHTML = akPreviewSvg.replace('width="210mm" height="297mm"', 'width="100%" style="display:block"');
+    document.getElementById('omr-preview-modal').classList.replace('hidden', 'flex');
+    if (!L.fits) alert(L.reason);
+}
+function akPrintPreview() {
+    if (!akPreviewSvg) return;
+    const w = window.open('', '_blank'); if (!w) return alert('Please allow pop-ups to print.');
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>OMR</title><style>@page{size:A4;margin:0}html,body{margin:0;padding:0}svg{display:block}</style></head><body>${akPreviewSvg}</body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => w.print(), 400);
+}
+
+// saved results of these paper groups: subject-wise marks worked out again with the new key / bonus / drop
+// (the evaluator always works marks out from the saved answers; this keeps the stored summary in step)
+async function akRescoreSaved(groupIds, omr, who) {
+    if (!window.MinervaQ) return 0;
+    const key = { structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules };
+    let n = 0;
+    for (let i = 0; i < groupIds.length; i += 10) {
+        const snap = await db.collection('omr_submissions').where('groupId', 'in', groupIds.slice(i, i + 10)).get();
+        const docs = snap.docs.filter(d => { const x = d.data(); return !x.isDirectImport && x.responses && Object.keys(x.responses).length; });
+        for (let j = 0; j < docs.length; j += 400) {
+            const batch = db.batch();
+            docs.slice(j, j + 400).forEach(d => {
+                const x = d.data();
+                const st = MinervaQ.stats(MinervaQ.score(key, x.responses, x.marksOverride || {}));
+                batch.update(d.ref, { omrStats: st, keyRescoredAt: Date.now(), keyRescoredBy: who });
+            });
+            await batch.commit(); n += Math.min(400, docs.length - j);
+        }
+    }
+    return n;
+}
+
+async function saveAnswerKey() {
+    if (window._akReadOnly) return alert('This answer key can only be changed by the exam office (admin).');
+    const answerData = window._tempGlobalAnswers;
+    if (!answerData) return alert("No parsed answers to save.");
+    const omr = akCompute();
+    if (omr.errors.length) return alert("Please fix these first:\n• " + omr.errors.slice(0, 12).join("\n• "));
+
+    const btn = document.getElementById('btn-save-ak');
+    const orig = btn.innerText;
+    btn.innerText = "⏳ Saving Key..."; 
+    btn.disabled = true;
+
+    try {
+        const group = window._currentAkGroup;
+        const keyColls = akBranches(group).map(b => akColl("answer_keys", b));
+
+        const who = typeof activeStaff !== 'undefined' && activeStaff ? (activeStaff.name || activeStaff.email) : "Admin";
+        const examDate = akDate();
+        // the same key for the evaluator / report cards (exam_answer_keys of the matching paper group(s))
+        const pgs = await akFindPaperGroups();
+        const existing = [];
+        for (const pg of pgs) { const k = await db.collection("exam_answer_keys").doc(pg.id).get(); pg._keyExists = k.exists; if (k.exists) existing.push(pg.combinedCode || pg.groupKey || pg.id); }
+        let mirror = true;
+        if (existing.length) mirror = confirm(`The evaluator already has a key for:\n• ${existing.join('\n• ')}\n\nReplace it with this key? (Results are worked out with the evaluator's key.)\n\nOK = replace, Cancel = save here only`);
+
+        const keyDoc = {
+            groupKey: group.groupKey,
+            date: examDate,
+            answers: omr.answers, // Flat dictionary of { "1": "A", "21": "25" }
+            omr: { version: 2, total: omr.total, mcqLabels: omr.mcqLabels, numericDigits: omr.numericDigits, numericQuestions: omr.questions.filter(q => q.type === 'NUM').map(q => q.q) },
+            marking: omr.marking, subjectRanges: omr.subjectRanges, structure: omr.structure, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
+            paperGroupIds: pgs.map(p => p.id),
+            updatedAt: Date.now(),
+            updatedBy: who
+        };
+        for (const coll of keyColls) await coll.doc(group.groupKey).set(keyDoc);
+        if (mirror) {
+            for (const pg of pgs) {
+                const ref = db.collection("exam_answer_keys").doc(pg.id);
+                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
+                    omrVersion: 2, source: 'manage-uploads', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
+                if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
+            }
+        }
+
+        const rescored = mirror && pgs.length ? await akRescoreSaved(pgs.map(p => p.id), omr, who) : 0;
+        alert("✅ Answer Key Saved Successfully!" + (rescored ? `\n${rescored} saved result(s) worked out again with this key.` : '') + (pgs.length ? (mirror ? `\nAlso used by the evaluator for ${pgs.length} paper group(s).` : '\nThe evaluator keeps its old key.') : "\n(No matching paper group found in the Paper Group Engine, so the evaluator was not updated.)"));
+        closeAnswerKeyModal();
+        akRefreshList(); // Refresh UI to show the View AK button instantly
+        if (typeof window._akOnSaved === 'function') window._akOnSaved();
+    } catch(e) {
+        console.error(e);
+        alert("Error saving answer key: " + e.message);
+    } finally {
+        btn.innerText = orig; 
+        btn.disabled = false;
+    }
+}

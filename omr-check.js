@@ -881,7 +881,14 @@
             const input = numSet.has(d.q) || d.type === 'NUM'
                 ? `<input id="ocd-${d.q}" value="${esc(d.suggestion)}" class="w-20 border rounded px-2 py-1 text-xs font-mono" inputmode="numeric" placeholder="blank">`
                 : labels.map(l => `<label class="mr-1.5 whitespace-nowrap"><input type="radio" name="ocd-${d.q}" value="${l}" ${d.suggestion === l ? 'checked' : ''}> ${l}</label>`).join('') + `<label class="whitespace-nowrap"><input type="radio" name="ocd-${d.q}" value="" ${!d.suggestion ? 'checked' : ''}> blank</label>`;
-            return `<tr class="border-b"><td class="p-1.5 font-black">Q${d.q}</td><td class="p-1.5 text-amber-700 text-[11px] font-bold">${esc(why)}${d.suggestion ? ` (looks like <b>${esc(d.suggestion)}</b>)` : ''}</td><td class="p-1.5 text-xs">${input}</td></tr>`;
+            // admin / exam editors: give marks straight away (e.g. a double mark counted as wrong, 0, or any value)
+            const stq = key && (key.structure || []).find(x => d.q >= +x.start && d.q <= +x.end);
+            const neg = stq && stq.wrongMarks !== undefined ? +stq.wrongMarks : -1;
+            const marksBox = OC.mode === 'admin' ? `<div class="flex items-center gap-1 mt-1 text-[10px] font-bold text-slate-500">or marks:
+                <button type="button" onclick="document.getElementById('ocdm-${d.q}').value='${neg}'" class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">${neg} wrong</button>
+                <button type="button" onclick="document.getElementById('ocdm-${d.q}').value='0'" class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200">0</button>
+                <input id="ocdm-${d.q}" value="${esc(sh.overrides && sh.overrides[d.q] !== undefined ? sh.overrides[d.q] : '')}" placeholder="any" class="w-14 border rounded px-1 py-0.5 font-mono"></div>` : '';
+            return `<tr class="border-b"><td class="p-1.5 font-black align-top">Q${d.q}</td><td class="p-1.5 text-amber-700 text-[11px] font-bold align-top">${esc(why)}${d.suggestion ? ` (looks like <b>${esc(d.suggestion)}</b>)` : ''}</td><td class="p-1.5 text-xs">${input}${marksBox}</td></tr>`;
         }).join('');
         const sc = sheetScore(sh);
         const ansList = key ? Array.from({ length: key.omr.total }, (_, i) => i + 1).map(q => { const a = sh.answers[q]; const ok = a !== undefined && String(a) === String((key.answers || {})[q]); return `<span class="inline-block w-[4.6rem] text-[10px] font-mono ${a === undefined ? 'text-slate-300' : ok ? 'text-emerald-700' : 'text-rose-600'}">${q}:${a === undefined ? '–' : esc(a)}</span>`; }).join('') : '';
@@ -956,6 +963,13 @@
             if (sel && other && !confirm('This student already has a sheet. Give this sheet to them as well? (Remove the wrong one afterwards.)')) return;
             sh.stuId = sel; sh.manual = true; sh.other = null;
         }
+        // marks typed for a doubtful question (admin / exam editors): kept as marks set by hand
+        const doubtMarks = {};
+        if (OC.mode === 'admin') sh.doubts.forEach(d => {
+            const m = document.getElementById('ocdm-' + d.q); if (!m || String(m.value).trim() === '') return;
+            if (isNaN(Number(m.value))) return;
+            doubtMarks[d.q] = Number(m.value);
+        });
         sh.doubts = sh.doubts.filter(d => {
             const inp = document.getElementById('ocd-' + d.q);
             let v;
@@ -973,7 +987,7 @@
                 if (v === undefined || v === '' || v === '?') delete sh.answers[q]; else sh.answers[q] = v;
                 sh.doubts = sh.doubts.filter(d => String(d.q) !== String(q));
             });
-            if (OC.mode === 'admin') sh.overrides = t.overrides;
+            if (OC.mode === 'admin') sh.overrides = { ...t.overrides, ...doubtMarks };
         }
         sh.edited = true; sh.savedAt = null;
         if (!sh.manual) match(room); else { const keep = sh.notes; match(room); sh.notes = keep || []; }
