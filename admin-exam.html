@@ -3458,7 +3458,7 @@ function akAfterParse(answers, saved) {
     else if (subs.length <= 1) akSubjRows = [{ subject: subs[0] || 'GENERAL', from: 1, to: total }];
     else { const per = Math.ceil(total / subs.length); akSubjRows = subs.map((su, i) => ({ subject: su, from: i * per + 1, to: Math.min(total, (i + 1) * per) })); }
     // digits: saved value, else the longest numeric answer
-    const numLens = vals.filter(v => /^\d+$/.test(v) && !/^[1-4]$/.test(v)).map(v => v.length);
+    const numLens = vals.filter(v => AK_NUM_RE.test(v) && !/^[1-4]$/.test(v)).map(v => v.replace(/[^0-9]/g, '').length);
     document.getElementById('ak-num-digits').value = (o && o.numericDigits) || Math.max(1, ...numLens, 1);
     document.getElementById('ak-omr-box').classList.remove('hidden');
     akOriginalAnswers = { ...answers };
@@ -3547,6 +3547,7 @@ function akAddSubject() {
     akRenderSubjects(); akRefresh();
 }
 
+const AK_NUM_RE = /^-?(\d+\.?\d*|\.\d+)$/;     // 25, 2.5, 0.25, .5, -3
 function akCompute() {
     const raw = window._tempGlobalAnswers || {};
     const qs = Object.keys(raw).map(Number).filter(n => !isNaN(n) && n > 0).sort((a, b) => a - b);
@@ -3557,7 +3558,7 @@ function akCompute() {
     const nd = parseInt(document.getElementById('ak-num-digits').value, 10) || 0;
     const missing = []; for (let q = 1; q <= total; q++) if (raw[q] === undefined || String(raw[q]).trim() === '') missing.push(q);
     if (missing.length) errors.push(`No answer for Q${akCompactRanges(missing)}`);
-    const questions = [], answers = {};
+    const questions = [], answers = {}, decimals = [];
     for (let q = 1; q <= total; q++) {
         if (raw[q] === undefined) continue;
         const v = String(raw[q]).trim().toUpperCase();
@@ -3566,17 +3567,21 @@ function akCompute() {
             type = numSet.has(q) ? 'NUM' : 'MCQ';
             if (type === 'MCQ' && !/^[1-4]$/.test(v)) errors.push(`Q${q}: "${v}" is not 1–4 (or list Q${q} as numeric)`);
         } else if (/^[A-D]$/.test(v)) type = 'MCQ';
-        else if (/^\d+$/.test(v)) type = 'NUM';
-        else { errors.push(`Q${q}: "${v}" is neither A–D nor a whole number`); continue; }
+        else if (AK_NUM_RE.test(v)) type = 'NUM';
+        else { errors.push(`Q${q}: "${v}" is neither A–D nor a number`); continue; }
         if (type === 'NUM') {
-            if (!/^\d+$/.test(v)) { errors.push(`Q${q}: numeric answer "${v}" is not a whole number`); continue; }
-            const clean = String(parseInt(v, 10));
-            if (nd && clean.length > nd) errors.push(`Q${q}: answer ${clean} has more than ${nd} digits (raise "Highest numeric digits")`);
+            if (!AK_NUM_RE.test(v)) { errors.push(`Q${q}: numeric answer "${v}" is not a number`); continue; }
+            // whole numbers as before ("007" -> "7"); decimals / negatives kept as typed in a clean form ("2.50" -> "2.5")
+            const clean = /^\d+$/.test(v) ? String(parseInt(v, 10)) : String(Number(v));
+            const nDig = clean.replace(/[^0-9]/g, '').length;
+            if (nd && nDig > nd) errors.push(`Q${q}: answer ${clean} has more than ${nd} digits (raise "Highest numeric digits")`);
+            if (!/^\d+$/.test(clean)) decimals.push(q);
             answers[q] = clean;
         } else answers[q] = v;
         questions.push({ q, type });
     }
     if (!nd || nd < 1 || nd > 8) { if (questions.some(x => x.type === 'NUM')) errors.push('Set "Highest numeric digits" (1–8)'); }
+    if (decimals.length) warnings.push(`Q${akCompactRanges(decimals)}: decimal / negative answer. The OMR sheet has only digit bubbles (no "." or "−"), so OMR checking will mark these wrong — check them by hand or correct later in Student result.`);
     const num = (id) => Number(document.getElementById(id).value);
     const marking = { mcq: { c: num('ak-mcq-c'), w: num('ak-mcq-w'), u: num('ak-mcq-u') }, num: { c: num('ak-num-c'), w: num('ak-num-w'), u: num('ak-num-u') }, rules: akRuleRows.map(r => ({ from: +r.from, to: +r.to, c: +r.c, w: +r.w, u: +r.u })) };
     marking.rules.forEach(r => { if (!(r.from >= 1 && r.to >= r.from && r.to <= total)) errors.push(`Marking rule Q${r.from}–${r.to} is outside Q1–${total}`); });
@@ -3607,6 +3612,7 @@ function akRefresh() {
         <span class="bg-indigo-50 border border-indigo-200 text-indigo-800 px-2 py-1 rounded-lg">${nMcq} MCQ (${c.mcqLabels === '1234' ? '1–4' : 'A–D'})</span>
         <span class="bg-amber-50 border border-amber-200 text-amber-800 px-2 py-1 rounded-lg">${nNum} Numeric${nNum ? ` · ${c.numericDigits} digit${c.numericDigits === 1 ? '' : 's'}` : ''}</span>
         <span class="bg-emerald-50 border border-emerald-200 text-emerald-800 px-2 py-1 rounded-lg">Max marks ${maxMarks}</span> ${fit}</div>
+        ${c.warnings.length ? `<ul class="mt-2 list-disc pl-5 text-amber-700 text-[11px]">${c.warnings.map(w => `<li>${akEsc(w)}</li>`).join('')}</ul>` : ''}
         ${c.errors.length ? `<ul class="mt-2 list-disc pl-5 text-rose-700 text-[11px]">${c.errors.slice(0, 10).map(e => `<li>${akEsc(e)}</li>`).join('')}</ul>` : ''}`;
     const btn = document.getElementById('btn-save-ak');
     btn.disabled = c.errors.length > 0; btn.classList.toggle('opacity-50', c.errors.length > 0);
