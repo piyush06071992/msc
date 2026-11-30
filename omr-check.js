@@ -1,5 +1,5 @@
 // =====================================================================================
-// OMR CHECKING — used in admin-exam.html (admin / exam editors / viewers) and
+// OMR CHECKING — used in evaluator.html (admin / exam editors / viewers) and
 // teacher-exam.html (room checkers: only the rooms assigned to them).
 //
 // date (only dates whose answer keys are uploaded) -> rooms with seated / present / absent
@@ -12,7 +12,10 @@
 //                                           checkerEmails: [...], status: { roomId: { state, by, at, saved } } }
 //   omr_submissions/{groupId}_{ROLL}        { groupId, rollNo, responses, source: 'omr-check', omrStats, ... }
 // Storage: omr_scans/{center}/{date}/{roomId}/{ROLL}.jpg  (deleted after 7 days by functions/omr-cleanup.js)
-// Needs the page globals: db, getCollection, activeCenter (and structureData on admin-exam).
+// Two ways for admin / exam editors (chosen when opened from the evaluator):
+//   Room-wise      — rooms, checkers, upload per room (as before)
+//   Direct upload  — all sheets of a date at once; each sheet finds its student, room and attendance itself
+// Needs the page globals: db, getCollection, activeCenter (and structureData when the page has it).
 // =====================================================================================
 (function () {
     const LIBS = {
@@ -87,6 +90,7 @@
     window.openOmrCheck = async function (opts) {
         opts = opts || {};
         OC.mode = opts.checker ? 'checker' : (window.examAccessLevel === 'view' ? 'viewer' : 'admin');
+        OC.view = OC.mode === 'admin' && opts.choose ? (OC.view || 'choose') : 'rooms';
         css();
         let m = document.getElementById('omr-check-modal');
         if (!m) {
@@ -99,6 +103,7 @@
                 <select id="oc-date" onchange="ocLoadDate()" class="ml-0 sm:ml-4 text-slate-800 text-xs font-bold rounded-lg px-2 py-1.5 max-w-[240px]"><option>Loading dates…</option></select>
                 <button onclick="ocLoadDate()" title="Refresh" class="bg-white/10 hover:bg-white/20 px-2.5 py-1.5 rounded-lg text-xs font-black">⟳</button>
                 <span id="oc-crumb" class="text-xs font-bold text-slate-300"></span>
+                <div id="oc-views" class="hidden bg-white/10 rounded-lg p-0.5 text-[11px] font-black"><button onclick="ocView('rooms')" data-v="rooms" class="px-2.5 py-1 rounded-md">🏫 Room-wise</button><button onclick="ocView('direct')" data-v="direct" class="px-2.5 py-1 rounded-md">⚡ Direct upload</button></div>
                 <button onclick="ocClose()" class="ml-auto bg-white/10 hover:bg-rose-600 w-9 h-9 rounded-xl text-sm font-black">✕</button>
               </div>
               <div id="oc-body" class="flex-1 overflow-y-auto p-3 sm:p-5 text-slate-800"></div>
@@ -167,9 +172,37 @@
             OC.rooms = OC.mode === 'checker' ? OC.allRooms.filter(r => (OC.assign.rooms[r.id] || {}).email === mine) : OC.allRooms;
             await loadAttendance(date);
             OC.missingKeys = OC.mode === 'admin' ? await papersWithoutKey(date) : { none: [], old: [] };
-            renderDate();
+            OC.directRoom = { id: '__ALL__', direct: true, roomName: 'All rooms · direct upload',
+                students: OC.rooms.flatMap(r => r.students.map(st => ({ ...st, _roomId: r.id, _roomName: r.roomName }))) };
+            showView();
         } catch (e) { console.error(e); body.innerHTML = `<div class="text-center py-16 text-rose-600 font-bold text-sm">Could not load: ${esc(e.message)}</div>`; }
     };
+    // which screen: chooser / rooms / direct upload (admin & exam editors only)
+    function showView() {
+        const tabs = document.getElementById('oc-views');
+        if (tabs) {
+            tabs.classList.toggle('hidden', OC.mode !== 'admin' || OC.view === 'choose');
+            tabs.querySelectorAll('button').forEach(b => { const on = b.dataset.v === OC.view; b.style.background = on ? '#fff' : 'transparent'; b.style.color = on ? '#312e81' : '#e0e7ff'; });
+        }
+        if (OC.view === 'direct') return window.ocOpenRoom('__ALL__');
+        if (OC.view === 'choose') return renderChooser();
+        renderDate();
+    }
+    window.ocView = function (v) { OC.view = v; OC.roomId = null; showView(); };
+    function renderChooser() {
+        document.getElementById('oc-crumb').textContent = '';
+        const n = OC.directRoom ? OC.directRoom.students.length : 0;
+        const card = (v, icon, title, text, cls) => `<button onclick="ocView('${v}')" class="oc-card p-6 text-left hover:shadow-lg hover:-translate-y-0.5 transition border-2 ${cls}">
+            <div class="text-4xl mb-3">${icon}</div><div class="text-lg font-black text-slate-900">${title}</div><div class="text-xs font-bold text-slate-500 mt-1 leading-relaxed">${text}</div></button>`;
+        document.getElementById('oc-body').innerHTML = `
+          <div class="max-w-3xl mx-auto mt-4 sm:mt-10">
+            <div class="text-center mb-6"><div class="text-[10px] font-black uppercase tracking-widest text-indigo-500">${esc(activeCenter)}</div><h2 class="text-xl sm:text-2xl font-black text-slate-900">${esc(prettyDate(OC.date))}</h2>
+              <div class="text-xs font-bold text-slate-500 mt-1">${OC.rooms.length} room(s) · ${n} student(s) seated</div></div>
+            <div class="grid sm:grid-cols-2 gap-4">
+              ${card('rooms', '🏫', 'Room-wise', 'Rooms with their checkers. Upload and save one room at a time. Room checkers do this from their teacher portal.', 'border-indigo-100 hover:border-indigo-400')}
+              ${card('direct', '⚡', 'Direct upload', 'Upload all filled sheets of this date at once, in any order. Each sheet finds its student, room and attendance by itself. Best on a PC.', 'border-emerald-100 hover:border-emerald-400')}
+            </div></div>`;
+    }
     function seatNo(id) { const r = String(id).match(/-R(\d+)-S(\d+)$/); return r ? (+r[1]) * 1000 + (+r[2]) : 999999; }
 
     // exam room attendance lives in each section's exam register (attendance_records, subject EXAM / UT / ...)
@@ -359,7 +392,8 @@
         if (!OC.byRoom[roomId]) OC.byRoom[roomId] = { sheets: [], failed: [], progressMarked: false };
         renderRoom();
     };
-    const curRoom = () => OC.rooms.find(r => r.id === OC.roomId);
+    const curRoom = () => OC.roomId === '__ALL__' ? OC.directRoom : OC.rooms.find(r => r.id === OC.roomId);
+    const roomOfStu = (room, stu) => room.direct ? { id: stu._roomId, name: stu._roomName } : { id: room.id, name: room.roomName };
 
     // id = full answer key id, or the 6-letter short code printed in the QR of v3 sheets
     async function getKey(id) {
@@ -401,7 +435,7 @@
         const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div></div>` : ''; };
         const btns = document.querySelectorAll('#oc-room-actions button, #oc-room-actions label'); btns.forEach(b => b.classList.add('pointer-events-none', 'opacity-50'));
         try { say('Loading reader…', 0); await ensureLibs(); } catch (e) { alert('Could not load the PDF / QR reader. Check the internet connection.\n' + e.message); say(''); renderRoom(); return; }
-        if (canEdit() && !R.progressMarked && !(OC.assign.status[room.id] && OC.assign.status[room.id].state === 'saved')) { R.progressMarked = true; setStatus(room.id, { state: 'progress', by: me().name, email: me().email, at: Date.now() }); }
+        if (canEdit() && !room.direct && !R.progressMarked && !(OC.assign.status[room.id] && OC.assign.status[room.id].state === 'saved')) { R.progressMarked = true; setStatus(room.id, { state: 'progress', by: me().name, email: me().email, at: Date.now() }); }
         let expected = 0, done = 0; const pending = []; const t0 = Date.now();
         const counter = { total: (n) => { expected += 0; } };
         // count pages first so the progress bar is right
@@ -442,6 +476,7 @@
             }
         }
         match(room);
+        await resolveAmbiguous(room);
         const readOk = done - R.failed.length;
         R.lastRun = `${readOk} of ${expected} page(s) read in ${Math.round((Date.now() - t0) / 1000)} s` + (R.failed.length ? ` · ${R.failed.length} failed` : '');
         say('');
@@ -482,10 +517,30 @@
                     sh.notes.push(sh.other ? `Student is seated in ${sh.other.roomName}` : `Roll ${digits(sh.qr.roll)} is not seated on this date`);
                 }
             } else if (sh.roll) stu = room.students.find(s => digits(s.rollNo) === sh.roll);
+            // the same roll number in two classes: decided later by the sheet's paper (resolveAmbiguous)
+            const rollNo = sh.qr ? digits(sh.qr.roll) : sh.roll;
+            const same = stu && !(sh.qr && sh.qr.studentId && stu.id === sh.qr.studentId) ? room.students.filter(x => digits(x.rollNo) === digits(stu.rollNo)) : [];
+            if (same.length > 1) { sh.ambiguous = same.map(x => x.id); stu = null; sh.notes.push(`Roll ${rollNo} belongs to ${same.length} students — checking the paper`); }
+            else sh.ambiguous = null;
             if (stu) sh.stuId = stu.id;
         });
         const count = {}; R.sheets.forEach(s => { if (s.stuId) count[s.stuId] = (count[s.stuId] || 0) + 1; });
         R.sheets.forEach(s => { s.notes = s.notes || []; if (s.stuId && count[s.stuId] > 1 && !s.notes.includes('Same student has more than one sheet')) s.notes.push('Same student has more than one sheet'); });
+    }
+
+    async function resolveAmbiguous(room) {
+        const R = OC.byRoom[room.id];
+        for (const sh of R.sheets) {
+            if (!sh.ambiguous || sh.manual || sh.stuId) continue;
+            const key = await getKey(sh.keyId);
+            const fits = [];
+            for (const id of sh.ambiguous) { const st = room.students.find(x => x.id === id); if (st && key && await groupFor(key, st)) fits.push(st); }
+            sh.notes = (sh.notes || []).filter(n => !/checking the paper$/.test(n));
+            if (fits.length === 1) sh.stuId = fits[0].id;
+            else sh.notes.push(`Roll ${digits(sh.qr ? sh.qr.roll : sh.roll)} fits ${fits.length || sh.ambiguous.length} students — choose the student in Review`);
+        }
+        const count = {}; R.sheets.forEach(s => { if (s.stuId) count[s.stuId] = (count[s.stuId] || 0) + 1; });
+        R.sheets.forEach(s => { if (s.stuId && count[s.stuId] > 1 && !(s.notes || []).includes('Same student has more than one sheet')) (s.notes = s.notes || []).push('Same student has more than one sheet'); });
     }
 
     function sheetScore(sh) {
@@ -495,11 +550,14 @@
 
     function renderRoom() {
         const room = curRoom(), R = OC.byRoom[room.id];
-        document.getElementById('oc-crumb').innerHTML = `› <b class="text-white">${esc(room.roomName)}</b>`;
+        document.getElementById('oc-crumb').innerHTML = room.direct ? '' : `› <b class="text-white">${esc(room.roomName)}</b>`;
         const c = roomCounts(room);
         const sheetOf = {}; R.sheets.forEach(s => { if (s.stuId) (sheetOf[s.stuId] = sheetOf[s.stuId] || []).push(s); });
+        // direct upload: only the rooms that sheets came from are checked for missing sheets
+        const upRooms = new Set(room.direct ? room.students.filter(s => sheetOf[s.id]).map(s => s._roomId) : [room.id]);
+        const inScope = (s) => !room.direct || upRooms.has(s._roomId);
         const issues = [];
-        const presentNoSheet = room.students.filter(s => attOf(s) === 'P' && !sheetOf[s.id]);
+        const presentNoSheet = room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id]);
         const absentWithSheet = room.students.filter(s => attOf(s) === 'A' && sheetOf[s.id]);
         const nmWithSheet = room.students.filter(s => attOf(s) === 'NM' && sheetOf[s.id]);
         const unassigned = R.sheets.filter(s => !s.stuId);
@@ -507,10 +565,10 @@
         const doubtSheets = R.sheets.filter(s => s.stuId && s.doubts.length);
         const nDoubts = doubtSheets.reduce((a, s) => a + s.doubts.length, 0);
         if (R.sheets.length) {
-            if (presentNoSheet.length) issues.push(['rose', `${presentNoSheet.length} present but no sheet uploaded`, presentNoSheet.map(s => `${s.rollNo} ${s.name}`)]);
+            if (presentNoSheet.length) issues.push(['rose', `${presentNoSheet.length} present but no sheet uploaded${room.direct ? ' (in the rooms uploaded)' : ''}`, presentNoSheet.map(s => `${s.rollNo} ${s.name}${room.direct ? ' · ' + s._roomName : ''}`)]);
             if (absentWithSheet.length) issues.push(['rose', `${absentWithSheet.length} marked absent but a sheet was found`, absentWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
             if (nmWithSheet.length) issues.push(['amber', `${nmWithSheet.length} sheet(s) for students with no attendance marked`, nmWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
-            if (unassigned.length) issues.push(['rose', `${unassigned.length} sheet(s) not matched to a student of this room`, unassigned.map(s => `${s.label}: ${s.error || (s.notes || []).join(', ') || 'no match'}`)]);
+            if (unassigned.length) issues.push(['rose', `${unassigned.length} sheet(s) not matched to a student ${room.direct ? 'seated on this date' : 'of this room'}`, unassigned.map(s => `${s.label}: ${s.error || (s.notes || []).join(', ') || 'no match'}`)]);
             if (dup.length) issues.push(['rose', `${dup.length} student(s) with more than one sheet`, dup.map(s => `${s.rollNo} ${s.name}`)]);
             if (doubtSheets.length) issues.push(['amber', `${nDoubts} doubtful answer(s) on ${doubtSheets.length} sheet(s) to review`, doubtSheets.map(s => `${s.label}: ${s.doubts.length} doubt(s)`)]);
             if (!issues.length) issues.push(['emerald', `All clear: ${R.sheets.length} sheets match the ${c.P} present students`, []]);
@@ -519,9 +577,13 @@
         const issueHtml = issues.map(([col, t, list]) => `<details class="mb-2 bg-${col}-50 border border-${col}-200 rounded-xl"><summary class="cursor-pointer p-2.5 text-xs font-black text-${col}-800">${esc(t)}</summary>${list.length ? `<div class="px-3 pb-2 text-[11px] font-bold text-slate-700">${list.map(esc).join('<br>')}</div>` : ''}</details>`).join('');
         const secs = {};
         room.students.forEach(s => { const k = classLabel(s); const o = secs[k] || (secs[k] = { n: 0, p: 0, sh: 0 }); o.n++; if (attOf(s) === 'P') o.p++; if (sheetOf[s.id]) o.sh++; });
-        const secHtml = Object.keys(secs).sort().map(k => `<span class="inline-block bg-white border border-slate-200 rounded-lg px-2 py-1 mr-1 mb-1 text-[11px] font-bold">${esc(k)}: <b>${secs[k].sh}</b> sheets / ${secs[k].p} present / ${secs[k].n} seated</span>`).join('');
+        if (room.direct) {      // summary per room instead of per class
+            Object.keys(secs).forEach(k => delete secs[k]);
+            room.students.forEach(s => { const k = s._roomName; const o = secs[k] || (secs[k] = { n: 0, p: 0, sh: 0 }); o.n++; if (attOf(s) === 'P') o.p++; if (sheetOf[s.id]) o.sh++; });
+        }
+        const secHtml = Object.keys(secs).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(k => `<span class="inline-block bg-white border border-slate-200 rounded-lg px-2 py-1 mr-1 mb-1 text-[11px] font-bold">${esc(k)}: <b>${secs[k].sh}</b> sheets / ${secs[k].p} present / ${secs[k].n} seated</span>`).join('');
         const attBadge = (s) => ({ P: '<span class="oc-pill bg-emerald-100 text-emerald-700">P</span>', A: '<span class="oc-pill bg-rose-100 text-rose-700">A</span>', NM: '<span class="oc-pill bg-amber-100 text-amber-700">—</span>' })[attOf(s)];
-        const rows = room.students.map(s => {
+        const rows = room.students.filter(s => inScope(s) && (!room.direct || R.sheets.length)).map(s => {
             const list = sheetOf[s.id] || [];
             const sh = list[0];
             let sheetCell = '<span class="text-slate-300 font-bold">no sheet</span>', doubts = '', mark = '', btn = '', detail = '';
@@ -534,15 +596,15 @@
                 if (sc) detail = `<tr class="bg-slate-50/70 border-b border-slate-100"><td></td><td colspan="8" class="px-2 pb-2">${statsTable(sc)}</td></tr>`;
             }
             const warn = (attOf(s) === 'P' && !sh && R.sheets.length) || (attOf(s) === 'A' && sh);
-            return `<tr class="border-b border-slate-100 ${warn ? 'bg-rose-50' : ''}"><td class="p-2 text-slate-500 font-bold">${esc(String(s.seatId).replace(/^.*-(R\d+-S\d+)$/, '$1'))}</td><td class="p-2 font-mono">${esc(s.rollNo)}</td><td class="p-2 font-bold">${esc(s.name)}</td><td class="p-2">${esc(classLabel(s))}</td><td class="p-2 text-center">${attBadge(s)}</td><td class="p-2">${sheetCell}</td><td class="p-2 text-center">${doubts}</td><td class="p-2 text-right whitespace-nowrap">${mark}</td><td class="p-2 text-right">${btn}</td></tr>${OC.showStats ? detail : ''}`;
+            return `<tr class="border-b border-slate-100 ${warn ? 'bg-rose-50' : ''}"><td class="p-2 text-slate-500 font-bold">${room.direct ? `<b class="text-slate-700">${esc(s._roomName)}</b> ` : ''}${esc(String(s.seatId).replace(/^.*-(R\d+-S\d+)$/, '$1'))}</td><td class="p-2 font-mono">${esc(s.rollNo)}</td><td class="p-2 font-bold">${esc(s.name)}</td><td class="p-2">${esc(classLabel(s))}</td><td class="p-2 text-center">${attBadge(s)}</td><td class="p-2">${sheetCell}</td><td class="p-2 text-center">${doubts}</td><td class="p-2 text-right whitespace-nowrap">${mark}</td><td class="p-2 text-right">${btn}</td></tr>${OC.showStats ? detail : ''}`;
         }).join('');
         const extra = unassigned.map(sh => `<tr class="border-b bg-amber-50"><td class="p-2" colspan="5"><b>${esc(sh.label)}</b><div class="text-[10px] text-rose-600 font-bold">${esc(sh.error || (sh.notes || []).join('; ') || 'Not matched')}</div></td><td class="p-2 text-amber-700 font-black">${sh.other ? 'other room' : 'unmatched'}</td><td class="p-2 text-center">${sh.doubts.length || ''}</td><td></td><td class="p-2 text-right whitespace-nowrap">${sh.keyId || sh.img ? `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-amber-600 text-white !py-1 !px-2.5">Assign</button>` : ''} <button onclick="ocRemoveSheet('${sh.id}')" class="oc-btn bg-rose-100 text-rose-700 !py-1 !px-2">✕</button></td></tr>`).join('');
         const st = OC.assign.status[room.id];
         const matched = R.sheets.filter(s => s.stuId).length;
         document.getElementById('oc-body').innerHTML = `
           <div class="flex flex-wrap items-center gap-2 mb-3" id="oc-room-actions">
-            <button onclick="ocBack()" class="oc-btn bg-white border border-slate-200 text-slate-700">← Rooms</button>
-            <div class="text-sm font-black text-slate-900 mr-2">${esc(room.roomName)}</div>
+            ${room.direct ? `<div class="text-sm font-black text-slate-900 mr-2">⚡ Direct upload · ${esc(prettyDate(OC.date))}</div>` : `<button onclick="ocBack()" class="oc-btn bg-white border border-slate-200 text-slate-700">← Rooms</button>
+            <div class="text-sm font-black text-slate-900 mr-2">${esc(room.roomName)}</div>`}
             <span class="text-xs font-black">Seated ${c.seated} · <span class="text-emerald-700">Present ${c.P}</span> · <span class="text-rose-600">Absent ${c.A}</span>${c.NM ? ` · <span class="text-amber-600">Not marked ${c.NM}</span>` : ''} · Sheets <b>${R.sheets.length}</b></span>
             <span class="ml-auto"></span>
             ${canEdit() ? `<label class="oc-btn bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer">⬆ Upload sheets (PDF / JPG)<input type="file" accept="application/pdf,image/*" multiple class="hidden" onchange="ocUpload(this)"></label>` : ''}
@@ -550,17 +612,18 @@
             <button onclick="ocLoadSaved()" class="oc-btn bg-white border border-slate-200 text-slate-700" title="Show the results already saved for this room">📂 Saved results</button>
             ${R.sheets.length ? `<button onclick="OMRCheck.showStats=!OMRCheck.showStats;ocRender()" class="oc-btn bg-white border border-slate-200 text-slate-700">${OC.showStats ? '▾ Hide' : '▸ Show'} subject-wise</button>` : ''}
             ${canEdit() && R.sheets.length ? `<button onclick="ocClearRoom()" class="oc-btn bg-rose-50 border border-rose-200 text-rose-700">Clear</button>` : ''}
-            ${canEdit() && matched ? `<button onclick="ocSaveOpen()" class="oc-btn bg-indigo-600 hover:bg-indigo-500 text-white shadow">💾 Save room results</button>` : ''}
+            ${canEdit() && matched ? `<button onclick="ocSaveOpen()" class="oc-btn bg-indigo-600 hover:bg-indigo-500 text-white shadow">💾 Save ${room.direct ? 'all' : 'room'} results</button>` : ''}
           </div>
+          ${room.direct && !R.sheets.length ? `<div class="oc-card p-5 mb-3 text-sm font-bold text-slate-600">Upload the scanned sheets of <b>${esc(prettyDate(OC.date))}</b> — one big PDF or many files, any rooms, any order. Each sheet's QR (or bubbled roll number) finds the student; their room and attendance come from the seating plan. Sheets of students already saved by a room checker are shown to you before anything is replaced.</div>` : ''}
           ${st && st.state === 'saved' ? `<div class="mb-2 text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">🟢 Saved by ${esc(st.by)} · ${esc(timeOf(st.at))} · ${st.saved || 0} result(s). Uploading again and saving replaces those results.</div>` : ''}
           ${R.lastRun ? `<div class="mb-2 text-[11px] font-bold text-indigo-700">✓ ${esc(R.lastRun)}</div>` : ''}
           <div id="oc-progress" class="mb-2"></div>
           ${issueHtml}
           <div class="mb-2">${secHtml}</div>
           <div class="oc-card overflow-x-auto"><table class="oc-t w-full text-xs"><thead class="text-[10px] uppercase tracking-widest text-slate-500"><tr>
-            <th class="p-2 text-left">Seat</th><th class="p-2 text-left">Roll</th><th class="p-2 text-left">Name</th><th class="p-2 text-left">Class</th><th class="p-2">Att.</th><th class="p-2 text-left">Sheet</th><th class="p-2">Doubts</th><th class="p-2 text-right">Marks</th><th></th></tr></thead>
+            <th class="p-2 text-left">${room.direct ? 'Room · Seat' : 'Seat'}</th><th class="p-2 text-left">Roll</th><th class="p-2 text-left">Name</th><th class="p-2 text-left">Class</th><th class="p-2">Att.</th><th class="p-2 text-left">Sheet</th><th class="p-2">Doubts</th><th class="p-2 text-right">Marks</th><th></th></tr></thead>
             <tbody>${rows}${extra}</tbody></table></div>
-          <p class="text-[11px] text-slate-500 mt-3 font-bold">≈ marks change once doubts are fixed. Saved results go to the evaluator; a picture of each sheet is kept ${KEEP_DAYS} days.</p>`;
+          ${room.direct && !R.sheets.length ? '' : ''}<p class="text-[11px] text-slate-500 mt-3 font-bold">≈ marks change once doubts are fixed. Saved results go to the evaluator; a picture of each sheet is kept ${KEEP_DAYS} days.</p>`;
     }
     window.ocRender = () => renderRoom();
     // subject | attempted | correct | wrong | marks  + total
@@ -571,9 +634,9 @@
           ${subs.map(k => { const s = sc.subjects[k]; return `<tr class="border-t border-slate-100"><td class="px-2 py-1 font-black">${esc(k)}</td><td class="px-2 py-1 text-center">${s.attempted}</td><td class="px-2 py-1 text-center text-emerald-700 font-bold">${s.correct}</td><td class="px-2 py-1 text-center text-rose-600 font-bold">${s.wrong}</td><td class="px-2 py-1 text-right font-black">${+s.obt.toFixed(2)} / ${s.max}</td></tr>`; }).join('')}
           <tr class="border-t-2 border-slate-300 bg-indigo-50/50 font-black"><td class="px-2 py-1">TOTAL</td><td class="px-2 py-1 text-center">${t.att}</td><td class="px-2 py-1 text-center text-emerald-700">${t.c}</td><td class="px-2 py-1 text-center text-rose-600">${t.w}</td><td class="px-2 py-1 text-right">${+sc.obt.toFixed(2)} / ${sc.max}</td></tr></tbody></table>`;
     }
-    window.ocBack = function () { OC.roomId = null; renderDate(); };
+    window.ocBack = function () { OC.roomId = null; showView(); };
     window.ocClearRoom = function () { if (!confirm('Remove all sheets read for this room from this screen? (Saved results stay saved.)')) return; OC.byRoom[OC.roomId] = { sheets: [], failed: [], progressMarked: OC.byRoom[OC.roomId].progressMarked }; renderRoom(); };
-    window.ocRemoveSheet = function (id) { const R = OC.byRoom[OC.roomId]; R.sheets = R.sheets.filter(s => s.id !== id); match(curRoom()); renderRoom(); };
+    window.ocRemoveSheet = function (id) { const R = OC.byRoom[OC.roomId]; R.sheets = R.sheets.filter(s => s.id !== id); match(curRoom()); renderRoom(); resolveAmbiguous(curRoom()).then(renderRoom); };
 
     // ---------------- review one sheet ----------------
     window.ocReview = async function (id) {
@@ -682,6 +745,7 @@
         if (!sh.manual) match(room); else { const keep = sh.notes; match(room); sh.notes = keep || []; }
         document.getElementById('oc-review').remove();
         renderRoom();
+        resolveAmbiguous(room).then(renderRoom);
     };
 
     // =====================================================================================
@@ -745,7 +809,7 @@
         R.sheets.forEach(sh => {
             if (!sh.keyId) return;
             let stu = null, roomName = room.roomName, roomId = room.id;
-            if (sh.stuId) stu = room.students.find(s => s.id === sh.stuId);
+            if (sh.stuId) { stu = room.students.find(s => s.id === sh.stuId); if (stu && room.direct) { roomName = stu._roomName; roomId = stu._roomId; } }
             else if (sh.other && otherIds.has(sh.id)) { stu = sh.other.stu; roomName = sh.other.roomName; roomId = sh.other.roomId; }
             if (stu) items.push({ sh, stu, roomName, roomId });
         });
@@ -780,8 +844,14 @@
                 if (who.isRealAdmin) { if (!confirm(`${locked.length} result(s) were saved more than ${LOCK_DAYS} days ago (locked for staff).\nReplace them? OK = replace, Cancel = keep the old ones.`)) locked.forEach(it => skip.add(it.docId)); }
                 else { locked.forEach(it => skip.add(it.docId)); alert(`${locked.length} result(s) are locked (saved more than ${LOCK_DAYS} days ago) and will be skipped. Ask admin to change them.`); }
             }
-            const foreignLeft = foreign.filter(it => !skip.has(it.docId));
-            if (foreignLeft.length && !confirm(`${foreignLeft.length} student(s) already have a result entered another way (manual / Excel / online):\n${foreignLeft.slice(0, 10).map(it => `${it.stu.rollNo} ${it.stu.name}`).join('\n')}\n\nOK = replace with this OMR result, Cancel = keep theirs.`)) foreignLeft.forEach(it => skip.add(it.docId));
+            // a result saved by someone else (another checker, direct upload, manual / Excel): show it and let the user decide
+            const others = todo.filter(it => existing[it.docId] && !skip.has(it.docId) && (existing[it.docId].source !== 'omr-check' || String(existing[it.docId].checkedByEmail || '').toLowerCase() !== who.email));
+            if (others.length) {
+                msg('');
+                const keep = await askReplace(others, existing, dbt);
+                if (keep === null) { go.disabled = false; return; }
+                keep.forEach(id => skip.add(id));
+            }
             const toSave = todo.filter(it => !skip.has(it.docId));
             // 3. write in batches (results first; pictures after)
             const date = OC.date, center = activeCenter;
@@ -802,7 +872,7 @@
                     batch.set(db.collection('omr_submissions').doc(it.docId), {
                         groupId: it.groupId, rollNo: roll, responses, source: 'omr-check', answerKeyId: it.sh.keyId,
                         studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
-                        center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.roomName, seatId: it.stu.seatId || '',
+                        center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
                         doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
                         checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now()
                     });
@@ -823,8 +893,14 @@
                 }));
             }
             // 5. room status
-            const total = R.sheets.filter(s => s.savedAt && s.stuId).length;
-            await setStatus(room.id, { state: 'saved', by: who.name, email: who.email, at: Date.now(), saved: total });
+            if (room.direct) {      // each room the sheets came from: saved (direct upload)
+                const per = {};
+                R.sheets.forEach(s => { if (!s.savedAt || !s.stuId) return; const st = room.students.find(x => x.id === s.stuId); if (st) per[st._roomId] = (per[st._roomId] || 0) + 1; });
+                for (const rid of Object.keys(per)) await setStatus(rid, { state: 'saved', by: who.name + ' (direct upload)', email: who.email, at: Date.now(), saved: per[rid] });
+            } else {
+                const total = R.sheets.filter(s => s.savedAt && s.stuId).length;
+                await setStatus(room.id, { state: 'saved', by: who.name, email: who.email, at: Date.now(), saved: total });
+            }
             document.getElementById('oc-save').remove();
             alert(`✅ ${savedN} result(s) saved.${skip.size ? `\n${skip.size} kept as they were.` : ''}${picFail ? `\n${picFail} sheet picture(s) could not be stored (results are saved).` : ''}`);
             renderRoom();
@@ -834,12 +910,49 @@
         }
     };
 
+    // previous result vs this sheet, per student: Replace or Keep. Resolves to the set of docIds to keep (null = cancelled)
+    function askReplace(list, existing, dbt) {
+        return new Promise(done => {
+            const direct = (ex) => { const v = Object.values(ex.directScores || {}).map(Number).filter(x => !isNaN(x)); return v.length ? +v.reduce((a, b) => a + b, 0).toFixed(2) : null; };
+            const marks = (ex) => ex.omrStats && ex.omrStats.total ? `<b>${ex.omrStats.total.marks}</b> / ${ex.omrStats.total.max}` : (ex.totalScore != null ? `<b>${esc(ex.totalScore)}</b>` : direct(ex) != null ? `<b>${direct(ex)}</b> <span class="text-slate-400">(${Object.keys(ex.directScores).map(esc).join(', ')})</span>` : '<i>entered</i>');
+            const rows = list.map((it, i) => {
+                const ex = existing[it.docId];
+                const resp = { ...it.sh.answers }; if (dbt === 'wrong') it.sh.doubts.forEach(d => { resp[d.q] = '?'; });
+                const sc = it.key ? MinervaOMRReader.score(it.key, resp) : null;
+                const how = ex.source === 'omr-check' ? `OMR · ${esc(ex.checkedBy || '')}${ex.checkedInRoom ? ' · ' + esc(ex.checkedInRoom) : ''}` : esc(ex.source || 'manual / Excel');
+                return `<tr class="border-b border-slate-100"><td class="p-2"><b>${esc(it.stu.rollNo)}</b> ${esc(it.stu.name)}<div class="text-[10px] text-slate-400">${esc(classLabel(it.stu))}</div></td>
+                  <td class="p-2">${marks(ex)}<div class="text-[10px] text-slate-500">${how}<br>${esc(timeOf(ex.updatedAt))}</div></td>
+                  <td class="p-2">${sc ? `<b>${+sc.obt.toFixed(2)}</b> / ${sc.max}` : '—'}</td>
+                  <td class="p-2 whitespace-nowrap"><label class="mr-2"><input type="radio" name="oc-rp-${i}" value="keep" checked> Keep old</label><label><input type="radio" name="oc-rp-${i}" value="replace"> Replace</label></td></tr>`;
+            }).join('');
+            const m = document.createElement('div'); m.id = 'oc-replace';
+            m.className = 'fixed inset-0 bg-slate-900/70 z-[340] flex items-center justify-center p-3';
+            m.innerHTML = `<div class="bg-white w-full max-w-3xl rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+              <div class="bg-amber-500 text-white px-4 py-3 font-black text-sm">⚠️ ${list.length} student(s) already have a saved result</div>
+              <div class="px-4 pt-3 text-xs font-bold text-slate-600">Compare and choose for each student. "Keep old" leaves the saved result as it is.</div>
+              <div class="px-4 py-2 flex gap-2 text-[11px] font-black"><button id="oc-rp-all-k" class="px-2 py-1 rounded bg-slate-100">All: keep old</button><button id="oc-rp-all-r" class="px-2 py-1 rounded bg-amber-100 text-amber-800">All: replace</button></div>
+              <div class="overflow-y-auto px-4"><table class="w-full text-xs"><thead class="text-[10px] uppercase text-slate-500 sticky top-0 bg-white"><tr><th class="p-2 text-left">Student</th><th class="p-2 text-left">Saved result</th><th class="p-2 text-left">This sheet</th><th class="p-2 text-left">Decide</th></tr></thead><tbody>${rows}</tbody></table></div>
+              <div class="p-4 flex gap-2 border-t"><button id="oc-rp-cancel" class="px-4 py-2 rounded-lg font-black text-xs uppercase bg-slate-100 text-slate-600 hover:bg-slate-200">Cancel saving</button><button id="oc-rp-go" class="px-5 py-2 rounded-lg font-black text-xs uppercase bg-indigo-600 hover:bg-indigo-500 text-white ml-auto">Save with these choices</button></div></div>`;
+            document.body.appendChild(m);
+            const setAll = (v) => list.forEach((_, i) => { const r = m.querySelector(`input[name="oc-rp-${i}"][value="${v}"]`); if (r) r.checked = true; });
+            m.querySelector('#oc-rp-all-k').onclick = () => setAll('keep');
+            m.querySelector('#oc-rp-all-r').onclick = () => setAll('replace');
+            m.querySelector('#oc-rp-cancel').onclick = () => { m.remove(); done(null); };
+            m.querySelector('#oc-rp-go').onclick = () => {
+                const keep = new Set(list.filter((_, i) => (m.querySelector(`input[name="oc-rp-${i}"]:checked`) || {}).value !== 'replace').map(it => it.docId));
+                m.remove(); done(keep);
+            };
+        });
+    }
+
     // results saved earlier for this room (after a page reload, or by someone else)
     window.ocLoadSaved = async function () {
         const room = curRoom(), R = OC.byRoom[room.id];
         const p = document.getElementById('oc-progress'); if (p) p.innerHTML = '<div class="text-xs font-bold text-indigo-700">Loading saved results…</div>';
         try {
-            const snap = await db.collection('omr_submissions').where('omrRoomId', '==', `${activeCenter}_${OC.date}_${room.id}`).get();
+            const snap = room.direct
+                ? await db.collection('omr_submissions').where('examDate', '==', OC.date).where('center', '==', activeCenter).get()
+                : await db.collection('omr_submissions').where('omrRoomId', '==', `${activeCenter}_${OC.date}_${room.id}`).get();
             if (snap.empty) { if (p) p.innerHTML = '<div class="text-xs font-bold text-slate-500">No results saved for this room yet.</div>'; return; }
             const have = new Set(R.sheets.map(s => s.stuId));
             let added = 0;
