@@ -744,8 +744,10 @@
         }
         const secHtml = Object.keys(secs).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(k => `<span class="inline-block bg-white border border-slate-200 rounded-lg px-2 py-1 mr-1 mb-1 text-[11px] font-bold">${esc(k)}: <b>${secs[k].sh}</b> sheets / ${secs[k].p} present / ${secs[k].n} seated</span>`).join('');
         const attBadge = (s) => ({ P: '<span class="oc-pill bg-emerald-100 text-emerald-700">P</span>', A: '<span class="oc-pill bg-rose-100 text-rose-700">A</span>', NM: '<span class="oc-pill bg-amber-100 text-amber-700">—</span>' })[attOf(s)];
-        const needsLook = (s) => { const l = sheetOf[s.id] || []; return (l.length && (l.some(x => !x.savedAt) || l.length > 1)) || (attOf(s) === 'P' && !l.length) || (attOf(s) === 'A' && l.length); };
-        const rows = room.students.filter(s => inScope(s) && (!room.direct || R.sheets.length) && (!room.direct || OC.dShow === 'all' || needsLook(s))).map(s => {
+        const needsLook = (s) => { const l = sheetOf[s.id] || []; return (l.length && (l.some(x => !x.savedAt) || l.length > 1)) || (attOf(s) === 'A' && l.length); };
+        const isMissing = (s) => attOf(s) === 'P' && !(sheetOf[s.id] || []).length;
+        const dShow = OC.dShow || 'review';
+        const rows = room.students.filter(s => inScope(s) && (!room.direct || R.sheets.length) && (!room.direct || dShow === 'all' || (dShow === 'missing' ? isMissing(s) : needsLook(s)))).map(s => {
             const list = sheetOf[s.id] || [];
             const sh = list[0];
             let sheetCell = '<span class="text-slate-300 font-bold">no sheet</span>', doubts = '', mark = '', btn = '', detail = '';
@@ -791,6 +793,32 @@
     }
     window.ocRender = () => renderRoom();
     window.ocDShow = (v) => { OC.dShow = v; renderRoom(); };
+    // undo one uploaded file: delete the results it saved automatically (and their pictures), forget the file
+    window.ocRemoveFile = async function (fid) {
+        const f = (OC.inbox || {})[fid]; if (!f || OC.mode !== 'admin') return;
+        const ids = new Set(Object.values(f.sv || {}).filter(Boolean));
+        if (!confirm(`Remove "${f.name}"?\n\n${ids.size} result(s) saved from this file will be DELETED (and their sheet pictures). Results saved or changed by hand are kept.\nThe file can be uploaded again afterwards.`)) return;
+        try {
+            const snap = ids.size ? await db.collection('omr_submissions').where('examDate', '==', OC.date).where('center', '==', activeCenter).get() : { docs: [] };
+            const del = snap.docs.filter(d => { const x = d.data(); return x.autoSaved && ids.has(x.studentId) && !(x.editLog && x.editLog.length) && !x.marksOverride; });
+            const rooms = new Set();
+            for (let i = 0; i < del.length; i += 400) { const b = db.batch(); del.slice(i, i + 400).forEach(d => { b.delete(d.ref); rooms.add(d.data().omrRoomId); }); await b.commit(); }
+            del.forEach(d => { const p = d.data().scanPath; if (p) { try { firebase.storage().ref(p).delete().catch(() => {}); } catch (e) { } } });   // a picture that cannot be deleted never blocks this
+            // room status: saved count again (or not started)
+            for (const rid of rooms) {
+                const roomId = String(rid).replace(`${activeCenter}_${OC.date}_`, '');
+                const left = await db.collection('omr_submissions').where('omrRoomId', '==', rid).get();
+                if (left.empty) { await getCollection('omr_checkers').doc(OC.date).set({ status: { [roomId]: firebase.firestore.FieldValue.delete() } }, { merge: true }).catch(() => {}); delete OC.assign.status[roomId]; }
+                else await setStatus(roomId, { ...(OC.assign.status[roomId] || {}), saved: left.size, at: Date.now() });
+            }
+            await getCollection('omr_inbox').doc(OC.date).set({ files: { [fid]: firebase.firestore.FieldValue.delete() } }, { merge: true });
+            delete OC.inbox[fid];
+            const R = OC.byRoom.__ALL__;
+            if (R) R.sheets = R.sheets.filter(x => x.fid !== fid && !(x.earlier && ids.has(x.stuId)));
+            alert(`✅ Removed. ${del.length} saved result(s) deleted.${ids.size - del.length ? `\n${ids.size - del.length} kept (changed by hand or already gone).` : ''}`);
+            renderRoom();
+        } catch (e) { alert('Could not remove: ' + e.message); }
+    };
     window.ocDPanel = (v) => { OC.dPanel = OC.dPanel === v ? null : v; renderRoom(); };    // rooms / files list only when asked for
     // direct upload: files read so far (resume) + running count against the present students
     function directPanel(room, R, sheetOf) {
@@ -799,9 +827,12 @@
             const v = Object.values(f.st || {}), nS = v.filter(x => x === 's').length, nR = v.filter(x => x === 'r').length, nF = v.filter(x => x === 'f').length, left = (f.pages || 0) - v.length;
             const done = left <= 0 && !nF;
             return `<tr class="border-t border-slate-100"><td class="p-2 font-bold">${esc(f.name)}</td><td class="p-2 text-center">${v.length} / ${f.pages || '?'}</td><td class="p-2 text-center text-emerald-700 font-black">${nS}</td><td class="p-2 text-center ${nR ? 'text-amber-700 font-black' : 'text-slate-300'}">${nR}</td>
-              <td class="p-2 text-[11px] font-bold ${done ? 'text-emerald-700' : 'text-rose-600'}">${done ? '✓ finished' : `${left > 0 ? left + ' page(s) not read' : ''}${nF ? ' · ' + nF + ' failed' : ''} — choose this file again to continue`}</td><td class="p-2 text-[10px] text-slate-400">${esc(f.by || '')} · ${esc(timeOf(f.at))}</td></tr>`;
+              <td class="p-2 text-[11px] font-bold ${done ? 'text-emerald-700' : 'text-rose-600'}">${done ? '✓ finished' : `${left > 0 ? left + ' page(s) not read' : ''}${nF ? ' · ' + nF + ' failed' : ''} — choose this file again to continue`}</td><td class="p-2 text-[10px] text-slate-400">${esc(f.by || '')} · ${esc(timeOf(f.at))}</td>
+              <td class="p-2 text-right">${OC.mode === 'admin' ? `<button onclick="ocRemoveFile('${fid}')" class="px-2 py-1 rounded-md bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-black" title="Delete the results this file saved, and forget the file">🗑 Remove</button>` : ''}</td></tr>`;
         }).join('');
         const present = room.students.filter(s => attOf(s) === 'P').length;
+        const upRooms = new Set(room.students.filter(s => (sheetOf[s.id] || []).length).map(s => s._roomId));
+        const missing = room.students.filter(s => upRooms.has(s._roomId) && attOf(s) === 'P' && !(sheetOf[s.id] || []).length).length;
         const savedStu = room.students.filter(s => (sheetOf[s.id] || []).some(x => x.savedAt)).length;
         const toReview = R.sheets.filter(x => !x.savedAt).length;
         const byRoom = {};
@@ -815,7 +846,7 @@
               ${toReview ? `<span class="text-amber-700">· ⚠ ${toReview} to review</span>` : ''}
               ${unfinished ? `<span class="text-rose-600 text-xs">· ${unfinished} file(s) not finished</span>` : ''}
               <span class="ml-auto flex gap-1">${tab('rooms', '🏫 Rooms')}${files.length ? tab('files', `📄 Files ${files.length}`) : ''}
-                ${R.sheets.length ? `<span class="flex bg-slate-100 rounded-lg p-0.5 text-[11px] ml-1"><button onclick="ocDShow('review')" class="px-2.5 py-1 rounded-md ${OC.dShow !== 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">To review</button><button onclick="ocDShow('all')" class="px-2.5 py-1 rounded-md ${OC.dShow === 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">All</button></span>` : ''}</span>
+                ${R.sheets.length ? `<span class="flex bg-slate-100 rounded-lg p-0.5 text-[11px] ml-1">${[['review', `To review ${toReview}`], ['missing', `Missing ${missing}`], ['all', 'All']].map(([k, l]) => `<button onclick="ocDShow('${k}')" class="px-2.5 py-1 rounded-md ${(OC.dShow || 'review') === k ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">${l}</button>`).join('')}</span>` : ''}</span>
             </div>
             ${OC.dPanel === 'rooms' ? `<div class="mt-2">${roomChips}</div>` : ''}
             ${OC.dPanel === 'files' && files.length ? `<div class="overflow-x-auto mt-2"><table class="w-full text-xs"><thead class="text-[10px] uppercase text-slate-400"><tr><th class="p-2 text-left">File</th><th class="p-2">Pages read</th><th class="p-2">Saved</th><th class="p-2">Review</th><th class="p-2 text-left">State</th><th></th></tr></thead><tbody>${fileRows}</tbody></table></div>` : ''}
@@ -830,7 +861,7 @@
           <tr class="border-t-2 border-slate-300 bg-indigo-50/50 font-black"><td class="px-2 py-1">TOTAL</td><td class="px-2 py-1 text-center">${t.att}</td><td class="px-2 py-1 text-center text-emerald-700">${t.c}</td><td class="px-2 py-1 text-center text-rose-600">${t.w}</td><td class="px-2 py-1 text-right">${+sc.obt.toFixed(2)} / ${sc.max}</td></tr></tbody></table>`;
     }
     window.ocBack = function () { OC.roomId = null; showView(); };
-    window.ocClearRoom = function () { if (!confirm('Remove all sheets read for this room from this screen? (Saved results stay saved.)')) return; OC.byRoom[OC.roomId] = { sheets: [], failed: [], progressMarked: OC.byRoom[OC.roomId].progressMarked }; renderRoom(); };
+    window.ocClearRoom = function () { if (!confirm(curRoom().direct ? 'Clear this screen only?\n\nResults already saved stay saved. To delete what a file saved, use 📄 Files → 🗑 Remove.' : 'Remove all sheets read for this room from this screen? (Saved results stay saved.)')) return; OC.byRoom[OC.roomId] = { sheets: [], failed: [], progressMarked: OC.byRoom[OC.roomId].progressMarked }; renderRoom(); };
     window.ocRemoveSheet = function (id) { const R = OC.byRoom[OC.roomId]; R.sheets = R.sheets.filter(s => s.id !== id); match(curRoom()); renderRoom(); resolveAmbiguous(curRoom()).then(renderRoom); };
 
     // ---------------- review one sheet ----------------
