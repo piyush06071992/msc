@@ -64,9 +64,10 @@
         }
     </style>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=7"></script>
-    <script src="omr-reader.js?v=5"></script>
-    <script src="omr-qreport.js?v=1"></script>
+    <script src="omr-sheet.js?v=8"></script>
+    <script src="omr-reader.js?v=6"></script>
+    <script src="exam-score.js?v=1"></script>
+    <script src="omr-qreport.js?v=2"></script>
     <link rel="stylesheet" href="ui-scale.css?v=1">
 </head>
 <body class="min-h-screen pb-24 relative overflow-x-hidden transition-colors duration-500">
@@ -3429,7 +3430,19 @@ function parseExcelAnswerKey() {
 // questions are listed). Marking, digit columns and subject ranges are chosen here; the
 // sheet itself is drawn by omr-sheet.js (same layout later used to read scans).
 // ======================================================================
-let akRuleRows = [], akSubjRows = [], akRollCache = {};
+let akRuleRows = [], akSubjRows = [], akRollCache = {}, akChoiceRows = [];
+// choice questions: Q from–to, attempt N, which N are counted
+const AK_CHOICE_RULES = [['FIRST', 'First N attempted are checked (JEE style)'], ['BEST', 'Best N count (a wrong answer can count)'], ['BEST_POS', 'Best N count, wrong answers no minus']];
+function akRenderChoices() {
+    const el = document.getElementById('ak-choice-rows'); if (!el) return;
+    el.innerHTML = akChoiceRows.map((r, i) => `<div class="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-2">
+        Q <input type="number" min="1" value="${akEsc(r.from)}" oninput="akChoiceRows[${i}].from=+this.value;akRefresh()" class="w-16 p-1 border border-slate-300 rounded">
+        – <input type="number" min="1" value="${akEsc(r.to)}" oninput="akChoiceRows[${i}].to=+this.value;akRefresh()" class="w-16 p-1 border border-slate-300 rounded">
+        · attempt any <input type="number" min="1" value="${akEsc(r.attempt)}" oninput="akChoiceRows[${i}].attempt=+this.value;akRefresh()" class="w-14 p-1 border border-slate-300 rounded">
+        <select onchange="akChoiceRows[${i}].rule=this.value;akRefresh()" class="p-1 border border-slate-300 rounded bg-white">${AK_CHOICE_RULES.map(([v, l]) => `<option value="${v}" ${r.rule === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button type="button" onclick="akChoiceRows.splice(${i},1);akRenderChoices();akRefresh()" class="ml-auto text-rose-600 font-black px-1">✕</button></div>`).join('');
+}
+function akAddChoice() { akChoiceRows.push({ from: 1, to: 10, attempt: 6, rule: 'FIRST' }); akRenderChoices(); akRefresh(); }
 const akEsc = (v) => String(v === undefined || v === null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 function akParseRanges(text) {
     const set = new Set();
@@ -3470,6 +3483,8 @@ function akAfterParse(answers, saved) {
     document.getElementById('ak-bonus-all').value = akCompactRanges(qsOf('ALL'));
     document.getElementById('ak-bonus-att').value = akCompactRanges(qsOf('ATTEMPTED'));
     document.getElementById('ak-drop').value = akCompactRanges(qsOf('DROP'));
+    akChoiceRows = saved && Array.isArray(saved.choiceRules) ? saved.choiceRules.map(r => ({ ...r })) : [];
+    akRenderChoices();
     akOriginalAnswers = { ...answers };
     akRenderRules(); akRenderSubjects(); akRenderEditGrid(); akRefresh();
 }
@@ -3617,14 +3632,27 @@ function akCompute() {
             else bonusConfig[q] = rule;
         });
     });
+    const choiceRules = akChoiceRows.map(r => ({ from: +r.from, to: +r.to, attempt: +r.attempt, rule: r.rule || 'FIRST' }));
+    choiceRules.forEach((r, i) => {
+        const tag = `Choice Q${r.from}–${r.to}`;
+        if (!(r.from >= 1 && r.to > r.from && r.to <= total)) errors.push(`${tag}: range must be inside Q1–${total}`);
+        else if (!(r.attempt >= 1 && r.attempt < r.to - r.from + 1)) errors.push(`${tag}: "attempt" must be less than the ${r.to - r.from + 1} questions in the range`);
+        choiceRules.forEach((o, j) => { if (j > i && r.from <= o.to && o.from <= r.to) errors.push(`${tag} overlaps choice Q${o.from}–${o.to}`); });
+    });
+    if (choiceRules.length) warnings.push('Choice: ' + choiceRules.map(r => `Q${r.from}–${r.to} attempt any ${r.attempt} (${(AK_CHOICE_RULES.find(x => x[0] === r.rule) || ['', ''])[1].toLowerCase()})`).join(' · ') + ' — printed on the OMR sheet.');
     const nB = Object.values(bonusConfig).filter(r => r !== 'DROP').length, nD = Object.values(bonusConfig).filter(r => r === 'DROP').length;
     if (nB || nD) warnings.push(`${nB ? nB + ' bonus question(s)' : ''}${nB && nD ? ' · ' : ''}${nD ? nD + ' dropped question(s)' : ''} — applied to every student's result.`);
-    return { total, questions, answers, bonusConfig, errors: [...new Set(errors)], warnings, mcqLabels: legacy ? '1234' : 'ABCD', numericDigits: nd || 1, marking, subjectRanges, structure };
+    return { total, questions, answers, bonusConfig, choiceRules, errors: [...new Set(errors)], warnings, mcqLabels: legacy ? '1234' : 'ABCD', numericDigits: nd || 1, marking, subjectRanges, structure };
 }
 function akRefresh() {
     const c = akCompute();
     const nMcq = c.questions.filter(q => q.type === 'MCQ').length, nNum = c.questions.length - nMcq;
-    const maxMarks = c.structure.reduce((a, s) => { let m = 0; for (let q = s.start; q <= s.end; q++) if ((c.bonusConfig || {})[q] !== 'DROP') m += s.correctMarks; return a + m; }, 0);
+    const posOf = (q) => { const s = c.structure.find(x => q >= x.start && q <= x.end); return s ? +s.correctMarks : 0; };
+    let maxMarks = c.structure.reduce((a, s) => { let m = 0; for (let q = s.start; q <= s.end; q++) if ((c.bonusConfig || {})[q] !== 'DROP') m += s.correctMarks; return a + m; }, 0);
+    (c.choiceRules || []).forEach(r => {      // a choice range counts only N questions
+        const qs = []; for (let q = r.from; q <= r.to; q++) if ((c.bonusConfig || {})[q] !== 'DROP') qs.push(posOf(q));
+        qs.sort((a, b) => a - b).slice(0, Math.max(0, qs.length - r.attempt)).forEach(p => { maxMarks -= p; });
+    });
     let fit = '';
     try { const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: 10, mcqLabels: c.mcqLabels }); fit = L.fits ? '<span class="text-emerald-700">✓ fits one A4 sheet</span>' : `<span class="text-rose-600">✗ ${akEsc(L.reason)}</span>`; if (!L.fits) c.errors.push(L.reason); } catch (e) {}
     document.getElementById('ak-omr-summary').innerHTML = `<div class="flex flex-wrap gap-2 items-center">
@@ -3676,7 +3704,7 @@ async function akPreviewOmr(filled) {
     const code = (pgs[0] && (pgs[0].combinedCode || pgs[0].groupKey)) || (window._currentAkGroup && window._currentAkGroup.qpName) || '';
     const date = document.getElementById('manage-uploads-date').value;
     const prettyDate = date ? new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
-    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: info.digits, mcqLabels: c.mcqLabels });
+    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: info.digits, mcqLabels: c.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
     const s = info.sample;
     const data = filled ? { name: 'ANSWER KEY', rollNo: '', className: s ? s.className : '', section: '', date: prettyDate, paperCode: code, qrText: '' }
         : { name: s ? (s.name || '') : 'STUDENT NAME', rollNo: s ? String(s.rollNo || '') : '', className: s ? s.className : '', section: s ? s.section : '', seat: '', date: prettyDate, paperCode: code,
@@ -3699,7 +3727,7 @@ function akPrintPreview() {
 // (the evaluator always works marks out from the saved answers; this keeps the stored summary in step)
 async function akRescoreSaved(groupIds, omr, who) {
     if (!window.MinervaQ) return 0;
-    const key = { structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig };
+    const key = { structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules };
     let n = 0;
     for (let i = 0; i < groupIds.length; i += 10) {
         const snap = await db.collection('omr_submissions').where('groupId', 'in', groupIds.slice(i, i + 10)).get();
@@ -3746,7 +3774,7 @@ async function saveAnswerKey() {
             date: examDate,
             answers: omr.answers, // Flat dictionary of { "1": "A", "21": "25" }
             omr: { version: 2, total: omr.total, mcqLabels: omr.mcqLabels, numericDigits: omr.numericDigits, numericQuestions: omr.questions.filter(q => q.type === 'NUM').map(q => q.q) },
-            marking: omr.marking, subjectRanges: omr.subjectRanges, structure: omr.structure, bonusConfig: omr.bonusConfig,
+            marking: omr.marking, subjectRanges: omr.subjectRanges, structure: omr.structure, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
             paperGroupIds: pgs.map(p => p.id),
             updatedAt: Date.now(),
             updatedBy: who
@@ -3754,7 +3782,7 @@ async function saveAnswerKey() {
         if (mirror) {
             for (const pg of pgs) {
                 const ref = db.collection("exam_answer_keys").doc(pg.id);
-                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig,
+                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
                     omrVersion: 2, source: 'manage-uploads', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
             }
@@ -3943,6 +3971,11 @@ async function saveAnswerKey() {
                             <label>⨯ Drop (no marks, not in total)<input id="ak-drop" oninput="akRefresh()" placeholder="e.g. 30" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
                         </div>
                     </div>
+                    <div class="space-y-2">
+                        <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Choice questions <span class="normal-case tracking-normal font-bold text-slate-400">(e.g. Q21–30: attempt any 6 — printed on the OMR sheet)</span></p>
+                        <div id="ak-choice-rows" class="space-y-1.5"></div>
+                        <button type="button" onclick="akAddChoice()" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-black text-[10px] uppercase tracking-widest">+ Choice: attempt N of a question range</button>
+                    </div>
                     <div class="flex flex-wrap gap-2 pt-1">
                         <button type="button" onclick="akPreviewOmr(true)" class="px-4 py-2.5 rounded-xl bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest">👁 Answer-key OMR (filled)</button>
                         <button type="button" onclick="akPreviewOmr(false)" class="px-4 py-2.5 rounded-xl bg-white border-2 border-slate-300 text-slate-800 font-black text-[10px] uppercase tracking-widest">👁 Blank student OMR</button>
@@ -3981,8 +4014,8 @@ async function saveAnswerKey() {
             </div>
         </div>
     </div>
-    <script src="omr-check.js?v=7"></script>
-    <script src="result-lookup.js?v=2"></script>
+    <script src="omr-check.js?v=8"></script>
+    <script src="result-lookup.js?v=3"></script>
     <script src="exam-index.js?v=2"></script>
 
     <script>
