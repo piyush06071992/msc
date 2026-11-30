@@ -3256,7 +3256,20 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                 
             // FIX: Exam rooms only lock if ALL students are marked. This allows invigilators to resume partially corrupted saves.
              hasAttendanceMarked = (markedCount >= seatedStudents.length) && seatedStudents.length > 0;
-                const canModify = !isFutureDate && !hasAttendanceMarked && dateStr === todayISO;
+                // past date, not saved: the invigilator can ask the admin to unlock the room (same as class registers)
+                window.approvedEditUnlocked = false; window.activeEditTokenId = null;
+                let roomWaiting = false, roomUnlocked = false;
+                if (dateStr < todayISO && !hasAttendanceMarked && !isAdmin && activeStaff) {
+                    try {
+                        const rq = await getCollection("attendance_edit_requests").where("date", "==", dateStr).where("className", "==", "EXAM_ROOM")
+                            .where("section", "==", roomName).where("teacherEmail", "==", activeStaff.email).get();
+                        const mine = rq.docs.filter(d => d.data().requestType !== "UNMARK" && (!d.data().center || d.data().center === activeCenter));
+                        const ok = mine.find(d => d.data().status === "APPROVED");
+                        if (ok) { roomUnlocked = true; window.approvedEditUnlocked = true; window.activeEditTokenId = ok.id; }
+                        else if (mine.some(d => d.data().status === "PENDING")) roomWaiting = true;
+                    } catch (e) { console.warn("Room request check failed", e); }
+                }
+                const canModify = !isFutureDate && !hasAttendanceMarked && (dateStr === todayISO || roomUnlocked);
                 const unmarkRoomBtn = document.getElementById('unmark-daily-btn');
                 if (unmarkRoomBtn) {
                     const showUnmark = hasAttendanceMarked && currentReg.canEdit && !activeStudent && !isAdmin && !!activeStaff;
@@ -3288,10 +3301,14 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                         btn.innerHTML = "🔒 Already Saved";
                         btn.disabled = true;
                         btn.classList.add('opacity-50', 'cursor-not-allowed');
-                    } else if (dateStr < todayISO) {
-                        btn.innerHTML = "🔒 Past Date Locked";
+                    } else if (dateStr < todayISO && roomWaiting) {
+                        btn.innerHTML = "⏳ Request sent — waiting for admin to allow";
                         btn.disabled = true;
                         btn.classList.add('opacity-50', 'cursor-not-allowed');
+                    } else if (dateStr < todayISO && !roomUnlocked) {
+                        btn.innerHTML = isAdmin ? "🔒 Past Date Locked" : "📨 Past date — request admin to unlock";
+                        btn.disabled = !!isAdmin;
+                        btn.classList.toggle('opacity-50', !!isAdmin); btn.classList.toggle('cursor-not-allowed', !!isAdmin);
                     } else {
                         btn.innerHTML = "💾 Save Attendance";
                         btn.disabled = false;
@@ -4960,6 +4977,18 @@ async function saveDailyAttendance() {
     const monthKey = `${y}_${m}`;
 
     // --- EXAM ROOM ATTENDANCE DISTRIBUTION TO INCHARGE REGISTERS ---
+    if (currentReg.isExamRoom && dateStr < todayISO && window.approvedEditUnlocked !== true) {
+        const reason = prompt("This is a past date. Enter a reason to ask the admin to unlock this exam room:");
+        if (!reason) return;
+        const reqPayload = { center: activeCenter, className: "EXAM_ROOM", section: currentReg.s, subject: currentReg.sub, date: dateStr,
+            teacherEmail: activeStaff ? activeStaff.email : 'Admin', teacherName: getActiveTeacherName(), reason, examRoom: true,
+            status: "PENDING", timestamp: Date.now() };
+        getCollection("attendance_edit_requests").add(reqPayload);
+        if (navigator.onLine) sendEditRequestEmailNotification({ type: "ATTENDANCE_EDIT_REQUEST", ...reqPayload });
+        alert("✅ Request sent to Admin. You can mark this room once the admin allows it.");
+        btn.innerHTML = "⏳ Request sent — waiting for admin to allow"; btn.disabled = true; btn.classList.add('opacity-50', 'cursor-not-allowed');
+        return;
+    }
     if (currentReg.isExamRoom) {
         const roomName = currentReg.s;
         const safeRoomName = roomName.replace(/[^a-zA-Z0-9]/g, '_');
@@ -5120,6 +5149,10 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
             if (navigator.onLine) {
                 await batch.commit();
                 await bumpAttendanceMetadata(monthKey); // Force cloud and local caches to refresh
+                if (window.activeEditTokenId) {   // a past-date unlock is used once
+                    await getCollection("attendance_edit_requests").doc(window.activeEditTokenId).update({ status: "USED", usedAt: Date.now() }).catch(e => console.log(e));
+                    window.approvedEditUnlocked = false; window.activeEditTokenId = null;
+                }
             } else {
                 batch.commit().catch(e => console.log("Offline batch queued", e));
             }
@@ -6946,7 +6979,7 @@ schedule.forEach(slot => {
                                 <span class="bg-sky-100 text-sky-700 px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-widest">✏️ Correction</span>
                                 <span class="text-[10px] font-bold text-slate-400">${reqDate}</span>
                             </div>
-                            <h4 class="font-black text-slate-800 text-sm uppercase">${data.examRoom ? `🏫 Exam room ${data.section} <span class="text-purple-600">(${(data.roomStudents || []).length} students)</span>` : `${data.className} | Sec ${data.section} <span class="text-purple-600">(${data.subject})</span>`} · ${targetDate}</h4>
+                            <h4 class="font-black text-slate-800 text-sm uppercase">${data.examRoom ? `🏫 Exam room ${data.section}${(data.roomStudents || []).length ? ` <span class="text-purple-600">(${data.roomStudents.length} students)</span>` : ''}` : `${data.className} | Sec ${data.section} <span class="text-purple-600">(${data.subject})</span>`} · ${targetDate}</h4>
                             <p class="text-sm font-black text-slate-900 mt-1">#${data.rollNo || 'N/A'} ${data.studentName || data.studentId}
                                 <span class="ml-2 px-2 py-0.5 rounded ${data.newStatus === 'P' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">${lab(data.oldStatus)} → ${lab(data.newStatus)}</span></p>
                             <p class="text-[10px] font-bold text-slate-500 mt-1">Teacher: <span class="font-black text-slate-700 uppercase">${tName}</span> · Reason: <span class="italic">"${data.reason}"</span></p>
