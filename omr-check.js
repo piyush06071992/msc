@@ -391,6 +391,7 @@
         OC.roomId = roomId;
         if (!OC.byRoom[roomId]) OC.byRoom[roomId] = { sheets: [], failed: [], progressMarked: false };
         renderRoom();
+        if (roomId === '__ALL__') loadInbox().then(() => { if (OC.roomId === '__ALL__' && !OC.busy) { addEarlier(); renderRoom(); } });   // files read earlier for this date
     };
     const curRoom = () => OC.roomId === '__ALL__' ? OC.directRoom : OC.rooms.find(r => r.id === OC.roomId);
     const roomOfStu = (room, stu) => room.direct ? { id: stu._roomId, name: stu._roomName } : { id: room.id, name: room.roomName };
@@ -423,6 +424,7 @@
     window.ocUpload = async function (input) {
         const files = [...(input.files || [])]; input.value = '';
         if (!files.length) return;
+        if (OC.busy) return alert('Sheets are still being read. Wait until this upload has finished, then add the next PDF.');
         await readFiles(files.map(f => ({ file: f, pages: null })));
     };
     window.ocRetryFailed = async function () {
@@ -431,6 +433,7 @@
         await readFiles([...byFile.entries()].map(([file, pages]) => ({ file, pages })));
     };
     async function readFiles(jobs) {
+        if (curRoom().direct) return readDirect(jobs);          // direct upload: read + save page by page
         const room = curRoom(), R = OC.byRoom[room.id];
         const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div></div>` : ''; };
         const btns = document.querySelectorAll('#oc-room-actions button, #oc-room-actions label'); btns.forEach(b => b.classList.add('pointer-events-none', 'opacity-50'));
@@ -490,49 +493,200 @@
         renderRoom();
     }
 
+    // =====================================================================================
+    // BULK DIRECT UPLOAD — big PDFs (100–200 sheets each, any rooms, any order) from one PC.
+    // Page by page: read -> find the student -> if everything is certain, SAVE at once (picture too)
+    // and drop the picture from memory; otherwise keep it in the review list.
+    //   Certain = QR read, student seated, present, no doubtful bubble, no other sheet for the student,
+    //             the sheet's paper is the student's paper, and no result saved for the student yet.
+    // Progress per file is kept in omr_inbox/{date} (branch collection) under a fingerprint of the file,
+    // so choosing the same PDF again continues from the first page not done (nothing is saved twice).
+    // =====================================================================================
+    async function fileId(file) {
+        const part = async (b) => new Uint8Array(await b.arrayBuffer());
+        const head = await part(file.slice(0, 2 * 1048576)), tail = await part(file.slice(Math.max(0, file.size - 524288)));
+        const all = new Uint8Array(head.length + tail.length + 16); all.set(head); all.set(tail, head.length);
+        new DataView(all.buffer).setFloat64(head.length + tail.length, file.size);
+        const h = new Uint8Array(await crypto.subtle.digest('SHA-256', all));
+        return 'f' + [...h.slice(0, 10)].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+    async function loadInbox() {
+        try { const d = await getCollection('omr_inbox').doc(OC.date).get(); OC.inbox = d.exists ? (d.data().files || {}) : {}; } catch (e) { OC.inbox = OC.inbox || {}; }
+        return OC.inbox;
+    }
+    async function saveInbox(fid) {
+        const rec = OC.inbox[fid]; if (!rec) return;
+        try { await getCollection('omr_inbox').doc(OC.date).set({ date: OC.date, center: activeCenter, files: { [fid]: rec } }, { merge: true }); } catch (e) { console.warn('inbox not saved', e); }
+    }
+    const pageCount = async (file) => {
+        if (!((file.type === 'application/pdf') || /\.pdf$/i.test(file.name))) return 1;
+        try { const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise; const n = pdf.numPages; pdf.destroy(); return n; } catch (e) { return 1; }
+    };
+
+    // students saved by an earlier run of this date (page closed since): shown as saved, counted, not read again
+    function addEarlier() {
+        const room = OC.directRoom, R = OC.byRoom.__ALL__; if (!room || !R) return;
+        const have = new Set(R.sheets.filter(x => x.savedAt && x.stuId).map(x => x.stuId));
+        Object.values(OC.inbox || {}).forEach(f => Object.values(f.sv || {}).forEach(id => {
+            if (!id || have.has(id) || !room.students.some(x => x.id === id)) return;
+            have.add(id);
+            R.sheets.push({ id: 'E' + id, label: 'saved earlier', earlier: true, stuId: id, savedAt: f.at || 1, auto: true, keyId: '', answers: {}, doubts: [], notes: [], warnings: [], img: '' });
+        }));
+    }
+
+    async function readDirect(jobs) {
+        const room = curRoom(), R = OC.byRoom[room.id], who = me();
+        const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div></div>` : ''; };
+        try { say('Loading reader…', 0); await ensureLibs(); } catch (e) { alert('Could not load the PDF / QR reader. Check the internet connection.\n' + e.message); say(''); renderRoom(); return; }
+        if (!canEdit()) return;
+        OC.busy = true;
+        await loadInbox(); addEarlier();
+        const t0 = Date.now(); let read = 0, saved = 0, review = 0, skippedFiles = [];
+        const cands = dateKeyIds(), rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
+        let rollsOf = null;              // made once, the first time a sheet has no readable QR
+        const ownRolls = async () => {
+            if (rollsOf) return rollsOf; rollsOf = {};
+            for (const k of cands) { const key = await getKey(k), set = new Set(); for (const st of room.students) if (key && await groupFor(key, st)) set.add(digits(st.rollNo)); rollsOf[k] = set; }
+            return rollsOf;
+        };
+        const pics = []; let picBusy = 0, picFail = 0;
+        const pumpPics = () => {
+            while (picBusy < 3 && pics.length) {
+                const it = pics.shift(); picBusy++;
+                firebase.storage().ref(it.path).putString(it.img, 'data_url', { contentType: 'image/jpeg', customMetadata: { deleteAfter: shiftISO(todayISO(), KEEP_DAYS) } })
+                    .catch(() => { picFail++; }).finally(() => { picBusy--; pumpPics(); });
+            }
+        };
+        // jobs: [{file, pages}] — pages given only by "Retry failed"
+        for (const j of jobs) {
+            const file = j.file;
+            say(`Checking ${file.name}…`, 0);
+            const fid = await fileId(file);
+            const rec = OC.inbox[fid] || (OC.inbox[fid] = { name: file.name, size: file.size, pages: 0, st: {}, by: who.name, at: Date.now() });
+            rec.pages = rec.pages || await pageCount(file);
+            const todo = (j.pages || Array.from({ length: rec.pages }, (_, i) => i + 1)).filter(p => rec.st[p] !== 's');
+            if (!todo.length) { skippedFiles.push(file.name); continue; }
+            let sinceSave = 0, done = 0;
+            const handle = async (img) => {
+                done++; read++;
+                say(`${file.name}: sheet ${img.page} of ${rec.pages} · saved ${saved} · to review ${review}`, Math.round(done / todo.length * 100));
+                await new Promise(r => setTimeout(r, 0));          // keep the screen usable between pages
+                let st = 'r';
+                try {
+                    let res = await MinervaOMRReader.readSheet(img.canvas, getKey, null);
+                    if (!res.qr && !String(res.error || '').startsWith('Corner') && cands.length) {
+                        const ro = await ownRolls();
+                        res = await MinervaOMRReader.readSheet(img.canvas, getKey, { candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]), matchRoll: (roll, keyId) => !!(ro[keyId] && ro[keyId].has(roll)) });
+                        if (!res.layout && !res.error) res.error = 'QR could not be read';
+                    }
+                    R.sheets = R.sheets.filter(x => !(x.fid === fid && x.page === img.page));     // same page read again: replace, never duplicate
+                    const sh = addSheet(R, img, res);
+                    sh.fid = fid;
+                    matchSheet(room, sh);
+                    await resolveOne(room, sh);
+                    if (await autoSave(room, R, sh, who, pics)) { st = 's'; saved++; pumpPics(); } else review++;
+                } catch (e) { console.error(e); st = 'f'; R.failed.push({ file, page: img.page, label: img.label, why: e.message }); }
+                img.canvas.width = img.canvas.height = 0;
+                rec.st[img.page] = st;
+                if (st === 's') { const last = R.sheets[R.sheets.length - 1]; (rec.sv = rec.sv || {})[img.page] = last && last.stuId; }   // who it was (counts survive a closed page)
+                if (++sinceSave >= 10) { sinceSave = 0; rec.at = Date.now(); saveInbox(fid); }
+                if (read % 25 === 0) { renderRoom(); }
+            };
+            try { await MinervaOMRReader.fileToImages(file, handle, j.pages || (todo.length === rec.pages ? null : todo)); }
+            catch (e) { console.error(e); R.failed.push({ file, page: 1, label: file.name, why: 'File could not be opened: ' + e.message }); }
+            rec.at = Date.now(); await saveInbox(fid);
+        }
+        // duplicates across the whole run: the second sheet of a student goes to review
+        const count = {}; R.sheets.forEach(x => { if (x.stuId) count[x.stuId] = (count[x.stuId] || 0) + 1; });
+        R.sheets.forEach(x => { if (x.stuId && count[x.stuId] > 1 && !(x.notes || []).includes('Same student has more than one sheet')) (x.notes = x.notes || []).push('Same student has more than one sheet'); });
+        while (pics.length || picBusy) { say(`Saving sheet pictures… ${pics.length + picBusy} left`, 100); await new Promise(r => setTimeout(r, 300)); }
+        // each room the sheets came from: saved (direct upload)
+        const per = {};
+        R.sheets.forEach(x => { if (!x.savedAt || !x.stuId) return; const st = room.students.find(y => y.id === x.stuId); if (st) per[st._roomId] = (per[st._roomId] || 0) + 1; });
+        for (const rid of Object.keys(per)) await setStatus(rid, { state: 'saved', by: who.name + ' (direct upload)', email: who.email, at: Date.now(), saved: per[rid] });
+        R.lastRun = `${read} page(s) read in ${Math.round((Date.now() - t0) / 1000)} s · ${saved} saved automatically · ${review} to review` + (R.failed.length ? ` · ${R.failed.length} failed` : '') + (picFail ? ` · ${picFail} picture(s) not stored` : '') + (skippedFiles.length ? ` · already done before: ${skippedFiles.join(', ')}` : '');
+        OC.busy = false;
+        say('');
+        renderRoom();
+    }
+
+    // save one certain sheet at once; false = keep it for review (with the reason in its notes)
+    async function autoSave(room, R, sh, who, pics) {
+        if (OC.mode !== 'admin' || !sh.stuId || !sh.keyId || !sh.qr || sh.matchedByRoll || sh.error) return false;
+        if ((sh.notes || []).length || sh.doubts.length) return false;
+        const stu = room.students.find(x => x.id === sh.stuId); if (!stu) return false;
+        if (attOf(stu) !== 'P') { sh.notes.push(attOf(stu) === 'A' ? 'Marked absent in the exam room, but a sheet was found' : 'No exam room attendance marked'); return false; }
+        if (R.sheets.some(x => x !== sh && x.stuId === sh.stuId)) { sh.notes.push('Same student has more than one sheet'); return false; }
+        const key = await getKey(sh.keyId); if (!key || !key.structure) return false;
+        const groupId = await groupFor(key, stu);
+        if (!groupId) { sh.notes.push(`This sheet's paper is not ${stu.name}'s paper`); return false; }
+        const docId = `${groupId}_${ROLL(stu.rollNo)}`;
+        try {
+            const ex = await db.collection('omr_submissions').doc(docId).get();
+            if (ex.exists) { const x = ex.data(); sh.notes.push(`Already has a saved result (${x.source === 'omr-check' ? 'OMR · ' + (x.checkedBy || '') : (x.source || 'entered')}) — check, then save to replace`); return false; }
+            const it = { sh, stu, key, groupId, docId, roomId: stu._roomId, roomName: stu._roomName, auto: true };
+            const r = resultData(it, room, who, 'none');
+            await db.collection('omr_submissions').doc(docId).set(r.data);
+            if (r.scanPath && String(sh.img || '').startsWith('data:')) pics.push({ path: r.scanPath, img: sh.img });
+            sh.savedAt = Date.now(); sh.scanPath = r.scanPath; sh.auto = true; sh.img = '';     // picture leaves memory once queued for upload
+            return true;
+        } catch (e) { console.warn('auto save failed', e); sh.notes.push('Could not save automatically: ' + e.message); return false; }
+    }
+
     function addSheet(R, img, res) {
         const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: img.label, error: res.error || '', warnings: res.warnings || [],
             qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
             img: MinervaOMRReader.annotate(res, 1000), stuId: '', file: img.file, page: img.page };
         R.sheets.push(sh);
         res.canvas = null;
+        return sh;
     }
 
     // sheet -> student of this room (QR first, then the bubbled roll number)
+    function matchSheet(room, sh) {
+        if (sh.manual) return;
+        sh.notes = []; sh.stuId = ''; sh.other = null;
+        if (sh.error && !sh.keyId) return;
+        let stu = null;
+        if (sh.qr) {
+            stu = room.students.find(s => s.id && s.id === sh.qr.studentId) || room.students.find(s => digits(s.rollNo) === digits(sh.qr.roll));
+            if (sh.qr.branch && sh.qr.branch !== activeCenter) sh.notes.push(`Sheet is for ${sh.qr.branch}`);
+            // a reused absent student's sheet: the bubbled roll belongs to another student of this room
+            if (sh.roll && digits(sh.qr.roll) && sh.roll !== digits(sh.qr.roll)) {
+                const bubbled = room.students.find(s => digits(s.rollNo) === sh.roll);
+                if (bubbled) { sh.notes.push(`Printed for ${digits(sh.qr.roll)}, but roll ${sh.roll} is bubbled — given to ${bubbled.name}. Check in Review.`); stu = bubbled; }
+                else sh.notes.push(`Bubbled roll ${sh.roll} ≠ printed ${digits(sh.qr.roll)}`);
+            }
+            if (!stu) {
+                for (const r of OC.allRooms) {
+                    if (r.id === room.id) continue;
+                    const s = r.students.find(x => x.id === sh.qr.studentId || digits(x.rollNo) === digits(sh.qr.roll));
+                    if (s) { sh.other = { stu: s, roomName: r.roomName, roomId: r.id }; break; }
+                }
+                sh.notes.push(sh.other ? `Student is seated in ${sh.other.roomName}` : `Roll ${digits(sh.qr.roll)} is not seated on this date`);
+            }
+        } else if (sh.roll) stu = room.students.find(s => digits(s.rollNo) === sh.roll);
+        // the same roll number in two classes: decided later by the sheet's paper (resolveAmbiguous)
+        const rollNo = sh.qr ? digits(sh.qr.roll) : sh.roll;
+        const same = stu && !(sh.qr && sh.qr.studentId && stu.id === sh.qr.studentId) ? room.students.filter(x => digits(x.rollNo) === digits(stu.rollNo)) : [];
+        if (same.length > 1) { sh.ambiguous = same.map(x => x.id); stu = null; sh.notes.push(`Roll ${rollNo} belongs to ${same.length} students — checking the paper`); }
+        else sh.ambiguous = null;
+        if (stu) sh.stuId = stu.id;
+    }
     function match(room) {
         const R = OC.byRoom[room.id];
-        R.sheets.forEach(sh => {
-            if (sh.manual) return;
-            sh.notes = []; sh.stuId = ''; sh.other = null;
-            if (sh.error && !sh.keyId) return;
-            let stu = null;
-            if (sh.qr) {
-                stu = room.students.find(s => s.id && s.id === sh.qr.studentId) || room.students.find(s => digits(s.rollNo) === digits(sh.qr.roll));
-                if (sh.qr.branch && sh.qr.branch !== activeCenter) sh.notes.push(`Sheet is for ${sh.qr.branch}`);
-                // a reused absent student's sheet: the bubbled roll belongs to another student of this room
-                if (sh.roll && digits(sh.qr.roll) && sh.roll !== digits(sh.qr.roll)) {
-                    const bubbled = room.students.find(s => digits(s.rollNo) === sh.roll);
-                    if (bubbled) { sh.notes.push(`Printed for ${digits(sh.qr.roll)}, but roll ${sh.roll} is bubbled — given to ${bubbled.name}. Check in Review.`); stu = bubbled; }
-                    else sh.notes.push(`Bubbled roll ${sh.roll} ≠ printed ${digits(sh.qr.roll)}`);
-                }
-                if (!stu) {
-                    for (const r of OC.allRooms) {
-                        if (r.id === room.id) continue;
-                        const s = r.students.find(x => x.id === sh.qr.studentId || digits(x.rollNo) === digits(sh.qr.roll));
-                        if (s) { sh.other = { stu: s, roomName: r.roomName, roomId: r.id }; break; }
-                    }
-                    sh.notes.push(sh.other ? `Student is seated in ${sh.other.roomName}` : `Roll ${digits(sh.qr.roll)} is not seated on this date`);
-                }
-            } else if (sh.roll) stu = room.students.find(s => digits(s.rollNo) === sh.roll);
-            // the same roll number in two classes: decided later by the sheet's paper (resolveAmbiguous)
-            const rollNo = sh.qr ? digits(sh.qr.roll) : sh.roll;
-            const same = stu && !(sh.qr && sh.qr.studentId && stu.id === sh.qr.studentId) ? room.students.filter(x => digits(x.rollNo) === digits(stu.rollNo)) : [];
-            if (same.length > 1) { sh.ambiguous = same.map(x => x.id); stu = null; sh.notes.push(`Roll ${rollNo} belongs to ${same.length} students — checking the paper`); }
-            else sh.ambiguous = null;
-            if (stu) sh.stuId = stu.id;
-        });
+        R.sheets.forEach(sh => matchSheet(room, sh));
         const count = {}; R.sheets.forEach(s => { if (s.stuId) count[s.stuId] = (count[s.stuId] || 0) + 1; });
         R.sheets.forEach(s => { s.notes = s.notes || []; if (s.stuId && count[s.stuId] > 1 && !s.notes.includes('Same student has more than one sheet')) s.notes.push('Same student has more than one sheet'); });
+    }
+    async function resolveOne(room, sh) {
+        if (!sh.ambiguous || sh.manual || sh.stuId) return;
+        const key = await getKey(sh.keyId);
+        const fits = [];
+        for (const id of sh.ambiguous) { const st = room.students.find(x => x.id === id); if (st && key && await groupFor(key, st)) fits.push(st); }
+        sh.notes = (sh.notes || []).filter(n => !/checking the paper$/.test(n));
+        if (fits.length === 1) sh.stuId = fits[0].id;
+        else sh.notes.push(`Roll ${digits(sh.qr ? sh.qr.roll : sh.roll)} fits ${fits.length || sh.ambiguous.length} students — choose the student in Review`);
     }
 
     async function resolveAmbiguous(room) {
@@ -590,11 +744,14 @@
         }
         const secHtml = Object.keys(secs).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(k => `<span class="inline-block bg-white border border-slate-200 rounded-lg px-2 py-1 mr-1 mb-1 text-[11px] font-bold">${esc(k)}: <b>${secs[k].sh}</b> sheets / ${secs[k].p} present / ${secs[k].n} seated</span>`).join('');
         const attBadge = (s) => ({ P: '<span class="oc-pill bg-emerald-100 text-emerald-700">P</span>', A: '<span class="oc-pill bg-rose-100 text-rose-700">A</span>', NM: '<span class="oc-pill bg-amber-100 text-amber-700">—</span>' })[attOf(s)];
-        const rows = room.students.filter(s => inScope(s) && (!room.direct || R.sheets.length)).map(s => {
+        const needsLook = (s) => { const l = sheetOf[s.id] || []; return (l.length && (l.some(x => !x.savedAt) || l.length > 1)) || (attOf(s) === 'P' && !l.length) || (attOf(s) === 'A' && l.length); };
+        const rows = room.students.filter(s => inScope(s) && (!room.direct || R.sheets.length) && (!room.direct || OC.dShow === 'all' || needsLook(s))).map(s => {
             const list = sheetOf[s.id] || [];
             const sh = list[0];
             let sheetCell = '<span class="text-slate-300 font-bold">no sheet</span>', doubts = '', mark = '', btn = '', detail = '';
-            if (sh) {
+            if (sh && sh.earlier) {
+                sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
+            } else if (sh) {
                 const sc = sheetScore(sh);
                 sheetCell = `${sh.savedAt ? '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span>' : '<span class="text-emerald-700 font-black">✔ read</span>'}${list.length > 1 ? ' <span class="text-rose-600 font-black">×' + list.length + '</span>' : ''}${(sh.notes || []).length ? `<div class="text-[10px] text-rose-600 font-bold">${esc(sh.notes.join('; '))}</div>` : ''}${sh.matchedByRoll ? '<div class="text-[10px] text-amber-600 font-bold">matched by roll bubbles (QR unreadable)</div>' : ''}`;
                 doubts = sh.doubts.length ? `<span class="oc-pill bg-amber-100 text-amber-800">${sh.doubts.length}</span>` : '<span class="text-slate-300">0</span>';
@@ -621,9 +778,10 @@
             ${canEdit() && R.sheets.length ? `<button onclick="ocClearRoom()" class="oc-btn bg-rose-50 border border-rose-200 text-rose-700">Clear</button>` : ''}
             ${canEdit() && matched ? `<button onclick="ocSaveOpen()" class="oc-btn bg-indigo-600 hover:bg-indigo-500 text-white shadow">💾 Save ${room.direct ? 'all' : 'room'} results</button>` : ''}
           </div>
-          ${room.direct && !R.sheets.length ? `<div class="oc-card p-5 mb-3 text-sm font-bold text-slate-600">Upload the scanned sheets of <b>${esc(prettyDate(OC.date))}</b> — one big PDF or many files, any rooms, any order. Each sheet's QR (or bubbled roll number) finds the student; their room and attendance come from the seating plan. Sheets of students already saved by a room checker are shown to you before anything is replaced.</div>` : ''}
+          ${room.direct && !R.sheets.length ? `<div class="oc-card p-5 mb-3 text-sm font-bold text-slate-600">Upload the scanned sheets of <b>${esc(prettyDate(OC.date))}</b> — PDFs of 100–200 sheets each (or many files), any rooms, any order. Each sheet finds its student, room and attendance; <b>certain sheets are saved at once</b>, the rest wait below for review. If the page closes, choose the same PDF again — it continues where it stopped. A result already saved (e.g. by a room checker) is never replaced without you.</div>` : ''}
           ${st && st.state === 'saved' ? `<div class="mb-2 text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">🟢 Saved by ${esc(st.by)} · ${esc(timeOf(st.at))} · ${st.saved || 0} result(s). Uploading again and saving replaces those results.</div>` : ''}
           ${R.lastRun ? `<div class="mb-2 text-[11px] font-bold text-indigo-700">✓ ${esc(R.lastRun)}</div>` : ''}
+          ${room.direct ? directPanel(room, R, sheetOf) : ''}
           <div id="oc-progress" class="mb-2"></div>
           ${issueHtml}
           <div class="mb-2">${secHtml}</div>
@@ -633,6 +791,35 @@
           ${room.direct && !R.sheets.length ? '' : ''}<p class="text-[11px] text-slate-500 mt-3 font-bold">≈ marks change once doubts are fixed. Saved results go to the evaluator; a picture of each sheet is kept ${KEEP_DAYS} days.</p>`;
     }
     window.ocRender = () => renderRoom();
+    window.ocDShow = (v) => { OC.dShow = v; renderRoom(); };
+    // direct upload: files read so far (resume) + running count against the present students
+    function directPanel(room, R, sheetOf) {
+        const files = Object.entries(OC.inbox || {}).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+        const fileRows = files.map(([fid, f]) => {
+            const v = Object.values(f.st || {}), nS = v.filter(x => x === 's').length, nR = v.filter(x => x === 'r').length, nF = v.filter(x => x === 'f').length, left = (f.pages || 0) - v.length;
+            const done = left <= 0 && !nF;
+            return `<tr class="border-t border-slate-100"><td class="p-2 font-bold">${esc(f.name)}</td><td class="p-2 text-center">${v.length} / ${f.pages || '?'}</td><td class="p-2 text-center text-emerald-700 font-black">${nS}</td><td class="p-2 text-center ${nR ? 'text-amber-700 font-black' : 'text-slate-300'}">${nR}</td>
+              <td class="p-2 text-[11px] font-bold ${done ? 'text-emerald-700' : 'text-rose-600'}">${done ? '✓ finished' : `${left > 0 ? left + ' page(s) not read' : ''}${nF ? ' · ' + nF + ' failed' : ''} — choose this file again to continue`}</td><td class="p-2 text-[10px] text-slate-400">${esc(f.by || '')} · ${esc(timeOf(f.at))}</td></tr>`;
+        }).join('');
+        const present = room.students.filter(s => attOf(s) === 'P').length;
+        const savedStu = room.students.filter(s => (sheetOf[s.id] || []).some(x => x.savedAt)).length;
+        const toReview = R.sheets.filter(x => !x.savedAt).length;
+        const byRoom = {};
+        room.students.forEach(s => { const o = byRoom[s._roomName] || (byRoom[s._roomName] = { p: 0, done: 0, miss: [] }); if (attOf(s) === 'P') { o.p++; if ((sheetOf[s.id] || []).length) o.done++; else o.miss.push(digits(s.rollNo)); } });
+        const roomChips = Object.keys(byRoom).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(k => { const o = byRoom[k], ok = o.done >= o.p; return `<span class="inline-block mr-1 mb-1 px-2 py-1 rounded-lg border text-[11px] font-bold ${ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-white border-slate-200 text-slate-700'}" title="${ok ? '' : 'Missing: ' + esc(o.miss.join(', '))}">${esc(k)}: <b>${o.done}</b> / ${o.p}</span>`; }).join('');
+        return `<div class="oc-card p-3 mb-3">
+            <div class="flex flex-wrap items-center gap-3 text-sm font-black">
+              <span class="text-emerald-700">✓ ${savedStu} saved</span><span class="text-slate-300">|</span>
+              <span class="${toReview ? 'text-amber-700' : 'text-slate-400'}">⚠ ${toReview} to review</span><span class="text-slate-300">|</span>
+              <span class="text-slate-700">${savedStu} / ${present} present students done</span>
+              <span class="ml-auto flex bg-slate-100 rounded-lg p-0.5 text-[11px]"><button onclick="ocDShow('review')" class="px-2.5 py-1 rounded-md ${OC.dShow !== 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">To review</button><button onclick="ocDShow('all')" class="px-2.5 py-1 rounded-md ${OC.dShow === 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">All students</button></span>
+            </div>
+            <div class="mt-2">${roomChips}</div>
+            ${files.length ? `<details class="mt-2" ${files.some(([, f]) => (f.pages || 0) > Object.keys(f.st || {}).length) ? 'open' : ''}><summary class="text-[11px] font-black uppercase tracking-widest text-slate-500 cursor-pointer">Files uploaded for this date (${files.length})</summary>
+              <div class="overflow-x-auto mt-1"><table class="w-full text-xs"><thead class="text-[10px] uppercase text-slate-400"><tr><th class="p-2 text-left">File</th><th class="p-2">Pages read</th><th class="p-2">Saved</th><th class="p-2">Review</th><th class="p-2 text-left">State</th><th></th></tr></thead><tbody>${fileRows}</tbody></table></div>
+              <div class="text-[10px] font-bold text-slate-400 mt-1">The same PDF chosen again continues where it stopped; pages already saved are not read again.</div></details>` : ''}
+          </div>`;
+    }
     // subject | attempted | correct | wrong | marks  + total
     function statsTable(sc) {
         const subs = Object.keys(sc.subjects);
@@ -768,7 +955,7 @@
     // =====================================================================================
     window.ocSaveOpen = function () {
         const room = curRoom(), R = OC.byRoom[room.id];
-        const ready = R.sheets.filter(s => s.stuId && s.keyId);
+        const ready = R.sheets.filter(s => s.stuId && s.keyId && !(s.auto && s.savedAt));
         const doubts = ready.reduce((a, s) => a + s.doubts.length, 0);
         const unmatched = R.sheets.filter(s => !s.stuId && !s.other);
         const others = R.sheets.filter(s => !s.stuId && s.other && s.keyId);
@@ -813,6 +1000,25 @@
         return ex.updatedAt < lim && !(ex.unlockedAt && ex.unlockedAt >= lim);
     };
 
+    function resultData(it, room, who, dbt) {
+        const responses = { ...it.sh.answers };
+        if (dbt === 'wrong') it.sh.doubts.forEach(d => { responses[d.q] = '?'; });          // never equals the key -> wrong
+        const ovr = it.sh.overrides || {};
+        const sc = MinervaOMRReader.score(it.key, responses, null, ovr);
+        const omrStats = { subjects: {}, total: { attempted: 0, correct: 0, wrong: 0, marks: +sc.obt.toFixed(2), max: sc.max } };
+        Object.keys(sc.subjects).forEach(k => { const s = sc.subjects[k]; omrStats.subjects[k] = { attempted: s.attempted, correct: s.correct, wrong: s.wrong, marks: +s.obt.toFixed(2), max: s.max }; omrStats.total.attempted += s.attempted; omrStats.total.correct += s.correct; omrStats.total.wrong += s.wrong; });
+        const roll = ROLL(it.stu.rollNo), date = OC.date, center = activeCenter;
+        const scanPath = it.sh.img && String(it.sh.img).startsWith('data:') ? `omr_scans/${center}/${date}/${it.roomId}/${roll}.jpg` : (it.sh.scanPath || '');
+        return { scanPath, data: {
+            groupId: it.groupId, rollNo: roll, responses, source: 'omr-check', answerKeyId: it.sh.keyId,
+            studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
+            center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
+            doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
+            ...(Object.keys(ovr).length ? { marksOverride: ovr, marksOverrideBy: who.name } : {}),
+            ...(it.auto ? { autoSaved: true } : {}),
+            checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now() } };
+    }
+
     window.ocSaveGo = async function () {
         const room = curRoom(), R = OC.byRoom[room.id];
         const msg = (t) => { const e = document.getElementById('oc-save-msg'); if (e) e.innerHTML = t; };
@@ -823,6 +1029,7 @@
         const items = [];
         R.sheets.forEach(sh => {
             if (!sh.keyId) return;
+            if (sh.auto && sh.savedAt) return;               // saved by the bulk upload and not changed since
             let stu = null, roomName = room.roomName, roomId = room.id;
             if (sh.stuId) { stu = room.students.find(s => s.id === sh.stuId); if (stu && room.direct) { roomName = stu._roomName; roomId = stu._roomId; } }
             else if (sh.other && otherIds.has(sh.id)) { stu = sh.other.stu; roomName = sh.other.roomName; roomId = sh.other.roomId; }
@@ -876,23 +1083,9 @@
                 msg(`Saving results ${i + 1}–${i + part.length} of ${toSave.length}…`);
                 const batch = db.batch();
                 part.forEach(it => {
-                    const responses = { ...it.sh.answers };
-                    if (dbt === 'wrong') it.sh.doubts.forEach(d => { responses[d.q] = '?'; });          // never equals the key -> wrong
-                    const ovr = it.sh.overrides || {};
-                    const sc = MinervaOMRReader.score(it.key, responses, null, ovr);
-                    const omrStats = { subjects: {}, total: { attempted: 0, correct: 0, wrong: 0, marks: +sc.obt.toFixed(2), max: sc.max } };
-                    Object.keys(sc.subjects).forEach(k => { const s = sc.subjects[k]; omrStats.subjects[k] = { attempted: s.attempted, correct: s.correct, wrong: s.wrong, marks: +s.obt.toFixed(2), max: s.max }; omrStats.total.attempted += s.attempted; omrStats.total.correct += s.correct; omrStats.total.wrong += s.wrong; });
-                    const roll = ROLL(it.stu.rollNo);
-                    const scanPath = it.sh.img && String(it.sh.img).startsWith('data:') ? `omr_scans/${center}/${date}/${it.roomId}/${roll}.jpg` : (it.sh.scanPath || '');
-                    it.scanPath = scanPath;
-                    batch.set(db.collection('omr_submissions').doc(it.docId), {
-                        groupId: it.groupId, rollNo: roll, responses, source: 'omr-check', answerKeyId: it.sh.keyId,
-                        studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
-                        center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
-                        doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
-                        ...(Object.keys(ovr).length ? { marksOverride: ovr, marksOverrideBy: who.name } : {}),
-                        checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now()
-                    });
+                    const r = resultData(it, room, who, dbt);
+                    it.scanPath = r.scanPath;
+                    batch.set(db.collection('omr_submissions').doc(it.docId), r.data);
                 });
                 await batch.commit();
                 part.forEach(it => { it.sh.savedAt = Date.now(); it.sh.scanPath = it.scanPath; });
@@ -971,12 +1164,13 @@
                 ? await db.collection('omr_submissions').where('examDate', '==', OC.date).where('center', '==', activeCenter).get()
                 : await db.collection('omr_submissions').where('omrRoomId', '==', `${activeCenter}_${OC.date}_${room.id}`).get();
             if (snap.empty) { if (p) p.innerHTML = '<div class="text-xs font-bold text-slate-500">No results saved for this room yet.</div>'; return; }
-            const have = new Set(R.sheets.map(s => s.stuId));
+            const have = new Set(R.sheets.filter(s => !s.earlier).map(s => s.stuId));
             let added = 0;
             for (const d of snap.docs) {
                 const x = d.data();
                 if (!x.studentId || have.has(x.studentId)) continue;
                 await getKey(x.answerKeyId);
+                R.sheets = R.sheets.filter(s => !(s.earlier && s.stuId === x.studentId));      // full saved result replaces the "saved earlier" line
                 const answers = {}; Object.keys(x.responses || {}).forEach(q => { if (x.responses[q] !== '?') answers[q] = x.responses[q]; });
                 const doubts = Object.keys(x.responses || {}).filter(q => x.responses[q] === '?').map(q => ({ q: +q, type: 'MCQ', reason: 'saved as doubt', suggestion: '' }));
                 R.sheets.push({ id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, answers, doubts, overrides: x.marksOverride || {}, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
