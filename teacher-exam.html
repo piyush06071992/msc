@@ -1459,6 +1459,16 @@ window.onload = async () => {
         // ======================================================================
         function paperSyllabusArg(o) { return JSON.stringify(o).replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/</g, '&lt;'); }
         const psNorm = (v) => String(v || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+        // every branch of admin-branches (active ones; my own branch always), each in its current session
+        function teBranchCodes() {
+            const list = (window.ExamCtx && ExamCtx.branches && ExamCtx.branches.length)
+                ? ExamCtx.branches.filter(b => !(b.status && String(b.status).toUpperCase() === 'INACTIVE')).map(b => String(MinervaContext.branchCode(b)).toUpperCase())
+                : ['GHUMARWIN', 'DHARAMSHALA'];
+            const cur = String(activeCenter || '').toUpperCase();
+            if (cur && !list.includes(cur)) list.unshift(cur);
+            return list;
+        }
+        const teBranchName = (code) => { const b = (window.ExamCtx && ExamCtx.branches || []).find(x => String(MinervaContext.branchCode(x)).toUpperCase() === code); return b ? (b.name || code) : code.charAt(0) + code.slice(1).toLowerCase(); };
         const psBranchColl = (branch) => ExamCtx.prefixOf(String(branch || 'GHUMARWIN').toUpperCase()) + 'exam_schedules';
         let psState = null;
 
@@ -1906,7 +1916,7 @@ window.onload = async () => {
             try {
                 // both branches' exam dates records (2 reads); a branch without one is read the old way
                 let datesSet = new Set();
-                for (const [meta, sched] of [[ExamCtx.prefixOf("GHUMARWIN") + "exam_meta", ExamCtx.prefixOf("GHUMARWIN") + "exam_schedules"], [ExamCtx.prefixOf("DHARAMSHALA") + "exam_meta", ExamCtx.prefixOf("DHARAMSHALA") + "exam_schedules"]]) {
+                for (const [meta, sched] of teBranchCodes().map(c => [ExamCtx.prefixOf(c) + "exam_meta", ExamCtx.prefixOf(c) + "exam_schedules"])) {
                     const m = await db.collection(meta).doc('dates').get().catch(() => null);
                     if (m && m.exists && m.data().dates) Object.keys(m.data().dates).forEach(d => datesSet.add(d));
                     else (await readOnce(sched).catch(() => ({ forEach: () => {} }))).forEach(d => { if (d.data().date) datesSet.add(d.data().date); });
@@ -1932,7 +1942,9 @@ window.onload = async () => {
         }
 
         async function openExamMappingModal() {
-            document.getElementById('map-view-branch').value = "ALL";
+            const bf = document.getElementById('map-view-branch');      // branch filter: every branch of admin-branches
+            bf.innerHTML = '<option value="ALL">All Branches</option>' + teBranchCodes().map(c => `<option value="${c}">${teBranchName(c)}</option>`).join('');
+            bf.value = "ALL";
             document.getElementById('exam-mapping-modal').classList.replace('hidden', 'flex');
             await populateExamMappingDates();
             await loadExamMappingData();
@@ -2190,7 +2202,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
 
             try {
                 // 1. Fetch Teacher's Base Assignments
-                const collections = [ExamCtx.prefixOf("GHUMARWIN") + "exam_mappings", ExamCtx.prefixOf("DHARAMSHALA") + "exam_mappings"];
+                const collections = teBranchCodes().map(c => ExamCtx.prefixOf(c) + "exam_mappings");
                 const emptySnap = { forEach: () => {} };
                 const queries = [];
                 collections.forEach(coll => {
@@ -2214,10 +2226,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 // --- GHOST MAPPING FILTER & STAGED MODE SYNC ---
                 if (allDocs.length === 0) { card.classList.add('hidden'); return; }
                 const myPaperDates = [...new Set(allDocs.map(d => d.date))].slice(0, 30);   // only these days are read
-                const [validSchedSnap, validDSchedSnap] = await Promise.all([
-                    db.collection(ExamCtx.prefixOf("GHUMARWIN")+"exam_schedules").where("date", "in", myPaperDates).get().catch(()=>({forEach:()=>{}})),
-                    db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"exam_schedules").where("date", "in", myPaperDates).get().catch(()=>({forEach:()=>{}}))
-                ]);
+                const schedCodes = teBranchCodes();
+                const schedSnaps = await Promise.all(schedCodes.map(c => db.collection(ExamCtx.prefixOf(c)+"exam_schedules").where("date", "in", myPaperDates).get().catch(()=>({forEach:()=>{}}))));
                 
                 let validKeys = new Set();
                 let stagedModeLookup = {};
@@ -2243,8 +2253,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                         }
                     });
                 };
-                parseValidSched(validSchedSnap, "GHUMARWIN");
-                parseValidSched(validDSchedSnap, "DHARAMSHALA");
+                schedCodes.forEach((c, i) => parseValidSched(schedSnaps[i], c));
 
                 allDocs = allDocs.filter(d => {
                     if (!d.sections || !Array.isArray(d.sections)) return false;
@@ -2272,7 +2281,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 }));
                 const stuColl = (b) => ExamCtx.prefixOf(b) + 'students';
                 const stuSnaps = await Promise.all([...needPairs.values()].map(([b, c, sc]) => db.collection(stuColl(b)).where('className', '==', c).where('section', '==', sc).get().then(x => [b, x]).catch(() => [b, { forEach: () => {} }])));
-                let studentsMap = { GHUMARWIN: [], DHARAMSHALA: [] };
+                let studentsMap = Object.fromEntries(teBranchCodes().map(c => [c, []]));
                 stuSnaps.forEach(([b, sn]) => sn.forEach(d => { const s = d.data(); if (s.isActive !== false) (studentsMap[b] = studentsMap[b] || []).push(s); }));
 
              // 3. Group strictly by Date + Subject + ShortCode (One ShortCode = One Paper)
@@ -2391,10 +2400,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 myGroups.forEach(g => (g.sectionKeys || []).forEach(sk => { const p = sk.split('|'); if (p.length >= 3) needSecs.set(sk, p); }));
                 const stuColl = (b) => ExamCtx.prefixOf(b) + 'students';
                 const stuSnaps = await Promise.all([...needSecs.values()].map(([b, c, sc]) => db.collection(stuColl(b)).where('className', '==', c).where('section', '==', sc).get().then(x => [b, x]).catch(() => [b, { forEach: () => {} }])));
-                const [validSchedSnap, validDSchedSnap] = await Promise.all([
-                    db.collection(ExamCtx.prefixOf("GHUMARWIN")+"exam_schedules").where("date", "in", myDates).get().catch(()=>({forEach:()=>{}})),
-                    db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"exam_schedules").where("date", "in", myDates).get().catch(()=>({forEach:()=>{}}))
-                ]);
+                const schedCodes = teBranchCodes();
+                const schedSnaps = await Promise.all(schedCodes.map(c => db.collection(ExamCtx.prefixOf(c)+"exam_schedules").where("date", "in", myDates).get().catch(()=>({forEach:()=>{}}))));
 
                 let validKeys = new Set();
                 let stagedCoordModeLookup = {};
@@ -2420,10 +2427,9 @@ function renderAssignedPaperCard(r, index, totalCards) {
                         }
                     });
                 };
-                parseValidSched(validSchedSnap, "GHUMARWIN");
-                parseValidSched(validDSchedSnap, "DHARAMSHALA");
+                schedCodes.forEach((c, i) => parseValidSched(schedSnaps[i], c));
 
-                let studentsMap = { GHUMARWIN: [], DHARAMSHALA: [] };
+                let studentsMap = Object.fromEntries(teBranchCodes().map(c => [c, []]));
                 stuSnaps.forEach(([b, sn]) => sn.forEach(d => { const s = d.data(); if (s.isActive !== false) (studentsMap[b] = studentsMap[b] || []).push(s); }));
 
                 // Deduplicate admin paper groups to ignore old/stale assignments
@@ -2614,40 +2620,29 @@ async function loadExamMappingData() {
             container.innerHTML = `<div class="text-center py-32"><span class="loader border-t-indigo-600"></span><p class="text-xs font-bold text-slate-400 uppercase tracking-widest mt-3">Fetching live exam & student data...</p></div>`;
 
             try {
-               const [gSnap, dSnap, gStuSnap, dStuSnap, staffSnap, gMapSnap, dMapSnap, gStructSnap, dStructSnap] = await Promise.all([
-                    branchFilter === "ALL" || branchFilter === "GHUMARWIN" ? db.collection(ExamCtx.prefixOf("GHUMARWIN")+"exam_schedules").where("date", "==", date).get() : Promise.resolve({ empty: true, forEach: () => {} }),
-                    branchFilter === "ALL" || branchFilter === "DHARAMSHALA" ? db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"exam_schedules").where("date", "==", date).get() : Promise.resolve({ empty: true, forEach: () => {} }),
-                    readOnce(ExamCtx.prefixOf("GHUMARWIN") + "students"),
-                    readOnce(ExamCtx.prefixOf("DHARAMSHALA") + "students"),
-                    MinervaStaffCache.getApproved(db.collection("staff_applications")),
-                    branchFilter === "ALL" || branchFilter === "GHUMARWIN" ? db.collection(ExamCtx.prefixOf("GHUMARWIN")+"exam_mappings").where("date", "==", date).get() : Promise.resolve({ empty: true, forEach: () => {} }),
-                    branchFilter === "ALL" || branchFilter === "DHARAMSHALA" ? db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"exam_mappings").where("date", "==", date).get() : Promise.resolve({ empty: true, forEach: () => {} }),
-                    db.collection(ExamCtx.prefixOf("GHUMARWIN")+"institute_structure").get(),
-                    db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"institute_structure").get()
+                // every branch of admin-branches, each in its current session
+                const codes = teBranchCodes(), want = (c) => branchFilter === "ALL" || branchFilter === c, none = Promise.resolve({ empty: true, forEach: () => {} });
+                const [perBranch, staffSnap] = await Promise.all([
+                    Promise.all(codes.map(c => Promise.all([
+                        want(c) ? db.collection(ExamCtx.prefixOf(c)+"exam_schedules").where("date", "==", date).get() : none,
+                        readOnce(ExamCtx.prefixOf(c) + "students"),
+                        want(c) ? db.collection(ExamCtx.prefixOf(c)+"exam_mappings").where("date", "==", date).get() : none,
+                        db.collection(ExamCtx.prefixOf(c)+"institute_structure").get()
+                    ]))),
+                    MinervaStaffCache.getApproved(db.collection("staff_applications"))
                 ]);
            window.secCodeMap = {};
-                gStructSnap.forEach(d => {
+                codes.forEach((c, i) => perBranch[i][3].forEach(d => {
                     const s = d.data();
                     if(s.className && s.sectionName) {
                         let cName = String(s.className).trim().toUpperCase();
                         let sName = String(s.sectionName).trim().toUpperCase();
                         const codeToStore = (s.shortCode && s.shortCode.trim() !== "") ? s.shortCode.trim() : sName;
-                        window.secCodeMap[`GHUMARWIN_${cName}_${sName}`] = codeToStore;
-                        window.secCodeMap[`GHUMARWIN_${cName}_${sName.split('(')[0].trim()}`] = codeToStore;
-                        window.secCodeMap[`GHUMARWIN_${cName.replace(/(TH|ST|ND|RD)$/, '')}_${sName}`] = codeToStore;
+                        window.secCodeMap[`${c}_${cName}_${sName}`] = codeToStore;
+                        window.secCodeMap[`${c}_${cName}_${sName.split('(')[0].trim()}`] = codeToStore;
+                        window.secCodeMap[`${c}_${cName.replace(/(TH|ST|ND|RD)$/, '')}_${sName}`] = codeToStore;
                     }
-                });
-                dStructSnap.forEach(d => {
-                    const s = d.data();
-                    if(s.className && s.sectionName) {
-                        let cName = String(s.className).trim().toUpperCase();
-                        let sName = String(s.sectionName).trim().toUpperCase();
-                        const codeToStore = (s.shortCode && s.shortCode.trim() !== "") ? s.shortCode.trim() : sName;
-                        window.secCodeMap[`DHARAMSHALA_${cName}_${sName}`] = codeToStore;
-                        window.secCodeMap[`DHARAMSHALA_${cName}_${sName.split('(')[0].trim()}`] = codeToStore;
-                        window.secCodeMap[`DHARAMSHALA_${cName.replace(/(TH|ST|ND|RD)$/, '')}_${sName}`] = codeToStore;
-                    }
-                });
+                }));
                 let rawPackets = [];
                 let stagedModeByKey = {};
                 const collectPacketModes = (branch, d) => {
@@ -2667,16 +2662,10 @@ async function loadExamMappingData() {
                         });
                     }
                 };
-                if (branchFilter === "ALL" || branchFilter === "GHUMARWIN") {
-                    gSnap.forEach(d => { const data = d.data(); collectPacketModes("GHUMARWIN", data); rawPackets.push({ branch: "GHUMARWIN", id: d.id, ...data }); });
-                }
-                if (branchFilter === "ALL" || branchFilter === "DHARAMSHALA") {
-                    dSnap.forEach(d => { const data = d.data(); collectPacketModes("DHARAMSHALA", data); rawPackets.push({ branch: "DHARAMSHALA", id: d.id, ...data }); });
-                }
+                codes.forEach((c, i) => { if (want(c)) perBranch[i][0].forEach(d => { const data = d.data(); collectPacketModes(c, data); rawPackets.push({ branch: c, id: d.id, ...data }); }); });
 
-                let studentsMap = { GHUMARWIN: [], DHARAMSHALA: [] };
-                gStuSnap.forEach(d => { const s = d.data(); if (s.isActive !== false) studentsMap.GHUMARWIN.push(s); });
-                dStuSnap.forEach(d => { const s = d.data(); if (s.isActive !== false) studentsMap.DHARAMSHALA.push(s); });
+                let studentsMap = Object.fromEntries(teBranchCodes().map(c => [c, []]));
+                codes.forEach((c, i) => perBranch[i][1].forEach(d => { const s = d.data(); if (s.isActive !== false) studentsMap[c].push(s); }));
 
                 let allStaffMembers = staffSnap.docs.map(d => d.data());
 
@@ -2700,8 +2689,7 @@ async function loadExamMappingData() {
                         }
                     });
                 };
-                processMappingSnap(gMapSnap, "GHUMARWIN");
-                processMappingSnap(dMapSnap, "DHARAMSHALA");
+                codes.forEach((c, i) => processMappingSnap(perBranch[i][2], c));
 
                 let unmappedPackets = [];
                 rawPackets.forEach(p => {
@@ -2972,8 +2960,7 @@ async function loadExamMappingData() {
                                 </div>` : ''}
                                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                     <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-branch cursor-pointer">
-                                        <option value="GHUMARWIN" ${r.creatorBranch === 'GHUMARWIN' ? 'selected' : ''}>Ghumarwin</option>
-                                        <option value="DHARAMSHALA" ${r.creatorBranch === 'DHARAMSHALA' ? 'selected' : ''}>Dharamshala</option>
+                                        ${teBranchCodes().map(c => `<option value="${c}" ${r.creatorBranch === c ? 'selected' : ''}>${teBranchName(c)}</option>`).join('')}
                                     </select>
                                     <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-dept cursor-pointer">
                                         <option value="">-- Dept --</option>
@@ -3042,12 +3029,12 @@ async function loadExamMappingData() {
                     packets.forEach(p => branchesToClean.add(p.branch));
                 });
 
+             // only the branches whose rows are on screen are cleared (a branch filter must not wipe another branch's saved mappings)
              for (let sub of subjectsToClean) {
-                    const gSnap = await db.collection(ExamCtx.prefixOf("GHUMARWIN")+"exam_mappings").where("date", "==", date).where("subject", "==", sub).get();
-                    gSnap.forEach(d => batch.delete(d.ref));
-
-                    const dSnap = await db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"exam_mappings").where("date", "==", date).where("subject", "==", sub).get();
-                    dSnap.forEach(d => batch.delete(d.ref));
+                    for (const c of branchesToClean) {
+                        const old = await db.collection(ExamCtx.prefixOf(c)+"exam_mappings").where("date", "==", date).where("subject", "==", sub).get();
+                        old.forEach(d => batch.delete(d.ref));
+                    }
                 }
                 // -----------------------------------------------
 
@@ -3436,8 +3423,7 @@ let secCodes = r.packets.map(p => {
                             </div>` : ''}
                             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                 <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-branch cursor-pointer">
-                                    <option value="GHUMARWIN" ${r.creatorBranch === 'GHUMARWIN' ? 'selected' : ''}>Ghumarwin</option>
-                                    <option value="DHARAMSHALA" ${r.creatorBranch === 'DHARAMSHALA' ? 'selected' : ''}>Dharamshala</option>
+                                    ${teBranchCodes().map(c => `<option value="${c}" ${r.creatorBranch === c ? 'selected' : ''}>${teBranchName(c)}</option>`).join('')}
                                 </select>
                                 <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-dept cursor-pointer">
                                     <option value="">-- Dept --</option>
@@ -3727,10 +3713,8 @@ let secCodes = r.packets.map(p => {
             try {
                 // last 30 days + upcoming only (was: every exam ever, both branches)
                 const since = teShift(teToday(), -30);
-                const [gSnap, dSnap] = await Promise.all([
-                    db.collection(ExamCtx.prefixOf("GHUMARWIN")+"exam_schedules").where("date", ">=", since).get().catch(() => ({ forEach: () => {} })),
-                    db.collection(ExamCtx.prefixOf("DHARAMSHALA")+"exam_schedules").where("date", ">=", since).get().catch(() => ({ forEach: () => {} }))
-                ]);
+                const hodCodes = teBranchCodes();
+                const hodSnaps = await Promise.all(hodCodes.map(c => db.collection(ExamCtx.prefixOf(c)+"exam_schedules").where("date", ">=", since).get().catch(() => ({ forEach: () => {} }))));
 
                 const norm = str => (str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
                 const targetDeptNorm = norm(hodDepartment);
@@ -3774,8 +3758,7 @@ let secCodes = r.packets.map(p => {
                     });
                 };
 
-                processSnap(gSnap, "GHUMARWIN");
-                processSnap(dSnap, "DHARAMSHALA");
+                hodCodes.forEach((c, i) => processSnap(hodSnaps[i], c));
 
                const datesSet = new Set(window._hodRawEntries.map(e => e.date));
                 // Sort descending so the newest/latest dates appear at the top
