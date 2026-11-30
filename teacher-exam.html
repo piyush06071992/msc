@@ -18,7 +18,10 @@
     <script src="omr-reader.js?v=6"></script>
     <script src="exam-score.js?v=1"></script>
     <script src="omr-qreport.js?v=2"></script>
-    <script src="omr-check.js?v=11"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+    <script src="answer-key-editor.js?v=1"></script>
+    <script src="omr-check.js?v=12"></script>
     <script src="exam-index.js?v=2"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
@@ -552,6 +555,7 @@ window.onload = async () => {
                 teTask('papers', c && !c.classList.contains('hidden') ? { order: 4, icon: '📝', title: 'Papers to prepare', sub: 'Question papers assigned to you', count: isNaN(n) ? null : n, go: teGo('my-assigned-papers-card') } : null);
             });
             loadCoordinatorDuties().then(() => {
+                coordTasks();
                 const c = document.getElementById('coordinator-duties-card');
                 const n = document.querySelectorAll('#coordinator-duties-list > *').length;
                 teTask('merge', c && !c.classList.contains('hidden') ? { order: 5, icon: '🔗', title: 'Merging duties', sub: 'Paper groups you coordinate', count: n || null, go: teGo('coordinator-duties-card') } : null);
@@ -582,6 +586,7 @@ window.onload = async () => {
                 const docSnap = await db.collection("staff_applications").doc(activeStaff.uid).get();
                 if (docSnap.exists) {
                     const data = docSnap.data();
+                    window.teExamEditor = data.canManageExams === true && (data.examAccessLevel || 'edit') !== 'view';
                     if (data.canManageExams === true) {
                         document.getElementById('admin-access-banner').classList.remove('hidden');
                         sessionStorage.setItem('minervaAdminAuth', 'true');
@@ -2434,7 +2439,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
 
                 // Deduplicate admin paper groups to ignore old/stale assignments
                 let allGroups = [];
-                snap.forEach(doc => allGroups.push(doc.data()));
+                snap.forEach(doc => allGroups.push({ id: doc.id, ...doc.data() }));
                 
                 // Sort descending by timestamp locally to process newest first
                 allGroups.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -2474,6 +2479,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
 
                 // Now sort back by date ascending for UI rendering
                 latestGroups.sort((a, b) => a.date.localeCompare(b.date));
+                const myLatest = latestGroups.filter(isMine);
+                const st = await coordPaperStatus(myLatest);
 
                 let html = "";
                 latestGroups.forEach(data => {
@@ -2562,6 +2569,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                 <span class="px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest border shadow-sm ${modeColor} self-start sm:self-auto">${mode} Mode</span>
                             </div>
 
+                         ${coordStatusLine(data, st)}
                          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
                                 <div class="bg-white/70 rounded-xl p-3 border border-indigo-100 flex flex-col justify-center">
                                     <div class="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1.5">Branch Distribution</div>
@@ -2588,8 +2596,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                     <div class="font-black text-white text-sm sm:text-base tracking-widest break-words leading-relaxed" style="font-family: monospace; word-break: break-word;">${data.combinedCode || '—'}</div>
                                 </div>
                                 <div class="flex flex-row flex-wrap gap-2 w-full sm:w-auto mt-2 sm:mt-0">
-                                    <button type="button" onclick="openCoordinatorUploadModal('${data.date}', '${data.subjects ? data.subjects.join(', ') : 'COMBINED'}', '${encodeURIComponent(JSON.stringify((data.sectionKeys || []).map(sk => { let p = sk.split('|'); return {branch: p[0], className: p[1], section: p[2]}; })))}', '${safeCode}')" class="flex-1 sm:flex-none shrink-0 bg-blue-600 hover:bg-blue-500 text-white px-5 py-3 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg transition-all flex items-center justify-center gap-2 active:scale-95">
-                                        ☁️ Upload Master Paper
+                                    <button type="button" onclick="openCoordinatorUploadModal('${data.date}', '${data.subjects ? data.subjects.join(', ') : 'COMBINED'}', '${encodeURIComponent(JSON.stringify((data.sectionKeys || []).map(sk => { let p = sk.split('|'); return {branch: p[0], className: p[1], section: p[2]}; })))}', '${safeCode}', '${data.id || ''}', '${encodeURIComponent(JSON.stringify(data.subjects || []))}')" class="flex-1 sm:flex-none shrink-0 bg-blue-600 hover:bg-blue-500 text-white px-5 py-3 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg transition-all flex items-center justify-center gap-2 active:scale-95">
+                                        📄 Paper &amp; Key
                                     </button>
                                     <button type="button" onclick="copyAssignedCode(this, '${safeCode}')" class="flex-1 sm:flex-none shrink-0 bg-teal-500 hover:bg-teal-400 text-white px-5 py-3 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg transition-all flex items-center justify-center gap-2 active:scale-95">
                                         📋 Copy Final Code
@@ -3905,6 +3913,15 @@ let secCodes = r.packets.map(p => {
                         <input type="text" id="coord-upload-series" placeholder="e.g., Series A" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-blue-500 uppercase">
                     </div>
                     <div>
+                        <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">Print format</label>
+                        <select id="coord-upload-layout" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-blue-500">
+                            <option value="A4_STANDARD">Standard A4 (Portrait)</option>
+                            <option value="A3_BOOKLET">A3 Booklet (2x A4 on A3 Sheet)</option>
+                            <option value="A5_BOOKLET">A5 Booklet (2x A5 on A4 Sheet)</option>
+                            <option value="A4_HALF_SPLIT">A4 Half-Split (Bulk Cut)</option>
+                        </select>
+                    </div>
+                    <div>
                         <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">PDF File</label>
                         <input type="file" id="coord-upload-file" accept="application/pdf" class="w-full text-xs file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-[10px] file:font-black file:uppercase file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer border border-slate-300 bg-white p-1 rounded-xl h-[42px]">
                     </div>
@@ -3922,7 +3939,57 @@ let secCodes = r.packets.map(p => {
     </div>
 
     <script>
-        function openCoordinatorUploadModal(date, subject, sectionsJson, code) {
+        // ---------- PAPER & KEY (coordinator of a merged paper) ----------
+        // paper (series + print format) is stored once and linked to every section; the answer key is the
+        // same editor as admin-exam (answer-key-editor.js). A coordinator saves the key once; changes,
+        // bonus and dropped questions after that are made by admin / exam editors only.
+        const coordGroupKey = (storagePath) => btoa(encodeURIComponent((storagePath || 'NO_QP') + '|||NO_OMR')).replace(/=/g, '');
+        const coordDueDate = (date) => { const d = new Date(date + 'T00:00:00'); d.setDate(d.getDate() - 2); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+        const coordPrimary = (g) => String(((g.sectionKeys || [])[0] || '').split('|')[0] || activeCenter).toUpperCase();
+        // for my paper groups: uploaded paper(s) and saved key(s), read once per branch for all my dates
+        async function coordPaperStatus(groups) {
+            const out = {}; if (!groups.length) return out;
+            const dates = [...new Set(groups.map(g => g.date))].slice(0, 30);
+            const branches = [...new Set(groups.map(coordPrimary))];
+            const qps = {}, keys = new Set();
+            for (const b of branches) {
+                try {
+                    (await db.collection(ExamCtx.prefixOf(b) + 'question_papers').where('date', 'in', dates).get()).forEach(d => { const x = d.data(); if (x.sharedGroupCode && x.storagePath && (!x.expiresAt || x.expiresAt > Date.now())) ((qps[b + '|' + x.sharedGroupCode] = qps[b + '|' + x.sharedGroupCode] || {})[x.storagePath] = x.series || ''); });
+                    (await db.collection(ExamCtx.prefixOf(b) + 'answer_keys').where('date', 'in', dates).get()).forEach(d => keys.add(d.id));
+                } catch (e) { console.warn('paper status not loaded', e); }
+            }
+            groups.forEach(g => {
+                const papers = qps[coordPrimary(g) + '|' + g.combinedCode] || {};
+                const paths = Object.keys(papers);
+                out[g.id || g.combinedCode] = { papers: paths.length, series: Object.values(papers).filter(Boolean), keys: paths.filter(p => keys.has(coordGroupKey(p))).length };
+            });
+            window._coordStatus = { groups, out };
+            return out;
+        }
+        function coordStatusLine(g, st) {
+            const s = (st || {})[g.id || g.combinedCode] || { papers: 0, keys: 0, series: [] };
+            const due = coordDueDate(g.date), today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+            const fmt = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+            const chip = (ok, txt, warn) => `<span class="px-2.5 py-1 rounded-lg text-[10px] font-black border ${ok ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : warn ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-white text-slate-500 border-slate-200'}">${txt}</span>`;
+            return `<div class="flex flex-wrap gap-1.5 mb-3">
+                ${chip(s.papers > 0, s.papers ? `📄 Paper ✓ ${s.series.length ? '(' + s.series.join(', ') + ')' : ''}` : `📄 Paper not uploaded · due ${fmt(due)}${today > due ? ' — LATE' : ''}`, !s.papers && today >= due)}
+                ${chip(s.papers > 0 && s.keys >= s.papers, s.papers ? (s.keys >= s.papers ? '🔑 Answer key ✓' : '🔑 Answer key not added') : '🔑 Answer key (after the paper)', false)}
+            </div>`;
+        }
+        // My tasks: papers still to upload (from 7 days before the exam; late after the due date)
+        function coordTasks() {
+            const c = window._coordStatus; if (!c) return;
+            const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+            const soon = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+            const due = c.groups.filter(g => !(c.out[g.id || g.combinedCode] || {}).papers && g.date >= today && g.date <= soon);
+            const late = due.filter(g => today > coordDueDate(g.date));
+            teTask('paperdue', due.length ? { order: 2, icon: '📄', title: late.length ? `Papers to upload — ${late.length} late` : 'Papers to upload', sub: due.slice(0, 3).map(g => `${g.combinedCode || g.className} · due ${new Date(coordDueDate(g.date) + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}`).join(' | '), count: due.length, go: teGo('coordinator-duties-card') } : null);
+        }
+
+        function openCoordinatorUploadModal(date, subject, sectionsJson, code, pgId, subjectsJson) {
+            let subjects = []; try { subjects = JSON.parse(decodeURIComponent(subjectsJson || '')) || []; } catch (e) { }
+            let sections = []; try { sections = JSON.parse(decodeURIComponent(sectionsJson)) || []; } catch (e) { }
+            window._coordCtx = { date, code, pgId: pgId || '', subjects, sections, branch: String((sections[0] || {}).branch || activeCenter).toUpperCase() };
             document.getElementById('coord-upload-date').value = date;
             document.getElementById('coord-upload-subject').value = subject;
             document.getElementById('coord-upload-sections').value = sectionsJson;
@@ -3932,10 +3999,24 @@ let secCodes = r.packets.map(p => {
             document.getElementById('coord-upload-subtitle').innerText = `${subject} • ${code} • ${prettyDate}`;
             
             document.getElementById('coord-upload-series').value = "Series A";
+            document.getElementById('coord-upload-layout').value = "A4_STANDARD";
             document.getElementById('coord-upload-file').value = "";
             
             document.getElementById('coord-upload-modal').classList.replace('hidden', 'flex');
             loadCoordUploadedPapers(date, code);
+        }
+
+        // open the shared answer-key editor for one uploaded paper of my merged paper group
+        async function coordOpenKey(storagePath) {
+            const c = window._coordCtx; if (!c || typeof akOpen !== 'function') return;
+            const saved = (window._coordKeys || {})[storagePath] || null;
+            const group = { groupKey: coordGroupKey(storagePath), date: c.date, subjects: c.subjects, paperGroupIds: c.pgId ? [c.pgId] : [],
+                targets: c.sections.map(x => ({ cls: x.className, sec: x.section, sub: c.subjects[0] || '', date: c.date, branch: String(x.branch || activeCenter).toUpperCase() })) };
+            await akOpen(group, saved, {
+                readOnly: !!saved && !window.teExamEditor,
+                readOnlyText: 'The answer key is saved. Changes, bonus and dropped questions are made by the exam office (admin / exam editors).',
+                onSaved: () => { loadCoordUploadedPapers(c.date, c.code); loadCoordinatorDuties().then(coordTasks); }
+            });
         }
 
         function closeCoordinatorUploadModal() {
@@ -3992,6 +4073,9 @@ let secCodes = r.packets.map(p => {
                         uploadedAt: Date.now(),
                         expiresAt: expiresAt,
                         uploadedBy: uploaderName + " (Coordinator)",
+                        uploadedByEmail: String(activeStaff.email || '').toLowerCase(),
+                        layout: document.getElementById('coord-upload-layout').value || 'A4_STANDARD',
+                        paperGroupId: (window._coordCtx && window._coordCtx.pgId) || '',
                         sharedGroupCode: code
                     });
                 });
@@ -4016,7 +4100,7 @@ let secCodes = r.packets.map(p => {
             listDiv.innerHTML = '<div class="text-center py-6"><span class="loader border-t-blue-600"></span></div>';
             
             try {
-                const prefix = ExamCtx.prefix();
+                const prefix = ExamCtx.prefixOf((window._coordCtx && window._coordCtx.branch) || activeCenter);
                 const snap = await db.collection(prefix + "question_papers")
                     .where("date", "==", date)
                     .where("sharedGroupCode", "==", code)
@@ -4040,17 +4124,24 @@ let secCodes = r.packets.map(p => {
                     return;
                 }
 
+                // answer key of each paper (one small read each)
+                const keyOf = {};
+                await Promise.all(papers.map(async p => { try { const d = await db.collection(prefix + 'answer_keys').doc(coordGroupKey(p.storagePath)).get(); keyOf[p.storagePath] = d.exists ? d.data() : null; } catch (e) { keyOf[p.storagePath] = null; } }));
+                window._coordKeys = keyOf;
+                const layoutName = { A4_STANDARD: 'A4', A3_BOOKLET: 'A3 booklet', A5_BOOKLET: 'A5 booklet', A4_HALF_SPLIT: 'A4 half-split' };
                 listDiv.innerHTML = papers.map(p => `
                     <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between shadow-sm gap-4">
                         <div class="flex items-center gap-4">
                             <span class="text-3xl">📄</span>
                             <div>
                                 <h4 class="font-black text-slate-800 uppercase tracking-tight text-sm">Combined Master Paper <span class="text-blue-600 ml-1">(${p.series})</span></h4>
-                                <p class="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-1">Uploaded by ${p.uploadedBy}</p>
+                                <p class="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-1">Uploaded by ${p.uploadedBy} · ${layoutName[p.layout] || 'A4'}</p>
+                                <p class="text-[10px] font-black mt-1 ${keyOf[p.storagePath] ? 'text-emerald-700' : 'text-amber-700'}">${keyOf[p.storagePath] ? '🔑 Answer key saved' + (keyOf[p.storagePath].updatedBy ? ' by ' + keyOf[p.storagePath].updatedBy : '') : '🔑 No answer key yet (optional now)'}</p>
                             </div>
                         </div>
                     <div class="flex items-center gap-2 shrink-0">
                             <button onclick="window.open('${p.url}', '_blank')" class="bg-white border border-slate-200 text-slate-600 hover:text-blue-600 hover:border-blue-300 px-3 py-2 rounded-lg font-black text-[10px] uppercase transition-colors shadow-sm">👁️ View</button>
+                            <button onclick="coordOpenKey('${p.storagePath}')" class="bg-amber-500 hover:bg-amber-400 text-slate-900 px-3 py-2 rounded-lg font-black text-[10px] uppercase">${keyOf[p.storagePath] ? (window.teExamEditor ? '🔑 Edit key' : '🔑 View key') : '🔑 Add answer key'}</button>
                             <button onclick="deleteCoordinatorPaper('${p.storagePath}', '${date}', '${code}')" class="bg-white border border-slate-200 text-slate-600 hover:text-rose-600 hover:border-rose-300 hover:bg-rose-50 px-3 py-2 rounded-lg font-black text-[10px] uppercase transition-colors shadow-sm">🗑️ Delete</button>
                         </div>
                     </div>
