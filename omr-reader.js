@@ -245,8 +245,20 @@
             const lay = global.MinervaOMR.layout({ questions: qs, numericDigits: key.omr.numericDigits, rollDigits: at.rollDigits, mcqLabels: key.omr.mcqLabels, version: at.version || 3 });
             // sheet-wide thresholds from how dark an empty bubble is on this scan
             const all = [];
-            const itemScores = lay.items.map(it => it.bubbles.map(b => { const s = bubbleScore(G, map, pxmm, b); all.push(s); return s; }));
-            const rollScores = lay.roll.bubbles.map(b => bubbleScore(G, map, pxmm, b));
+            let itemScores = lay.items.map(it => it.bubbles.map(b => bubbleScore(G, map, pxmm, b)));
+            let rollScores = lay.roll.bubbles.map(b => bubbleScore(G, map, pxmm, b));
+            // printed letters / digits inside the bubbles (black print) make empty bubbles look a little dark:
+            // learn how dark an EMPTY "A", "B", "7"… is on this sheet (median of that label) and take it away
+            const labelOf = (it, b, i) => it.type === 'MCQ' ? 'M' + i : 'D' + b.value;
+            const byLabel = {};
+            lay.items.forEach((it, k) => it.bubbles.forEach((b, i) => (byLabel[labelOf(it, b, i)] = byLabel[labelOf(it, b, i)] || []).push(itemScores[k][i])));
+            lay.roll.bubbles.forEach((b, i) => (byLabel['D' + b.value] = byLabel['D' + b.value] || []).push(rollScores[i]));
+            const empty = {};
+            Object.keys(byLabel).forEach(k => { const v = byLabel[k].slice().sort((x, y) => x - y); empty[k] = v.length >= 4 ? v[Math.floor(v.length * 0.5)] : 0; });
+            const adj = (s, k) => { const e = Math.min(0.6, empty[k] || 0); return e > 0.02 ? Math.max(0, (s - e) / (1 - e)) : s; };
+            itemScores = lay.items.map((it, k) => it.bubbles.map((b, i) => adj(itemScores[k][i], labelOf(it, b, i))));
+            rollScores = lay.roll.bubbles.map((b, i) => adj(rollScores[i], 'D' + b.value));
+            itemScores.forEach(r => r.forEach(x => all.push(x)));
             const sorted = all.concat(rollScores).sort((a, b) => a - b);
             const base = sorted[Math.floor(sorted.length * 0.5)] || 0;
             const T = { faint: base + 0.16, filled: base + 0.32 };
@@ -292,8 +304,9 @@
     }
 
     // marks, same rules as the evaluator: per range correct / wrong / unattempted marks, bonus questions
-    function score(key, answers, bonusConfig) {
-        const ans = key.answers || {}, bonus = bonusConfig || key.bonusConfig || {};
+    // (DROP = question removed: no marks, not in the total; overrides[q] = marks set by hand)
+    function score(key, answers, bonusConfig, overrides) {
+        const ans = key.answers || {}, bonus = bonusConfig || key.bonusConfig || {}, ovr = overrides || {};
         const out = { obt: 0, max: 0, right: 0, wrong: 0, blank: 0, subjects: {} };
         (key.structure || []).forEach(st => {
             const sub = (st.subject || 'PAPER').toUpperCase();
@@ -305,10 +318,13 @@
                 const r = answers[q], att = r !== undefined && r !== '';
                 const ok = att && String(r).trim() === String(ans[q]).trim();
                 const b = bonus[q] || 'NONE';
+                if (b === 'DROP') continue;
                 let m;
                 if (b === 'ALL') m = pos;
                 else if (b === 'ATTEMPTED') m = att ? pos : un;
                 else m = !att ? un : (ok ? pos : neg);
+                const ov = ovr[q];
+                if (ov !== undefined && ov !== null && String(ov).trim() !== '' && !isNaN(Number(ov))) m = Number(ov);
                 if (!att) out.blank++; else { S.attempted++; if (ok) { out.right++; S.correct++; } else { out.wrong++; S.wrong++; } }
                 S.obt += m; S.max += pos; out.obt += m; out.max += pos;
             }

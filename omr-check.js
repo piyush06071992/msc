@@ -463,12 +463,19 @@
         if (pending.length) {
             const cands = dateKeyIds();
             const rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
-            const rollSet = new Set(room.students.map(s => digits(s.rollNo)));
+            // each paper accepts only the rolls of students whose section writes that paper
+            // (so a sheet without QR is read with the student's own answer key, never another paper's)
+            const rollsOf = {};
+            for (const k of cands) {
+                const key = await getKey(k), set = new Set();
+                for (const st of room.students) if (key && await groupFor(key, st)) set.add(digits(st.rollNo));
+                rollsOf[k] = set;
+            }
             let i = 0;
             for (const p of pending) {
                 i++; say(`Re-checking ${i} sheet(s) without a readable QR…`, 100);
                 try {
-                    const res = await MinervaOMRReader.readSheet(p.img.canvas, getKey, { candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]), matchRoll: (roll) => rollSet.has(roll) });
+                    const res = await MinervaOMRReader.readSheet(p.img.canvas, getKey, { candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]), matchRoll: (roll, keyId) => !!(rollsOf[keyId] && rollsOf[keyId].has(roll)) });
                     if (!res.layout && !res.error) res.error = 'QR could not be read';
                     addSheet(R, p.img, res);
                 } catch (e) { R.failed.push({ file: p.img.file, page: p.img.page, label: p.img.label, why: e.message }); }
@@ -545,7 +552,7 @@
 
     function sheetScore(sh) {
         const key = OC.keys[sh.keyId]; if (!key || !key.structure) return null;
-        return MinervaOMRReader.score(key, sh.answers);
+        return MinervaOMRReader.score(key, sh.answers, null, sh.overrides);
     }
 
     function renderRoom() {
@@ -683,12 +690,14 @@
               <div class="text-[11px] text-slate-500 mb-3">Bubbled roll: <b class="font-mono">${esc(sh.roll || (sh.rollStatus ? '(' + sh.rollStatus + ')' : '—'))}</b>${sh.qr ? ` · Printed (QR) roll: <b class="font-mono">${esc(sh.qr.roll)}</b>` : ' · QR not read'}</div>
               ${sh.keyId ? '' : '<div class="text-xs font-bold text-rose-700 mb-2">This sheet could not be read (no answer key matched), so answers cannot be checked. Check it by hand.</div>'}
               ${sh.doubts.length ? `<div class="text-xs font-black uppercase text-amber-700 mb-1">Doubtful answers — look at the picture and choose</div><table class="w-full mb-3">${doubtRows}</table>` : (sh.keyId ? '<div class="text-xs font-bold text-emerald-700 mb-3">No doubtful answers.</div>' : '')}
-              ${sh.keyId && !ro ? `<div class="flex items-center gap-2 mb-3 text-xs flex-wrap"><span class="font-black">Change any answer:</span> Q <input id="oc-eq" class="w-14 border rounded px-1 py-0.5" inputmode="numeric"> = <input id="oc-ev" class="w-20 border rounded px-1 py-0.5" placeholder="A / 25 / empty"></div>` : ''}
-              ${sc ? `<div class="text-xs font-black mb-1">Result ${sh.doubts.length ? '(before fixing doubts)' : ''}</div>${statsTable(sc)}` : ''}
-              ${ansList ? `<details class="mt-2"><summary class="text-[11px] font-black cursor-pointer">All answers read (green = correct)</summary><div class="mt-1">${ansList}</div></details>` : ''}
+              ${key ? `<div class="text-xs font-black uppercase text-slate-700 mb-1 mt-1">Question-wise ${sh.doubts.length ? '<span class="normal-case font-bold text-amber-700">(doubts count as wrong until fixed above)</span>' : ''}</div><div id="oc-qtable"></div>` : ''}
               ${ro ? '' : `<button onclick="ocReviewSave('${sh.id}')" class="mt-3 w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-lg text-xs font-black uppercase">Apply</button>`}
             </div></div></div>`;
         document.body.appendChild(m);
+        if (key && window.MinervaQ) {
+            const resp = { ...sh.answers }; sh.doubts.forEach(d => { resp[d.q] = '?'; });
+            OC._qt = { init: { ...resp }, api: MinervaQ.table(document.getElementById('oc-qtable'), { key, resp, overrides: sh.overrides || {}, canEditAnswers: !ro, canOverride: OC.mode === 'admin' }) };
+        } else OC._qt = null;
         // the chosen student must write this sheet's paper (checked when the review opens and when the student changes)
         const check = async () => {
             const box = document.getElementById('oc-paper-check'); if (!box) return;
@@ -736,10 +745,16 @@
             if (v === '') delete sh.answers[d.q]; else sh.answers[d.q] = inp ? String(parseInt(v, 10)) : v;
             return false;
         });
-        const eq = document.getElementById('oc-eq'), ev = document.getElementById('oc-ev');
-        if (eq && eq.value) {
-            const q = parseInt(eq.value, 10), v = String(ev.value || '').trim().toUpperCase();
-            if (q > 0) { if (!v) delete sh.answers[q]; else sh.answers[q] = /^\d+$/.test(v) ? String(parseInt(v, 10)) : v; sh.doubts = sh.doubts.filter(d => d.q !== q); }
+        // answers changed in the question-wise table (they win over the doubt choices above) + marks set by hand
+        if (OC._qt) {
+            const t = OC._qt.api.get(), init = OC._qt.init;
+            new Set([...Object.keys(init), ...Object.keys(t.resp)]).forEach(q => {
+                if (String(init[q] == null ? '' : init[q]) === String(t.resp[q] == null ? '' : t.resp[q])) return;
+                const v = t.resp[q];
+                if (v === undefined || v === '' || v === '?') delete sh.answers[q]; else sh.answers[q] = v;
+                sh.doubts = sh.doubts.filter(d => String(d.q) !== String(q));
+            });
+            if (OC.mode === 'admin') sh.overrides = t.overrides;
         }
         sh.edited = true; sh.savedAt = null;
         if (!sh.manual) match(room); else { const keep = sh.notes; match(room); sh.notes = keep || []; }
@@ -863,7 +878,8 @@
                 part.forEach(it => {
                     const responses = { ...it.sh.answers };
                     if (dbt === 'wrong') it.sh.doubts.forEach(d => { responses[d.q] = '?'; });          // never equals the key -> wrong
-                    const sc = MinervaOMRReader.score(it.key, responses);
+                    const ovr = it.sh.overrides || {};
+                    const sc = MinervaOMRReader.score(it.key, responses, null, ovr);
                     const omrStats = { subjects: {}, total: { attempted: 0, correct: 0, wrong: 0, marks: +sc.obt.toFixed(2), max: sc.max } };
                     Object.keys(sc.subjects).forEach(k => { const s = sc.subjects[k]; omrStats.subjects[k] = { attempted: s.attempted, correct: s.correct, wrong: s.wrong, marks: +s.obt.toFixed(2), max: s.max }; omrStats.total.attempted += s.attempted; omrStats.total.correct += s.correct; omrStats.total.wrong += s.wrong; });
                     const roll = ROLL(it.stu.rollNo);
@@ -874,6 +890,7 @@
                         studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
                         center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
                         doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
+                        ...(Object.keys(ovr).length ? { marksOverride: ovr, marksOverrideBy: who.name } : {}),
                         checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now()
                     });
                 });
@@ -962,7 +979,7 @@
                 await getKey(x.answerKeyId);
                 const answers = {}; Object.keys(x.responses || {}).forEach(q => { if (x.responses[q] !== '?') answers[q] = x.responses[q]; });
                 const doubts = Object.keys(x.responses || {}).filter(q => x.responses[q] === '?').map(q => ({ q: +q, type: 'MCQ', reason: 'saved as doubt', suggestion: '' }));
-                R.sheets.push({ id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, answers, doubts, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
+                R.sheets.push({ id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, answers, doubts, overrides: x.marksOverride || {}, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
                 added++;
             }
             if (p) p.innerHTML = `<div class="text-xs font-bold text-indigo-700">${added} saved result(s) loaded${snap.size - added ? `, ${snap.size - added} already on screen` : ''}.</div>`;

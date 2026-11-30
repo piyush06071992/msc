@@ -85,7 +85,7 @@
 
     const esc = (v) => String(v === undefined || v === null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const f = (n) => Math.round(n * 100) / 100;
-    const INK = '#ea7080';   // light red: disappears on colour scans, prints as light grey in black & white
+    const INK = '#000';      // black print (the reader compares each bubble with the empty ones on the same sheet)
 
     // ---------------------------------------------------------------------------------
     // The sheet as a list of drawing steps (mm). "fixed" steps are the same for every
@@ -135,16 +135,12 @@
             const len = to - from, n = Math.max(1, Math.floor(len / unitW)), slot = len / n;
             for (let k = 0; k < n; k++) {
                 const c = from + slot * (k + 0.5);
-                fixed.push(rot ? { t: 'text', x: at, y: c, s: brandText, size: BS, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: slot - 4, rot }
-                               : { t: 'text', x: c, y: at, s: brandText, size: BS, bold: true, fill: '#9ca3af', anchor: 'middle', maxW: slot - 4 });
-                if (k < n - 1) { const dot = from + slot * (k + 1); fixed.push(rot ? { t: 'circle', cx: at - (rot < 0 ? 0.55 : -0.55), cy: dot, r: 0.35, fill: '#9ca3af' } : { t: 'circle', cx: dot, cy: at - 0.55, r: 0.35, fill: '#9ca3af' }); }
+                fixed.push(rot ? { t: 'text', x: at, y: c, s: brandText, size: BS, bold: true, fill: '#000', anchor: 'middle', maxW: slot - 4, rot }
+                               : { t: 'text', x: c, y: at, s: brandText, size: BS, bold: true, fill: '#000', anchor: 'middle', maxW: slot - 4 });
+                if (k < n - 1) { const dot = from + slot * (k + 1); fixed.push(rot ? { t: 'circle', cx: at - (rot < 0 ? 0.55 : -0.55), cy: dot, r: 0.35, fill: '#000' } : { t: 'circle', cx: dot, cy: at - 0.55, r: 0.35, fill: '#000' }); }
             }
         };
-        run(SX0 + 2, SX1 - 2, SY0, 0);            // top: between the side lines
-        run(SX0 + 2, SX1 - 2, SY1, 0);            // bottom
-        run(SY0 + 2, SY1 - 2, SX0, -90);          // left (reads bottom to top)
-        run(SY0 + 2, SY1 - 2, SX1, 90);           // right (reads top to bottom)
-        [[SX0, SY0 - 0.55], [SX1, SY0 - 0.55], [SX0, SY1 - 0.55], [SX1, SY1 - 0.55]].forEach(([x, y]) => fixed.push({ t: 'circle', cx: x, cy: y, r: 0.45, fill: '#9ca3af' }));
+        run(SY0 + 2, SY1 - 2, SX0, -90);          // left side only (reads bottom to top)
         // written fields, pre-printed with the student's details
         const field = (label, x, y, w, h, val) => {
             fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });

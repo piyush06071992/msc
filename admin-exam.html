@@ -64,8 +64,9 @@
         }
     </style>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=6"></script>
-    <script src="omr-reader.js?v=3"></script>
+    <script src="omr-sheet.js?v=7"></script>
+    <script src="omr-reader.js?v=4"></script>
+    <script src="omr-qreport.js?v=1"></script>
     <link rel="stylesheet" href="ui-scale.css?v=1">
 </head>
 <body class="min-h-screen pb-24 relative overflow-x-hidden transition-colors duration-500">
@@ -95,7 +96,6 @@
         </div>
 <div class="flex items-center gap-2 w-full sm:w-auto justify-end">
             <button onclick="openStaging()" class="ax-top-btn bg-orange-500 hover:bg-orange-400 border-orange-400">➕ <span>Stage new</span></button>
-            <button onclick="window.location.href='evaluator.html'" title="OMR checking is in the Evaluator" class="ax-top-btn bg-rose-600 hover:bg-rose-500 border-rose-500">📷 <span class="hidden sm:inline">OMR (Evaluator)</span></button>
         </div>
     </header>
 
@@ -116,7 +116,7 @@
                     <button class="ax-menu-i" onclick="toggleAxMenu(false);openMasterUploadModal()"><span>☁️</span><b>Upload Exam PDF</b><i>Question papers and OMR files</i></button>
                     <button class="ax-menu-i" onclick="toggleAxMenu(false);openMasterUploadsManager()"><span>📂</span><b>Manage Uploads</b><i>Uploaded papers, 🔑 answer keys</i></button></div>
                 <div><div class="ax-menu-h">Checking &amp; results</div>
-                    <button class="ax-menu-i" onclick="window.location.href='evaluator.html'"><span>📷</span><b>OMR Checking</b><i>Now in the Evaluator: room-wise or direct upload</i></button>
+                    
                     <button class="ax-menu-i" onclick="toggleAxMenu(false);openResultLookup()"><span>🔍</span><b>Student result</b><i>Find by roll / name, correct a result</i></button>
                     <button class="ax-menu-i" onclick="window.location.href='evaluator.html'"><span>📝</span><b>Evaluator</b><i>Results, report cards</i></button>
                     <button class="ax-menu-i" onclick="toggleAxMenu(false);openExportModal()"><span>📊</span><b>Export</b><i>Exam schedule to Excel</i></button></div>
@@ -3466,6 +3466,10 @@ function akAfterParse(answers, saved) {
     const numLens = vals.filter(v => AK_NUM_RE.test(v) && !/^[1-4]$/.test(v)).map(v => v.replace(/[^0-9]/g, '').length);
     document.getElementById('ak-num-digits').value = (o && o.numericDigits) || Math.max(1, ...numLens, 1);
     document.getElementById('ak-omr-box').classList.remove('hidden');
+    const bc = (saved && saved.bonusConfig) || {}, qsOf = (r) => Object.keys(bc).filter(q => bc[q] === r).map(Number);
+    document.getElementById('ak-bonus-all').value = akCompactRanges(qsOf('ALL'));
+    document.getElementById('ak-bonus-att').value = akCompactRanges(qsOf('ATTEMPTED'));
+    document.getElementById('ak-drop').value = akCompactRanges(qsOf('DROP'));
     akOriginalAnswers = { ...answers };
     akRenderRules(); akRenderSubjects(); akRenderEditGrid(); akRefresh();
 }
@@ -3604,12 +3608,23 @@ function akCompute() {
         if (last && last.end === q - 1 && last.type === t && last.subject === subject && last.correctMarks === mk.c && last.wrongMarks === mk.w && last.unattemptedMarks === mk.u) last.end = q;
         else structure.push({ subject, start: q, end: q, type: t, correctMarks: mk.c, wrongMarks: mk.w, unattemptedMarks: mk.u, ...(t === 'Numeric' ? { digits: nd } : { options: 4, labels: legacy ? '1,2,3,4' : 'A,B,C,D' }) });
     });
-    return { total, questions, answers, errors: [...new Set(errors)], warnings, mcqLabels: legacy ? '1234' : 'ABCD', numericDigits: nd || 1, marking, subjectRanges, structure };
+    const bonusConfig = {};
+    [['ak-bonus-all', 'ALL'], ['ak-bonus-att', 'ATTEMPTED'], ['ak-drop', 'DROP']].forEach(([id, rule]) => {
+        const el = document.getElementById(id); if (!el) return;
+        akParseRanges(el.value).forEach(q => {
+            if (q < 1 || q > total) errors.push(`${rule === 'DROP' ? 'Drop' : 'Bonus'}: Q${q} is outside Q1–${total}`);
+            else if (bonusConfig[q]) errors.push(`Q${q} is in two bonus / drop lists`);
+            else bonusConfig[q] = rule;
+        });
+    });
+    const nB = Object.values(bonusConfig).filter(r => r !== 'DROP').length, nD = Object.values(bonusConfig).filter(r => r === 'DROP').length;
+    if (nB || nD) warnings.push(`${nB ? nB + ' bonus question(s)' : ''}${nB && nD ? ' · ' : ''}${nD ? nD + ' dropped question(s)' : ''} — applied to every student's result.`);
+    return { total, questions, answers, bonusConfig, errors: [...new Set(errors)], warnings, mcqLabels: legacy ? '1234' : 'ABCD', numericDigits: nd || 1, marking, subjectRanges, structure };
 }
 function akRefresh() {
     const c = akCompute();
     const nMcq = c.questions.filter(q => q.type === 'MCQ').length, nNum = c.questions.length - nMcq;
-    const maxMarks = c.structure.reduce((a, s) => a + s.correctMarks * (s.end - s.start + 1), 0);
+    const maxMarks = c.structure.reduce((a, s) => { let m = 0; for (let q = s.start; q <= s.end; q++) if ((c.bonusConfig || {})[q] !== 'DROP') m += s.correctMarks; return a + m; }, 0);
     let fit = '';
     try { const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: 10, mcqLabels: c.mcqLabels }); fit = L.fits ? '<span class="text-emerald-700">✓ fits one A4 sheet</span>' : `<span class="text-rose-600">✗ ${akEsc(L.reason)}</span>`; if (!L.fits) c.errors.push(L.reason); } catch (e) {}
     document.getElementById('ak-omr-summary').innerHTML = `<div class="flex flex-wrap gap-2 items-center">
@@ -3680,6 +3695,28 @@ function akPrintPreview() {
     w.document.close(); w.focus(); setTimeout(() => w.print(), 400);
 }
 
+// saved results of these paper groups: subject-wise marks worked out again with the new key / bonus / drop
+// (the evaluator always works marks out from the saved answers; this keeps the stored summary in step)
+async function akRescoreSaved(groupIds, omr, who) {
+    if (!window.MinervaQ) return 0;
+    const key = { structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig };
+    let n = 0;
+    for (let i = 0; i < groupIds.length; i += 10) {
+        const snap = await db.collection('omr_submissions').where('groupId', 'in', groupIds.slice(i, i + 10)).get();
+        const docs = snap.docs.filter(d => { const x = d.data(); return !x.isDirectImport && x.responses && Object.keys(x.responses).length; });
+        for (let j = 0; j < docs.length; j += 400) {
+            const batch = db.batch();
+            docs.slice(j, j + 400).forEach(d => {
+                const x = d.data();
+                const st = MinervaQ.stats(MinervaQ.score(key, x.responses, x.marksOverride || {}));
+                batch.update(d.ref, { omrStats: st, keyRescoredAt: Date.now(), keyRescoredBy: who });
+            });
+            await batch.commit(); n += Math.min(400, docs.length - j);
+        }
+    }
+    return n;
+}
+
 async function saveAnswerKey() {
     const answerData = window._tempGlobalAnswers;
     if (!answerData) return alert("No parsed answers to save.");
@@ -3709,7 +3746,7 @@ async function saveAnswerKey() {
             date: examDate,
             answers: omr.answers, // Flat dictionary of { "1": "A", "21": "25" }
             omr: { version: 2, total: omr.total, mcqLabels: omr.mcqLabels, numericDigits: omr.numericDigits, numericQuestions: omr.questions.filter(q => q.type === 'NUM').map(q => q.q) },
-            marking: omr.marking, subjectRanges: omr.subjectRanges, structure: omr.structure,
+            marking: omr.marking, subjectRanges: omr.subjectRanges, structure: omr.structure, bonusConfig: omr.bonusConfig,
             paperGroupIds: pgs.map(p => p.id),
             updatedAt: Date.now(),
             updatedBy: who
@@ -3717,13 +3754,14 @@ async function saveAnswerKey() {
         if (mirror) {
             for (const pg of pgs) {
                 const ref = db.collection("exam_answer_keys").doc(pg.id);
-                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers,
+                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig,
                     omrVersion: 2, source: 'manage-uploads', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
             }
         }
 
-        alert("✅ Answer Key Saved Successfully!" + (pgs.length ? (mirror ? `\nAlso used by the evaluator for ${pgs.length} paper group(s).` : '\nThe evaluator keeps its old key.') : "\n(No matching paper group found in the Paper Group Engine, so the evaluator was not updated.)"));
+        const rescored = mirror && pgs.length ? await akRescoreSaved(pgs.map(p => p.id), omr, who) : 0;
+        alert("✅ Answer Key Saved Successfully!" + (rescored ? `\n${rescored} saved result(s) worked out again with this key.` : '') + (pgs.length ? (mirror ? `\nAlso used by the evaluator for ${pgs.length} paper group(s).` : '\nThe evaluator keeps its old key.') : "\n(No matching paper group found in the Paper Group Engine, so the evaluator was not updated.)"));
         closeAnswerKeyModal();
         fetchMasterUploadsForDate(); // Refresh UI to show the View AK button instantly
     } catch(e) {
@@ -3897,6 +3935,14 @@ async function saveAnswerKey() {
                         <div id="ak-subj-rows" class="space-y-1.5"></div>
                         <button type="button" onclick="akAddSubject()" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-black text-[10px] uppercase tracking-widest">+ Add subject range</button>
                     </div>
+                    <div class="space-y-2">
+                        <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Bonus / dropped questions <span class="normal-case tracking-normal font-bold text-slate-400">(for everyone; can be changed after the exam — saved results are worked out again)</span></p>
+                        <div class="grid sm:grid-cols-3 gap-2 text-[11px] font-bold text-slate-700">
+                            <label>★ Bonus to everyone<input id="ak-bonus-all" oninput="akRefresh()" placeholder="e.g. 12, 40-41" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
+                            <label>★ Bonus if attempted<input id="ak-bonus-att" oninput="akRefresh()" placeholder="e.g. 7" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
+                            <label>⨯ Drop (no marks, not in total)<input id="ak-drop" oninput="akRefresh()" placeholder="e.g. 30" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
+                        </div>
+                    </div>
                     <div class="flex flex-wrap gap-2 pt-1">
                         <button type="button" onclick="akPreviewOmr(true)" class="px-4 py-2.5 rounded-xl bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest">👁 Answer-key OMR (filled)</button>
                         <button type="button" onclick="akPreviewOmr(false)" class="px-4 py-2.5 rounded-xl bg-white border-2 border-slate-300 text-slate-800 font-black text-[10px] uppercase tracking-widest">👁 Blank student OMR</button>
@@ -3935,8 +3981,8 @@ async function saveAnswerKey() {
             </div>
         </div>
     </div>
-    <script src="omr-check.js?v=6"></script>
-    <script src="result-lookup.js?v=1"></script>
+    <script src="omr-check.js?v=7"></script>
+    <script src="result-lookup.js?v=2"></script>
     <script src="exam-index.js?v=2"></script>
 
     <script>
