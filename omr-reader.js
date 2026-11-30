@@ -55,9 +55,11 @@
         // colour or grey scan?
         let colourful = 0, n = 0;
         for (let i = 0; i < rgba.length; i += 4 * 97) { const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2]; if (r - Math.max(g, b) > 40) colourful++; n++; }
-        const useRed = colourful / n > 0.002;                          // red print visible -> drop it out with the red channel
+        const useRed = colourful / n > 0.002;                          // (only reported: a colour scan)
+        // darkest colour channel of each pixel: black, blue AND red pen / pencil all count as marks.
+        // (The old light-red print inside the bubbles is taken away later with the empty-bubble correction.)
         const grey = new Uint8Array(W * H);
-        for (let i = 0, j = 0; j < grey.length; i += 4, j++) grey[j] = useRed ? rgba[i] : (rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114);
+        for (let i = 0, j = 0; j < grey.length; i += 4, j++) { const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2]; grey[j] = r < g ? (r < b ? r : b) : (g < b ? g : b); }
         return { grey, W, H, rgba, useRed };
     }
 
