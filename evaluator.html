@@ -7,11 +7,16 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="minerva-context.js?v=1"></script>
+    <script src="exam-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-storage-compat.js"></script>
     <!-- SheetJS -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+    <script src="omr-sheet.js?v=6"></script>
+    <script src="omr-reader.js?v=3"></script>
     <!-- Chart.js for Beautiful Analytics -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
@@ -84,6 +89,8 @@
             <button onclick="switchViewMode('eval')" id="tab-btn-eval" class="hidden text-blue-200 hover:text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all">Import Excel Scores</button>
             <button onclick="switchViewMode('manual')" id="tab-btn-manual" class="text-fuchsia-200 hover:text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all bg-fuchsia-600/20 border border-fuchsia-400/30">Manual Entry</button>
         <button onclick="switchViewMode('results')" id="tab-btn-results" class="text-blue-200 hover:text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all">Results Hub</button>
+            <button onclick="evOpenOmr()" id="omr-check-btn" class="hidden bg-rose-600 hover:bg-rose-500 text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all shadow-sm border border-rose-500 ml-2">📷 OMR Checking</button>
+            <button onclick="evOpenLookup()" id="rl-btn" class="hidden bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all shadow-sm border border-indigo-500 ml-2" title="Find a student's result and correct it">🔍 Student result</button>
             <button onclick="openExamAuthModal()" id="exam-auth-btn" class="hidden bg-purple-600 text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all shadow-sm border border-purple-500 ml-2">🔐 Delegations</button>
             <button onclick="switchViewMode('incidents')" id="tab-btn-incidents" class="hidden bg-rose-600 text-white px-4 py-2 rounded-lg font-black text-xs uppercase tracking-wider transition-all shadow-sm border border-rose-500 ml-2">🚩 Incidents</button>
         </div>
@@ -879,10 +886,7 @@ window.onload = async () => {
                 isAdmin = true;
                 activeCenter = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
                 document.getElementById('user-role-badge').innerText = `Admin Authority • ${activeCenter}`;
-                const rlBtn = document.createElement('button');   // admin: find a student's result and correct it
-                rlBtn.innerHTML = '🔍 Student result'; rlBtn.onclick = () => openResultLookup();
-                rlBtn.className = 'fixed bottom-5 right-5 z-[200] bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest shadow-2xl';
-                document.body.appendChild(rlBtn);
+                evShowOmrTools();   // OMR checking + student result (correction)
                 const tBlock = document.getElementById('templates-admin-block');
                 if (tBlock) tBlock.classList.remove('hidden');
                 const authBtn = document.getElementById('exam-auth-btn');
@@ -906,6 +910,8 @@ window.onload = async () => {
                 try {
                     const staffDoc = await db.collection("staff_applications").where("email", "==", activeStaff.email).get();
                    if (!staffDoc.empty && staffDoc.docs[0].data().canManageExams === true) {
+                        window.examAccessLevel = staffDoc.docs[0].data().examAccessLevel || 'edit';
+                        evShowOmrTools();
                         // Unlock for Delegated Staff
                         document.getElementById('tab-btn-eval').style.display = 'inline-block';
                         switchViewMode('eval');
@@ -931,6 +937,28 @@ window.onload = async () => {
             }
         };
         
+        // ---------- OMR checking (moved here from admin-exam) + student result correction ----------
+        // Admin and staff with exam rights (canManageExams). Editors get Room-wise + Direct upload;
+        // viewers only see. Room checkers keep using their teacher portal.
+        function evShowOmrTools() {
+            ['omr-check-btn', 'rl-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.classList.remove('hidden'); });
+        }
+        // branch collections for the OMR tools: same branch + session rules as admin-exam
+        function getCollection(name) {
+            const globalCollections = ['configs', 'staff_applications', 'system_metadata', 'attendance_edit_requests'];
+            if (globalCollections.includes(name)) return db.collection(name);
+            if (window.ExamCtx && ExamCtx.ready && String((ExamCtx.branch && MinervaContext.branchCode(ExamCtx.branch)) || '').toUpperCase() === String(activeCenter).toUpperCase()) return db.collection(ExamCtx.coll(name));
+            return db.collection(activeCenter === "GHUMARWIN" ? name : activeCenter.toLowerCase() + '_' + name);
+        }
+        async function evCtx() {
+            const code = window.ExamCtx && ExamCtx.branch ? String(MinervaContext.branchCode(ExamCtx.branch)).toUpperCase() : '';
+            if (window.ExamCtx && (!ExamCtx.ready || code !== String(activeCenter).toUpperCase())) {
+                try { await ExamCtx.init({ canSwitch: isAdmin, branchSelectId: '__ev_no_select__' }); } catch (e) { console.warn('Branch/session not loaded', e); }
+            }
+        }
+        async function evOpenOmr() { await evCtx(); openOmrCheck({ choose: true }); }
+        async function evOpenLookup() { await evCtx(); openResultLookup(); }
+
         async function generateReportCards() {
             if (currentExamResults.length === 0) return alert("No evaluated results available to generate report cards.");
             
@@ -6217,6 +6245,7 @@ alert(`✅ Action successful. Student exam ${decision}.`);
             }
         }
     </script>
+    <script src="omr-check.js?v=6"></script>
     <script src="result-lookup.js?v=1"></script>
 </body>
 </html>
