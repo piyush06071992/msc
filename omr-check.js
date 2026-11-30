@@ -778,20 +778,20 @@
             ${canEdit() && R.sheets.length ? `<button onclick="ocClearRoom()" class="oc-btn bg-rose-50 border border-rose-200 text-rose-700">Clear</button>` : ''}
             ${canEdit() && matched ? `<button onclick="ocSaveOpen()" class="oc-btn bg-indigo-600 hover:bg-indigo-500 text-white shadow">💾 Save ${room.direct ? 'all' : 'room'} results</button>` : ''}
           </div>
-          ${room.direct && !R.sheets.length ? `<div class="oc-card p-5 mb-3 text-sm font-bold text-slate-600">Upload the scanned sheets of <b>${esc(prettyDate(OC.date))}</b> — PDFs of 100–200 sheets each (or many files), any rooms, any order. Each sheet finds its student, room and attendance; <b>certain sheets are saved at once</b>, the rest wait below for review. If the page closes, choose the same PDF again — it continues where it stopped. A result already saved (e.g. by a room checker) is never replaced without you.</div>` : ''}
           ${st && st.state === 'saved' ? `<div class="mb-2 text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">🟢 Saved by ${esc(st.by)} · ${esc(timeOf(st.at))} · ${st.saved || 0} result(s). Uploading again and saving replaces those results.</div>` : ''}
           ${R.lastRun ? `<div class="mb-2 text-[11px] font-bold text-indigo-700">✓ ${esc(R.lastRun)}</div>` : ''}
           ${room.direct ? directPanel(room, R, sheetOf) : ''}
           <div id="oc-progress" class="mb-2"></div>
           ${issueHtml}
-          <div class="mb-2">${secHtml}</div>
-          <div class="oc-card overflow-x-auto"><table class="oc-t w-full text-xs"><thead class="text-[10px] uppercase tracking-widest text-slate-500"><tr>
+          ${room.direct ? '' : `<div class="mb-2">${secHtml}</div>`}
+          ${room.direct && !R.sheets.length ? '' : `<div class="oc-card overflow-x-auto"><table class="oc-t w-full text-xs"><thead class="text-[10px] uppercase tracking-widest text-slate-500"><tr>
             <th class="p-2 text-left">${room.direct ? 'Room · Seat' : 'Seat'}</th><th class="p-2 text-left">Roll</th><th class="p-2 text-left">Name</th><th class="p-2 text-left">Class</th><th class="p-2">Att.</th><th class="p-2 text-left">Sheet</th><th class="p-2">Doubts</th><th class="p-2 text-right">Marks</th><th></th></tr></thead>
-            <tbody>${rows}${extra}</tbody></table></div>
-          ${room.direct && !R.sheets.length ? '' : ''}<p class="text-[11px] text-slate-500 mt-3 font-bold">≈ marks change once doubts are fixed. Saved results go to the evaluator; a picture of each sheet is kept ${KEEP_DAYS} days.</p>`;
+            <tbody>${rows}${extra}</tbody></table></div>`}
+          ${room.direct ? '' : `<p class="text-[11px] text-slate-500 mt-3 font-bold">≈ marks change once doubts are fixed. Saved results go to the evaluator; a picture of each sheet is kept ${KEEP_DAYS} days.</p>`}`;
     }
     window.ocRender = () => renderRoom();
     window.ocDShow = (v) => { OC.dShow = v; renderRoom(); };
+    window.ocDPanel = (v) => { OC.dPanel = OC.dPanel === v ? null : v; renderRoom(); };    // rooms / files list only when asked for
     // direct upload: files read so far (resume) + running count against the present students
     function directPanel(room, R, sheetOf) {
         const files = Object.entries(OC.inbox || {}).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
@@ -807,17 +807,18 @@
         const byRoom = {};
         room.students.forEach(s => { const o = byRoom[s._roomName] || (byRoom[s._roomName] = { p: 0, done: 0, miss: [] }); if (attOf(s) === 'P') { o.p++; if ((sheetOf[s.id] || []).length) o.done++; else o.miss.push(digits(s.rollNo)); } });
         const roomChips = Object.keys(byRoom).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(k => { const o = byRoom[k], ok = o.done >= o.p; return `<span class="inline-block mr-1 mb-1 px-2 py-1 rounded-lg border text-[11px] font-bold ${ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-white border-slate-200 text-slate-700'}" title="${ok ? '' : 'Missing: ' + esc(o.miss.join(', '))}">${esc(k)}: <b>${o.done}</b> / ${o.p}</span>`; }).join('');
+        const unfinished = files.filter(([, f]) => (f.pages || 0) > Object.values(f.st || {}).filter(x => x !== 'f').length).length;
+        const tab = (k, label) => `<button onclick="ocDPanel('${k}')" class="px-2.5 py-1 rounded-md text-[11px] font-black ${OC.dPanel === k ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${label}</button>`;
         return `<div class="oc-card p-3 mb-3">
-            <div class="flex flex-wrap items-center gap-3 text-sm font-black">
-              <span class="text-emerald-700">✓ ${savedStu} saved</span><span class="text-slate-300">|</span>
-              <span class="${toReview ? 'text-amber-700' : 'text-slate-400'}">⚠ ${toReview} to review</span><span class="text-slate-300">|</span>
-              <span class="text-slate-700">${savedStu} / ${present} present students done</span>
-              <span class="ml-auto flex bg-slate-100 rounded-lg p-0.5 text-[11px]"><button onclick="ocDShow('review')" class="px-2.5 py-1 rounded-md ${OC.dShow !== 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">To review</button><button onclick="ocDShow('all')" class="px-2.5 py-1 rounded-md ${OC.dShow === 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">All students</button></span>
+            <div class="flex flex-wrap items-center gap-2 text-sm font-black">
+              <span class="text-slate-800">${savedStu} / ${present} done</span>
+              ${toReview ? `<span class="text-amber-700">· ⚠ ${toReview} to review</span>` : ''}
+              ${unfinished ? `<span class="text-rose-600 text-xs">· ${unfinished} file(s) not finished</span>` : ''}
+              <span class="ml-auto flex gap-1">${tab('rooms', '🏫 Rooms')}${files.length ? tab('files', `📄 Files ${files.length}`) : ''}
+                ${R.sheets.length ? `<span class="flex bg-slate-100 rounded-lg p-0.5 text-[11px] ml-1"><button onclick="ocDShow('review')" class="px-2.5 py-1 rounded-md ${OC.dShow !== 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">To review</button><button onclick="ocDShow('all')" class="px-2.5 py-1 rounded-md ${OC.dShow === 'all' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}">All</button></span>` : ''}</span>
             </div>
-            <div class="mt-2">${roomChips}</div>
-            ${files.length ? `<details class="mt-2" ${files.some(([, f]) => (f.pages || 0) > Object.keys(f.st || {}).length) ? 'open' : ''}><summary class="text-[11px] font-black uppercase tracking-widest text-slate-500 cursor-pointer">Files uploaded for this date (${files.length})</summary>
-              <div class="overflow-x-auto mt-1"><table class="w-full text-xs"><thead class="text-[10px] uppercase text-slate-400"><tr><th class="p-2 text-left">File</th><th class="p-2">Pages read</th><th class="p-2">Saved</th><th class="p-2">Review</th><th class="p-2 text-left">State</th><th></th></tr></thead><tbody>${fileRows}</tbody></table></div>
-              <div class="text-[10px] font-bold text-slate-400 mt-1">The same PDF chosen again continues where it stopped; pages already saved are not read again.</div></details>` : ''}
+            ${OC.dPanel === 'rooms' ? `<div class="mt-2">${roomChips}</div>` : ''}
+            ${OC.dPanel === 'files' && files.length ? `<div class="overflow-x-auto mt-2"><table class="w-full text-xs"><thead class="text-[10px] uppercase text-slate-400"><tr><th class="p-2 text-left">File</th><th class="p-2">Pages read</th><th class="p-2">Saved</th><th class="p-2">Review</th><th class="p-2 text-left">State</th><th></th></tr></thead><tbody>${fileRows}</tbody></table></div>` : ''}
           </div>`;
     }
     // subject | attempted | correct | wrong | marks  + total
