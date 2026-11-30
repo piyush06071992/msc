@@ -3229,6 +3229,8 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                     );
                     
                     const expectedExamSub = examSlot ? (examSlot.subject || examSlot.title) : "EXAM";
+                    if (index === 0) window._examRoomStudents = [];
+                    window._examRoomStudents.push({ id: stu.id, c: stu.className, s: stu.section, exam: expectedExamSub });
                     const exactKey = `${normMatch(stu.className)}|${normMatch(stu.section)}|${normMatch(expectedExamSub)}`;
 
                     // 2. Try to fetch the exact exam record
@@ -3254,7 +3256,26 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                 
             // FIX: Exam rooms only lock if ALL students are marked. This allows invigilators to resume partially corrupted saves.
              hasAttendanceMarked = (markedCount >= seatedStudents.length) && seatedStudents.length > 0;
-                const canModify = !isFutureDate && !hasAttendanceMarked && dateStr === todayISO;
+                // past date, not saved: the invigilator can ask the admin to unlock the room (same as class registers)
+                window.approvedEditUnlocked = false; window.activeEditTokenId = null;
+                let roomWaiting = false, roomUnlocked = false;
+                if (dateStr < todayISO && !hasAttendanceMarked && !isAdmin && activeStaff) {
+                    try {
+                        const rq = await getCollection("attendance_edit_requests").where("date", "==", dateStr).where("className", "==", "EXAM_ROOM")
+                            .where("section", "==", roomName).where("teacherEmail", "==", activeStaff.email).get();
+                        const mine = rq.docs.filter(d => d.data().requestType !== "UNMARK" && (!d.data().center || d.data().center === activeCenter));
+                        const ok = mine.find(d => d.data().status === "APPROVED");
+                        if (ok) { roomUnlocked = true; window.approvedEditUnlocked = true; window.activeEditTokenId = ok.id; }
+                        else if (mine.some(d => d.data().status === "PENDING")) roomWaiting = true;
+                    } catch (e) { console.warn("Room request check failed", e); }
+                }
+                const canModify = !isFutureDate && !hasAttendanceMarked && (dateStr === todayISO || roomUnlocked);
+                const unmarkRoomBtn = document.getElementById('unmark-daily-btn');
+                if (unmarkRoomBtn) {
+                    const showUnmark = hasAttendanceMarked && currentReg.canEdit && !activeStudent && !isAdmin && !!activeStaff;
+                    unmarkRoomBtn.classList.toggle('hidden', !showUnmark);
+                    unmarkRoomBtn.classList.toggle('flex', showUnmark);
+                }
 
                const btn = document.getElementById('save-daily-btn');
                 const waBtn = document.getElementById('btn-whatsapp-share');
@@ -3280,10 +3301,14 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                         btn.innerHTML = "🔒 Already Saved";
                         btn.disabled = true;
                         btn.classList.add('opacity-50', 'cursor-not-allowed');
-                    } else if (dateStr < todayISO) {
-                        btn.innerHTML = "🔒 Past Date Locked";
+                    } else if (dateStr < todayISO && roomWaiting) {
+                        btn.innerHTML = "⏳ Request sent — waiting for admin to allow";
                         btn.disabled = true;
                         btn.classList.add('opacity-50', 'cursor-not-allowed');
+                    } else if (dateStr < todayISO && !roomUnlocked) {
+                        btn.innerHTML = isAdmin ? "🔒 Past Date Locked" : "📨 Past date — request admin to unlock";
+                        btn.disabled = !!isAdmin;
+                        btn.classList.toggle('opacity-50', !!isAdmin); btn.classList.toggle('cursor-not-allowed', !!isAdmin);
                     } else {
                         btn.innerHTML = "💾 Save Attendance";
                         btn.disabled = false;
@@ -4952,6 +4977,18 @@ async function saveDailyAttendance() {
     const monthKey = `${y}_${m}`;
 
     // --- EXAM ROOM ATTENDANCE DISTRIBUTION TO INCHARGE REGISTERS ---
+    if (currentReg.isExamRoom && dateStr < todayISO && window.approvedEditUnlocked !== true) {
+        const reason = prompt("This is a past date. Enter a reason to ask the admin to unlock this exam room:");
+        if (!reason) return;
+        const reqPayload = { center: activeCenter, className: "EXAM_ROOM", section: currentReg.s, subject: currentReg.sub, date: dateStr,
+            teacherEmail: activeStaff ? activeStaff.email : 'Admin', teacherName: getActiveTeacherName(), reason, examRoom: true,
+            status: "PENDING", timestamp: Date.now() };
+        getCollection("attendance_edit_requests").add(reqPayload);
+        if (navigator.onLine) sendEditRequestEmailNotification({ type: "ATTENDANCE_EDIT_REQUEST", ...reqPayload });
+        alert("✅ Request sent to Admin. You can mark this room once the admin allows it.");
+        btn.innerHTML = "⏳ Request sent — waiting for admin to allow"; btn.disabled = true; btn.classList.add('opacity-50', 'cursor-not-allowed');
+        return;
+    }
     if (currentReg.isExamRoom) {
         const roomName = currentReg.s;
         const safeRoomName = roomName.replace(/[^a-zA-Z0-9]/g, '_');
@@ -5112,6 +5149,10 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
             if (navigator.onLine) {
                 await batch.commit();
                 await bumpAttendanceMetadata(monthKey); // Force cloud and local caches to refresh
+                if (window.activeEditTokenId) {   // a past-date unlock is used once
+                    await getCollection("attendance_edit_requests").doc(window.activeEditTokenId).update({ status: "USED", usedAt: Date.now() }).catch(e => console.log(e));
+                    window.approvedEditUnlocked = false; window.activeEditTokenId = null;
+                }
             } else {
                 batch.commit().catch(e => console.log("Offline batch queued", e));
             }
@@ -5408,6 +5449,12 @@ async function requestUnmarkAttendance() {
                     requestType: "UNMARK",
                     timestamp: Date.now()
                 };
+                if (currentReg.isExamRoom) {
+                    // exam room: the marks live in each student's own section registers (Class Incharge + exam register)
+                    reqPayload.examRoom = true;
+                    reqPayload.roomStudents = (window._examRoomStudents || []).slice();
+                    if (!reqPayload.roomStudents.length) return alert("Room student list not loaded. Please reopen the room and try again.");
+                }
 
                 await getCollection("attendance_edit_requests").add(reqPayload);
                 if(navigator.onLine) sendEditRequestEmailNotification({ type: "ATTENDANCE_UNMARK_REQUEST", ...reqPayload });
@@ -5512,6 +5559,7 @@ async function requestUnmarkAttendance() {
             const { reqId, dateStr, c, s, sub } = activeUnmarkReq;
             const [y, m] = dateStr.split('-');
             const monthKey = `${y}_${m}`;
+            if (c === 'EXAM_ROOM') return executeAdminUnmarkExamRoom(reqId, dateStr, monthKey);
             const docId = `att_${activeCenter}_${normDoc(c)}_${normDoc(s)}_${normDoc(sub)}_${monthKey}`;
             const docRef = getCollection("attendance_records").doc(docId);
 
@@ -5539,6 +5587,47 @@ async function requestUnmarkAttendance() {
             } catch(e) {
                 console.error(e);
                 alert("Failed to unmark attendance.");
+                closeUnmarkModal();
+            }
+        }
+
+        // Exam room unmark: remove only this room's students from their sections' registers for that date
+        // (Class Incharge + the exam register); a register left empty for that date loses the date.
+        async function executeAdminUnmarkExamRoom(reqId, dateStr, monthKey) {
+            const timerContainerText = document.getElementById('unmark-countdown-container').querySelector('p');
+            if (timerContainerText) timerContainerText.innerHTML = "Deleting from Cloud... <span class='loader border-rose-500 border-top-transparent w-4 h-4 inline-block ml-2'></span>";
+            try {
+                const reqDoc = await db.collection("attendance_edit_requests").doc(reqId).get();
+                const list = (reqDoc.exists && reqDoc.data().roomStudents) || [];
+                if (!list.length) throw new Error("This request has no room student list.");
+                const byDoc = {};
+                list.forEach(st => ['CLASS INCHARGE', st.exam || 'EXAM'].forEach(sub => {
+                    const id = `att_${activeCenter}_${normDoc(st.c)}_${normDoc(st.s)}_${normDoc(sub)}_${monthKey}`;
+                    (byDoc[id] = byDoc[id] || new Set()).add(st.id);
+                }));
+                for (const [docId, ids] of Object.entries(byDoc)) {
+                    const ref = getCollection("attendance_records").doc(docId);
+                    const snap = await ref.get();
+                    if (!snap.exists) continue;
+                    const day = ((snap.data().records || {})[dateStr]) || {};
+                    const left = Object.keys(day).filter(k => !ids.has(k));
+                    if (!Object.keys(day).some(k => ids.has(k))) continue;
+                    if (left.length) {
+                        const args = [];
+                        ids.forEach(sid => { if (sid in day) args.push(new firebase.firestore.FieldPath('records', dateStr, sid), firebase.firestore.FieldValue.delete()); });
+                        await ref.update(...args);
+                    } else {
+                        await ref.update(new firebase.firestore.FieldPath('records', dateStr), firebase.firestore.FieldValue.delete());
+                    }
+                }
+                await db.collection("attendance_edit_requests").doc(reqId).update({ status: "APPROVED_AND_UNMARKED", approvedAt: Date.now() });
+                await bumpAttendanceMetadata(monthKey);
+                closeUnmarkModal();
+                alert(`✅ Exam room attendance unmarked (${list.length} students). The invigilator can mark it again.`);
+                loadAttendanceEditRequests();
+            } catch (e) {
+                console.error(e);
+                alert("Failed to unmark exam room attendance: " + e.message);
                 closeUnmarkModal();
             }
         }
@@ -6890,7 +6979,7 @@ schedule.forEach(slot => {
                                 <span class="bg-sky-100 text-sky-700 px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-widest">✏️ Correction</span>
                                 <span class="text-[10px] font-bold text-slate-400">${reqDate}</span>
                             </div>
-                            <h4 class="font-black text-slate-800 text-sm uppercase">${data.className} | Sec ${data.section} <span class="text-purple-600">(${data.subject})</span> · ${targetDate}</h4>
+                            <h4 class="font-black text-slate-800 text-sm uppercase">${data.examRoom ? `🏫 Exam room ${data.section}${(data.roomStudents || []).length ? ` <span class="text-purple-600">(${data.roomStudents.length} students)</span>` : ''}` : `${data.className} | Sec ${data.section} <span class="text-purple-600">(${data.subject})</span>`} · ${targetDate}</h4>
                             <p class="text-sm font-black text-slate-900 mt-1">#${data.rollNo || 'N/A'} ${data.studentName || data.studentId}
                                 <span class="ml-2 px-2 py-0.5 rounded ${data.newStatus === 'P' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">${lab(data.oldStatus)} → ${lab(data.newStatus)}</span></p>
                             <p class="text-[10px] font-bold text-slate-500 mt-1">Teacher: <span class="font-black text-slate-700 uppercase">${tName}</span> · Reason: <span class="italic">"${data.reason}"</span></p>
