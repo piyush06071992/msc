@@ -31,7 +31,8 @@
         return x.updatedAt < lim && !(x.unlockedAt && x.unlockedAt >= lim);
     };
     // evaluator rules: per range correct / wrong / unattempted marks, bonus questions
-    function score(key, resp) {
+    function score(key, resp, ovr) {
+        if (window.MinervaQ) { const q = MinervaQ.score(key, resp, ovr); return { ...q, att: q.attempted, cor: q.correct, wr: q.wrong, subjects: Object.fromEntries(Object.entries(q.subjects).map(([k, t]) => [k, { ...t, att: t.attempted, cor: t.correct, wr: t.wrong }])) }; }
         const ans = key.answers || {}, bonus = key.bonusConfig || {};
         const out = { obt: 0, max: 0, subjects: {}, att: 0, cor: 0, wr: 0 };
         (key.structure || []).forEach(st => {
@@ -142,7 +143,7 @@
             let marks = '—', max = '';
             if (x.isCancelled) marks = '<span class="text-rose-600">CANCELLED</span>';
             else if (x.isDirectImport) { const v = Object.values(x.directScores || {}); marks = v.reduce((a, b) => a + (parseFloat(b) || 0), 0); }
-            else if (x.key) { const sc = score(x.key, x.responses || {}); marks = +sc.obt.toFixed(2); max = ' / ' + sc.max; }
+            else if (x.key) { const sc = score(x.key, x.responses || {}, x.marksOverride); marks = +sc.obt.toFixed(2); max = ' / ' + sc.max; }
             const lk = locked(x) && !w.realAdmin;
             return `<tr class="border-t border-slate-100"><td class="p-3 font-bold whitespace-nowrap">${esc(x.date)}</td><td class="p-3 text-xs">${esc((x.grp && (x.grp.combinedCode || x.grp.title || x.grp.type)) || x.groupId)}</td>
                 <td class="p-3 text-xs">${x.isDirectImport ? 'Marks entered' : (x.source === 'omr-check' ? 'OMR sheet' : 'Answers')}</td><td class="p-3 text-right font-black">${marks}<span class="text-slate-400 font-bold">${max}</span></td>
@@ -165,21 +166,16 @@
             return;
         }
         if (!x.key) { box.innerHTML = '<div class="text-rose-600 font-bold text-sm">The answer key of this exam is missing, so answers cannot be checked here.</div>'; return; }
-        const total = Math.max(0, ...(x.key.structure || []).map(s => s.end || 0));
-        const resp = x.responses || {}, ans = x.key.answers || {};
+        const resp = x.responses || {};
         RL.editing = { i, resp: { ...resp } };
-        const cells = Array.from({ length: total }, (_, k) => k + 1).map(q => {
-            const r = resp[q] === undefined ? '' : resp[q];
-            const ok = r !== '' && String(r).trim() === String(ans[q]).trim();
-            return `<label class="flex items-center gap-1 text-[11px] font-mono"><span class="w-7 text-right text-slate-400">${q}</span><input data-q="${q}" value="${esc(r)}" oninput="rlLive()" class="rl-ans w-12 border rounded px-1 py-0.5 text-center font-bold ${r === '' ? 'border-slate-200' : ok ? 'border-emerald-400 bg-emerald-50' : 'border-rose-300 bg-rose-50'}"><span class="text-[9px] text-slate-400 w-6">${esc(ans[q])}</span></label>`;
-        }).join('');
         box.innerHTML = `<div class="bg-white border-2 border-indigo-200 rounded-2xl p-4">
             <div class="flex items-center gap-2 flex-wrap mb-2"><div class="font-black">Correct answers · ${esc(x.date)}</div>${x.scanPath ? `<button onclick="rlPic('${esc(x.scanPath)}')" class="bg-slate-100 hover:bg-slate-200 px-3 py-1 rounded-lg text-[10px] font-black uppercase">🖼 Sheet picture</button>` : ''}<div id="rl-live" class="ml-auto text-sm font-black text-indigo-700"></div></div>
-            <div class="text-[11px] font-bold text-slate-500 mb-2">Student's answer in each box (MCQ letter or number; empty = not attempted). The small grey value is the key.</div>
+            <div class="text-[11px] font-bold text-slate-500 mb-2">Change the student's answer (letter or number; empty = not attempted), or type marks to set them by hand.</div>
             <div id="rl-pic"></div>
-            <div class="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-x-2 gap-y-1 max-h-[40vh] overflow-y-auto border border-slate-100 rounded-xl p-2">${cells}</div>
+            <div id="rl-qtable"></div>
             <input id="rl-reason" placeholder="Reason (e.g. re-checked on student's request)" class="w-full border-2 border-slate-200 rounded-lg px-3 py-2 text-sm font-bold my-2">
             <button onclick="rlSave(${i})" class="w-full bg-indigo-600 text-white py-2.5 rounded-xl text-xs font-black uppercase">💾 Save correction</button></div>`;
+        RL.qt = MinervaQ.table(document.getElementById('rl-qtable'), { key: x.key, resp, overrides: x.marksOverride || {}, canEditAnswers: true, canOverride: true, onChange: () => rlLive() });
         rlLive();
         box.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
@@ -188,13 +184,10 @@
         try { const url = await firebase.storage().ref(path).getDownloadURL(); el.innerHTML = `<img src="${url}" class="w-full max-w-xl mx-auto mb-2 border rounded-lg">`; }
         catch (e) { el.innerHTML = '<div class="text-xs font-bold text-slate-400 mb-2">Picture no longer kept (pictures are kept 7 days).</div>'; }
     };
-    function readResp() {
-        const r = {};
-        document.querySelectorAll('.rl-ans').forEach(inp => { const v = inp.value.trim().toUpperCase(); if (v !== '') r[inp.dataset.q] = /^\d+$/.test(v) ? String(parseInt(v, 10)) : v; });
-        return r;
-    }
+    const readResp = () => RL.qt ? RL.qt.get().resp : {};
+    const readOvr = () => RL.qt ? RL.qt.get().overrides : {};
     window.rlLive = function () {
-        const x = RL.subs[RL.editing.i]; const sc = score(x.key, readResp()), old = score(x.key, x.responses || {});
+        const x = RL.subs[RL.editing.i]; const sc = score(x.key, readResp(), readOvr()), old = score(x.key, x.responses || {}, x.marksOverride);
         document.getElementById('rl-live').innerHTML = `Marks: ${+old.obt.toFixed(2)} → <span class="${sc.obt === old.obt ? '' : 'text-emerald-600'}">${+sc.obt.toFixed(2)}</span> / ${sc.max}`;
     };
     window.rlSave = async function (i) {
@@ -208,10 +201,12 @@
             document.querySelectorAll('.rl-direct').forEach(inp => { const v = inp.value.trim(); ds[inp.dataset.sub] = isNaN(+v) || v === '' ? v : +v; });
             upd.directScores = ds;
         } else {
-            const resp = readResp();
+            const resp = readResp(), ovr = readOvr();
             upd.responses = resp;
+            upd.marksOverride = Object.keys(ovr).length ? ovr : firebase.firestore.FieldValue.delete();
+            if (JSON.stringify(ovr) !== JSON.stringify(x.marksOverride || {})) upd.marksOverrideBy = w.name;
             if (x.omrStats) {      // keep the saved subject-wise counts in step
-                const sc = score(x.key, resp);
+                const sc = score(x.key, resp, ovr);
                 const subjects = {}; Object.keys(sc.subjects).forEach(k => { const t = sc.subjects[k]; subjects[k] = { attempted: t.att, correct: t.cor, wrong: t.wr, marks: +t.obt.toFixed(2), max: t.max }; });
                 upd.omrStats = { subjects, total: { attempted: sc.att, correct: sc.cor, wrong: sc.wr, marks: +sc.obt.toFixed(2), max: sc.max } };
                 upd.doubtsLeft = 0;
