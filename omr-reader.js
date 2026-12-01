@@ -277,6 +277,15 @@
         const G = toGrey(canvas);
         const res = { warnings: [], doubts: [], answers: {}, roll: '', qr: null, colourScan: G.useRed };
         const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(c => findMarker(G, c));
+        // one marker cut off by a crooked scan: a flat scan keeps the sheet a parallelogram, so it is where
+        // the other three put it (TL + BR = TR + BL)
+        const lost = corners.map((c, i) => c ? -1 : i).filter(i => i >= 0);
+        if (lost.length === 1) {
+            const [tl, tr, bl, br] = corners, i = lost[0];
+            const est = (a, b, c) => ({ x: a.x + b.x - c.x, y: a.y + b.y - c.y, size: (a.size + b.size + c.size) / 3, estimated: true });
+            corners[i] = i === 0 ? est(tr, bl, br) : i === 1 ? est(tl, br, bl) : i === 2 ? est(tl, br, tr) : est(tr, bl, tl);
+            res.warnings.push('One corner marker is cut off in the scan — its position was worked out from the other three. Check the answers.');
+        }
         if (corners.some(c => !c)) { res.error = 'Corner markers not found (sheet cut, folded or not our OMR)'; return res; }
         const map = homography(MM_MARK_CENTERS, corners.map(c => [c.x, c.y]));
         const pxmm = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y) / 188;
