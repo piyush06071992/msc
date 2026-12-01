@@ -138,14 +138,37 @@
             const w = x1 - x0, h = y1 - y0; if (w < 20 || h < 20) return null;
             const data = new Uint8ClampedArray(w * h * 4);
             for (let y = 0; y < h; y++) data.set(rgba.subarray(((y0 + y) * W + x0) * 4, ((y0 + y) * W + x1) * 4), y * w * 4);
-            const r = global.jsQR(data, w, h, { inversionAttempts: 'dontInvert' });
-            return r && r.data ? r.data : null;
+            let r = global.jsQR(data, w, h, { inversionAttempts: 'dontInvert' });
+            if (r && r.data) return r.data;
+            // blurry / grey / bluish scan: clean black-and-white copy (Otsu threshold), then the same at 2x
+            const bw = binarise(data, w, h);
+            r = global.jsQR(bw, w, h, { inversionAttempts: 'attemptBoth' });
+            if (r && r.data) return r.data;
+            if (w * h < 700 * 700) { const up = upscale2(bw, w, h); r = global.jsQR(up, w * 2, h * 2, { inversionAttempts: 'dontInvert' }); if (r && r.data) return r.data; }
+            return null;
         };
         const q = lay.qr, m = 4;
         const pts = [[q.x - m, q.y - m], [q.x + q.size + m, q.y - m], [q.x - m, q.y + q.size + m], [q.x + q.size + m, q.y + q.size + m]].map(([x, y]) => map(x, y));
         const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
         return tryRect(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys))
             || tryRect(W * 0.5, 0, W, H * 0.35);                         // wider look in the top-right area
+    }
+
+    // black-and-white copy of an RGBA crop (Otsu threshold on the darkest channel)
+    function binarise(data, w, h) {
+        const n = w * h, g = new Uint8Array(n), hist = new Array(256).fill(0);
+        for (let i = 0, j = 0; j < n; i += 4, j++) { const v = Math.min(data[i], data[i + 1], data[i + 2]); g[j] = v; hist[v]++; }
+        let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
+        let sB = 0, wB = 0, best = 0, thr = 128;
+        for (let t = 0; t < 256; t++) { wB += hist[t]; if (!wB) continue; const wF = n - wB; if (!wF) break; sB += t * hist[t]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF); if (v > best) { best = v; thr = t; } }
+        const out = new Uint8ClampedArray(n * 4);
+        for (let j = 0, i = 0; j < n; j++, i += 4) { const v = g[j] <= thr ? 0 : 255; out[i] = out[i + 1] = out[i + 2] = v; out[i + 3] = 255; }
+        return out;
+    }
+    function upscale2(data, w, h) {
+        const W2 = w * 2, out = new Uint8ClampedArray(W2 * h * 2 * 4);
+        for (let y = 0; y < h * 2; y++) for (let x = 0; x < W2; x++) { const s = ((y >> 1) * w + (x >> 1)) * 4, d = (y * W2 + x) * 4; out[d] = data[s]; out[d + 1] = data[s + 1]; out[d + 2] = data[s + 2]; out[d + 3] = 255; }
+        return out;
     }
 
     // darkness of a bubble compared with the paper just around it (0 = empty paper, 1 = black)
@@ -277,8 +300,13 @@
             lay.roll.bubbles.forEach((b, i) => { rollCols[b.col].scores.push(rollScores[i]); rollCols[b.col].values.push(b.value); });
             const roll = readDigits(rollCols, T);
             res.roll = roll.value; res.rollStatus = roll.status; res.rollSuggestion = roll.suggestion || '';
-            if (!res.qr) {                                              // no QR: accept only if the bubbled roll belongs to this paper
-                if (!roll.value || !(guess.matchRoll && guess.matchRoll(roll.value, at.keyId))) { res.error = 'QR could not be read and the roll number bubbles do not match a student of this room'; continue; }
+            if (!res.qr) {                                              // no QR: accept only if the bubbled roll belongs to this paper (anyRoll: student chosen by hand)
+                // light ballpoint fills read as "faint": the darkest bubble of each column is used, but ONLY if that
+                // exact roll belongs to a student who writes this paper (a random light pattern never matches one)
+                const lightRoll = !roll.value && roll.status === 'faint' && /^\d+$/.test(roll.suggestion || '') ? roll.suggestion : '';
+                const okRoll = roll.value || lightRoll;
+                if (!guess.anyRoll && (!okRoll || !(guess.matchRoll && guess.matchRoll(okRoll, at.keyId)))) { res.error = 'QR could not be read and the roll number bubbles do not match a student of this room'; continue; }
+                if (!roll.value && lightRoll) { res.roll = lightRoll; res.rollStatus = 'ok'; res.warnings.push(`Roll bubbles filled lightly — read as ${lightRoll}`); }
                 res.error = null; res.matchedByRoll = true;
             }
             res.keyId = key.__id || at.keyId; res.layout = lay; res.key = key;

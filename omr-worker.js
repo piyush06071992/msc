@@ -4,7 +4,7 @@
 // results are exactly the same; it only runs in parallel and keeps running in a hidden tab.
 //
 // page -> worker  { t: 'init', jsqr }                       load the libraries
-//                 { t: 'read', id, bmp, guess: { cands, rd } | null }
+//                 { t: 'read', id, bmp, guess: { cands, rds: [roll lengths] } | null }
 // worker -> page  { t: 'ask', rid, what: 'key' | 'rolls', arg }   (answer key / rolls of this room)
 // page -> worker  { t: 'answer', rid, value }
 // worker -> page  { t: 'done', id, res, img } | { t: 'fail', id, why }
@@ -27,9 +27,9 @@ async function read(m) {
     if (!res.qr && !String(res.error || '').startsWith('Corner') && m.guess && m.guess.cands && m.guess.cands.length) {
         if (!rollsP) rollsP = ask('rolls').then(o => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, new Set(v)])));
         const ro = await rollsP;
-        const cands = m.guess.cands, rd = m.guess.rd;
+        const cands = m.guess.cands, rds = m.guess.rds || [m.guess.rd];
         res = await MinervaOMRReader.readSheet(res.canvas || canvas, getKey, {
-            candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]),
+            candidates: cands.flatMap(k => rds.flatMap(rd => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }])),
             matchRoll: (roll, keyId) => !!(ro[keyId] && ro[keyId].has(roll))
         });
         if (!res.layout && !res.error) res.error = 'QR could not be read';
