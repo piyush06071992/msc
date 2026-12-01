@@ -145,6 +145,13 @@
             r = global.jsQR(bw, w, h, { inversionAttempts: 'attemptBoth' });
             if (r && r.data) return r.data;
             if (w * h < 700 * 700) { const up = upscale2(bw, w, h); r = global.jsQR(up, w * 2, h * 2, { inversionAttempts: 'dontInvert' }); if (r && r.data) return r.data; }
+            // low-resolution scans (150 DPI): a smoothly enlarged copy often reads when the original does not
+            for (const k of [1.5, 1.25, 2]) {
+                if (w * h * k * k > 1600 * 1600) continue;
+                const big = resample(data, w, h, k), W2 = Math.round(w * k), H2 = Math.round(h * k);
+                r = global.jsQR(big, W2, H2, { inversionAttempts: 'attemptBoth' });
+                if (r && r.data) return r.data;
+            }
             return null;
         };
         const q = lay.qr, m = 4;
@@ -163,6 +170,20 @@
         for (let t = 0; t < 256; t++) { wB += hist[t]; if (!wB) continue; const wF = n - wB; if (!wF) break; sB += t * hist[t]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF); if (v > best) { best = v; thr = t; } }
         const out = new Uint8ClampedArray(n * 4);
         for (let j = 0, i = 0; j < n; j++, i += 4) { const v = g[j] <= thr ? 0 : 255; out[i] = out[i + 1] = out[i + 2] = v; out[i + 3] = 255; }
+        return out;
+    }
+    // bilinear resize of an RGBA crop
+    function resample(data, w, h, k) {
+        const W2 = Math.round(w * k), H2 = Math.round(h * k), out = new Uint8ClampedArray(W2 * H2 * 4);
+        for (let y = 0; y < H2; y++) {
+            const sy = Math.min(h - 1.001, (y + 0.5) / k - 0.5), y0 = Math.max(0, Math.floor(sy)), fy = Math.max(0, sy - y0), y1 = Math.min(h - 1, y0 + 1);
+            for (let x = 0; x < W2; x++) {
+                const sx = Math.min(w - 1.001, (x + 0.5) / k - 0.5), x0 = Math.max(0, Math.floor(sx)), fx = Math.max(0, sx - x0), x1 = Math.min(w - 1, x0 + 1);
+                const a = (y0 * w + x0) * 4, b = (y0 * w + x1) * 4, c = (y1 * w + x0) * 4, d = (y1 * w + x1) * 4, o = (y * W2 + x) * 4;
+                for (let ch = 0; ch < 3; ch++) out[o + ch] = (data[a + ch] * (1 - fx) + data[b + ch] * fx) * (1 - fy) + (data[c + ch] * (1 - fx) + data[d + ch] * fx) * fy;
+                out[o + 3] = 255;
+            }
+        }
         return out;
     }
     function upscale2(data, w, h) {
@@ -285,7 +306,15 @@
             lay.items.forEach((it, k) => it.bubbles.forEach((b, i) => (byLabel[labelOf(it, b, i)] = byLabel[labelOf(it, b, i)] || []).push(itemScores[k][i])));
             lay.roll.bubbles.forEach((b, i) => (byLabel['D' + b.value] = byLabel['D' + b.value] || []).push(rollScores[i]));
             const empty = {};
-            Object.keys(byLabel).forEach(k => { const v = byLabel[k].slice().sort((x, y) => x - y); empty[k] = v.length >= 4 ? v[Math.floor(v.length * 0.5)] : 0; });
+            // Few bubbles of a label (e.g. only the 4 roll columns hold a "2"): when the student's roll repeats that digit
+            // (2627), the middle value was a FILLED bubble and the filled 2s were then taken as empty. Small groups use
+            // their lightest bubble, never darker than a typical empty bubble of that kind (MCQ letters / digits).
+            const typical = {};
+            ['M', 'D'].forEach(t => { const v = Object.keys(byLabel).filter(k => k[0] === t).flatMap(k => byLabel[k]).sort((x, y) => x - y); typical[t] = v.length ? v[Math.floor(v.length * 0.5)] : 0; });
+            Object.keys(byLabel).forEach(k => {
+                const v = byLabel[k].slice().sort((x, y) => x - y);
+                empty[k] = v.length >= 12 ? v[Math.floor(v.length * 0.5)] : Math.min(v[0], typical[k[0]]);
+            });
             const adj = (s, k) => { const e = Math.min(0.6, empty[k] || 0); return e > 0.02 ? Math.max(0, (s - e) / (1 - e)) : s; };
             itemScores = lay.items.map((it, k) => it.bubbles.map((b, i) => adj(itemScores[k][i], labelOf(it, b, i))));
             rollScores = lay.roll.bubbles.map((b, i) => adj(rollScores[i], 'D' + b.value));
