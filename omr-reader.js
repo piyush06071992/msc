@@ -322,7 +322,10 @@
             ['M', 'D'].forEach(t => { const v = Object.keys(byLabel).filter(k => k[0] === t).flatMap(k => byLabel[k]).sort((x, y) => x - y); typical[t] = v.length ? v[Math.floor(v.length * 0.5)] : 0; });
             Object.keys(byLabel).forEach(k => {
                 const v = byLabel[k].slice().sort((x, y) => x - y);
-                empty[k] = v.length >= 12 ? v[Math.floor(v.length * 0.5)] : Math.min(v[0], typical[k[0]]);
+                // a quarter of the bubbles at most are filled overall (one per question), but ONE letter can be the
+                // student's answer for most questions (all "C"): its middle value is then a filled bubble. Its middle
+                // value is used only up to a little above a typical empty bubble of the whole sheet.
+                empty[k] = v.length >= 12 ? Math.min(v[Math.floor(v.length * 0.5)], typical[k[0]] + 0.05) : Math.min(v[0], typical[k[0]]);
             });
             const adj = (s, k) => { const e = Math.min(0.6, empty[k] || 0); return e > 0.02 ? Math.max(0, (s - e) / (1 - e)) : s; };
             itemScores = lay.items.map((it, k) => it.bubbles.map((b, i) => adj(itemScores[k][i], labelOf(it, b, i))));
