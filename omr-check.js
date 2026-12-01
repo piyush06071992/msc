@@ -452,11 +452,11 @@
         const n = Math.max(1, Math.min(4, CORES - 1));
         try {
             OCP.workers = await Promise.all(Array.from({ length: n }, () => new Promise((res, rej) => {
-                const w = new Worker('omr-worker.js?v=5');
+                const w = new Worker('omr-worker.js?v=6');
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 11 });
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 12 });
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
