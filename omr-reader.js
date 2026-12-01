@@ -224,6 +224,8 @@
             return { value: values[i1], status: 'ok' };
         }
         if (filled.length > 1) return { value: '', status: 'multi', suggestion: s1 - s2 >= 0.3 ? values[i1] : '' };
+        // one clear light mark (pencil / light pen) and every other bubble of the question empty: that is the answer
+        if (s1 >= T.faint && s1 - s2 >= 0.12 && s2 < T.faint - 0.06) return { value: values[i1], status: 'ok', light: true };
         if (s1 >= T.faint) return { value: '', status: 'faint', suggestion: values[i1] };
         return { value: '', status: 'blank' };
     }
@@ -364,9 +366,13 @@
                     r = readDigits(cols, T);
                     if (r.value) r.value = String(parseInt(r.value, 10));
                 }
-                if (r.status === 'ok') res.answers[it.q] = r.value;
+                if (r.status === 'ok') {
+                    res.answers[it.q] = r.value;
+                    if (r.light) { (res.lightQs = res.lightQs || []).push(it.q); const b = it.bubbles[lay.labels.indexOf(r.value)]; if (b) res.filled.push(b); }   // ringed in the picture too
+                }
                 else if (r.status !== 'blank') res.doubts.push({ q: it.q, type: it.type, reason: r.status, suggestion: r.suggestion || '' });
             });
+            if (res.lightQs && res.lightQs.length) res.warnings.push(`${res.lightQs.length} answer(s) filled lightly (pencil / light pen) were taken as marked: Q${res.lightQs.slice(0, 12).join(', Q')}${res.lightQs.length > 12 ? '…' : ''}`);
             break;
         }
         return res;
