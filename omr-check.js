@@ -495,9 +495,11 @@
                 } else if (m.t === 'done' || m.t === 'fail') { const p = pending.get(m.id); if (p) { pending.delete(m.id); x.busy--; p(m); } }
             };
         });
-        const limit = pool.length * 2; let inflight = 0, wake = null;
-        const gate = async () => { while (inflight >= limit) await new Promise(r => { wake = r; }); };
-        const released = () => { inflight--; if (wake) { const w = wake; wake = null; w(); } };
+        // at most 2 pages per reader waiting; every waiting page drawer is woken when one finishes
+        // (one shared "wake" used to lose a waiter when two PDF workers waited at once: its page never finished)
+        const limit = pool.length * 2; let inflight = 0; const waiters = [];
+        const gate = async () => { while (inflight >= limit) await new Promise(r => waiters.push(r)); };
+        const released = () => { inflight--; waiters.splice(0).forEach(w => w()); };
         const tasks = [];
         const dispatch = (bmp, meta) => {
             inflight++;
