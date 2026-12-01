@@ -9,6 +9,12 @@
 // =====================================================================================
 (function (global) {
     const MM_MARK_CENTERS = [[11, 11], [199, 11], [11, 286], [199, 286]];   // centres of the 4 markers (omr-sheet.js)
+    // a canvas in the page, or an OffscreenCanvas inside a background worker (omr-worker.js)
+    const HAS_DOM = typeof document !== 'undefined';
+    function mkCanvas(w, h) {
+        if (HAS_DOM) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+        return new OffscreenCanvas(w, h);
+    }
 
     // ---------- images ----------
     // onlyPages: optional list of page numbers to render again (retry of failed pages)
@@ -203,14 +209,14 @@
     // getKey(keyId) -> answer key doc (with omr settings); guess -> optional fallback when the QR cannot be read:
     //   { candidates: [{ keyId, rollDigits }] } tried in turn, matched by the bubbled roll number.
     function rotate180(canvas) {
-        const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height;
+        const c = mkCanvas(canvas.width, canvas.height);
         const x = c.getContext('2d', { willReadFrequently: true }); x.translate(c.width, c.height); x.rotate(Math.PI); x.drawImage(canvas, 0, 0); return c;
     }
 
     async function readSheet(canvas, getKey, guess) {
         // landscape photo -> turn it upright first
         if (canvas.width > canvas.height * 1.15) {
-            const c = document.createElement('canvas'); c.width = canvas.height; c.height = canvas.width;
+            const c = mkCanvas(canvas.height, canvas.width);
             const x = c.getContext('2d', { willReadFrequently: true }); x.translate(c.width, 0); x.rotate(Math.PI / 2); x.drawImage(canvas, 0, 0); canvas = c;
         }
         let res = await readOnce(canvas, getKey, guess);
@@ -300,7 +306,7 @@
     // small picture of the sheet for the review screen
     function thumbnail(canvas, width) {
         const w = width || 900, h = Math.round(canvas.height * w / canvas.width);
-        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        const c = mkCanvas(w, h);
         c.getContext('2d').drawImage(canvas, 0, 0, w, h);
         return { url: c.toDataURL('image/jpeg', 0.7), w, h, scale: w / canvas.width };
     }
@@ -340,9 +346,20 @@
 
     // draw what was read on a small copy of the sheet (green = read, orange = doubt)
     function annotate(res, width) {
+        const c = annotateCanvas(res, width);
+        return c ? c.toDataURL('image/jpeg', 0.72) : null;
+    }
+    // same picture inside a worker (OffscreenCanvas has no toDataURL)
+    async function annotateAsync(res, width) {
+        const c = annotateCanvas(res, width); if (!c) return null;
+        if (c.toDataURL) return c.toDataURL('image/jpeg', 0.72);
+        const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.72 });
+        return new FileReaderSync().readAsDataURL(blob);
+    }
+    function annotateCanvas(res, width) {
         const src = res.canvas; if (!src) return null;
         const w = width || 1000, k = w / src.width, h = Math.round(src.height * k);
-        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        const c = mkCanvas(w, h);
         const x = c.getContext('2d'); x.drawImage(src, 0, 0, w, h);
         if (res.layout && res.map) {
             const lay = res.layout, P = (b) => { const [u, v] = res.map(b.cx, b.cy); return [u * k, v * k]; }, rad = (b) => b.r * res.pxmm * k * 1.25;
@@ -357,8 +374,21 @@
             });
             (res.filled || []).forEach(b => ring(b, '#16a34a'));
         }
-        return c.toDataURL('image/jpeg', 0.72);
+        return c;
     }
 
-    global.MinervaOMRReader = { fileToImages, readSheet, thumbnail, parseQR, score, annotate, VERSION: 1 };
+    // what a worker sends back: plain data only (no canvas, no functions)
+    function plain(res) {
+        return { error: res.error || '', warnings: res.warnings || [], doubts: res.doubts || [], answers: res.answers || {}, roll: res.roll || '',
+            rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', qr: res.qr || null, keyId: res.keyId || '',
+            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout };
+    }
+    // a page picture (ImageBitmap) -> canvas the reader can use
+    function bitmapCanvas(bmp) {
+        const c = mkCanvas(bmp.width, bmp.height);
+        const x = c.getContext('2d', { willReadFrequently: true }); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(bmp, 0, 0);
+        return c;
+    }
+
+    global.MinervaOMRReader = { fileToImages, readSheet, thumbnail, parseQR, score, annotate, annotateAsync, plain, bitmapCanvas, mkCanvas, VERSION: 2 };
 })(typeof window !== 'undefined' ? window : globalThis);

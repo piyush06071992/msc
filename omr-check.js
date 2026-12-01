@@ -432,59 +432,186 @@
         const byFile = new Map(); list.forEach(f => { const k = byFile.get(f.file) || []; k.push(f.page); byFile.set(f.file, k); });
         await readFiles([...byFile.entries()].map(([file, pages]) => ({ file, pages })));
     };
+
+    // =====================================================================================
+    // FAST READING — every CPU core, and it keeps going in a hidden / minimised tab.
+    //  · PDF pages are drawn by several pdf.js workers at once (one copy of the file each, only
+    //    while it fits in memory), each page goes to a reader worker (omr-worker.js) that reads the
+    //    bubbles + makes the review picture. The page itself only matches and saves.
+    //  · No timers in the loop (hidden tabs slow timers down to once a second / once a minute);
+    //    a Web Lock tells the browser not to freeze the tab while sheets are being read.
+    //  · Browsers without workers / OffscreenCanvas: the same steps on the page, one at a time.
+    // =====================================================================================
+    const OCP = { workers: null, broken: false };
+    const CORES = Math.max(2, Math.min(8, navigator.hardwareConcurrency || 2));
+    const yieldNow = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });   // not slowed in hidden tabs
+    async function readerPool() {
+        if (OCP.broken) return null;
+        if (OCP.workers) return OCP.workers;
+        if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') { OCP.broken = true; return null; }
+        const n = Math.max(1, Math.min(4, CORES - 1));
+        try {
+            OCP.workers = await Promise.all(Array.from({ length: n }, () => new Promise((res, rej) => {
+                const w = new Worker('omr-worker.js?v=1');
+                const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
+                w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
+                w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 7 });
+            })));
+        } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
+        return OCP.workers;
+    }
+    const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
+
+    // jobs [{file, pages?}] -> for every page: onSheet(meta {file, page, label}, res (plain), img dataURL)
+    // opts: { guess: {cands, rd} | null, rolls: async () => ({ keyId: [rolls] }), onFail(meta, why), onFileStart(file, total) }
+    async function readPages(jobs, opts) {
+        const lock = (navigator.locks && navigator.locks.request) ? new Promise(r => { opts._unlock = r; }) : null;
+        if (lock) navigator.locks.request('minerva-omr-reading', () => lock).catch(() => {});
+        const guard = (e) => { e.preventDefault(); e.returnValue = 'Sheets are still being read.'; };
+        window.addEventListener('beforeunload', guard);
+        try {
+            const pool = await readerPool();
+            if (pool) pool.forEach(x => x.w.postMessage({ t: 'reset' }));     // answer keys may have changed since the last run
+            for (const j of jobs) {
+                if (opts.onFileStart) await opts.onFileStart(j.file);
+                if (pool) await readFileParallel(j, opts, pool); else await readFileSerial(j, opts);
+            }
+        } finally { window.removeEventListener('beforeunload', guard); if (opts._unlock) opts._unlock(); }
+    }
+
+    async function readFileParallel(j, opts, pool) {
+        const file = j.file;
+        // answers to the workers' questions (answer key, rolls of this room)
+        const rolls = () => { if (!opts._rolls) opts._rolls = opts.rolls ? opts.rolls().then(o => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, [...v]]))) : Promise.resolve({}); return opts._rolls; };
+        const pending = new Map(); let seq = 0;
+        pool.forEach(x => {
+            x.w.onmessage = async (e) => {
+                const m = e.data;
+                if (m.t === 'ask') {
+                    let value = null;
+                    try { if (m.what === 'key') { const k = await getKey(m.arg); value = k ? JSON.parse(JSON.stringify(k)) : null; } else if (m.what === 'rolls') value = await rolls(); } catch (err) { console.warn(err); }
+                    x.w.postMessage({ t: 'answer', rid: m.rid, value });
+                } else if (m.t === 'done' || m.t === 'fail') { const p = pending.get(m.id); if (p) { pending.delete(m.id); x.busy--; p(m); } }
+            };
+        });
+        const limit = pool.length * 2; let inflight = 0, wake = null;
+        const gate = async () => { while (inflight >= limit) await new Promise(r => { wake = r; }); };
+        const released = () => { inflight--; if (wake) { const w = wake; wake = null; w(); } };
+        const tasks = [];
+        const dispatch = (bmp, meta) => {
+            inflight++;
+            const x = pool.reduce((a, b) => (b.busy < a.busy ? b : a)); x.busy++;
+            const id = ++seq;
+            tasks.push(new Promise(r => pending.set(id, r)).then(async (m) => {
+                try { if (m.t === 'done') await opts.onSheet(meta, m.res, m.img); else opts.onFail(meta, m.why); }
+                catch (e) { console.error(e); opts.onFail(meta, e.message); }
+                finally { released(); }
+            }));
+            x.w.postMessage({ t: 'read', id, bmp, guess: opts.guess || null }, [bmp]);
+        };
+        if (!isPdf(file)) {
+            try {
+                await gate();
+                let bmp = await createImageBitmap(file);
+                const scale = Math.min(1, 1800 / Math.max(bmp.width, bmp.height) * 1.414);   // ~200 DPI, shrink huge photos
+                if (scale < 1) { const b2 = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * scale), resizeHeight: Math.round(bmp.height * scale), resizeQuality: 'high' }); bmp.close(); bmp = b2; }
+                dispatch(bmp, { file, page: 1, label: file.name });
+            } catch (e) { opts.onFail({ file, page: 1, label: file.name }, 'Picture could not be opened: ' + e.message); }
+            await Promise.all(tasks); return;
+        }
+        let data;
+        try { data = await file.arrayBuffer(); } catch (e) { opts.onFail({ file, page: 1, label: file.name }, 'File could not be opened: ' + e.message); return; }
+        // several pdf.js workers draw pages at once; each holds its own copy of the file, so fewer for big files
+        const nDocs = Math.max(1, Math.min(4, CORES - 1, Math.floor(700 * 1048576 / Math.max(1, data.byteLength))));
+        const pdfWorkers = [], docs = [];
+        try {
+            for (let i = 0; i < nDocs; i++) {
+                const pw = new window.pdfjsLib.PDFWorker();
+                try { docs.push(await window.pdfjsLib.getDocument({ data: i === nDocs - 1 ? new Uint8Array(data) : new Uint8Array(data.slice(0)), worker: pw }).promise); pdfWorkers.push(pw); }
+                catch (e) { pw.destroy(); if (!docs.length) throw e; break; }
+            }
+            data = null;
+            const total = docs[0].numPages;
+            const list = (j.pages || Array.from({ length: total }, (_, i) => i + 1)).filter(p => p >= 1 && p <= total);
+            let next = 0;
+            await Promise.all(docs.map(async (pdf) => {
+                while (next < list.length) {
+                    const p = list[next++];
+                    const meta = { file, page: p, label: `${file.name} · page ${p}` };
+                    await gate();
+                    let c = null;
+                    try {
+                        const page = await pdf.getPage(p);
+                        const vp0 = page.getViewport({ scale: 1 });
+                        const vp = page.getViewport({ scale: 1654 / vp0.width });                // about 200 DPI for A4
+                        c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+                        const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+                        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+                        page.cleanup();
+                        const bmp = await createImageBitmap(c);
+                        dispatch(bmp, meta);
+                    } catch (e) { console.error(e); opts.onFail(meta, 'Page could not be opened: ' + e.message); }
+                    if (c) c.width = c.height = 0;
+                }
+            }));
+            await Promise.all(tasks);
+        } catch (e) { console.error(e); opts.onFail({ file, page: 1, label: file.name }, 'File could not be opened: ' + e.message); await Promise.all(tasks); }
+        finally { docs.forEach(d => { try { d.destroy(); } catch (e) { } }); pdfWorkers.forEach(w => { try { w.destroy(); } catch (e) { } }); }
+    }
+
+    // fallback: same steps on the page, one sheet at a time
+    async function readFileSerial(j, opts) {
+        let ro = null;
+        const handle = async (img) => {
+            await yieldNow();
+            const meta = { file: img.file, page: img.page, label: img.label };
+            try {
+                let res = await MinervaOMRReader.readSheet(img.canvas, getKey, null);
+                const g = opts.guess;
+                if (!res.qr && !String(res.error || '').startsWith('Corner') && g && g.cands && g.cands.length) {
+                    if (!ro) ro = opts.rolls ? await opts.rolls() : {};
+                    res = await MinervaOMRReader.readSheet(res.canvas || img.canvas, getKey, { candidates: g.cands.flatMap(k => [{ keyId: k, rollDigits: g.rd, version: 3 }, { keyId: k, rollDigits: g.rd, version: 2 }]), matchRoll: (roll, keyId) => !!(ro[keyId] && ro[keyId].has(roll)) });
+                    if (!res.layout && !res.error) res.error = 'QR could not be read';
+                }
+                const url = MinervaOMRReader.annotate(res, 1000);
+                await opts.onSheet(meta, MinervaOMRReader.plain(res), url);
+            } catch (e) { console.error(e); opts.onFail(meta, e.message); }
+            img.canvas.width = img.canvas.height = 0;
+        };
+        try { await MinervaOMRReader.fileToImages(j.file, handle, j.pages); }
+        catch (e) { console.error(e); opts.onFail({ file: j.file, page: 1, label: j.file.name }, 'File could not be opened: ' + e.message); }
+    }
+    // rolls of this room's students for each paper of the date (a sheet without QR only matches its own paper)
+    function roomRolls(room, cands) {
+        return async () => {
+            const out = {};
+            for (const k of cands) { const key = await getKey(k), set = new Set(); for (const st of room.students) if (key && await groupFor(key, st)) set.add(digits(st.rollNo)); out[k] = set; }
+            return out;
+        };
+    }
+
     async function readFiles(jobs) {
         if (curRoom().direct) return readDirect(jobs);          // direct upload: read + save page by page
         const room = curRoom(), R = OC.byRoom[room.id];
-        const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div></div>` : ''; };
+        const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div><div class="text-[10px] font-bold text-slate-400 mt-1">You can switch tabs or minimise — keep this tab open.</div></div>` : ''; };
         const btns = document.querySelectorAll('#oc-room-actions button, #oc-room-actions label'); btns.forEach(b => b.classList.add('pointer-events-none', 'opacity-50'));
         try { say('Loading reader…', 0); await ensureLibs(); } catch (e) { alert('Could not load the PDF / QR reader. Check the internet connection.\n' + e.message); say(''); renderRoom(); return; }
         if (canEdit() && !room.direct && !R.progressMarked && !(OC.assign.status[room.id] && OC.assign.status[room.id].state === 'saved')) { R.progressMarked = true; setStatus(room.id, { state: 'progress', by: me().name, email: me().email, at: Date.now() }); }
-        let expected = 0, done = 0; const pending = []; const t0 = Date.now();
-        const counter = { total: (n) => { expected += 0; } };
+        let expected = 0, done = 0; const t0 = Date.now();
         // count pages first so the progress bar is right
-        for (const j of jobs) {
-            if (j.pages) expected += j.pages.length;
-            else if ((j.file.type === 'application/pdf') || /\.pdf$/i.test(j.file.name)) { try { const pdf = await window.pdfjsLib.getDocument({ data: await j.file.arrayBuffer() }).promise; expected += pdf.numPages; pdf.destroy(); } catch (e) { expected += 1; } }
-            else expected += 1;
-        }
-        const handle = async (img) => {
-            done++; say(`Reading sheet ${done} of ${expected} · ${img.label}`, Math.round(done / expected * 100));
-            await new Promise(r => setTimeout(r, 0));
-            try {
-                const res = await MinervaOMRReader.readSheet(img.canvas, getKey, null);
-                if (!res.qr && !String(res.error || '').startsWith('Corner')) { pending.push({ img, res }); return; }
-                addSheet(R, img, res);
-            } catch (e) { console.error(e); R.failed.push({ file: img.file, page: img.page, label: img.label, why: e.message }); }
-            img.canvas.width = img.canvas.height = 0;
-        };
-        handle.total = counter.total;
-        for (const j of jobs) {
-            try { await MinervaOMRReader.fileToImages(j.file, handle, j.pages); }
-            catch (e) { console.error(e); R.failed.push({ file: j.file, page: 1, label: j.file.name, why: 'File could not be opened: ' + e.message }); }
-        }
-        // sheets without a readable QR: try this date's papers, matched by the bubbled roll number
-        if (pending.length) {
-            const cands = dateKeyIds();
-            const rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
-            // each paper accepts only the rolls of students whose section writes that paper
-            // (so a sheet without QR is read with the student's own answer key, never another paper's)
-            const rollsOf = {};
-            for (const k of cands) {
-                const key = await getKey(k), set = new Set();
-                for (const st of room.students) if (key && await groupFor(key, st)) set.add(digits(st.rollNo));
-                rollsOf[k] = set;
-            }
-            let i = 0;
-            for (const p of pending) {
-                i++; say(`Re-checking ${i} sheet(s) without a readable QR…`, 100);
-                try {
-                    const res = await MinervaOMRReader.readSheet(p.img.canvas, getKey, { candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]), matchRoll: (roll, keyId) => !!(rollsOf[keyId] && rollsOf[keyId].has(roll)) });
-                    if (!res.layout && !res.error) res.error = 'QR could not be read';
-                    addSheet(R, p.img, res);
-                } catch (e) { R.failed.push({ file: p.img.file, page: p.img.page, label: p.img.label, why: e.message }); }
-                p.img.canvas.width = p.img.canvas.height = 0;
-            }
-        }
+        for (const j of jobs) expected += j.pages ? j.pages.length : await pageCount(j.file);
+        const cands = dateKeyIds();
+        const rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
+        await readPages(jobs, {
+            guess: cands.length ? { cands, rd } : null,
+            rolls: roomRolls(room, cands),
+            onSheet: async (meta, res, img) => {
+                done++; say(`Reading sheet ${done} of ${expected} · ${meta.label}`, Math.round(done / expected * 100));
+                addSheet(R, meta, res, img);
+            },
+            onFail: (meta, why) => { done++; R.failed.push({ file: meta.file, page: meta.page, label: meta.label, why }); }
+        });
         match(room);
         await resolveAmbiguous(room);
         const readOk = done - R.failed.length;
@@ -536,25 +663,20 @@
 
     async function readDirect(jobs) {
         const room = curRoom(), R = OC.byRoom[room.id], who = me();
-        const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div></div>` : ''; };
+        const say = (t, pct) => { const p = document.getElementById('oc-progress'); if (p) p.innerHTML = t ? `<div class="oc-card p-3"><div class="flex justify-between text-xs font-black text-indigo-700 mb-1"><span>${esc(t)}</span><span>${pct != null ? pct + '%' : ''}</span></div><div class="h-2 bg-indigo-100 rounded-full overflow-hidden"><div class="h-2 bg-indigo-600 rounded-full transition-all" style="width:${pct || 0}%"></div></div><div class="text-[10px] font-bold text-slate-400 mt-1">You can switch tabs or minimise — keep this tab open.</div></div>` : ''; };
         try { say('Loading reader…', 0); await ensureLibs(); } catch (e) { alert('Could not load the PDF / QR reader. Check the internet connection.\n' + e.message); say(''); renderRoom(); return; }
         if (!canEdit()) return;
         OC.busy = true;
         await loadInbox(); addEarlier();
         const t0 = Date.now(); let read = 0, saved = 0, review = 0, skippedFiles = [];
         const cands = dateKeyIds(), rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
-        let rollsOf = null;              // made once, the first time a sheet has no readable QR
-        const ownRolls = async () => {
-            if (rollsOf) return rollsOf; rollsOf = {};
-            for (const k of cands) { const key = await getKey(k), set = new Set(); for (const st of room.students) if (key && await groupFor(key, st)) set.add(digits(st.rollNo)); rollsOf[k] = set; }
-            return rollsOf;
-        };
-        const pics = []; let picBusy = 0, picFail = 0;
+        const ownRolls = roomRolls(room, cands);     // made once, the first time a sheet has no readable QR
+        const pics = []; let picBusy = 0, picFail = 0, picsDone = null;
         const pumpPics = () => {
-            while (picBusy < 3 && pics.length) {
+            while (picBusy < 4 && pics.length) {
                 const it = pics.shift(); picBusy++;
                 firebase.storage().ref(it.path).putString(it.img, 'data_url', { contentType: 'image/jpeg', customMetadata: { deleteAfter: shiftISO(todayISO(), KEEP_DAYS) } })
-                    .catch(() => { picFail++; }).finally(() => { picBusy--; pumpPics(); });
+                    .catch(() => { picFail++; }).finally(() => { picBusy--; pumpPics(); if (picsDone && !pics.length && !picBusy) picsDone(); });
             }
         };
         // jobs: [{file, pages}] — pages given only by "Retry failed"
@@ -567,39 +689,34 @@
             const todo = (j.pages || Array.from({ length: rec.pages }, (_, i) => i + 1)).filter(p => rec.st[p] !== 's');
             if (!todo.length) { skippedFiles.push(file.name); continue; }
             let sinceSave = 0, done = 0;
-            const handle = async (img) => {
-                done++; read++;
-                say(`${file.name}: sheet ${img.page} of ${rec.pages} · saved ${saved} · to review ${review}`, Math.round(done / todo.length * 100));
-                await new Promise(r => setTimeout(r, 0));          // keep the screen usable between pages
-                let st = 'r';
-                try {
-                    let res = await MinervaOMRReader.readSheet(img.canvas, getKey, null);
-                    if (!res.qr && !String(res.error || '').startsWith('Corner') && cands.length) {
-                        const ro = await ownRolls();
-                        res = await MinervaOMRReader.readSheet(img.canvas, getKey, { candidates: cands.flatMap(k => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }]), matchRoll: (roll, keyId) => !!(ro[keyId] && ro[keyId].has(roll)) });
-                        if (!res.layout && !res.error) res.error = 'QR could not be read';
-                    }
-                    R.sheets = R.sheets.filter(x => !(x.fid === fid && x.page === img.page));     // same page read again: replace, never duplicate
-                    const sh = addSheet(R, img, res);
-                    sh.fid = fid;
-                    matchSheet(room, sh);
-                    await resolveOne(room, sh);
-                    if (await autoSave(room, R, sh, who, pics)) { st = 's'; saved++; pumpPics(); } else review++;
-                } catch (e) { console.error(e); st = 'f'; R.failed.push({ file, page: img.page, label: img.label, why: e.message }); }
-                img.canvas.width = img.canvas.height = 0;
-                rec.st[img.page] = st;
-                if (st === 's') { const last = R.sheets[R.sheets.length - 1]; (rec.sv = rec.sv || {})[img.page] = last && last.stuId; }   // who it was (counts survive a closed page)
-                if (++sinceSave >= 10) { sinceSave = 0; rec.at = Date.now(); saveInbox(fid); }
-                if (read % 25 === 0) { renderRoom(); }
-            };
-            try { await MinervaOMRReader.fileToImages(file, handle, j.pages || (todo.length === rec.pages ? null : todo)); }
-            catch (e) { console.error(e); R.failed.push({ file, page: 1, label: file.name, why: 'File could not be opened: ' + e.message }); }
+            await readPages([{ file, pages: j.pages || (todo.length === rec.pages ? null : todo) }], {
+                guess: cands.length ? { cands, rd } : null,
+                rolls: ownRolls,
+                onSheet: async (meta, res, imgUrl) => {
+                    done++; read++;
+                    let st = 'r';
+                    try {
+                        R.sheets = R.sheets.filter(x => !(x.fid === fid && x.page === meta.page));     // same page read again: replace, never duplicate
+                        const sh = addSheet(R, meta, res, imgUrl);
+                        sh.fid = fid;
+                        matchSheet(room, sh);
+                        await resolveOne(room, sh);
+                        if (await autoSave(room, R, sh, who, pics)) { st = 's'; saved++; pumpPics(); } else review++;
+                        if (st === 's') (rec.sv = rec.sv || {})[meta.page] = sh.stuId;   // who it was (counts survive a closed page)
+                    } catch (e) { console.error(e); st = 'f'; R.failed.push({ file, page: meta.page, label: meta.label, why: e.message }); }
+                    rec.st[meta.page] = st;
+                    say(`${file.name}: ${done} of ${todo.length} sheets · saved ${saved} · to review ${review}`, Math.round(done / todo.length * 100));
+                    if (++sinceSave >= 10) { sinceSave = 0; rec.at = Date.now(); saveInbox(fid); }
+                    if (read % 25 === 0) { renderRoom(); }
+                },
+                onFail: (meta, why) => { done++; read++; rec.st[meta.page] = 'f'; R.failed.push({ file, page: meta.page, label: meta.label, why }); }
+            });
             rec.at = Date.now(); await saveInbox(fid);
         }
         // duplicates across the whole run: the second sheet of a student goes to review
         const count = {}; R.sheets.forEach(x => { if (x.stuId) count[x.stuId] = (count[x.stuId] || 0) + 1; });
         R.sheets.forEach(x => { if (x.stuId && count[x.stuId] > 1 && !(x.notes || []).includes('Same student has more than one sheet')) (x.notes = x.notes || []).push('Same student has more than one sheet'); });
-        while (pics.length || picBusy) { say(`Saving sheet pictures… ${pics.length + picBusy} left`, 100); await new Promise(r => setTimeout(r, 300)); }
+        if (pics.length || picBusy) { say(`Saving sheet pictures… ${pics.length + picBusy} left`, 100); pumpPics(); await new Promise(r => { picsDone = r; if (!pics.length && !picBusy) r(); }); }   // no timer: hidden tabs slow timers
         // each room the sheets came from: saved (direct upload)
         const per = {};
         R.sheets.forEach(x => { if (!x.savedAt || !x.stuId) return; const st = room.students.find(y => y.id === x.stuId); if (st) per[st._roomId] = (per[st._roomId] || 0) + 1; });
@@ -633,12 +750,12 @@
         } catch (e) { console.warn('auto save failed', e); sh.notes.push('Could not save automatically: ' + e.message); return false; }
     }
 
-    function addSheet(R, img, res) {
-        const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: img.label, error: res.error || '', warnings: res.warnings || [],
+    // meta {file, page, label}; res = what the reader found (plain data); imgUrl = review picture
+    function addSheet(R, meta, res, imgUrl) {
+        const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: meta.label, error: res.error || '', warnings: res.warnings || [],
             qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
-            img: MinervaOMRReader.annotate(res, 1000), stuId: '', file: img.file, page: img.page };
+            img: imgUrl || '', stuId: '', file: meta.file, page: meta.page };
         R.sheets.push(sh);
-        res.canvas = null;
         return sh;
     }
 
