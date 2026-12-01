@@ -65,4 +65,4 @@
     }
 
     global.ExamScore = { choiceMap, choiceNotes, rulesOf, RULES };
-})(window);
+})(typeof window !== 'undefined' ? window : globalThis);
