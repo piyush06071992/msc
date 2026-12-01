@@ -452,19 +452,28 @@
         const n = Math.max(1, Math.min(4, CORES - 1));
         try {
             OCP.workers = await Promise.all(Array.from({ length: n }, () => new Promise((res, rej) => {
-                const w = new Worker('omr-worker.js?v=1');
+                const w = new Worker('omr-worker.js?v=2');
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 7 });
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 8 });
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
     }
+    // roll lengths used in this room, most common first (a mixed room can have 4-digit and 10-digit rolls;
+    // a sheet without QR is read with each, never only with the longest)
+    function rollLengths(room) {
+        const n = {}; room.students.forEach(s => { const l = digits(s.rollNo).length; if (l) n[l] = (n[l] || 0) + 1; });
+        const out = Object.keys(n).map(Number).sort((a, b) => n[b] - n[a] || b - a);
+        return out.length ? out : [10];
+    }
+    // every paper of the date × every roll length × sheet version
+    function candTry(cands, rds) { return cands.flatMap(k => rds.flatMap(rd => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }])); }
     const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
 
     // jobs [{file, pages?}] -> for every page: onSheet(meta {file, page, label}, res (plain), img dataURL)
-    // opts: { guess: {cands, rd} | null, rolls: async () => ({ keyId: [rolls] }), onFail(meta, why), onFileStart(file, total) }
+    // opts: { guess: {cands, rds} | null, rolls: async () => ({ keyId: [rolls] }), onFail(meta, why), onFileStart(file, total) }
     async function readPages(jobs, opts) {
         const lock = (navigator.locks && navigator.locks.request) ? new Promise(r => { opts._unlock = r; }) : null;
         if (lock) navigator.locks.request('minerva-omr-reading', () => lock).catch(() => {});
@@ -573,7 +582,7 @@
                 const g = opts.guess;
                 if (!res.qr && !String(res.error || '').startsWith('Corner') && g && g.cands && g.cands.length) {
                     if (!ro) ro = opts.rolls ? await opts.rolls() : {};
-                    res = await MinervaOMRReader.readSheet(res.canvas || img.canvas, getKey, { candidates: g.cands.flatMap(k => [{ keyId: k, rollDigits: g.rd, version: 3 }, { keyId: k, rollDigits: g.rd, version: 2 }]), matchRoll: (roll, keyId) => !!(ro[keyId] && ro[keyId].has(roll)) });
+                    res = await MinervaOMRReader.readSheet(res.canvas || img.canvas, getKey, { candidates: candTry(g.cands, g.rds || [g.rd]), matchRoll: (roll, keyId) => !!(ro[keyId] && ro[keyId].has(roll)) });
                     if (!res.layout && !res.error) res.error = 'QR could not be read';
                 }
                 const url = MinervaOMRReader.annotate(res, 1000);
@@ -604,9 +613,9 @@
         // count pages first so the progress bar is right
         for (const j of jobs) expected += j.pages ? j.pages.length : await pageCount(j.file);
         const cands = dateKeyIds();
-        const rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
+        const rds = rollLengths(room);
         await readPages(jobs, {
-            guess: cands.length ? { cands, rd } : null,
+            guess: cands.length ? { cands, rds } : null,
             rolls: roomRolls(room, cands),
             onSheet: async (meta, res, img) => {
                 done++; say(`Reading sheet ${done} of ${expected} · ${meta.label}`, Math.round(done / expected * 100));
@@ -671,7 +680,7 @@
         OC.busy = true;
         await loadInbox(); addEarlier();
         const t0 = Date.now(); let read = 0, saved = 0, review = 0, skippedFiles = [];
-        const cands = dateKeyIds(), rd = Math.max(...room.students.map(s => digits(s.rollNo).length), 1);
+        const cands = dateKeyIds(), rds = rollLengths(room);
         const ownRolls = roomRolls(room, cands);     // made once, the first time a sheet has no readable QR
         const pics = []; let picBusy = 0, picFail = 0, picsDone = null;
         const pumpPics = () => {
@@ -692,7 +701,7 @@
             if (!todo.length) { skippedFiles.push(file.name); continue; }
             let sinceSave = 0, done = 0;
             await readPages([{ file, pages: j.pages || (todo.length === rec.pages ? null : todo) }], {
-                guess: cands.length ? { cands, rd } : null,
+                guess: cands.length ? { cands, rds } : null,
                 rolls: ownRolls,
                 onSheet: async (meta, res, imgUrl) => {
                     done++; read++;
@@ -755,7 +764,7 @@
     // meta {file, page, label}; res = what the reader found (plain data); imgUrl = review picture
     function addSheet(R, meta, res, imgUrl) {
         const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: meta.label, error: res.error || '', warnings: res.warnings || [],
-            qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
+            qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
             img: imgUrl || '', stuId: '', file: meta.file, page: meta.page };
         R.sheets.push(sh);
         return sh;
@@ -1032,8 +1041,8 @@
                 <select id="oc-assign-stu" ${ro ? 'disabled' : ''} class="w-full border rounded px-2 py-1.5 text-xs font-bold mt-1"><option value="">— not matched —</option>${opts}</select>
                 <div class="text-[10px] text-slate-400 mt-0.5">Then press Apply. The marks stay those of the paper printed on this sheet.</div></details>
               <div id="oc-paper-check" class="hidden mb-2 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded p-2"></div>
-              <div class="text-[11px] text-slate-500 mb-3">Bubbled roll: <b class="font-mono">${esc(sh.roll || (sh.rollStatus ? '(' + sh.rollStatus + ')' : '—'))}</b>${sh.qr ? ` · Printed (QR) roll: <b class="font-mono">${esc(sh.qr.roll)}</b>` : ' · QR not read'}</div>
-              ${sh.keyId ? '' : '<div class="text-xs font-bold text-rose-700 mb-2">This sheet could not be read (no answer key matched), so answers cannot be checked. Check it by hand.</div>'}
+              <div class="text-[11px] text-slate-500 mb-3">Bubbled roll: <b class="font-mono">${esc(sh.roll || (sh.rollStatus ? (sh.rollSuggestion ? sh.rollSuggestion + '? ' : '') + '(' + sh.rollStatus + ')' : '—'))}</b>${sh.qr ? ` · Printed (QR) roll: <b class="font-mono">${esc(sh.qr.roll)}</b>` : ' · QR not read'}</div>
+              ${sh.keyId ? '' : `<div class="text-xs font-bold text-rose-700 mb-2">This sheet could not be read (no answer key matched).${sh.file ? ' Choose the student above and press Apply: the sheet is read again with that student\'s paper.' : ' Check it by hand.'}</div>`}
               ${sh.doubts.length ? `<div class="text-xs font-black uppercase text-amber-700 mb-1">Doubtful answers — look at the picture and choose</div><table class="w-full mb-3">${doubtRows}</table>` : (sh.keyId ? '<div class="text-xs font-bold text-emerald-700 mb-3">No doubtful answers.</div>' : '')}
               ${key ? `<div class="text-xs font-black uppercase text-slate-700 mb-1 mt-1">Question-wise ${sh.doubts.length ? '<span class="normal-case font-bold text-amber-700">(doubts count as wrong until fixed above)</span>' : ''}</div><div id="oc-qtable"></div>` : ''}
               ${ro ? '' : `<button onclick="ocReviewSave('${sh.id}')" class="mt-3 w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-lg text-xs font-black uppercase">Apply</button>`}
@@ -1074,9 +1083,42 @@
         const w = document.getElementById('oc-review'); if (w) w.remove();
         ocReview(next.id);
     };
+    // a sheet nobody could read (no QR, roll not matched) given to a student by hand: read it again with
+    // that student's paper (their roll length, their answer key) so the answers can be checked and marked
+    async function rereadFor(sh, st) {
+        await ensureLibs();
+        const keys = [];
+        for (const k of dateKeyIds()) { const key = await getKey(k); if (key && await groupFor(key, st)) keys.push(k); }
+        if (!keys.length) { alert(`No answer key of this date is for ${st.name}'s paper (${classLabel(st)}). Save the answer key first, or check the sheet by hand.`); return false; }
+        let res = null;
+        await MinervaOMRReader.fileToImages(sh.file, async (img) => {
+            res = await MinervaOMRReader.readSheet(img.canvas, getKey, { candidates: candTry(keys, [digits(st.rollNo).length || 10]), anyRoll: true });
+            if (res && res.layout) sh.img = MinervaOMRReader.annotate(res, 1000) || sh.img;
+            img.canvas.width = img.canvas.height = 0;
+        }, [sh.page || 1]);
+        if (!res || !res.layout) { alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
+        Object.assign(sh, { error: '', keyId: res.keyId, answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
+            matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
+        return true;
+    }
     window.ocReviewSave = function (id) {
         const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
         const sel = document.getElementById('oc-assign-stu').value;
+        if (!sh.keyId && sel && sh.file && OC.mode !== 'viewer') {      // unread sheet + student chosen: read it again first, then show it
+            const st = room.students.find(x => x.id === sel); if (!st) return;
+            const btn = document.querySelector('#oc-review button[onclick^="ocReviewSave"]'); if (btn) { btn.disabled = true; btn.textContent = 'Reading the sheet again…'; }
+            rereadFor(sh, st).then(ok => {
+                if (btn) { btn.disabled = false; btn.textContent = 'Apply'; }
+                if (!ok) return;
+                const other = R.sheets.find(s => s.id !== sh.id && s.stuId === sel);
+                if (other && !confirm('This student already has a sheet. Give this sheet to them as well? (Remove the wrong one afterwards.)')) return;
+                sh.stuId = sel; sh.manual = true; sh.other = null; sh.notes = []; sh.savedAt = null;
+                document.getElementById('oc-review').remove();
+                renderRoom();
+                ocReview(sh.id);       // show the answers just read, to check and save
+            }).catch(e => { if (btn) { btn.disabled = false; btn.textContent = 'Apply'; } alert('Could not read the sheet again: ' + e.message); });
+            return;
+        }
         if (sel !== sh.stuId) {
             const other = R.sheets.find(s => s.id !== sh.id && s.stuId === sel);
             if (sel && other && !confirm('This student already has a sheet. Give this sheet to them as well? (Remove the wrong one afterwards.)')) return;
