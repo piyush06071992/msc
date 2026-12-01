@@ -361,6 +361,11 @@
                     <div class="text-[10px] font-bold text-amber-600 mt-1">Create a temporary 1-day override (e.g., 15-Day OT schedule).</div>
                 </button>
 
+                <button id="ctx-restore-btn" onclick="document.getElementById('context-modal').classList.replace('flex', 'hidden'); openRestoreMaster()" class="hidden w-full text-left p-4 rounded-2xl border-2 border-rose-200 bg-white hover:border-rose-400 hover:bg-rose-50 transition-colors group">
+                    <div class="font-black text-rose-700 uppercase tracking-widest text-sm group-hover:scale-105 transition-transform transform origin-left">♻️ Restore Live Master</div>
+                    <div class="text-[10px] font-bold text-rose-500 mt-1">Admin: put back an earlier saved copy of the weekly routine.</div>
+                </button>
+
                 <button onclick="setContext('HISTORY')" class="w-full text-left p-4 rounded-2xl border-2 border-slate-200 bg-white hover:border-slate-400 hover:bg-slate-50 transition-colors group">
                     <div class="font-black text-slate-700 uppercase tracking-widest text-sm group-hover:scale-105 transition-transform transform origin-left">🕰️ Time Machine (History)</div>
                     <div class="text-[10px] font-bold text-slate-500 mt-1">View exactly what the timetable looked like on a past date.</div>
@@ -1052,9 +1057,13 @@ function updateTeacherDropdown(skipRender = false) {
     if (isAdmin && authBtn) {
         authBtn.classList.remove('hidden');
     }
+    if (isAdmin) { const rb = document.getElementById('ctx-restore-btn'); if (rb) rb.classList.remove('hidden'); }
 // 3. Load only what is needed for Today's initial view in parallel
     const todayIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split('T')[0];   // local date (was UTC: before 5:30 am it opened yesterday)
     firstOpenViewDate = todayIso;
+    // The first screen shows TODAY only (one weekday). It is not the Live Master: saving it as the
+    // master would delete every other weekday. Live Master saves need "Live Master Schedule" from 📅.
+    currentContextMode = 'DAY_VIEW';
     const todayDayName = new Date(todayIso + "T00:00:00").toLocaleDateString('en-US', { weekday: 'long' });
     document.getElementById('context-date-input').value = todayIso;
 
@@ -1206,6 +1215,99 @@ async function checkAndApplyFutureMaster() {
             // missing, null and "" count as the same (older rows may lack room / remark / email)
             return JSON.stringify(LIVE_ROW_FIELDS.map(f => (row[f] === undefined || row[f] === null || row[f] === "") ? "" : String(row[f])));
         }
+        // SAFETY CHECK: a master save must not wipe out whole weekdays (or whole sections) that the saved
+        // Live Master has. This is what happens when one day's screen is saved as the master.
+        async function masterLossCheck(newSlots, what) {
+            let saved = liveMasterTimetable && liveMasterTimetable.length ? liveMasterTimetable : null;
+            if (!saved) { const snap = await getCollection("timetable").get(); saved = snap.docs.map(d => d.data()); }
+            const key = (r) => `${r.className}|${r.section}`;
+            const daysOf = (rows) => { const m = {}; rows.forEach(r => { (m[key(r)] = m[key(r)] || new Set()).add(r.day); }); return m; };
+            const before = daysOf(saved), after = daysOf(newSlots);
+            const lost = [], lostDays = new Set();
+            Object.keys(before).forEach(k => {
+                const gone = [...before[k]].filter(d => !(after[k] && after[k].has(d)));
+                if (gone.length) { gone.forEach(d => lostDays.add(d)); lost.push(`${k.replace('|', ' ')}: ${after[k] ? gone.map(d => d.slice(0, 3)).join(', ') : 'ALL DAYS (section missing)'}`); }
+            });
+            if (!lost.length) return true;
+            const onlyDays = [...new Set(newSlots.map(r => r.day))];
+            const msg = `🚨 SAVE STOPPED: this ${what} would DELETE whole weekdays from the saved timetable.\n\n` +
+                `The screen has: ${onlyDays.length ? onlyDays.join(', ') : 'nothing'}.\n` +
+                `Would be deleted (${lost.length} section(s)):\n${lost.slice(0, 12).join('\n')}${lost.length > 12 ? `\n…and ${lost.length - 12} more` : ''}\n\n` +
+                `If you opened one date, choose 'Live Master Schedule' from the Context Menu (📅) and make your change there.\n\n` +
+                `Only if you REALLY want to remove these days, type REMOVE below.`;
+            const ans = prompt(msg, '');
+            return ans !== null && ans.trim().toUpperCase() === 'REMOVE';
+        }
+
+
+        // ---------- RESTORE LIVE MASTER (admin) ----------
+        // Every Live Master save keeps a full copy in timetable_history. Pick one and it becomes the Live
+        // Master again (only changed rows are written). Day counts show which copy is complete.
+        let restoreCopies = [];
+        async function openRestoreMaster() {
+            if (sessionStorage.getItem('minervaAdminAuth') !== 'true') return alert('Only admin can restore the Live Master.');
+            let m = document.getElementById('restore-master-modal');
+            if (!m) {
+                m = document.createElement('div'); m.id = 'restore-master-modal';
+                m.className = 'fixed inset-0 bg-slate-900/70 z-[400] hidden items-center justify-center p-4 no-print backdrop-blur-sm';
+                m.innerHTML = `<div class="bg-white rounded-3xl p-5 w-full max-w-3xl shadow-2xl flex flex-col max-h-[88vh]">
+                    <div class="flex justify-between items-center mb-3 border-b pb-3 shrink-0"><div><h3 class="font-black text-rose-700 text-lg uppercase tracking-tighter">♻️ Restore Live Master</h3>
+                    <p class="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">Saved copies of the weekly routine · <span id="rm-branch"></span></p></div>
+                    <button onclick="document.getElementById('restore-master-modal').classList.replace('flex','hidden')" class="bg-slate-100 hover:bg-rose-100 text-slate-500 hover:text-rose-600 w-8 h-8 rounded-full font-black">✕</button></div>
+                    <div class="text-[11px] font-bold text-slate-500 mb-2 shrink-0">Classes per weekday are shown for each copy. A copy with only one weekday filled is a broken save — pick the last complete one.</div>
+                    <div id="rm-body" class="overflow-y-auto flex-1"></div></div>`;
+                document.body.appendChild(m);
+            }
+            document.getElementById('rm-branch').innerText = ctxLabel();
+            const body = document.getElementById('rm-body');
+            body.innerHTML = '<div class="text-center py-12 text-slate-400 font-black text-xs uppercase tracking-widest animate-pulse">Loading saved copies…</div>';
+            m.classList.replace('hidden', 'flex');
+            try {
+                const [histSnap, liveSnap] = await Promise.all([
+                    getCollection("timetable_history").where("type", "in", ["LIVE_MASTER_UPDATE", "APPLIED_MASTER"]).get(),
+                    getCollection("timetable").get()
+                ]);
+                const live = liveSnap.docs.map(d => d.data());
+                restoreCopies = histSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+                    .filter(c => Array.isArray(c.schedule) && c.schedule.length && c.status !== 'CANCELLED')
+                    .sort((a, b) => (b.lastUpdated || 0) - (a.lastUpdated || 0) || String(b.date).localeCompare(String(a.date)));
+                const counts = (rows) => DAYS_OF_WEEK.map(d => rows.filter(r => r.day === d).length);
+                const sections = (rows) => new Set(rows.map(r => `${r.className}|${r.section}`)).size;
+                const cells = (c) => c.map(n => `<td class="p-2 text-center font-mono ${n ? 'text-slate-700' : 'text-rose-500 font-black bg-rose-50'}">${n}</td>`).join('');
+                const when = (c) => c.lastUpdated > 1e12 ? new Date(c.lastUpdated).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : (c.date || c.id);
+                body.innerHTML = `<table class="w-full text-xs"><thead class="bg-slate-50 text-[10px] uppercase tracking-widest text-slate-500 sticky top-0"><tr><th class="p-2 text-left">Saved</th><th class="p-2">Sections</th>${DAYS_OF_WEEK.map(d => `<th class="p-2">${d.slice(0, 3)}</th>`).join('')}<th></th></tr></thead><tbody>
+                    <tr class="border-t-2 border-emerald-200 bg-emerald-50/50"><td class="p-2 font-black text-emerald-700">NOW (live)</td><td class="p-2 text-center">${sections(live)}</td>${cells(counts(live))}<td></td></tr>
+                    ${restoreCopies.map((c, i) => { const n = counts(c.schedule); const broken = n.filter(Boolean).length <= 1;
+                        return `<tr class="border-t border-slate-100 ${broken ? 'opacity-60' : ''}"><td class="p-2 font-bold whitespace-nowrap">${when(c)}<div class="text-[9px] text-slate-400">${c.type === 'APPLIED_MASTER' ? 'future master applied' : 'live master save'}${c.restoredFrom ? ' · restore' : ''}</div></td>
+                        <td class="p-2 text-center">${sections(c.schedule)}</td>${cells(n)}
+                        <td class="p-2 text-right"><button onclick="restoreMasterCopy(${i})" class="bg-rose-600 hover:bg-rose-500 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase whitespace-nowrap">Restore</button></td></tr>`; }).join('')}
+                    </tbody></table>${restoreCopies.length ? '' : '<div class="text-center py-8 text-slate-400 font-bold">No saved copies found.</div>'}`;
+            } catch (e) { console.error(e); body.innerHTML = `<div class="text-center py-10 text-rose-600 font-bold">Could not load: ${e.message}</div>`; }
+        }
+
+        async function restoreMasterCopy(i) {
+            const c = restoreCopies[i]; if (!c) return;
+            const n = DAYS_OF_WEEK.map(d => `${d.slice(0, 3)} ${c.schedule.filter(r => r.day === d).length}`).join(' · ');
+            if (!confirm(`♻️ RESTORE LIVE MASTER for ${ctxLabel()}\n\nCopy saved: ${c.lastUpdated > 1e12 ? new Date(c.lastUpdated).toLocaleString('en-GB') : c.date}\nClasses: ${n}\n\nThe Live Master will become exactly this copy. Continue?`)) return;
+            const body = document.getElementById('rm-body');
+            body.innerHTML = '<div class="text-center py-12 text-rose-500 font-black text-xs uppercase tracking-widest animate-pulse">Restoring…</div>';
+            try {
+                const todayIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split('T')[0];
+                const versionId = "v_master_restore_" + Date.now();
+                const slots = c.schedule.map(({ sMins, eMins, id, version_id, effective_from, ...r }) => r);
+                const saved = await writeLiveMasterDiff(slots, { version_id: versionId, effective_from: todayIso });
+                await getCollection("timetable_versions").doc(versionId).set({ version_id: versionId, start_date: todayIso, created_at: Date.now(), type: "LIVE_MASTER_RESTORE", restoredFrom: c.id });
+                // keep the copy history going (never over a date's override)
+                const today = await getCollection("timetable_history").doc(todayIso).get();
+                const t = today.exists ? today.data().type : null;
+                const docId = (t === "EXAM_OVERRIDE" || t === "DAILY_OVERRIDE") ? versionId : todayIso;
+                await getCollection("timetable_history").doc(docId).set({ date: todayIso, lastUpdated: Date.now(), schedule: slots, type: "LIVE_MASTER_UPDATE", version_id: versionId, restoredFrom: c.id });
+                document.getElementById('restore-master-modal').classList.replace('flex', 'hidden');
+                alert(`✅ Live Master restored (${saved.added} rows added, ${saved.deleted} removed).`);
+                setContext('LIVE');
+            } catch (e) { alert('Restore failed: ' + e.message); openRestoreMaster(); }
+        }
+
         async function writeLiveMasterDiff(slots, stamp) {
             const snap = await getCollection("timetable").get();   // fresh copy: another admin may have saved meanwhile
             const existingByKey = new Map();
@@ -4077,6 +4179,8 @@ function isBlockSuspendedByHoliday(className, sectionName, sMins, eMins) {
             // -------------------------
 
           if (conflictMsg) return alert(conflictMsg);
+            if (currentContextMode !== 'LIVE') return alert("⚠️ ACTION BLOCKED: you are not viewing the Live Master. Choose 'Live Master Schedule' from the Context Menu (📅) first.");
+            if (!(await masterLossCheck(newSlots, 'Live Master save'))) return;
 
             // Substitutes follow their class on days that follow the live master (summary + OK/Cancel)
             const subPlan = await planSubstitutionUpdates((dateIso, info) => (info && info.source === "LIVE") ? newSlots : null);
@@ -4432,6 +4536,7 @@ function forceSync() {
                 currentContextDate = null; firstOpenViewDate = null;
                 liveMasterTimetable = [];
                 showUnplacedSubstitutions([]);
+                { const nt = document.getElementById('schedule-name-tag'); if (nt) { nt.classList.add('hidden'); nt.value = ''; } }
                 document.getElementById('view-label').innerHTML = `Showing: Live Master Schedule`;
                 
                 document.getElementById('timetable-container').innerHTML = `<div class="text-center py-20 font-black text-slate-400 animate-pulse uppercase tracking-widest text-xs">Loading Live Master...</div>`;
@@ -4554,7 +4659,7 @@ function processSave(type) {
     // Strict Safety Block: Prevent Master Schedule corruption
     if (type === 'IMMEDIATE') {
         if (currentContextMode !== 'LIVE') {
-            return alert("⚠️ ACTION BLOCKED: You are currently viewing a Specific Date or Exam Draft.\n\nTo edit the permanent Master Schedule, you MUST return to 'Live Master Schedule' via the Context Menu (📅) first.");
+            return alert("⚠️ ACTION BLOCKED: You are viewing one date (today's timetable, a specific date or an exam draft), not the Live Master.\n\nTo edit the permanent Master Schedule, choose 'Live Master Schedule' from the Context Menu (📅) first.");
         }
         saveAllChanges(); 
     } else if (type === 'SPECIFIC_DATES') {
@@ -4628,6 +4733,8 @@ function processSave(type) {
                         });
                     }
                 }
+
+                if (!(await masterLossCheck(newSlots, 'Future Master save'))) return;   // never a one-day screen as the new routine
 
                 // 2. Check who got affected
                 const teachersToNotify = detectTeacherChanges(oldTimetableState, newSlots);
