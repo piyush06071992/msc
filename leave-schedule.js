@@ -63,6 +63,7 @@
         });
         const h = { type: s.type, schedule };
         if (s.date !== null && s.date !== undefined) h.date = s.date;
+        if (s.sourceLastUpdated) h.lastUpdated = s.sourceLastUpdated;   // same date: newest save wins
         if (s.status !== null && s.status !== undefined) h.status = s.status;
         return h;
     }
@@ -134,8 +135,9 @@
                 if (cursor) q = q.startAfter(cursor);
                 const snap = await q.get();
                 if (snap.empty) return null;
-                const found = snap.docs.map(src.toHistory)
-                    .find(h => h && h.status !== "CANCELLED" && MASTER_TYPES.includes(h.type) && h.schedule);
+                const all = snap.docs.map(src.toHistory).filter(h => h && h.status !== "CANCELLED" && MASTER_TYPES.includes(h.type) && h.schedule);
+                // several copies on the same date (e.g. saved twice that day): the newest save wins
+                const found = all.filter(h => h.date === (all[0] || {}).date).sort((a, b) => (b.lastUpdated || 0) - (a.lastUpdated || 0))[0];
                 if (found) return found;
                 cursor = snap.docs[snap.docs.length - 1];
             }
@@ -157,7 +159,7 @@
                 // 2. Future master starting after today and by this date, else the live timetable
                 const fm = (await futureMasters())
                     .filter(h => h.date > todayIso && h.date <= dateIso)
-                    .sort((a, b) => b.date.localeCompare(a.date))[0];
+                    .sort((a, b) => b.date.localeCompare(a.date) || ((b.lastUpdated || 0) - (a.lastUpdated || 0)))   /* same date: newest save wins */[0];
                 if (fm) return { rows: forDay(fm.schedule, dayName), source: "FUTURE_MASTER", fromDate: fm.date };
                 return { rows: await liveRows(dayName), source: "LIVE" };
             }

@@ -58,7 +58,7 @@
                     if (OVERRIDE_TYPES.includes(h.type) && h.schedule && !overrideByDate.has(h.date)) overrideByDate.set(h.date, h);
                 });
                 const masters = usable.filter(h => MASTER_TYPES.includes(h.type) && h.schedule && typeof h.date === "string") // Rule 4
-                                      .sort((a, b) => b.date.localeCompare(a.date));
+                                      .sort((a, b) => b.date.localeCompare(a.date) || ((b.lastUpdated || 0) - (a.lastUpdated || 0)));   // same date: newest save wins
                 memo = { hist, hol, live, overrideByDate, masters, hasHistory: hist.length > 0,
                          snapshot: new Map(), exclusion: new Map(), working: new Map() };
             }
