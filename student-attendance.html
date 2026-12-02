@@ -1019,6 +1019,100 @@
             // no start limit: early-morning marking is allowed; only after the shift (+ class end) it locks
             return nowMins() > markingWindow(reg, dateStr).end;
         }
+
+        // ---------- UNMARKED EARLIER DATES BLOCK TODAY (from 3 Dec 2026) ----------
+        // A register owner cannot mark today while an earlier date of this month (from 3 Dec 2026) is left
+        // unmarked for the same class + section + subject. Each missing date gets ONE edit request to the
+        // admin automatically (date-wise). If a substitute took the class that day, the request and the
+        // message name the substitute (only the owner can fill the register).
+        const ATT_BACKLOG_FROM = '2026-12-03';
+        let attMyLeavesP = null;
+        function attIsOwnerReg(reg) {
+            if (!reg || reg.isExamRoom) return false;
+            const mine = (window.myRegistersCache || []).find(r => normMatch(r.c) === normMatch(reg.c) && normMatch(r.s) === normMatch(reg.s) && normMatch(r.sub) === normMatch(reg.sub));
+            return !!(mine && !mine.isSub);
+        }
+        // dates (oldest first) of this month, from the rule start to yesterday, that should have been marked
+        function attBacklogDates(todayStr, docsArray) {
+            const reg = currentReg, out = [];
+            const monthStart = todayStr.slice(0, 8) + '01';
+            let d = new Date((monthStart > ATT_BACKLOG_FROM ? monthStart : ATT_BACKLOG_FROM) + 'T00:00:00');
+            const isIncharge = normMatch(reg.sub) === normMatch('CLASS INCHARGE');
+            const anyMarked = new Set();          // incharge register: a day counts as marked if any subject marked it
+            if (isIncharge) (docsArray || []).forEach(it => { const recs = (it.data && it.data.records) || {}; Object.keys(recs).forEach(k => { if (recs[k] && Object.keys(recs[k]).length) anyMarked.add(k); }); });
+            for (; ; d.setDate(d.getDate() + 1)) {
+                const ds = MinervaDateIso(d);
+                if (ds >= todayStr) break;
+                if (currentMonthDoc[ds] && Object.keys(currentMonthDoc[ds]).length) continue;      // marked
+                if (isIncharge && anyMarked.has(ds)) continue;
+                if (remedialDataMap[`${ds}_${normDoc(reg.c)}_${normDoc(reg.s)}`]) continue;          // remedial day
+                let st; try { st = checkDateStatus(ds); } catch (e) { continue; }
+                if (st.isExcluded) continue;                                                        // Sunday, holiday, not scheduled, exam…
+                try { if (!(getActiveStudentsForDate(reg.c, reg.s, ds) || []).length) continue; } catch (e) { }
+                out.push(ds);
+            }
+            return out;
+        }
+        // who took the class that day, if the owner was on leave (accepted substitute)
+        async function attSubstituteOn(dateStr, reg) {
+            if (!activeStaff) return '';
+            if (!attMyLeavesP) attMyLeavesP = getCollection('leave_requests').where('teacherEmail', '==', activeStaff.email).get()
+                .then(sn => sn.docs.map(x => x.data()).filter(l => ['APPROVED', 'PENDING'].includes(l.status))).catch(() => []);
+            const leaves = await attMyLeavesP;
+            for (const l of leaves) for (const a of (l.adjustments || [])) {
+                if (a.date !== dateStr || !a.adjustedTo || a.substituteResponse === 'DECLINED') continue;
+                const parts = String(a.sub || '').split('|');
+                const c = (parts[0] || '').trim(), sec = (parts[1] || '').replace(/^\s*sec(tion)?\s*/i, '').trim();
+                if (normMatch(c) === normMatch(reg.c) && normMatch(sec) === normMatch(reg.s) && normMatch(a.title) === normMatch(reg.sub)) return a.adjustedTo;
+            }
+            return '';
+        }
+        // one request per missing date (created once; an existing request for that date is used as it is)
+        async function attBacklogRequests(dates, reg) {
+            const out = [];
+            for (const ds of dates) {
+                const sub = await attSubstituteOn(ds, reg);
+                // same id as the admin dashboard's automatic "missed" request: one request per date, never two
+                const id = `missed_${activeCenter}_${ds}_${markKey(reg.c, reg.s, reg.sub)}`;
+                const ref = getCollection("attendance_edit_requests").doc(id);
+                let status = 'PENDING';
+                try {
+                    const same = await ref.get();
+                    let open = same.exists && ['PENDING', 'APPROVED'].includes(same.data().status) ? [same.data()] : [];
+                    if (!open.length) {        // a request the teacher sent by hand for that date also counts
+                        const existing = await getCollection("attendance_edit_requests").where("date", "==", ds).where("className", "==", reg.c)
+                            .where("section", "==", reg.s).where("subject", "==", reg.sub).where("teacherEmail", "==", activeStaff.email).get();
+                        open = existing.docs.map(x => x.data()).filter(x => ['PENDING', 'APPROVED'].includes(x.status) && x.requestType !== 'CORRECTION');
+                    }
+                    if (open.length) status = open.some(x => x.status === 'APPROVED') ? 'APPROVED' : 'PENDING';
+                    else {
+                        const payload = { center: activeCenter, className: reg.c, section: reg.s, subject: reg.sub, date: ds,
+                            teacherEmail: activeStaff.email, teacherName: getActiveTeacherName(),
+                            reason: `Missed: attendance not marked on ${ds}${sub ? ` — the class was taken by substitute ${sub}` : ''} (automatic). Today's attendance is blocked until it is filled.`,
+                            status: 'PENDING', requestType: 'MISSED', auto: true, autoBacklog: true, substituteName: sub || '', timestamp: Date.now() };
+                        await ref.set(payload);
+                        try { sendEditRequestEmailNotification({ type: "ATTENDANCE_EDIT_REQUEST", ...payload }); } catch (e) { }
+                    }
+                } catch (e) { console.warn('Backlog request not sent', e); }
+                out.push({ date: ds, sub, status });
+            }
+            return out;
+        }
+        const attPretty = (ds) => new Date(ds + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+        function attBacklogBanner(list) {
+            let el = document.getElementById('att-backlog-banner');
+            const host = document.getElementById('daily-students-list');
+            if (!list || !list.length) { if (el) el.remove(); return; }
+            if (!el) { el = document.createElement('div'); el.id = 'att-backlog-banner'; host.parentElement.insertBefore(el, host); }
+            const approved = list.filter(x => x.status === 'APPROVED');
+            el.className = 'mb-3 p-4 rounded-2xl border-2 border-rose-300 bg-rose-50 text-rose-800';
+            el.innerHTML = `<div class="font-black text-sm mb-1">🔒 Today's attendance is blocked</div>
+                <div class="text-xs font-bold leading-relaxed">Attendance of this register is <b>not marked</b> on: ${list.map(x => `<b>${attPretty(x.date)}</b>${x.sub ? ` (class taken by substitute <b>${x.sub}</b>)` : ''}`).join(', ')}.<br>
+                Fill the previous date(s) first. ${approved.length ? `<b>${approved.map(x => attPretty(x.date)).join(', ')}</b> ${approved.length > 1 ? 'are' : 'is'} unlocked now — pick ${approved.length > 1 ? 'them' : 'it'} in the date box above and fill.` : ''}
+                ${list.length > approved.length ? 'An edit request for each date has been sent to the admin automatically — please contact the admin.' : ''}<br>
+                <span class="text-rose-900">📝 Please note today's attendance with you (on paper) so you can fill it by this evening.</span></div>`;
+        }
+
         // correction / edit requests can be sent at any time (also after the shift)
         function isOutsideShiftNow() { return false; }
         const MinervaDateIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -1077,33 +1171,33 @@
             renderMySaves(true);
         }
         function closeMySaves() { const m = document.getElementById('my-saves-modal'); m.classList.add('hidden'); m.classList.remove('flex'); }
+        // All saves by me from ANY device, last 7 days, from the server's daily lists (1 small read per day);
+        // plus saves on this phone that have not reached the server yet.
         async function renderMySaves(verify) {
             const box = document.getElementById('my-saves-list');
-            let list = readReceipts().sort((a, b) => b.clientAt - a.clientAt);
-            if (verify) {
-                // check anything not yet confirmed against the server's daily list
-                const dates = [...new Set(list.filter(r => r.status !== 'confirmed').map(r => r.date))];
-                for (const d of dates) {
-                    try {
-                        const marks = await getDailyMarks(d, true);
-                        list.filter(r => r.date === d && r.status !== 'confirmed').forEach(r => {
-                            const m = marks[r.key];
-                            if (m && markTimeMs(m) >= r.clientAt - 60000) updateReceipt(r.id, { status: 'confirmed', serverAt: markTimeMs(m) });
-                        });
-                    } catch (e) {}
-                }
-                list = readReceipts().sort((a, b) => b.clientAt - a.clientAt);
-            }
-            box.innerHTML = list.length ? list.map(r => {
-                const ok = r.status === 'confirmed';
-                return `<div class="p-3 rounded-xl border ${ok ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-200'}">
+            box.innerHTML = '<p class="text-xs font-bold text-slate-400 text-center py-8">Loading your saves…</p>';
+            const me = activeStaff ? String(activeStaff.email || '').toLowerCase() : '';
+            const days = []; for (let i = 0; i < 7; i++) { const d = new Date(todayISO + 'T00:00:00'); d.setDate(d.getDate() - i); days.push(MinervaDateIso(d)); }
+            const rows = [];
+            await Promise.all(days.map(async (d) => {
+                try {
+                    const marks = await getDailyMarks(d, true);
+                    Object.entries(marks || {}).forEach(([k, m]) => { if (m && String(m.by || '').toLowerCase() === me) rows.push({ date: d, key: k, c: m.c, s: m.s, sub: m.sub, p: m.p, l: m.l, at: markTimeMs(m), server: true }); });
+                } catch (e) { }
+            }));
+            // this phone: anything not yet on the server
+            let local = readReceipts();
+            local.forEach(r => { if (r.status !== 'confirmed' && rows.some(x => x.date === r.date && x.key === r.key && x.at >= r.clientAt - 60000)) updateReceipt(r.id, { status: 'confirmed' }); });
+            local = readReceipts().filter(r => r.status !== 'confirmed' && days.includes(r.date));
+            local.forEach(r => rows.push({ date: r.date, key: r.key, c: r.c, s: r.s, sub: r.sub, p: r.p, l: r.l, at: r.clientAt, server: false }));
+            rows.sort((a, b) => b.date.localeCompare(a.date) || b.at - a.at);
+            box.innerHTML = rows.length ? rows.map(r => `<div class="p-3 rounded-xl border ${r.server ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-200'}">
                     <div class="flex justify-between gap-2">
                         <span class="text-xs font-black text-slate-800 uppercase">${r.c} · Sec ${r.s} · ${r.sub}</span>
-                        <span class="text-[10px] font-black ${ok ? 'text-emerald-700' : 'text-amber-700'}">${ok ? '✅ On server' : '⏳ Waiting to upload'}</span>
+                        <span class="text-[10px] font-black ${r.server ? 'text-emerald-700' : 'text-amber-700'}">${r.server ? '✅ On server' : '⏳ Waiting to upload (this phone)'}</span>
                     </div>
-                    <div class="text-[10px] font-bold text-slate-500 mt-1">Date ${r.date} · saved ${new Date(r.clientAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}${ok && r.serverAt ? ` · server ${fmtTime(r.serverAt)}` : ''} · ${r.p} P · ${r.l} L</div>
-                </div>`;
-            }).join('') : '<p class="text-xs font-bold text-slate-400 text-center py-8">No saves on this phone in the last 7 days.</p>';
+                    <div class="text-[10px] font-bold text-slate-500 mt-1">Date ${r.date}${r.at ? ` · saved ${new Date(r.at).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}` : ''} · ${r.p} P · ${r.l} L</div>
+                </div>`).join('') : '<p class="text-xs font-bold text-slate-400 text-center py-8">No attendance saved by you in the last 7 days.</p>';
         }
 
 
@@ -3922,6 +4016,19 @@ async function loadDailyAttendance() {
                     }
                 }
 
+                // Earlier unmarked dates of this month block today's register (owner only, from 3 Dec 2026)
+                let backlog = null;
+                window._attBacklogBlock = false;
+                if (!isPastDate && !isFutureDate && !isAdmin && activeStaff && !activeStudent && currentReg.canEdit && !hasAttendanceMarked && attIsOwnerReg(currentReg) && dateStr >= ATT_BACKLOG_FROM) {
+                    const missing = attBacklogDates(dateStr, docsArray);
+                    if (missing.length) {
+                        backlog = await attBacklogRequests(missing, currentReg);
+                        if (document.getElementById('daily-date-picker').value !== dateStr) return;   // date changed meanwhile
+                        editUnlocked = false; window._attBacklogBlock = true;
+                    }
+                }
+                attBacklogBanner(backlog);
+
                 // Only show exclusion warning if attendance is NOT marked
                 if (status.isExcluded && !hasAttendanceMarked && !activeStudent) {
                     exclBanner.classList.remove('hidden'); 
@@ -3939,6 +4046,13 @@ async function loadDailyAttendance() {
            if(btn) { 
                     if (isFutureDate) {
                         btn.innerHTML = "🚫 Future Date Locked";
+                        btn.disabled = true;
+                        btn.classList.add('opacity-50', 'cursor-not-allowed');
+                        if (document.getElementById('bulk-present-btn')) document.getElementById('bulk-present-btn').style.display = 'none';
+                        if (document.getElementById('bulk-leave-btn')) document.getElementById('bulk-leave-btn').style.display = 'none';
+                        if (document.getElementById('mobile-bulk-btns')) document.getElementById('mobile-bulk-btns').style.display = 'none';
+                    } else if (backlog && backlog.length) {
+                        btn.innerHTML = `🔒 Fill ${attPretty(backlog[0].date)} first`;
                         btn.disabled = true;
                         btn.classList.add('opacity-50', 'cursor-not-allowed');
                         if (document.getElementById('bulk-present-btn')) document.getElementById('bulk-present-btn').style.display = 'none';
@@ -4968,6 +5082,7 @@ async function backgroundSyncClassIncharge(dateStr, monthKey, className, section
 async function saveDailyAttendance() {
     if(!currentReg.canEdit || activeStudent || isAdmin) return;
     const dateStr = document.getElementById('daily-date-picker').value;
+    if (window._attBacklogBlock && dateStr === todayISO) return alert("🔒 Today's attendance is blocked: an earlier date of this register is not marked. Fill that date first (see the message above).");
     
     if (dateStr > todayISO) {
         return alert("🚨 Action Blocked: Future dates cannot be marked.");
