@@ -1208,6 +1208,12 @@
             } catch (e) { return { ok: false, why: e && e.message === 'TIMEOUT' ? 'NO_NET' : 'ERROR', detail: String((e && (e.code || e.message)) || e) }; }
             return { ok: true };
         }
+        // open WhatsApp with a text; if the browser blocks the window (opened after waiting for the server), ask once
+        function openWhatsAppText(msg) {
+            const url = `https://wa.me/?text=${encodeURIComponent(msg)}`;
+            const w = window.open(url, '_blank');
+            if (!w && confirm("Open WhatsApp now to send the report?")) window.location.href = url;
+        }
         const NS_WHY = { NO_NET: 'No reply from the server (no or weak internet).', ERROR: 'The server refused the save.', MISMATCH: 'The server copy does not match what you marked.' };
 
         // unsaved marks kept on this phone (per register + date), to restore later
@@ -4780,29 +4786,34 @@ function updateDailyStats() {
             updateDailyStats();
         }
 
-function shareWholeClassWhatsApp() {
+async function shareWholeClassWhatsApp() {
             const dateStr = document.getElementById('daily-date-picker').value;
             const prettyDate = new Date(dateStr).toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'});
             
            // Added sorting to ensure the WhatsApp list is perfectly ordered alphabetically
             const myStudents = getActiveStudentsForDate(currentReg.c, currentReg.s, dateStr);
 
-            const todaysData = currentMonthDoc[dateStr] || {};
+            // ONLY what the SERVER has saved (never the ticks on screen, never this phone's memory)
+            const todaysData = {};
+            try {
+                const monthKey = dateStr.slice(0, 7).replace('-', '_');
+                const secs = [...new Set(myStudents.map(st => st.section).filter(Boolean))];
+                for (const sec of secs) {
+                    const ref = getCollection("attendance_records").doc(`att_${activeCenter}_${normDoc(currentReg.c)}_${normDoc(sec)}_${normDoc(currentReg.sub)}_${monthKey}`);
+                    const snap = await withTimeout(ref.get({ source: 'server' }), SAVE_WAIT_MS);
+                    if (snap.exists) Object.assign(todaysData, (snap.data().records || {})[dateStr] || {});
+                }
+            } catch (e) {
+                return alert("❌ Report NOT shared.\n\nThe server could not be reached, so it cannot be confirmed that this attendance is saved. Try again when you have internet.");
+            }
+            if (!Object.keys(todaysData).length) return alert("❌ Report NOT shared.\n\nThis attendance is not saved on the server for this date. Save it first (wait for ✅ Saved on server).");
+            const unsavedTicks = myStudents.some(stu => { const r = document.querySelector(`input[name="att_${stu.id}"]:checked`); return r && todaysData[stu.id] && (r.value === 'A' ? 'L' : r.value) !== todaysData[stu.id]; });
+            if (unsavedTicks && !confirm("⚠️ Some ticks on screen are different from what is saved.\n\nThe report will show the SAVED attendance only. Continue?")) return;
 
-            let presentList = [], leaveList = [];
+            let presentList = [], leaveList = [], notMarkedList = [];
             
             myStudents.forEach(stu => {
-                let status = 'P'; // Default fallback
-                
-                // Check if a radio button exists and is checked for THIS specific student
-                const radioChecked = document.querySelector(`input[name="att_${stu.id}"]:checked`);
-                
-               if (radioChecked) {
-                status = radioChecked.value;
-            } else if (todaysData[stu.id]) {
-                // Fall back to saved data if no radio exists (e.g., read-only or already saved mode)
-                status = todaysData[stu.id];
-            }
+                let status = todaysData[stu.id] || '';
 
             // Force override for School Duty
             const activeLeaveData = specialLeavesData.find(s => s.studentId === stu.id && s.date === dateStr && s.status === 'ACTIVE');
@@ -4816,6 +4827,7 @@ function shareWholeClassWhatsApp() {
 
                 if (status === 'P') presentList.push(entry);
                 else if (status === 'L') leaveList.push(entry);
+                else notMarkedList.push(entry);
             });
 
             let msg = `*📋 ATTENDANCE REPORT*\n`;
@@ -4823,15 +4835,20 @@ function shareWholeClassWhatsApp() {
             msg += `*Class:* ${currentReg.c} | *Sec:* ${currentReg.s}\n`;
             msg += `*Subject:* ${currentReg.sub}\n`;
             msg += `*Date:* ${prettyDate}\n\n`;
-            msg += `*Summary:* Total: ${myStudents.length} | 🟢 P: ${presentList.length} | 🟠 L: ${leaveList.length}\n\n`;
+            msg += `*Summary:* Total: ${myStudents.length} | 🟢 P: ${presentList.length} | 🟠 L: ${leaveList.length}${notMarkedList.length ? ` | ⚪ Not marked: ${notMarkedList.length}` : ''}\n\n`;
 
             if (leaveList.length > 0) {
                 msg += `*🟠 LEAVE (${leaveList.length}):*\n`;
                 leaveList.forEach((item, idx) => { msg += `${idx + 1}. ${item}\n`; });
                 msg += `\n`;
             }
+            if (notMarkedList.length > 0) {
+                msg += `*⚪ NOT MARKED (${notMarkedList.length}):*\n`;
+                notMarkedList.forEach((item, idx) => { msg += `${idx + 1}. ${item}\n`; });
+                msg += `\n`;
+            }
             msg += `_Generated via Minerva ERP_`;
-            window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
+            openWhatsAppText(msg);
         }
 
        async function shareEntireClassWhatsApp(className) {
@@ -4860,11 +4877,16 @@ function shareWholeClassWhatsApp() {
                 }
 
                // Fetch all attendance records for this month and class (Filtered to Incharge Registers Only)
-                const snap = await getCollection("attendance_records")
-                    .where("monthKey", "==", monthKey)
-                    .where("className", "==", className)
-                    .where("subject", "==", "CLASS INCHARGE")
-                    .get();
+                let snap;
+                try {
+                    snap = await withTimeout(getCollection("attendance_records")
+                        .where("monthKey", "==", monthKey)
+                        .where("className", "==", className)
+                        .where("subject", "==", "CLASS INCHARGE")
+                        .get({ source: 'server' }), SAVE_WAIT_MS);     // only what the SERVER has saved
+                } catch (e) {
+                    return alert("❌ Report NOT shared.\n\nThe server could not be reached, so it cannot be confirmed that the attendance is saved. Try again when you have internet.");
+                }
 
               let sectionRecordsMap = {}; // section -> { studentId -> status }
                 snap.forEach(doc => {
@@ -4955,7 +4977,7 @@ function shareWholeClassWhatsApp() {
                 let totalStudents = 0;
                 let totalPresent = 0;
                 let totalLeave = 0;
-                let allLeaveList = [];
+                let allLeaveList = [], allNotMarked = [];
 
                Array.from(classSections).sort().forEach(sec => {
                     const secStudents = studentsData.filter(s => normMatch(s.className) === normMatch(className) && normMatch(s.section) === normMatch(sec) && s.isActive !== false);
@@ -4964,7 +4986,7 @@ function shareWholeClassWhatsApp() {
                     totalStudents += secStudents.length;
 
                secStudents.sort((a,b) => String(a.name).localeCompare(String(b.name))).forEach(stu => {
-                        let status = secRecs[stu.id] || 'P';
+                        let status = secRecs[stu.id] || '';
 
                         // Force override for School Duty
                         const activeLeaveData = specialLeavesData.find(s => s.studentId === stu.id && s.date === dateStr && s.status === 'ACTIVE');
@@ -4980,7 +5002,7 @@ function shareWholeClassWhatsApp() {
                         } else if (status === 'L') {
                             totalLeave++;
                             allLeaveList.push(entry);
-                        }
+                        } else allNotMarked.push(entry);
                     });
                 });
 
@@ -4988,15 +5010,20 @@ function shareWholeClassWhatsApp() {
                 msg += `*Branch:* ${activeCenter}\n`;
                 msg += `*Class:* ${className}\n`;
                 msg += `*Date:* ${prettyDate}\n\n`;
-                msg += `*Summary:* Total: ${totalStudents} | 🟢 P: ${totalPresent} | 🟠 L: ${totalLeave}\n\n`;
+                msg += `*Summary:* Total: ${totalStudents} | 🟢 P: ${totalPresent} | 🟠 L: ${totalLeave}${allNotMarked.length ? ` | ⚪ Not marked: ${allNotMarked.length}` : ''}\n\n`;
 
                 if (allLeaveList.length > 0) {
                     msg += `*🟠 TOTAL LEAVE (${allLeaveList.length}):*\n`;
                     allLeaveList.forEach((item, idx) => { msg += `${idx + 1}. ${item}\n`; });
                     msg += `\n`;
                 }
+                if (allNotMarked.length > 0) {
+                    msg += `*⚪ NOT MARKED (${allNotMarked.length}):*\n`;
+                    allNotMarked.forEach((item, idx) => { msg += `${idx + 1}. ${item}\n`; });
+                    msg += `\n`;
+                }
                 msg += `_Generated via Minerva ERP_`;
-                window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
+                openWhatsAppText(msg);
 
             } catch (e) {
                 console.error(e);
