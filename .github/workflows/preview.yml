@@ -1,8 +1,14 @@
 name: Preview pull request on Firebase Hosting
 
 # Deploys each pull request to a temporary Firebase Hosting preview channel
-# (a separate test URL). The live site is NOT touched. Links expire after 7 days.
-on: pull_request
+# (a separate test URL). The live site is NOT touched. Links expire after 2 days.
+# Firebase allows only a limited number of preview channels per site, so before each
+# deploy the channels of pull requests that are already merged/closed are deleted,
+# and a closed pull request deletes its own channel. A preview problem never marks
+# the pull request as failed (the live deploy is a separate workflow).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
@@ -15,9 +21,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Delete preview channels of closed pull requests
+        continue-on-error: true
+        env:
+          SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_SHOP_PORTAL_BBBBB }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          THIS_PR: ${{ github.event.pull_request.number }}
+          THIS_CLOSED: ${{ github.event.action == 'closed' }}
+        run: |
+          echo "$SA" > "$RUNNER_TEMP/sa.json"
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json"
+          FB="npx -y firebase-tools@13"
+          OPEN=" $(gh api "repos/${{ github.repository }}/pulls?state=open&per_page=100" --jq '.[].number' | tr '\n' ' ') "
+          if [ "$THIS_CLOSED" = "true" ]; then OPEN="${OPEN// $THIS_PR / }"; fi
+          echo "Open pull requests:$OPEN"
+          $FB hosting:channel:list --site minervaacademy --project shop-portal-bbbbb --json > "$RUNNER_TEMP/channels.json"
+          node -e '
+            const r = require(process.argv[1]); const open = process.argv[2].trim().split(/\s+/).filter(Boolean);
+            const ch = ((r.result && r.result.channels) || []).map(c => c.name.split("/").pop());
+            ch.filter(id => /^pr\d+-/.test(id) && !open.includes(id.match(/^pr(\d+)-/)[1])).forEach(id => console.log(id));
+          ' "$RUNNER_TEMP/channels.json" "$OPEN" > "$RUNNER_TEMP/stale.txt"
+          echo "Deleting: $(tr '\n' ' ' < "$RUNNER_TEMP/stale.txt")"
+          while read -r id; do
+            [ -n "$id" ] && $FB hosting:channel:delete "$id" --site minervaacademy --project shop-portal-bbbbb --force < /dev/null || true
+          done < "$RUNNER_TEMP/stale.txt"
+          rm -f "$RUNNER_TEMP/sa.json"
+
       - uses: FirebaseExtended/action-hosting-deploy@v0
+        if: github.event.action != 'closed'
+        continue-on-error: true
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_SHOP_PORTAL_BBBBB }}
           projectId: shop-portal-bbbbb
-          expires: 7d
+          expires: 2d
