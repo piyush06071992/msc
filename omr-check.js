@@ -1196,7 +1196,9 @@
         const ids = key.paperGroupIds || [];
         const gs = (await Promise.all(ids.map(paperGroup))).filter(Boolean);
         const want = [activeCenter, stu.className, stu.section].map(nm).join('|');
-        const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want));
+        // an extra paper for selected students (admin-exam → Exam Mapping) counts only for the students on its list
+        const listed = (g) => !g.isExtra || (stu.id && (g.onlyStudentIds || []).includes(stu.id)) || (g.onlyRolls || []).map(r => String(r).toUpperCase()).includes(`${String(activeCenter).toUpperCase()}|${digits(stu.rollNo)}`);
+        const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
         if (hit) return hit.id;
         // one paper group without a section list (old data): use it; otherwise this sheet belongs to another paper
         return (gs.length === 1 && !(gs[0].sectionKeys || []).length) ? gs[0].id : null;

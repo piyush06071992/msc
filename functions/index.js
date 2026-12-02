@@ -104,7 +104,11 @@ async function loadPdfBytes(pdfUrl) {
     throw new Error(`Failed to download PDF from URL: ${pdfUrl}`);
 }
 
-async function compileSingleRoomPackage(center, date, roomName, allocations, docType = 'qp') {
+// part: undefined (everything: normal papers + optional papers), 'normal' (only the section's normal
+// papers) or 'optional' (only the optional papers). Optional paper = another paper of the same subject
+// for the students listed on an admin_paper_groups doc with isOptionalPaper (admin-exam → Optional paper).
+// Returns { bytes, optionalSeats, missingOptional[] } (bytes null when nothing to print).
+async function compileSingleRoomPackage(center, date, roomName, allocations, docType = 'qp', part) {
     if (!allocations || Object.keys(allocations).length === 0) return false;
 
     const norm = (str) => String(str || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -133,7 +137,21 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         });
     }
 
-   const qpSnap = await admin.firestore().collection(`${prefix}question_papers`).where("date", "==", date).get();
+   const [qpSnap, pgSnap] = await Promise.all([
+        admin.firestore().collection(`${prefix}question_papers`).where("date", "==", date).get(),
+        admin.firestore().collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] }))
+    ]);
+
+    // optional papers of this date: who writes them, and their own uploads (never mixed with the normal paper)
+    const digitsOnly = (x) => String(x || "").replace(/[^0-9]/g, "");
+    const optGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isOptionalPaper);
+    const optByCode = {};
+    optGroups.forEach(g => { optByCode[norm(g.combinedCode)] = g; g._papers = {}; g._layout = null; });
+    const optionalFor = (stu) => optGroups.find(g =>
+        (g.sectionKeys || []).some(k => { const p = String(k).split('|'); return norm(p[0]) === norm(center) && norm(p[1]) === norm(stu.className) && norm(p[2]) === norm(stu.section); }) &&
+        ((stu.id && (g.onlyStudentIds || []).includes(stu.id)) || (g.onlyRolls || []).map(r => String(r).toUpperCase()).includes(`${String(center).toUpperCase()}|${digitsOnly(stu.rollNo)}`)));
+    let optionalSeats = 0;
+    const missingOptional = new Set();
 
     let papersBySection = {}; 
     let layoutBySection = {};
@@ -141,6 +159,13 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     qpSnap.forEach(doc => {
         const qp = doc.data();
         if (!qp.className || !qp.section) return;
+        const og = qp.sharedGroupCode && optByCode[norm(qp.sharedGroupCode)];
+        if (og) {                                   // an optional paper's own upload
+            const series = qp.series ? qp.series.toUpperCase() : "SERIES A";
+            og._papers[series] = { qp: qp.url };
+            if (qp.layout) og._layout = qp.layout;
+            return;
+        }
 
         const secKey = `${norm(qp.className)}${norm(qp.section)}`;
         const subKey = norm(qp.subject || "FULL PAPER");
@@ -214,7 +239,31 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
         const secKey = `${norm(student.className)}${norm(student.section)}`;
         const studentOpt = norm(student.optionalSubject || "");
-        
+
+        // OPTIONAL PAPER: this student writes another paper of the same subject today
+        const og = optionalFor(student);
+        if (og) {
+            optionalSeats++;
+            if (docType === 'omr' || part === 'normal') continue;          // OMR sheets come from the answer key (seating page); 'normal' part leaves them out
+            const optPapers = og._papers;
+            const optSeries = Object.keys(optPapers).sort();
+            if (!optSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${(og.subjects || []).join(', ')} optional paper not uploaded`); continue; }
+            const optLayout = og._layout || 'A4_STANDARD';
+            const trackerKey = 'OPT|' + og.id;
+            if (subjectCounters[trackerKey] === undefined) subjectCounters[trackerKey] = 0;
+            const assignedSeries = optSeries[subjectCounters[trackerKey]++ % optSeries.length];
+            const subLabel = `${(og.subjects || [])[0] || ''} · OPTIONAL PAPER`;
+            if (optLayout === 'A4_HALF_SPLIT') {
+                const bufferKey = optPapers[assignedSeries].qp;
+                if (!bulkSplitCounts[bufferKey]) bulkSplitCounts[bufferKey] = { pdfUrl: bufferKey, layout: optLayout, count: 0, matchedSubKey: subLabel };
+                bulkSplitCounts[bufferKey].count++;
+            } else {
+                seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl: optPapers[assignedSeries].qp, layout: optLayout, matchedSubKey: subLabel });
+            }
+            continue;
+        }
+        if (part === 'optional') continue;                                  // 'optional' part: only the optional papers
+
         const availableSubjects = papersBySection[secKey] ? Object.keys(papersBySection[secKey]) : [];
         let matchedSubKey = null;
 
@@ -399,11 +448,12 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
     }
 
+    const extra = { optionalSeats, missingOptional: Array.from(missingOptional) };
     if (mergedPdf.getPageCount() > 0) {
         const mergedPdfBytes = await mergedPdf.save();
-        return mergedPdfBytes;
+        return { bytes: mergedPdfBytes, ...extra };
     }
-    return null;
+    return { bytes: null, ...extra };
 }
 
 exports.compileSingleRoomOnDemand = onRequest({
@@ -412,7 +462,7 @@ exports.compileSingleRoomOnDemand = onRequest({
     timeoutSeconds: 300,
     cors: true
 }, async (req, res) => {
-    const { center, date, roomName, type, seatId, skipSeatIds } = req.body;
+    const { center, date, roomName, type, seatId, skipSeatIds, part } = req.body;
     if (!center || !date || !roomName) {
         res.status(400).send({ error: "Missing required parameters: center, date, roomName" });
         return;
@@ -502,14 +552,17 @@ exports.compileSingleRoomOnDemand = onRequest({
 
         const docType = type === 'omr' ? 'omr' : 'qp';
         
-        const mergedPdfBytes = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType);
-        
+        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined);
+        const mergedPdfBytes = pkg && pkg.bytes;
+        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [] };
+
         if (!mergedPdfBytes) {
+            if (pkgInfo.optionalSeats && part === 'optional') { res.status(200).send({ success: true, url: null, ...pkgInfo }); return; }   // optional paper(s) not uploaded: listed, nothing to print
             res.status(400).send({ error: `Room has no students allocated, or the requested PDF (${docType.toUpperCase()}) was not uploaded for these sections.` });
             return;
         }
 
-        const filePrefix = seatId ? seatId : roomName;
+        const filePrefix = (seatId ? seatId : roomName) + (part === 'optional' ? '_optional' : '');
         const timestamp = Date.now(); // FORCES FRESH GENERATION EVERY TIME
         const suffix = docType === 'omr' ? `_omr_package_${timestamp}.pdf` : `_print_package_${timestamp}.pdf`;
         const storagePath = `print_packages/${center}/${date}/${filePrefix}${suffix}`;
@@ -542,7 +595,7 @@ exports.compileSingleRoomOnDemand = onRequest({
         const bucketName = admin.storage().bucket().name;
         const url = `https://firebasestorage.googleapis.com/v0/b/${bucketName}/o/${encodeURIComponent(storagePath)}?alt=media&token=${downloadToken}`;
 
-        res.status(200).send({ success: true, url });
+        res.status(200).send({ success: true, url, ...pkgInfo });
     } catch (err) {
         console.error(`[On-Demand Error] ${roomName || seatId}:`, err);
         res.status(500).send({ error: err.message });

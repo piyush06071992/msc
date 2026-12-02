@@ -659,6 +659,13 @@ async function akFindPaperGroups() {
     try {
         const snap = await db.collection('admin_paper_groups').where('date', '==', date).get();
         return snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => {
+            // an extra paper for selected students shares sections + subject with the normal paper:
+            // it belongs only to its own upload (same paper code), and never takes the normal paper's key
+            if (pg.isExtra || g.sharedGroupCode) {
+                const own = g.sharedGroupCode && n(pg.combinedCode) === n(g.sharedGroupCode);
+                if (pg.isExtra) return own;
+                if (snap.docs.some(d => d.data().isExtra && n(d.data().combinedCode) === n(g.sharedGroupCode))) return false;
+            }
             const keys = (pg.sectionKeys || []).map(k => String(k).split('|').map(n).join('|'));
             const subs = (pg.subjects || []).map(n);
             return want.some(w => keys.includes(w.key) && (!subs.length || subs.includes(w.sub)));
