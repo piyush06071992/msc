@@ -862,6 +862,28 @@
         </div>
     </div>
 
+    <!-- NOT SAVED: shown when the server did not confirm the save -->
+    <div id="notsaved-modal" class="fixed inset-0 bg-slate-900/85 backdrop-blur-sm z-[110] hidden items-center justify-center p-3">
+        <div class="bg-white rounded-[2rem] w-full max-w-md shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
+            <div class="p-5 bg-rose-600 text-white">
+                <h3 class="font-black text-xl uppercase tracking-widest">❌ Attendance NOT saved</h3>
+                <p id="ns-why" class="text-xs font-bold text-rose-100 mt-1"></p>
+            </div>
+            <div class="p-4 bg-rose-50 border-b border-rose-200">
+                <p class="text-sm font-black text-rose-800 leading-snug">📸 Take a SCREENSHOT of this screen now.</p>
+                <p class="text-[11px] font-bold text-rose-700 leading-snug mt-1">Do not send the WhatsApp message yet. Fill this attendance again when you have internet. Your marks are also kept on this phone: when you open this register and date again, press <b>Restore my unsaved marks</b>.</p>
+            </div>
+            <div class="p-4 overflow-y-auto custom-scroll flex-1">
+                <div id="ns-head" class="text-xs font-black text-slate-800 uppercase tracking-wide mb-3"></div>
+                <div id="ns-list" class="space-y-1"></div>
+            </div>
+            <div class="p-4 border-t border-slate-200 flex gap-2">
+                <button onclick="closeNotSaved()" class="flex-1 bg-slate-100 text-slate-600 py-3.5 rounded-xl font-black text-xs uppercase tracking-widest">Close</button>
+                <button onclick="closeNotSaved(); saveDailyAttendance();" class="flex-1 bg-rose-600 text-white py-3.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg">🔄 Try again</button>
+            </div>
+        </div>
+    </div>
+
     <!-- WHATSAPP DISPATCH MODAL -->
     <div id="wa-modal" class="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[100] hidden items-center justify-center p-4">
         <div class="bg-white rounded-[2.5rem] w-full max-w-md shadow-2xl overflow-hidden flex flex-col transform transition-transform scale-95" id="wa-modal-content">
@@ -1156,8 +1178,72 @@
                 const marks = await getDailyMarks(dateStr);
                 const m = marks[markKey(currentReg.c, currentReg.s, currentReg.sub)];
                 if (document.getElementById('daily-date-picker').value !== dateStr) return;
-                el.textContent = m ? `🧾 Saved by ${m.byName || m.by} at ${fmtTime(markTimeMs(m))} · ${m.p} P · ${m.l} L` : '';
+                // only a save stamped by the SERVER counts (a save still waiting on this phone has no server time)
+                const srvAt = (m && m.at && typeof m.at.toMillis === 'function') ? m.at.toMillis() : 0;
+                el.textContent = !m ? '' : srvAt ? `🧾 Saved by ${m.byName || m.by} at ${fmtTime(srvAt)} · ${m.p} P · ${m.l} L` : '⏳ Not on the server yet (waiting on this phone)';
+                const uid = unsavedId(currentReg.c, currentReg.s, currentReg.sub, dateStr), u = readUnsaved()[uid];
+                if (u && srvAt && (m.clientAt || srvAt) >= u.at - 60000) dropUnsaved(currentReg.c, currentReg.s, currentReg.sub, dateStr);   // it reached the server later
+                else if (u && !isAdmin && !activeStudent) {
+                    el.innerHTML = `<span class="text-rose-600 font-black">⚠️ Unsaved marks from ${fmtTime(u.at)} on this phone</span> <button onclick="restoreUnsaved('${uid}')" class="ml-1 bg-rose-600 text-white px-2 py-0.5 rounded font-black uppercase text-[9px]">Restore my unsaved marks</button>`;
+                }
             } catch (e) { el.textContent = ''; }
+        }
+
+        // ============================================================================
+        // CONFIRMED SAVE: "Saved" (and the WhatsApp popup) only once the SERVER has the attendance.
+        //   commit must finish within 20 s, then that date is read back from the server and compared.
+        //   Otherwise: a red NOT SAVED screen (to screenshot) + the marks are kept on this phone to restore.
+        // ============================================================================
+        const SAVE_WAIT_MS = 20000;
+        const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('TIMEOUT')), ms))]);
+        async function commitAndVerify(batch, checks) {          // checks: [{ ref, dateStr, recs }]
+            try { await withTimeout(batch.commit(), SAVE_WAIT_MS); }
+            catch (e) { return { ok: false, why: e && e.message === 'TIMEOUT' ? 'NO_NET' : 'ERROR', detail: String((e && (e.code || e.message)) || e) }; }
+            try {
+                for (const c of checks) {
+                    const snap = await withTimeout(c.ref.get({ source: 'server' }), SAVE_WAIT_MS);
+                    const got = (snap.exists && (snap.data().records || {})[c.dateStr]) || {};
+                    if (!Object.entries(c.recs).every(([k, v]) => got[k] === v)) return { ok: false, why: 'MISMATCH' };
+                }
+            } catch (e) { return { ok: false, why: e && e.message === 'TIMEOUT' ? 'NO_NET' : 'ERROR', detail: String((e && (e.code || e.message)) || e) }; }
+            return { ok: true };
+        }
+        const NS_WHY = { NO_NET: 'No reply from the server (no or weak internet).', ERROR: 'The server refused the save.', MISMATCH: 'The server copy does not match what you marked.' };
+
+        // unsaved marks kept on this phone (per register + date), to restore later
+        const UNSAVED_KEY = 'minervaUnsavedAttendance_v1';
+        const unsavedId = (c, s, sub, date) => `${normMatch(c)}|${normMatch(s)}|${normMatch(sub)}|${date}`;
+        function readUnsaved() { try { return JSON.parse(localStorage.getItem(UNSAVED_KEY) || '{}'); } catch (e) { return {}; } }
+        function writeUnsaved(o) {
+            const monthAgo = Date.now() - 31 * 864e5;
+            Object.keys(o).forEach(k => { if ((o[k].at || 0) < monthAgo) delete o[k]; });
+            try { localStorage.setItem(UNSAVED_KEY, JSON.stringify(o)); } catch (e) { }
+        }
+        function keepUnsaved(c, s, sub, date, recs) { const o = readUnsaved(); o[unsavedId(c, s, sub, date)] = { c, s, sub, date, recs, at: Date.now() }; writeUnsaved(o); }
+        function dropUnsaved(c, s, sub, date) { const o = readUnsaved(); delete o[unsavedId(c, s, sub, date)]; writeUnsaved(o); }
+
+        function showNotSaved(res, info, recs) {     // info: { title, date }, recs: { stuId: 'P'|'L' }
+            const names = {}; (studentsData || []).forEach(st => names[st.id] = st);
+            document.getElementById('ns-why').innerText = (NS_WHY[res.why] || 'Not confirmed by the server.') + ' · ' + new Date().toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+            const ids = Object.keys(recs);
+            const p = ids.filter(i => recs[i] === 'P').length, l = ids.length - p;
+            document.getElementById('ns-head').innerHTML = `${info.title}<br><span class="text-rose-700">Date ${info.date}</span> · ${p} P · ${l} L · Teacher: ${(typeof getActiveTeacherName === 'function' && getActiveTeacherName()) || ''}`;
+            const rows = ids.map(i => ({ id: i, st: names[i] || {}, v: recs[i] }))
+                .sort((a, b) => String(a.st.rollNo || '').localeCompare(String(b.st.rollNo || ''), undefined, { numeric: true }));
+            document.getElementById('ns-list').innerHTML = rows.map(r => `<div class="flex justify-between items-center border-b border-slate-100 py-1.5 text-xs">
+                    <span class="font-bold text-slate-700 truncate pr-2">#${r.st.rollNo || '-'} ${r.st.name || r.id}</span>
+                    <span class="font-black px-2 py-0.5 rounded ${r.v === 'P' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">${r.v === 'P' ? 'P' : 'L'}</span></div>`).join('');
+            const m = document.getElementById('notsaved-modal'); m.classList.remove('hidden'); m.classList.add('flex');
+        }
+        function closeNotSaved() { const m = document.getElementById('notsaved-modal'); m.classList.add('hidden'); m.classList.remove('flex'); }
+        function restoreUnsaved(id) {
+            const u = readUnsaved()[id]; if (!u) return;
+            let n = 0;
+            Object.entries(u.recs || {}).forEach(([stuId, v]) => {
+                const r = document.querySelector(`input[name="att_${stuId}"][value="${v}"]`) || (v === 'L' && document.querySelector(`input[name="att_${stuId}"][value="A"]`));
+                if (r && !r.disabled) { r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); r.dispatchEvent(new Event('click', { bubbles: true })); n++; }
+            });
+            alert(n ? `✅ ${n} marks restored. Check them and press Save Attendance.` : 'Could not restore here (this register may be locked for this date). Use your screenshot.');
         }
 
         // ---- teacher receipts (kept on this phone; checked against the server) ----
@@ -5269,11 +5355,11 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
         if (!confirm(confirmMsg)) return;
 
         const origText = btn.innerHTML; 
-        btn.innerHTML = navigator.onLine ? "⏳ Distributing..." : "💾 Saving Offline..."; 
+        btn.innerHTML = "⏳ Saving..."; 
         btn.disabled = true;
 
         try {
-         const batch = db.batch();
+         const batch = db.batch(), verifyChecks = [], roomRecs = {};
             for (const [docId, regData] of Object.entries(sectionUpdates)) {
                 const docRef = getCollection("attendance_records").doc(docId);
                 
@@ -5299,23 +5385,29 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
                     }
                 };
                 batch.set(docRef, mergeData, { merge: true });
+                verifyChecks.push({ ref: docRef, dateStr, recs: regData.records });
+                Object.assign(roomRecs, regData.records);
             }
 
-           // FIX: Await the commit if online so the UI doesn't lie to the teacher before the cloud receives it
-            if (navigator.onLine) {
-                await batch.commit();
-                await bumpAttendanceMetadata(monthKey); // Force cloud and local caches to refresh
+            // Success ONLY when the server has it
+            const saved = await commitAndVerify(batch, verifyChecks);
+            if (!saved.ok) {
+                console.warn("Exam room attendance NOT confirmed by the server:", saved);
+                btn.innerHTML = "❌ Not saved — try again"; btn.disabled = false;
+                showNotSaved(saved, { title: `Exam room ${currentReg.s}`, date: dateStr }, roomRecs);
+                return;
+            }
+            {
+                await bumpAttendanceMetadata(monthKey).catch(e => console.warn(e)); // Force cloud and local caches to refresh
                 if (window.activeEditTokenId) {   // a past-date unlock is used once
                     await getCollection("attendance_edit_requests").doc(window.activeEditTokenId).update({ status: "USED", usedAt: Date.now() }).catch(e => console.log(e));
                     window.approvedEditUnlocked = false; window.activeEditTokenId = null;
                 }
-            } else {
-                batch.commit().catch(e => console.log("Offline batch queued", e));
             }
 
-            btn.innerHTML = navigator.onLine ? "✅ Distributed Successfully!" : "💾 Saved Offline!";
+            btn.innerHTML = `✅ Saved on server ${fmtTime(Date.now())}`;
             setTimeout(() => {
-                if (navigator.onLine) { btn.innerHTML = origText; btn.disabled = false; }
+                btn.innerHTML = origText; btn.disabled = false;
                 loadExamRoomAttendance(currentReg.s, dateStr);
             }, 1200);
             return;
@@ -5408,7 +5500,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
     if (!confirm(confirmMsg)) return;
 
     const origText = btn.innerHTML; 
-    btn.innerHTML = navigator.onLine ? "⏳ Saving..." : "💾 Saving Offline..."; 
+    btn.innerHTML = "⏳ Saving... (waiting for the server)"; 
     btn.disabled = true;
 
     try {
@@ -5483,7 +5575,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
         // --- DISCREPANCY CHECK END ---
 
            const batch = db.batch();
-            const saveReceiptIds = [];
+            const saveReceiptIds = [], verifyChecks = [];
             for (const [secName, secRecords] of Object.entries(recordsBySection)) {
                 const secDocId = `att_${activeCenter}_${normDoc(currentReg.c)}_${normDoc(secName)}_${normDoc(currentReg.sub)}_${monthKey}`;
                 const secDocRef = getCollection("attendance_records").doc(secDocId);
@@ -5499,6 +5591,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
                     }
                 };
                 batch.set(secDocRef, mergeData, { merge: true });
+                verifyChecks.push({ ref: secDocRef, dateStr, recs: secRecords });
                 // daily "marked" list + receipt (same batch: saved or queued offline together)
                 const tick = addDailyMarkToBatch(batch, dateStr, currentReg.c, secName, currentReg.sub, secRecords);
                 const receiptId = `${Date.now()}_${secName}_${Math.random().toString(36).slice(2, 6)}`;
@@ -5507,9 +5600,19 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
                              sub: currentReg.sub, p: tick.p, l: tick.l, clientAt: tick.clientAt, status: 'pending' });
             }
 
-// FIX: Await full cloud batch commit AND background sync before declaring success
+// Success ONLY when the server has it (commit within 20 s + read back from the server and compared)
+    const saved = await commitAndVerify(batch, verifyChecks);
+    if (!saved.ok) {
+        console.warn("Attendance NOT confirmed by the server:", saved);
+        keepUnsaved(currentReg.c, currentReg.s, currentReg.sub, dateStr, todaysData);
+        Object.keys(recordsBySection).forEach(sec => { if (dailyMarksCache[dateStr]) delete dailyMarksCache[dateStr][markKey(currentReg.c, sec, currentReg.sub)]; });
+        btn.innerHTML = "❌ Not saved — try again"; btn.disabled = false;
+        showNotSaved(saved, { title: `${currentReg.c} · Sec ${currentReg.s} · ${currentReg.sub}`, date: dateStr }, todaysData);
+        showSaveProof(dateStr);
+        return;                                        // no "saved" text and no WhatsApp popup
+    }
+    dropUnsaved(currentReg.c, currentReg.s, currentReg.sub, dateStr);
     try {
-        await batch.commit();
         // receipt: the server has the save
         saveReceiptIds.forEach(id => updateReceipt(id, { status: 'confirmed', serverAt: Date.now() }));
         showSaveProof(dateStr);
@@ -5526,9 +5629,10 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
 
         const totP = Object.values(todaysData).filter(v => v === 'P').length, totL = Object.values(todaysData).filter(v => v === 'L' || v === 'A').length;
         btn.innerHTML = `✅ Saved on server ${fmtTime(Date.now())} · ${totP} P · ${totL} L`;
-    } catch (firebaseErr) {
-        console.warn("Cloud commit delayed, queuing offline:", firebaseErr);
-        btn.innerHTML = "💾 Saved Locally (Will Sync Online) · see 🧾 My saves";
+    } catch (afterErr) {
+        // the attendance itself is confirmed on the server; only the follow-up steps had a problem
+        console.warn("Saved; follow-up step failed:", afterErr);
+        btn.innerHTML = `✅ Saved on server ${fmtTime(Date.now())}`;
     }
 
     if(!currentMonthDoc) currentMonthDoc = {};
@@ -7160,6 +7264,7 @@ schedule.forEach(slot => {
                             <h4 class="font-black text-slate-800 text-sm uppercase">${data.className} | Sec ${data.section} <span class="text-purple-600">(${data.subject})</span></h4>
                             <p class="text-xs font-bold text-slate-600 mt-1">Requested Edit Date: <span class="font-black text-slate-900">${targetDate}</span></p>
                             <p class="text-[10px] font-bold text-slate-500 mt-1 flex items-center gap-1">Teacher: <span class="font-black text-slate-700 uppercase">${tName}</span></p>
+                            ${data.examRoom ? '' : `<p class="att-proof text-[10px] font-black text-slate-400 mt-1" data-date="${data.date}" data-key="${markKey(data.className, data.section, data.subject)}">🧾 Server check…</p>`}
                             <div class="mt-3 bg-white p-3 rounded-lg border border-slate-200 text-xs italic text-slate-600">
                                 <span class="font-black not-italic text-[10px] uppercase text-slate-400 block mb-1">Reason:</span>
                                 "${data.reason}"
@@ -7172,10 +7277,31 @@ schedule.forEach(slot => {
                     </div>`;
                 });
                 container.innerHTML = html;
+                fillRequestProofs(container);
             } catch (e) {
                 console.error(e);
                 container.innerHTML = `<div class="text-center py-10 text-rose-500 font-bold uppercase tracking-widest text-xs">Error loading requests.</div>`;
             }
+        }
+
+        // Proof for disputes: did a save of this register + date ever reach the server, and when?
+        // (attendance_daily_marks: 1 small read per date; "marked on phone" vs "reached server" times)
+        async function fillRequestProofs(container) {
+            const els = [...container.querySelectorAll('.att-proof')];
+            const dates = [...new Set(els.map(e => e.dataset.date).filter(Boolean))];
+            const byDate = {};
+            await Promise.all(dates.map(async d => { try { byDate[d] = await getDailyMarks(d, true); } catch (e) { byDate[d] = null; } }));
+            const when = (ms) => new Date(ms).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+            els.forEach(el => {
+                const marks = byDate[el.dataset.date];
+                if (marks === null || marks === undefined) { el.textContent = '🧾 Server check failed (no internet?)'; return; }
+                const m = marks[el.dataset.key];
+                if (!m) { el.className = 'att-proof text-[10px] font-black text-rose-600 mt-1'; el.textContent = Object.keys(marks).length ? '🧾 Server: NO save of this register reached the server for this date.' : '🧾 Server: no saves recorded at all on this date (save tracking may not cover it).'; return; }
+                const srv = (m.at && typeof m.at.toMillis === 'function') ? m.at.toMillis() : 0;
+                const late = srv && m.clientAt && srv - m.clientAt > 10 * 60000;
+                el.className = 'att-proof text-[10px] font-black text-emerald-700 mt-1';
+                el.textContent = `🧾 Server: saved by ${m.byName || m.by || '?'} · reached server ${srv ? when(srv) : '?'}${late ? ` (marked on the phone ${when(m.clientAt)}, uploaded later)` : ''} · ${m.p} P · ${m.l} L`;
+            });
         }
 
         // Apply an approved CORRECTION request to the register (same steps as a direct correction:
