@@ -9,6 +9,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
+    <script src="teacher-match.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -1408,12 +1409,11 @@ async function bumpAttendanceMetadata(monthKey) {
             try {
                 console.log("🔄 Fetching targeted configs via Firebase Native Cache...");
                 
-                // If not an admin, restrict the timetable query directly to the teacher's name
-                // to eliminate heavy full-collection reads. Admins pull the full set for auditing.
-                let timetableQuery = getCollection("timetable");
-                if (!userIsAdmin && teacherName && teacherName !== "Admin") {
-                    timetableQuery = timetableQuery.where("teacherName", "==", teacherName);
-                }
+                // If not an admin, read only this teacher's slots (matched by email; the name only for
+                // slots without one). Admins pull the full set for auditing.
+                const ttPromise = (!userIsAdmin && teacherName && teacherName !== "Admin")
+                    ? MinervaTeacher.mySlots(getCollection("timetable"), MinervaTeacher.me(activeStaff), teacherName).then(docs => ({ docs }))
+                    : getCollection("timetable").get();
 
                const nowObj = new Date();
                 const todayLocalIso = new Date(nowObj.getTime() - nowObj.getTimezoneOffset() * 60000).toISOString().split('T')[0];
@@ -1426,7 +1426,7 @@ async function bumpAttendanceMetadata(monthKey) {
                 window.ttMinHistoryIso = minHistoryIso;
 
                 const [ttSnap, structSnap, holSnap, staffSnap, histDocs, remSnap, splSnap] = await Promise.all([
-                    timetableQuery.get(),
+                    ttPromise,
                     getCollection("institute_structure").get().then(sn => { if (onStructures) onStructures(sn.docs.map(d => ({ id: d.id, ...d.data() }))); return sn; }),
                     getCollection("school_holidays").where("endDate", ">=", sessionStartIso).get(),
                     userIsAdmin
@@ -2020,6 +2020,7 @@ function switchMainTab(tab) {
 
                 window.instituteStructures = structures;
                 const mySafeName = normMatch(getActiveTeacherName());
+                const ME = MinervaTeacher.me(activeStaff);   // timetable slots: matched by email first
 
                 let subjectsWithTeachers = new Set();
                 timetableData.forEach(t => {
@@ -2161,7 +2162,7 @@ function switchMainTab(tab) {
                             Object.keys(rosterData).forEach(roomName => {
                                 const cols = rosterData[roomName].columns || {};
                                 Object.entries(cols).forEach(([colKey, col]) => {
-                                    if (col.status === 'ASSIGNED' && col.staff && normMatch(col.staff.name) === mySafeName) {
+                                    if (col.status === 'ASSIGNED' && col.staff && (col.staff.email ? MinervaTeacher.normEmail(col.staff.email) === ME.email : normMatch(col.staff.name) === mySafeName)) {
                                         // Use timing (or colKey) to separate shifts in the same room
                                         const timeOnly = col.timing ? col.timing.split(' (')[0].trim() : colKey;
                                         const key = `${dateStr}_${roomName}_${timeOnly}`;
@@ -2204,7 +2205,7 @@ function switchMainTab(tab) {
       timetableData.forEach(t => {
                     let subjectName = t.subject || t.title || "";
                     let key = `${normMatch(t.className)}|${normMatch(t.section || t.sectionName)}|${normMatch(subjectName)}`;
-                    if (subjectsWithTeachers.has(key) && (normMatch(t.teacherName) === mySafeName || normMatch(t.teacher) === mySafeName)) {
+                    if (subjectsWithTeachers.has(key) && MinervaTeacher.isMine(t, ME)) {
                         let entry = { c: t.className, s: t.section || t.sectionName, sub: subjectName, canEdit: true };
                         regMap.set(key, entry);
                         myRegMap.set(key, entry);
@@ -2219,7 +2220,7 @@ function switchMainTab(tab) {
                             let subLower = subjectName.toLowerCase();
                             if (subjectName && !subLower.includes("break") && !subLower.includes("lunch")) {
                                 let key = `${normMatch(t.className)}|${normMatch(t.section || t.sectionName)}|${normMatch(subjectName)}`;
-                                if (normMatch(t.teacherName || t.teacher) === mySafeName) {
+                                if (MinervaTeacher.isMine(t, ME)) {
                                     let entry = { c: t.className, s: t.section || t.sectionName, sub: subjectName, canEdit: true, isOverride: true, overrideDate: historyDoc.date };
                                     regMap.set(key, entry);
                                     myRegMap.set(key, entry);
