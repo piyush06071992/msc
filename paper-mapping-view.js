@@ -80,6 +80,7 @@
     async function readDate(date) {
         if (PM.cache[date]) return PM.cache[date];
         const codes = teBranchCodes();
+        const optP = db.collection('admin_paper_groups').where('date', '==', date).get().then(sn => sn.docs.map(d => d.data()).filter(g => g.isOptionalPaper)).catch(() => []);
         const per = await Promise.all(codes.map(c => Promise.all([
             db.collection(ExamCtx.prefixOf(c) + 'exam_mappings').where('date', '==', date).get().catch(() => ({ forEach() {} })),
             db.collection(ExamCtx.prefixOf(c) + 'exam_schedules').where('date', '==', date).get().catch(() => ({ forEach() {} }))
@@ -111,6 +112,13 @@
             const k = `${x.branch}|${x.cls}|${x.sec}`;
             if (!p.sections.some(s => s.k === k)) p.sections.push({ k, branch: x.branch, cls: x.cls, sec: x.sec });
             missing.set(x.sub, p);
+        });
+        // optional papers (same subject, for the students ticked in Students Manager)
+        (await optP).forEach(g => {
+            const sub = U((g.subjects || [])[0]);
+            papers.set(`OPT|${sub}|${g.combinedCode}`, { subject: sub + ' · Optional paper', sNo: '', code: g.combinedCode || '', mode: g.paperType === 'SUBJECTIVE' ? 'Subjective' : 'OMR',
+                dept: '', who: g.coordinatorPerson || '', whoEmail: '', whoBranch: g.coordinatorBranch || '',
+                sections: (g.sectionKeys || []).map(k => { const [b, c, sec] = String(k).split('|'); return { k: `${U(b)}|${U(c)}|${U(sec)}`, branch: U(b), cls: U(c), sec: U(sec) }; }), optCount: g.onlyCount || 0 });
         });
         const rows = [...papers.values()].sort((a, b) => a.subject.localeCompare(b.subject) || String(a.sNo).localeCompare(String(b.sNo), undefined, { numeric: true }))
             .concat([...missing.values()].sort((a, b) => a.subject.localeCompare(b.subject)));
