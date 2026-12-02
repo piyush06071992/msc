@@ -1364,6 +1364,34 @@ async function bumpAttendanceMetadata(monthKey) {
             return h;
       }
       // query(col) -> query on the history collection; returns plain history docs
+      // The page first loads only the last 30 days of timetable history. Older dates (a ledger of an earlier
+      // month, its cumulative totals, the audit, a past date in the register) need the history of THOSE dates:
+      // the overrides / master changes inside the range + the last master saved before it (the timetable in
+      // force on its first day). Without it they were judged by today's timetable ("UNMARKED" where the
+      // printout says "No class scheduled"). Loaded once per range; merged into timetableHistoryData.
+      const ttHistCover = { from: null };          // from this date on, everything is loaded (incl. the master before it)
+      const ttHistSeen = new Set();
+      const ttHistKey = (h) => [h.type, h.date, h.version_id || '', h.lastUpdated || '', h.tag || ''].join('|');
+      function ttHistAdd(list) {
+            if (!ttHistSeen.size) (timetableHistoryData || []).forEach(h => ttHistSeen.add(ttHistKey(h)));
+            (list || []).forEach(h => { if (!h) return; const k = ttHistKey(h); if (ttHistSeen.has(k)) return; ttHistSeen.add(k); timetableHistoryData.push(h); });
+      }
+      async function ensureTimetableHistory(fromIso) {
+            if (!fromIso || (ttHistCover.from && fromIso >= ttHistCover.from)) return;
+            try {
+                const upTo = ttHistCover.from || '9999-12-31';                   // the rest is loaded already (or at page load)
+                const [inRange, before] = await Promise.all([
+                    getHistoryDocs(c => c.where("date", ">=", fromIso).where("date", "<", upTo)),
+                    getHistoryDocs(c => c.where("date", "<", fromIso).orderBy("date", "desc").limit(15))
+                ]);
+                const MASTER = ["LIVE_MASTER_UPDATE", "APPLIED_MASTER", "FUTURE_MASTER"];
+                const masters = before.filter(h => h && MASTER.includes(h.type) && h.status !== "CANCELLED" && Array.isArray(h.schedule));
+                const lastDate = masters.map(h => h.date).sort().pop();
+                ttHistAdd(inRange.concat(masters.filter(h => h.date === lastDate)));
+                ttHistCover.from = fromIso;
+            } catch (e) { console.warn("Timetable history for older dates not loaded", e); }
+      }
+
       async function getHistoryDocs(buildQuery) {
             if (await isSlimHistoryReady()) {
                 const snap = await buildQuery(getCollection("timetable_history_slim")).get();
@@ -1392,6 +1420,7 @@ async function bumpAttendanceMetadata(monthKey) {
                 const lookbackDate = new Date(nowObj.getTime() - nowObj.getTimezoneOffset() * 60000);
                 lookbackDate.setDate(lookbackDate.getDate() - 30);
                 const minHistoryIso = lookbackDate.toISOString().split('T')[0];
+                window.ttMinHistoryIso = minHistoryIso;
 
                 const [ttSnap, structSnap, holSnap, staffSnap, histDocs, remSnap, splSnap] = await Promise.all([
                     timetableQuery.get(),
@@ -1951,6 +1980,7 @@ function switchMainTab(tab) {
                 const structures = masterBundle.structures;
                 holidaysData = masterBundle.holidays;
                 timetableHistoryData = masterBundle.timetableHistory;
+                ttHistCover.from = null; ttHistSeen.clear();      // older ranges are loaded again on demand
                 staffList = masterBundle.staff;
                 
                 remedialDataMap = {};
@@ -2700,6 +2730,8 @@ function updateAuditSectionFilter() {
                     pastMonthKeys.push(`${loopDate.getFullYear()}_${String(loopDate.getMonth() + 1).padStart(2, '0')}`);
                     loopDate.setMonth(loopDate.getMonth() + 1);
                 }
+                // timetable of every date counted (earlier months' totals + this month), not only the last 30 days
+                await ensureTimetableHistory(`${(pastMonthKeys[0] || monthKey).replace('_', '-')}-01`);
                 
                 // Use IndexedDB Cache to fetch all past records rapidly
                 // Past months: only the chosen class/section (if picked), and kept in memory while this page is open
@@ -3898,6 +3930,7 @@ async function loadDailyAttendance() {
         if (currentReg && currentReg.isExamRoom) {
             return loadExamRoomAttendance(currentReg.s, dateStr);
         }
+        if (dateStr && window.ttMinHistoryIso && dateStr < window.ttMinHistoryIso) await ensureTimetableHistory(dateStr.slice(0, 8) + '01');   // older than the loaded 30 days: that month's timetable
 
         const [y, m, d] = dateStr.split('-');
         const monthKey = `${y}_${m}`;
@@ -6087,6 +6120,8 @@ let prevUnifiedRecords = {};
                 });
                 
                 let startPointMonth = latestBaselineMonth ? latestBaselineMonth : earliestMonthKey;
+                // timetable of every date counted below (earlier months' totals + this month)
+                await ensureTimetableHistory(`${(startPointMonth && startPointMonth < monthVal ? startPointMonth : monthVal).replace('_', '-')}-01`);
                 if (startPointMonth) {
                     const [startY, startM] = startPointMonth.split('_').map(Number);
                     let curD = new Date(startY, startM - 1, 1);
@@ -7552,6 +7587,7 @@ async function printLedgerPDF() {
             }
             const [y, m] = monthVal.split('_');
             const daysInMonth = new Date(y, m, 0).getDate();
+            await ensureTimetableHistory(`${y}-${m}-01`);      // that month's own timetable (overrides, master then)
 
             // Official term/session start cutoff date to ignore pre-session dates
             const TERM_START_DATE = "2026-08-10";
