@@ -11,11 +11,12 @@
 //            or { ok:false, code:"SET_NEW", staffId, setupToken }  when a new password must be set
 //            (old password shorter than 6 characters, or a one-time password given by admin)
 //   setup   { staffId, setupToken, newPassword } -> { ok, authEmail, staffId }
+//   forgot  { identifier }                    -> Firebase emails a reset link to the staff email { sentTo (masked) }
 // Admin only (header Authorization: Bearer <Firebase ID token of an admin login>):
 //   status  {}                     -> counts
 //   migrate {}                     -> creates accounts with the CURRENT passwords (silent move)
 //   cleanup {}                     -> deletes the readable passwords of staff who have an account
-//   reset   { staffId }            -> { tempPassword } one-time; the staff member sets a new one
+//   reset   { staffId }            -> { tempPassword } one-time (only for staff who cannot use their email)
 //
 // Staff accounts carry the custom claim { staff: true, staffId } so the admin login can refuse them.
 // An email that already has a non-staff password login (e.g. an admin account) is never touched.
@@ -142,6 +143,31 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         return BAD;
     }
 
+    // ---------- forgot password: Firebase sends a reset link to the staff member's own email ----------
+    const maskEmail = (e) => { const [u, d] = String(e).split("@"); return (u.length <= 2 ? u[0] + "*" : u.slice(0, 2) + "*".repeat(Math.min(6, u.length - 2))) + "@" + d; };
+    async function forgot(b) {
+        const docs = (await findStaff(b.identifier)).filter(x => validEmail(normEmail(x.data().email)));
+        const NONE = fail("NO_EMAIL", "No email is saved for this login. Please ask the office for a one-time password.", 404);
+        if (!docs.length) return NONE;
+        const doc = docs[0], d = doc.data();
+        if ((d.resetMailAt || 0) > clock() - 120000) return fail("WAIT", "A reset email was sent just now. Please check your inbox (and Spam), or try again in 2 minutes.", 429);
+        let email = d.authEmail;
+        if (!d.authUid || !email) {
+            // not moved yet: make the Firebase login now with a random password; the email link sets the real one
+            const r = await ensureAccount(doc.id, d, crypto.randomBytes(18).toString("base64"));
+            if (r.conflict) return fail("CONFLICT", "Your login needs the office's help. Please ask the office for a one-time password.", 409);
+            email = r.email;
+            await doc.ref.update({ password: FV.delete() });
+        }
+        const r = await fetchFn(`${idtBase}/v1/accounts:sendOobCode?key=${API_KEY}`, {
+            method: "POST", headers: { "Content-Type": "application/json", "Referer": "https://minervaacademy.web.app/" },
+            body: JSON.stringify({ requestType: "PASSWORD_RESET", email })
+        });
+        if (!r.ok) { let m = ""; try { m = ((await r.json()).error || {}).message || ""; } catch (e) { } console.error("staffAuth forgot sendOobCode", m); return fail("MAIL_FAILED", "Could not send the email right now. Please try again later or ask the office.", 502); }
+        await doc.ref.update({ resetMailAt: clock(), mustChangePassword: FV.delete(), staffLoginFails: 0, staffLockUntil: 0 });
+        return ok({ sentTo: maskEmail(email) });
+    }
+
     async function setup(b) {
         const id = clean(b.staffId, 128), newPassword = String(b.newPassword || "");
         if (!id || !b.setupToken) return fail("BAD_REQUEST", "Please log in again.");
@@ -239,6 +265,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
             switch (b.action) {
                 case "login": return await login(b);
                 case "setup": return await setup(b);
+                case "forgot": return await forgot(b);
                 case "status": case "migrate": case "cleanup": case "reset": {
                     if (!(await adminCaller(idToken))) return fail("NOT_ADMIN", "Please log in again as admin in this browser (Admin login page), then try again.", 403);
                     if (b.action === "status") return await status();
