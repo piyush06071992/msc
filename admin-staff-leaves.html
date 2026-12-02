@@ -1850,10 +1850,10 @@ async function approveMod(id, newType, finalRefund, newEndDate) {
                 if (req.startTime && req.endTime) {
                     leaveStart = timeToMins(req.startTime);
                     leaveEnd = timeToMins(req.endTime);
-                } else if (req.adjustments && req.adjustments.length > 0) {
-                    // Fallback for older leave requests missing time data
-                    leaveStart = Math.min(...req.adjustments.map(a => a.start));
-                    leaveEnd = Math.max(...req.adjustments.map(a => a.end));
+                } else if (leaveSpanOf(req)) {
+                    // Older leave requests without saved hours: worked out from their substitutions,
+                    // removed ones included (removing a substitute must never hide the class)
+                    [leaveStart, leaveEnd] = leaveSpanOf(req);
                 } else {
                     leaveStart = -1; leaveEnd = -1; // If no classes, ignore all
                 }
@@ -2097,9 +2097,9 @@ async function approveMod(id, newType, finalRefund, newEndDate) {
                         });
                         
 let accordionHtml = `
-                            <details class="w-full bg-slate-50 border border-slate-200 rounded-xl overflow-hidden group/main shadow-inner">
+                            <details id="pick-${con.id}" class="w-full bg-slate-50 border border-slate-200 rounded-xl overflow-hidden group/main shadow-inner">
                                 <summary class="p-3 text-[11px] font-black text-indigo-600 uppercase tracking-widest cursor-pointer outline-none flex justify-between items-center hover:bg-slate-100 transition-colors">
-                                    <span>🔍 Select Substitute</span>
+                                    <span>${con.kind === 'COVERED' ? '🔁 Change substitute — choose another teacher' : '🔍 Select Substitute'}</span>
                                     <span class="text-[10px] opacity-50 group-open/main:rotate-180 transition-transform">▼</span>
                                 </summary>
                                 <div class="max-h-[60vh] overflow-y-auto custom-scroll p-2 bg-white border-t border-slate-200 space-y-2">
@@ -2181,7 +2181,10 @@ let accordionHtml = `
                                             <span class="text-slate-500"> · ${minsTo12H(r.adj.start)} - ${minsTo12H(r.adj.end)}</span><br>
                                             <span>${LS.adjStatusText(r.adj)} · ${LS.assignedByText(r.adj)}${r.adj.replacedFrom ? ' · 🔁 replaced ' + r.adj.replacedFrom : ''}</span>
                                         </div>
-                                        <button onclick="adminRemoveAdjustment('${reqId}', ${r.idx})" class="shrink-0 text-[9px] font-black uppercase bg-white text-rose-600 border border-rose-200 px-2.5 py-1.5 rounded-lg hover:bg-rose-50">Remove</button>
+                                        <div class="flex gap-1.5 shrink-0">
+                                            ${LS.adjCovers(r.adj) ? `<button onclick="const d=document.getElementById('pick-${con.id}'); if(d){ d.open=true; d.scrollIntoView({behavior:'smooth', block:'center'}); }" class="text-[9px] font-black uppercase bg-indigo-600 text-white px-2.5 py-1.5 rounded-lg hover:bg-indigo-500" title="Pick another teacher; the current one is replaced">🔁 Change</button>` : ''}
+                                            <button onclick="adminRemoveAdjustment('${reqId}', ${r.idx})" class="text-[9px] font-black uppercase bg-white text-rose-600 border border-rose-200 px-2.5 py-1.5 rounded-lg hover:bg-rose-50">Remove</button>
+                                        </div>
                                     </div>`).join('')}
                             </div>`;
                         const isCovered = con.kind === 'COVERED';
@@ -2244,12 +2247,20 @@ let accordionHtml = `
                      substituteMessage: isAdmin ? 'Force Assigned by Admin' : 'Force Assigned by Leave Incharge' };
         }
 
+        // hours of a short / half-day leave saved without them: from its substitutions (current + removed)
+        function leaveSpanOf(req) {
+            const all = [...(req.adjustments || []), ...(req.adjustmentHistory || [])].filter(a => a && typeof a.start === 'number' && typeof a.end === 'number' && (!req.startDate || !a.date || a.date === req.startDate));
+            if (!all.length) return null;
+            return [Math.min(...all.map(a => a.start)), Math.max(...all.map(a => a.end))];
+        }
+        const minsToHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+
         // Remove one substitution entry (kept in adjustmentHistory)
         async function adminRemoveAdjustment(reqId, idx) {
             const req = allLeaves.find(l => l.id === reqId);
             const target = req && (req.adjustments || [])[idx];
             if (!target) return;
-            if (!confirm(`Remove substitute "${target.adjustedTo}" for ${target.title} (${target.sub}) on ${target.date}?`)) return;
+            if (!confirm(`Remove substitute "${target.adjustedTo}" for ${target.title} (${target.sub}) on ${target.date}?\n\nThe class stays in this list as "Not covered" so you can assign someone else.\n(To simply swap the teacher, use "🔁 Change substitute" instead.)`)) return;
             const ref = getCollection("leave_requests").doc(reqId);
             const sameEntry = (a) => a && a.id === target.id && a.date === target.date && a.start === target.start && a.adjustedTo === target.adjustedTo;
             try {
@@ -2263,8 +2274,15 @@ let accordionHtml = `
                     if (i < 0) throw new Error("This entry was already changed by someone else. Please reopen.");
                     const [removed] = adjs.splice(i, 1);
                     const history = [...(data.adjustmentHistory || []), { ...removed, change: 'REMOVED', changedAt: Date.now(), changedBy: activeAdminName }];
-                    tx.update(ref, { adjustments: adjs, adjustmentHistory: history });
+                    const upd = { adjustments: adjs, adjustmentHistory: history };
+                    // a short leave saved without its hours: keep them now, so the class stays listed to assign again
+                    if (data.type !== 'FULL' && !(data.startTime && data.endTime)) {
+                        const span = leaveSpanOf(data);
+                        if (span) { upd.startTime = minsToHHMM(span[0]); upd.endTime = minsToHHMM(span[1]); }
+                    }
+                    tx.update(ref, upd);
                     finalAdjs = adjs;
+                    Object.assign(req, { adjustmentHistory: history }, upd.startTime ? { startTime: upd.startTime, endTime: upd.endTime } : {});
                 });
                 req.adjustments = finalAdjs;
                 runAdminAnalysis();
