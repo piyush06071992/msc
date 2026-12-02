@@ -212,15 +212,20 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         return ok({ counts: c });
     }
 
+    const runTag = (b) => "run:" + String(b.runId || "").slice(0, 40);
     async function migrate(b, deadline) {
         const s = await apps().where("status", "==", "approved").get();
         const report = [];
-        let more = false;
+        let more = false, done = 0;
+        const limit = Math.max(1, Math.min(200, Number(b.limit) || 200));
         for (const x of s.docs) {
             const d = x.data(), row = { id: x.id, name: nameOf(d), branch: branchOf(d), email: d.email || "", mobile: String(d.mobile || "") };
             if (d.authUid) continue;                       // already moved (safe to run again)
-            if (clock() > deadline) { more = true; break; }
+            if (d.authSkip === runTag(b)) continue;        // already reported in this run
+            if (clock() > deadline || done >= limit) { more = true; break; }
+            done++;
             const has = d.password != null && d.password !== "";
+            if (b.runId) await x.ref.update({ authSkip: runTag(b) });
             if (!has) { report.push({ ...row, result: "SKIPPED", reason: "No password saved (logs in with Google, or never set one)" }); continue; }
             if (String(d.password).length < MIN_LEN) { report.push({ ...row, result: "LATER", reason: "Password shorter than 6 characters: will be asked to set a new one at next login" }); continue; }
             try {
@@ -228,7 +233,8 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 report.push(r.conflict ? { ...row, result: "SKIPPED", reason: r.conflict } : { ...row, result: "MOVED", reason: "" });
             } catch (e) { report.push({ ...row, result: "ERROR", reason: String(e.code || e.message || e).slice(0, 200) }); }
         }
-        return ok({ report, more });
+        const left = s.docs.filter(x => !x.data().authUid && x.data().authSkip !== runTag(b)).length - done;
+        return ok({ report, more, total: s.size, left: Math.max(0, more ? left : 0) });
     }
 
     async function cleanup() {
