@@ -3212,14 +3212,16 @@ function getGroupForStudent(stu, dateStr) {
                             }
                         }
 
-                        if (existing) {
+                        // a record whose marks were all cleared (Results Hub → Clear All) is not a result
+                        const hasExisting = existing && (!existing.isDirectImport || Object.keys(existing.directScores || {}).length > 0);
+                        if (hasExisting) {
                             let extStr = "";
                             if (existing.isDirectImport && existing.directScores) {
                                 extStr = Object.entries(existing.directScores).map(([sub, mark]) => `${sub}: ${mark}`).join(', ');
                             } else if (!existing.isDirectImport) {
                                 extStr = "Standard OMR Bubble Scan";
                             }
-                            warnings.push(`Existing Result Found (${extStr})`);
+                            warnings.push(`Existing Result Found${extStr ? ` (${extStr})` : ''}`);
                             if(defaultAction !== 'DROP') defaultAction = 'MERGE';
                         }
 
@@ -6308,6 +6310,26 @@ alert(`✅ Action successful. Student exam ${decision}.`);
             }
         }
 
+        // After Clear All: a record that only held imported marks and now has none is removed, so it
+        // no longer shows as an "existing result". Records with anything else (e.g. OMR scan data) are kept.
+        async function evDropEmptyImports(groupIds) {
+            const IMPORT_ONLY = new Set(['groupId', 'rollNo', 'directScores', 'isDirectImport', 'updatedAt']);
+            try {
+                for (let i = 0; i < groupIds.length; i += 10) {
+                    const snap = await db.collection("omr_submissions").where("groupId", "in", groupIds.slice(i, i + 10)).get();
+                    const empty = snap.docs.filter(d => {
+                        const x = d.data();
+                        return x.isDirectImport === true && Object.keys(x.directScores || {}).length === 0 && Object.keys(x).every(k => IMPORT_ONLY.has(k));
+                    });
+                    for (let j = 0; j < empty.length; j += 400) {
+                        const b = db.batch();
+                        empty.slice(j, j + 400).forEach(d => b.delete(d.ref));
+                        await b.commit();
+                    }
+                }
+            } catch (e) { console.warn("Empty records left in place:", e); }
+        }
+
         async function adminBulkClearSubject(event, dateRaw, subject, compositeKey) {
             if (!confirm(`🚨 EXTREME WARNING 🚨\n\nYou are about to PERMANENTLY CLEAR the scores for [${subject}] on [${dateRaw}] for ALL ${reportCardData.length} students currently listed in this report card.\n\nAre you absolutely sure you want to proceed?`)) return;
 
@@ -6320,6 +6342,7 @@ alert(`✅ Action successful. Student exam ${decision}.`);
                 const batch = db.batch();
                 let count = 0;
 
+                const touchedGroups = new Set();
                 reportCardData.forEach(stu => {
                     const sd = stu.subjects[compositeKey];
                     // Process if they have a submission, even if it's currently scored
@@ -6336,6 +6359,7 @@ alert(`✅ Action successful. Student exam ${decision}.`);
                         };
                         
                         batch.set(docRef, updatePayload, { merge: true });
+                        touchedGroups.add(sd.groupId);
                         count++;
                     }
                 });
@@ -6348,6 +6372,7 @@ alert(`✅ Action successful. Student exam ${decision}.`);
                 }
 
                 await batch.commit();
+                await evDropEmptyImports([...touchedGroups]);
                 alert(`🗑️ Successfully cleared ${count} scores for ${subject}. Please click "Generate" again to refresh the report card.`);
                 btn.innerHTML = "✅ Cleared";
             } catch(e) {
