@@ -9,6 +9,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="planner-date-rules.js?v=1"></script>
+    <script src="teacher-match.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -221,7 +222,7 @@
         // full history exactly as before. Turning the switch OFF is an instant rollback.
         // ---------------------------------------------------------------
         const SLIM_SLOT_FIELDS = ["day", "className", "section", "subject", "start24", "end24",
-                                  "duration", "remark", "teacher", "teacherName", "timeRange", "id"];
+                                  "duration", "remark", "teacher", "teacherName", "timeRange", "id", "teacherEmail"];
         let slimHistoryReadyPromise = null;
         function isSlimHistoryReady() {
             if (!slimHistoryReadyPromise) {
@@ -387,8 +388,8 @@
                 console.log("🔄 Fetching planner data via Firebase Native Cache & Targeted Queries...");
                 const prefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
 
-                // Target timetable directly to the logged-in teacher to eliminate heavy global reads
-                const timetableQuery = getCollection("timetable").where("teacherName", "==", safeName);
+                // Target timetable directly to the logged-in teacher (by email; the name only for slots without one)
+                const ME = MinervaTeacher.me(activeStaff);
 
                 // READ OPTIMIZATION: the class grid only needs TODAY. Previously this downloaded every
                 // lesson planner of the branch, every leave request, every timetable-history snapshot
@@ -406,7 +407,7 @@
                 let [holidays, todayHistDoc, ttSnap, myLeaveSnap, activeLeaveSnap, lockDoc, structResult] = await Promise.all([
                     loadHolidaysFrom(todayIsoForLoad),
                     historySource.col.doc(todayIsoForLoad).get(),
-                    timetableQuery.get(),
+                    MinervaTeacher.mySlots(getCollection("timetable"), ME, safeName).then(docs => ({ docs })),
                     leaveCol.where("teacherEmail", "==", activeStaff.email).get(),
                     leaveCol.where("endDate", ">=", todayIsoForLoad).get(),
                     getCollection("configs").doc("lesson_planner_settings").get(),
@@ -500,13 +501,8 @@
                     }];
                 }
 
-                const mySafeNameMatch = safeName.trim().toLowerCase();
-
-                // Isolate this specific teacher's normal schedule (Case Insensitive)
-                window.teacherTimetable = window.fullTimetable.filter(t => 
-                    (t.teacherName && t.teacherName.trim().toLowerCase() === mySafeNameMatch) || 
-                    (t.teacher && t.teacher.trim().toLowerCase() === mySafeNameMatch)
-                );
+                // Isolate this specific teacher's normal schedule (by email; name only for slots without one)
+                window.teacherTimetable = window.fullTimetable.filter(t => MinervaTeacher.isMine(t, ME));
 
                 // --- OVERRIDE ENGINE FOR TEACHER DASHBOARD ---
                 const todayDateObj = new Date();
@@ -516,8 +512,7 @@
                 const todayDocsRaw = getScheduleSnapshotForDate(todayIsoStr, todayName);
                 
                 let todayDocs = todayDocsRaw.filter(s => {
-                    const nameMatch = (s.teacherName && s.teacherName.trim().toLowerCase() === mySafeNameMatch) || 
-                                      (s.teacher && s.teacher.trim().toLowerCase() === mySafeNameMatch);
+                    const nameMatch = MinervaTeacher.isMine(s, ME);
                     const dayMatch = !s.day || s.day === todayName; 
                     return nameMatch && dayMatch;
                 });
@@ -781,8 +776,8 @@ const offset = new Date().getTimezoneOffset() * 60000;
          try {
                 const safeName = activeStaff.name && activeStaff.name !== 'undefined' ? activeStaff.name : activeStaff.email;
                 if (!window.teacherTimetable) {
-                    const ttSnap = await getCollection("timetable").where("teacherName", "==", safeName).get();
-                    window.teacherTimetable = ttSnap.docs.map(d => d.data());
+                    const ttDocs = await MinervaTeacher.mySlots(getCollection("timetable"), MinervaTeacher.me(activeStaff), safeName);
+                    window.teacherTimetable = ttDocs.map(d => d.data());
                 }
 
                 // Fetch only the specific active planner document instead of loading a broad query
