@@ -11,7 +11,8 @@
 //            or { ok:false, code:"SET_NEW", staffId, setupToken }  when a new password must be set
 //            (old password shorter than 6 characters, or a one-time password given by admin)
 //   setup   { staffId, setupToken, newPassword } -> { ok, authEmail, staffId }
-//   forgot  { identifier }                    -> Firebase emails a reset link to the staff email { sentTo (masked) }
+//   forgot  { identifier }                    -> emails a 6-digit code to the staff member's real email { sentTo (masked) }
+//   resetWithCode { identifier, code, newPassword } -> { ok, authEmail, staffId }
 // Admin only (header Authorization: Bearer <Firebase ID token of an admin login>):
 //   status  {}                     -> counts
 //   migrate {}                     -> creates accounts with the CURRENT passwords (silent move)
@@ -19,7 +20,8 @@
 //   reset   { staffId }            -> { tempPassword } one-time (only for staff who cannot use their email)
 //
 // Staff accounts carry the custom claim { staff: true, staffId } so the admin login can refuse them.
-// An email that already has a non-staff password login (e.g. an admin account) is never touched.
+// The Firebase account uses a private internal address (not the real email), so one real email / mobile
+// can also be an admin or student / parent login with a different password.
 // =====================================================================================
 "use strict";
 const crypto = require("crypto");
@@ -27,7 +29,7 @@ const crypto = require("crypto");
 const API_KEY = "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ";   // public web key (same as the pages)
 const MAX_FAILS = 6, LOCK_MIN = 15, SETUP_MIN = 30, MIN_LEN = 6;
 
-function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.com", fetchFn = fetch, clock = () => Date.now() }) {
+function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.com", fetchFn = fetch, clock = () => Date.now(), sendEmail = async () => { } }) {
     const db = admin.firestore(), auth = admin.auth(), FV = admin.firestore.FieldValue;
     const apps = () => db.collection("staff_applications");
     const clean = (x, n = 200) => String(x == null ? "" : x).trim().slice(0, n);
@@ -39,28 +41,45 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
     const nameOf = (d) => { const det = d.details || {}; const k = Object.keys(det).find(x => x.toLowerCase() === "full name") || Object.keys(det).find(x => x.toLowerCase().includes("name")); return clean((k && det[k]) || d.name || ""); };
     const branchOf = (d) => { const det = d.details || {}; const k = Object.keys(det).find(x => /center|branch/i.test(x)); return clean((k && det[k]) || d.center || d.branch || ""); };
     const validEmail = (e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
-    // the login email of the Firebase account (staff without a usable email get an internal one)
-    const authEmailFor = (id, d) => { const e = normEmail(d.email); return validEmail(e) ? e : `staff.${String(id).toLowerCase().replace(/[^a-z0-9]/g, "")}@staff.minerva.internal`; };
+    // The Firebase account of a staff member uses a hidden internal address, never the real email.
+    // So the same real email / mobile can also be an admin login, a student / parent login etc.,
+    // each with its own password (the login buttons are separate). The real email is only used to
+    // find the person and to send them emails.
+    const authEmailFor = (id) => {
+        const hex = Buffer.from(String(id)).toString("hex");
+        return `staff.${hex.length <= 56 ? hex : sha(id).slice(0, 40)}@staff.minerva.internal`;
+    };
 
-    // ---------- create (or adopt) the Firebase account of one staff record ----------
+    // ---------- create (or update) the Firebase account of one staff record ----------
     async function ensureAccount(id, d, password) {
-        const email = authEmailFor(id, d);
+        const email = authEmailFor(id);
+        const getOr = async (fn) => { try { return await fn(); } catch (e) { if (e.code === "auth/user-not-found") return null; throw e; } };
         let user = null;
-        try { user = await auth.getUserByEmail(email); } catch (e) { if (e.code !== "auth/user-not-found") throw e; }
+        if (d.authUid) user = await getOr(() => auth.getUser(d.authUid));
+        if (!user) user = await getOr(() => auth.getUserByEmail(email));
+        if (!user) {
+            const same = await getOr(() => auth.getUser(id));          // left over from an earlier, unfinished move
+            if (same && (same.customClaims || {}).staff) user = same;
+        }
         if (user) {
+            const upd = { email, disabled: false }; if (password) upd.password = password;
+            await auth.updateUser(user.uid, upd);
             const claims = user.customClaims || {};
-            const hasPassword = (user.providerData || []).some(p => p.providerId === "password");
-            if (!claims.staff && hasPassword) return { conflict: "This email already has another (non-staff) login, e.g. an admin account. Not changed." };
-            await auth.updateUser(user.uid, { password, disabled: false });
             if (!claims.staff || claims.staffId !== id) await auth.setCustomUserClaims(user.uid, { ...claims, staff: true, staffId: id });
         } else {
-            const base = { email, password, displayName: nameOf(d).slice(0, 100) || undefined };
+            const base = { email, password: password || crypto.randomBytes(18).toString("base64"), displayName: nameOf(d).slice(0, 100) || undefined };
             try { user = await auth.createUser({ uid: id, ...base }); }
             catch (e) { if (e.code === "auth/uid-already-exists") user = await auth.createUser(base); else throw e; }
             await auth.setCustomUserClaims(user.uid, { staff: true, staffId: id });
         }
         await apps().doc(id).update({ authUid: user.uid, authEmail: email, authMigratedAt: clock() });
         return { uid: user.uid, email };
+    }
+    // accounts made by the first version used the real email: switch them to the internal one (password kept)
+    async function fixEmail(doc) {
+        const d = doc.data(), email = authEmailFor(doc.id);
+        if (!d.authUid || d.authEmail === email) return d.authEmail;
+        return (await ensureAccount(doc.id, d, null)).email;
     }
 
     // ---------- check a password against the Firebase account ----------
@@ -122,8 +141,9 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 if (v.disabled) return fail("DISABLED", "This login is switched off. Please contact the office.", 403);
                 if (v.ok) {
                     if (d.staffLoginFails) await doc.ref.update({ staffLoginFails: 0 });
+                    const authEmail = await fixEmail(doc);
                     if (d.mustChangePassword) return fail("SET_NEW", "Please set your new password.", 200, { staffId: doc.id, setupToken: await giveSetupToken(doc.id), reason: "ONE_TIME" });
-                    return ok({ authEmail: d.authEmail, staffId: doc.id });
+                    return ok({ authEmail, staffId: doc.id });
                 }
                 await noteFail(doc);
                 continue;
@@ -132,9 +152,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
             if (d.password != null && d.password !== "" && sameText(d.password, password)) {
                 if (password.length < MIN_LEN) return fail("SET_NEW", "Please set a new password (at least 6 characters).", 200, { staffId: doc.id, setupToken: await giveSetupToken(doc.id), reason: "SHORT" });
                 const r = await ensureAccount(doc.id, d, password);
-                if (!r.conflict && await cleanupDone()) await doc.ref.update({ password: FV.delete() });
-                // same email as an admin (non-staff) login: keep the old way for this person, never touch the admin account
-                if (r.conflict) return ok({ authEmail: null, staffId: doc.id, oldLogin: true });
+                if (await cleanupDone()) await doc.ref.update({ password: FV.delete() });
                 return ok({ authEmail: r.email, staffId: doc.id });
             }
             if (d.password != null) await noteFail(doc);
@@ -143,29 +161,34 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         return BAD;
     }
 
-    // ---------- forgot password: Firebase sends a reset link to the staff member's own email ----------
+    // ---------- forgot password: a 6-digit code is emailed to the staff member's real email ----------
     const maskEmail = (e) => { const [u, d] = String(e).split("@"); return (u.length <= 2 ? u[0] + "*" : u.slice(0, 2) + "*".repeat(Math.min(6, u.length - 2))) + "@" + d; };
+    const CODE_MIN = 15, CODE_TRIES = 5;
     async function forgot(b) {
         const docs = (await findStaff(b.identifier)).filter(x => validEmail(normEmail(x.data().email)));
-        const NONE = fail("NO_EMAIL", "No email is saved for this login. Please ask the office for a one-time password.", 404);
-        if (!docs.length) return NONE;
+        if (!docs.length) return fail("NO_EMAIL", "No email is saved for this login. Please ask the office for a one-time password.", 404);
         const doc = docs[0], d = doc.data();
-        if ((d.resetMailAt || 0) > clock() - 120000) return fail("WAIT", "A reset email was sent just now. Please check your inbox (and Spam), or try again in 2 minutes.", 429);
-        let email = d.authEmail;
-        if (!d.authUid || !email) {
-            // not moved yet: make the Firebase login now with a random password; the email link sets the real one
-            const r = await ensureAccount(doc.id, d, crypto.randomBytes(18).toString("base64"));
-            if (r.conflict) return fail("CONFLICT", "Your login needs the office's help. Please ask the office for a one-time password.", 409);
-            email = r.email;
-            await doc.ref.update({ password: FV.delete() });
+        if (((d.resetCode || {}).sentAt || 0) > clock() - 120000) return fail("WAIT", "A code was sent just now. Please check your email (and Spam), or try again in 2 minutes.", 429);
+        const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+        await doc.ref.update({ resetCode: { hash: sha(doc.id + ":" + code), exp: clock() + CODE_MIN * 60000, tries: 0, sentAt: clock() } });
+        await sendEmail({ type: "APPLICANT_OTP", email: normEmail(d.email), applicantName: nameOf(d) || "Staff member", code, minutes: CODE_MIN });
+        return ok({ sentTo: maskEmail(normEmail(d.email)) });
+    }
+    async function resetWithCode(b) {
+        const code = clean(b.code, 10).replace(/\D/g, ""), newPassword = String(b.newPassword || "");
+        if (newPassword.length < MIN_LEN) return fail("WEAK", "The new password must have at least 6 characters.");
+        const BAD = fail("BAD_CODE", "Wrong or expired code. Please check the email or ask for a new code.", 401);
+        if (code.length !== 6) return BAD;
+        const docs = (await findStaff(b.identifier)).filter(x => (x.data().resetCode || {}).hash);
+        for (const doc of docs) {
+            const rc = doc.data().resetCode;
+            if (rc.exp < clock() || rc.tries >= CODE_TRIES) continue;
+            if (!sameText(rc.hash, sha(doc.id + ":" + code))) { await doc.ref.update({ "resetCode.tries": (rc.tries || 0) + 1 }); continue; }
+            const r = await ensureAccount(doc.id, doc.data(), newPassword);
+            await doc.ref.update({ resetCode: FV.delete(), password: FV.delete(), mustChangePassword: FV.delete(), staffLoginFails: 0, staffLockUntil: 0, passwordChangedAt: clock() });
+            return ok({ authEmail: r.email, staffId: doc.id });
         }
-        const r = await fetchFn(`${idtBase}/v1/accounts:sendOobCode?key=${API_KEY}`, {
-            method: "POST", headers: { "Content-Type": "application/json", "Referer": "https://minervaacademy.web.app/" },
-            body: JSON.stringify({ requestType: "PASSWORD_RESET", email })
-        });
-        if (!r.ok) { let m = ""; try { m = ((await r.json()).error || {}).message || ""; } catch (e) { } console.error("staffAuth forgot sendOobCode", m); return fail("MAIL_FAILED", "Could not send the email right now. Please try again later or ask the office.", 502); }
-        await doc.ref.update({ resetMailAt: clock(), mustChangePassword: FV.delete(), staffLoginFails: 0, staffLockUntil: 0 });
-        return ok({ sentTo: maskEmail(email) });
+        return BAD;
     }
 
     async function setup(b) {
@@ -177,8 +200,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         const d = doc.data(), st = d.authSetup || {};
         if (!st.hash || (st.exp || 0) < clock() || !sameText(st.hash, sha(id + ":" + clean(b.setupToken, 100)))) return fail("EXPIRED", "This step has expired. Please log in again.", 401);
         let email;
-        if (d.authUid && d.authEmail) { await auth.updateUser(d.authUid, { password: newPassword }); email = d.authEmail; }
-        else { const r = await ensureAccount(id, d, newPassword); if (r.conflict) return fail("CONFLICT", "Your login needs the office's help. Please contact the admin.", 409); email = r.email; }
+        email = (await ensureAccount(id, d, newPassword)).email;
         await apps().doc(id).update({ authSetup: FV.delete(), mustChangePassword: FV.delete(), password: FV.delete(), staffLoginFails: 0, passwordChangedAt: clock() });
         return ok({ authEmail: email, staffId: id });
     }
@@ -200,10 +222,11 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
 
     async function status() {
         const s = await apps().where("status", "==", "approved").get();
-        const c = { approved: s.size, withLogin: 0, oldPasswordLeft: 0, notMovedYet: 0, shortPassword: 0, noPassword: 0, oneTimePending: 0 };
+        const c = { approved: s.size, withLogin: 0, oldPasswordLeft: 0, notMovedYet: 0, shortPassword: 0, noPassword: 0, oneTimePending: 0, oldAddress: 0 };
         s.docs.forEach(x => {
             const d = x.data(), has = d.password != null && d.password !== "";
             if (d.authUid) c.withLogin++;
+            if (d.authUid && d.authEmail !== authEmailFor(x.id)) c.oldAddress++;
             if (has) c.oldPasswordLeft++;
             if (!d.authUid && has) { c.notMovedYet++; if (String(d.password).length < MIN_LEN) c.shortPassword++; }
             if (!d.authUid && !has) c.noPassword++;
@@ -212,23 +235,36 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         return ok({ counts: c });
     }
 
+    const runTag = (b) => "run:" + String(b.runId || "").slice(0, 40);
+    const needsWork = (x) => { const d = x.data(); return !d.authUid || d.authEmail !== authEmailFor(x.id); };
     async function migrate(b, deadline) {
         const s = await apps().where("status", "==", "approved").get();
         const report = [];
-        let more = false;
+        let more = false, done = 0;
+        const limit = Math.max(1, Math.min(200, Number(b.limit) || 200));
         for (const x of s.docs) {
             const d = x.data(), row = { id: x.id, name: nameOf(d), branch: branchOf(d), email: d.email || "", mobile: String(d.mobile || "") };
-            if (d.authUid) continue;                       // already moved (safe to run again)
-            if (clock() > deadline) { more = true; break; }
+            if (!needsWork(x)) continue;                   // already moved (safe to run again)
+            if (d.authSkip === runTag(b)) continue;        // already reported in this run
+            if (clock() > deadline || done >= limit) { more = true; break; }
+            done++;
+            if (d.authUid) {                               // moved by the first version: switch to the private address
+                if (b.runId) await x.ref.update({ authSkip: runTag(b) });
+                try { await fixEmail(x); report.push({ ...row, result: "MOVED", reason: "" }); }
+                catch (e) { report.push({ ...row, result: "ERROR", reason: String(e.code || e.message || e).slice(0, 200) }); }
+                continue;
+            }
             const has = d.password != null && d.password !== "";
+            if (b.runId) await x.ref.update({ authSkip: runTag(b) });
             if (!has) { report.push({ ...row, result: "SKIPPED", reason: "No password saved (logs in with Google, or never set one)" }); continue; }
             if (String(d.password).length < MIN_LEN) { report.push({ ...row, result: "LATER", reason: "Password shorter than 6 characters: will be asked to set a new one at next login" }); continue; }
             try {
                 const r = await ensureAccount(x.id, d, String(d.password));
-                report.push(r.conflict ? { ...row, result: "SKIPPED", reason: r.conflict } : { ...row, result: "MOVED", reason: "" });
+                report.push({ ...row, result: "MOVED", reason: "" });
             } catch (e) { report.push({ ...row, result: "ERROR", reason: String(e.code || e.message || e).slice(0, 200) }); }
         }
-        return ok({ report, more });
+        const left = s.docs.filter(x => needsWork(x) && x.data().authSkip !== runTag(b)).length - done;
+        return ok({ report, more, total: s.size, left: Math.max(0, more ? left : 0) });
     }
 
     async function cleanup() {
@@ -253,8 +289,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         const d = doc.data();
         if (d.status !== "approved") return fail("NOT_APPROVED", "Only approved staff can have a login.");
         const temp = tempPassword();
-        if (d.authUid) { await auth.updateUser(d.authUid, { password: temp, disabled: false }); }
-        else { const r = await ensureAccount(id, d, temp); if (r.conflict) return fail("CONFLICT", r.conflict, 409); }
+        await ensureAccount(id, d, temp);
         await apps().doc(id).update({ mustChangePassword: true, password: FV.delete(), staffLoginFails: 0, staffLockUntil: 0, oneTimeIssuedAt: clock() });
         return ok({ tempPassword: temp, name: nameOf(d), login: d.email || String(d.mobile || "") });
     }
@@ -266,6 +301,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 case "login": return await login(b);
                 case "setup": return await setup(b);
                 case "forgot": return await forgot(b);
+                case "resetWithCode": return await resetWithCode(b);
                 case "status": case "migrate": case "cleanup": case "reset": {
                     if (!(await adminCaller(idToken))) return fail("NOT_ADMIN", "Please log in again as admin in this browser (Admin login page), then try again.", 403);
                     if (b.action === "status") return await status();
