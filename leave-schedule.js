@@ -153,7 +153,13 @@
             const sameDay = await src.col.where("date", "==", dateIso).get();
             const override = sameDay.docs.map(src.toHistory)
                 .find(h => h && h.status !== "CANCELLED" && OVERRIDE_TYPES.includes(h.type) && h.schedule);
-            if (override) return { rows: forDay(override.schedule, dayName), source: "OVERRIDE" };
+            if (override) {
+                const rows = forDay(override.schedule, dayName);
+                // a day saved with substitutes written in as the class's teacher ("X (Sub for Susheel)"):
+                // mark whose class it really is, from the regular timetable, so the leave still finds it
+                if (rows.some(r => SUBFOR.test(r.remark || ""))) { try { recoverBakedSubs(rows, await liveRows(dayName)); } catch (e) { } }
+                return { rows, source: "OVERRIDE" };
+            }
 
             if (dateIso >= todayIso) {
                 // 2. Future master starting after today and by this date, else the live timetable
@@ -327,6 +333,25 @@
     // Returns [{ adj, idx, slot }]  (slot = null when the class is no longer there)
     // ------------------------------------------------------------------------
     function slotMins(t) { const [h, m] = String(t || "").split(":").map(Number); return (h || 0) * 60 + (m || 0); }
+    // "(Sub for Susheel)" left in a saved day: the substitute was saved as the class's teacher.
+    // The absent teacher is found in the regular timetable (same class, section, subject; same time if
+    // possible; first name matches) and kept as origTeacher* on the row (the row itself is not changed).
+    const SUBFOR = /^\s*\(\s*sub\s+for\s+([^)\[\]]+?)\s*\)/i;
+    function recoverBakedSubs(rows, masterRows) {
+        let n = 0;
+        (rows || []).forEach(r => {
+            const m = SUBFOR.exec(r.remark || ""); if (!m || r.origTeacherName) return;
+            const first = normTxt(m[1].split(/\s+/)[0]);
+            const cands = (masterRows || []).filter(x => normTxt(x.className) === normTxt(r.className) && normTxt(x.section || x.sectionName) === normTxt(r.section || r.sectionName) &&
+                normTxt(x.subject) === normTxt(r.subject) && normTxt(String(x.teacherName || x.teacher || "").split(/\s+/)[0]) === first);
+            if (!cands.length) return;
+            const t = slotMins(r.start24), hit = cands.find(x => slotMins(x.start24) === t) || cands.find(x => slotMins(x.start24) < slotMins(r.end24) && slotMins(x.end24) > t) || cands[0];
+            r.origTeacher = hit.teacher || hit.teacherName; r.origTeacherName = hit.teacherName || hit.teacher; r.origTeacherEmail = hit.teacherEmail || "";
+            r.origRemark = hit.remark || ""; r.bakedSub = true; n++;
+        });
+        return n;
+    }
+
     function placeLeaveSubs(rows, dateIso, leave) {
         const day = dayNameOf(dateIso);
         const teacherN = normTxt(leave.teacherName), teacherE = String(leave.teacherEmail || "").toLowerCase();
@@ -362,7 +387,7 @@
         return out;
     }
 
-    global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins,
+    global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins, recoverBakedSubs, SUBFOR,
         adjClass, isClassAdj, adjMatchesClass, adjCovers, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
         VERSION: 4 };
 })(typeof window !== "undefined" ? window : globalThis);

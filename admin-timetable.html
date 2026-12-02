@@ -9,7 +9,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
-    <script src="leave-schedule.js?v=4"></script>
+    <script src="leave-schedule.js?v=5"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
     <style>
@@ -1419,8 +1419,21 @@ async function checkAndApplyFutureMaster() {
                 if (historySnap.exists && historySnap.data().status !== "CANCELLED" && (historySnap.data().type === "DAILY_OVERRIDE" || historySnap.data().type === "EXAM_OVERRIDE")) {
                     const hData = historySnap.data();
                     globalTimetable = (hData.schedule || []).filter(slot => slot.day === dayName);
+                    // a substitute saved as the class's teacher ("X (Sub for Susheel)"): give the class back to its
+                    // regular teacher; the leave's substitutes are then shown on top as usual (save to keep it clean)
+                    if (window.MinervaLeaveSchedule && globalTimetable.some(r => MinervaLeaveSchedule.SUBFOR.test(r.remark || ''))) {
+                        try {
+                            const master = (await getCollection("timetable").where("day", "==", dayName).get()).docs.map(d => d.data());
+                            if (MinervaLeaveSchedule.recoverBakedSubs(globalTimetable, master)) {
+                                let fixed = 0;
+                                globalTimetable.forEach(r => { if (!r.bakedSub) return; r.teacher = r.origTeacher; r.teacherName = r.origTeacherName; r.teacherEmail = r.origTeacherEmail; r.remark = r.origRemark || ''; ['origTeacher', 'origTeacherName', 'origTeacherEmail', 'origRemark', 'bakedSub'].forEach(k => delete r[k]); fixed++; });
+                                window._ttBakedFixed = fixed;
+                            }
+                        } catch (e) { console.warn('Could not check saved substitutes', e); }
+                    }
                     if (nameTagInp) nameTagInp.value = hData.tag || "";
-                    document.getElementById('view-label').innerHTML = `<span class="text-amber-600 font-bold">🎯 SAVED OVERRIDE:</span> ${dayName}, ${prettyDate}`;
+                    document.getElementById('view-label').innerHTML = `<span class="text-amber-600 font-bold">🎯 SAVED OVERRIDE:</span> ${dayName}, ${prettyDate}` + (window._ttBakedFixed ? ` <span class="text-rose-600 font-bold">· ${window._ttBakedFixed} class(es) had a substitute saved as the teacher — given back to the regular teacher (substitutes now come from Staff Leaves). Save to keep.</span>` : '');
+                    window._ttBakedFixed = 0;
                 } else {
                     if (dateVal >= todayISO) {
                         // READ OPTIMIZATION: only masters dated after today and up to dateVal can apply,
@@ -2272,6 +2285,18 @@ async function saveHoliday() {
         }
 
    // Instantly updates UI state locally while typing
+        // A cell showing a substitute from a leave ("Sub for …") is not changed here: saving it would make the
+        // substitute the class's own teacher and the leave would lose the class. Substitutes are changed in
+        // Staff Leaves → Manage Substitutions.
+        function ttTeacherChange(sel) {
+            const row = sel.closest('.ent-row') || sel.parentElement.parentElement;
+            if (row && row.getAttribute('data-temp-sub') === 'true') {
+                alert(`This class shows a substitute from ${row.getAttribute('data-orig-tea-name') || 'a teacher'}'s leave.\n\nTo change the substitute, use Staff Leaves → Manage Substitutions (🔁 Change).\nThe timetable keeps the regular teacher.`);
+                sel.value = sel.dataset.prev || sel.getAttribute('data-selected') || sel.value;
+                return false;
+            }
+            return true;
+        }
         function triggerInlineSave(blockId) {
             const block = document.getElementById(blockId);
             if (!block) return;
@@ -3218,7 +3243,7 @@ function generateReadHTML(blockData, className, sectionName) {
                 </select>
 
               <div class="ent-tea-wrap relative flex items-center justify-center w-full px-0.5">
-                    <select class="ent-tea smart-input smart-select text-[9px] font-bold p-0 m-0 -mt-0.5 flex-1 text-center truncate" style="color: ${typeof getDynamicColor === 'function' ? getDynamicColor(entryData.teacher || 'NONE') : '#64748b'}" data-selected="${entryData.teacher}" onchange="this.parentElement.parentElement.setAttribute('data-temp-sub', 'false'); this.blur(); this.style.color=typeof getDynamicColor === 'function' ? getDynamicColor(this.value) : '#64748b'; triggerInlineSave('${blockId}')">
+                    <select class="ent-tea smart-input smart-select text-[9px] font-bold p-0 m-0 -mt-0.5 flex-1 text-center truncate" style="color: ${typeof getDynamicColor === 'function' ? getDynamicColor(entryData.teacher || 'NONE') : '#64748b'}" data-selected="${entryData.teacher}" onfocus="this.dataset.prev = this.value" onmousedown="this.dataset.prev = this.value" onchange="if (!ttTeacherChange(this)) return; this.parentElement.parentElement.setAttribute('data-temp-sub', 'false'); this.blur(); this.style.color=typeof getDynamicColor === 'function' ? getDynamicColor(this.value) : '#64748b'; triggerInlineSave('${blockId}')">
                         <option value="NONE">- TBA -</option>
                     </select>
                     <button type="button" onclick="peekTeacher(this.previousElementSibling.value)" class="text-[10px] opacity-40 hover:opacity-100 hover:scale-125 transition-all shrink-0 ml-0.5" title="View Teacher Schedule">ℹ️</button>
