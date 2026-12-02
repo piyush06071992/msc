@@ -693,3 +693,22 @@ const { cleanOldScans } = require("./omr-cleanup");
 const omrCleanupOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "256MiB", timeoutSeconds: 120, retry: false });
 exports.omrScanCleanup = onDocumentWritten(omrCleanupOpts("omr_checkers/{date}"), async () => { await cleanOldScans(admin); });
 exports.omrScanCleanupDharamshala = onDocumentWritten(omrCleanupOpts("dharamshala_omr_checkers/{date}"), async () => { await cleanOldScans(admin); });
+
+// ============================================================================
+// STAFF LOGINS through Firebase Authentication (see staff-auth.js): login, one-time
+// passwords from admin, and the admin's one-time move of existing passwords.
+// ============================================================================
+const { createStaffAuth } = require("./staff-auth");
+exports.staffAuth = onRequest({
+    region: "asia-south1",
+    memory: "256MiB",
+    timeoutSeconds: 540,
+    maxInstances: 10,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+    const handle = createStaffAuth({ admin });
+    const r = await handle(req.body || {}, m ? m[1] : null, Date.now() + 480000);
+    res.status(r.status).send(r.json);
+});
