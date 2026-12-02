@@ -48,5 +48,42 @@
         return docs;
     }
 
-    global.MinervaTeacher = { me, isMine, mySlots, nameVariants, normName, normEmail };
+    // ---- current names (display): email -> the staff list's current spelling ----
+    const live = new Map();
+    function staffName(st) {
+        const det = (st && st.details) || {};
+        const key = Object.keys(det).find(k => k.toLowerCase() === "full name") || Object.keys(det).find(k => k.toLowerCase().includes("name"));
+        return String((key && det[key]) || st.name || "").replace(/\s+/g, " ").trim();
+    }
+    function setStaff(list) {
+        (list || []).forEach(st => { const e = normEmail(st && st.email), n = staffName(st); if (e && n) live.set(e, n); });
+    }
+    // loads the approved staff list (device cache: 1 small read unless the staff list changed)
+    let loading = null;
+    function loadNames(db) {
+        if (!loading) loading = (global.MinervaStaffCache && db
+            ? global.MinervaStaffCache.getApproved(db.collection("staff_applications")).then(snap => setStaff(snap.docs.map(d => d.data())))
+            : Promise.resolve()).catch(() => {});
+        return loading;
+    }
+    // the name to show for a slot (or for an email + saved name)
+    function nameOf(slotOrEmail, savedName) {
+        const slot = (slotOrEmail && typeof slotOrEmail === "object") ? slotOrEmail : { teacherEmail: slotOrEmail, teacherName: savedName };
+        const n = live.get(normEmail(slot.teacherEmail));
+        return n || String(slot.teacherName || slot.teacher || savedName || "").replace(/\s+/g, " ").trim();
+    }
+
+    // show current names on a list of slots (in place); a slot without a teacher is left as it is
+    function liveSlots(slots) {
+        (slots || []).forEach(sl => {
+            if (!sl || typeof sl !== "object") return;
+            const cur = sl.teacher || sl.teacherName;
+            if (!cur || String(cur).toUpperCase() === "NONE") return;
+            const n = nameOf(sl);
+            if (n) { sl.teacher = n; sl.teacherName = n; }
+        });
+        return slots;
+    }
+
+    global.MinervaTeacher = { me, isMine, mySlots, nameVariants, normName, normEmail, setStaff, loadNames, nameOf, liveSlots };
 })(typeof window !== "undefined" ? window : globalThis);
