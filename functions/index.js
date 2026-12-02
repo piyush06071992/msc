@@ -708,7 +708,7 @@ exports.staffAuth = onRequest({
 }, async (req, res) => {
     if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
     const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
-    const handle = createStaffAuth({ admin });
+    const handle = createStaffAuth({ admin, sendEmail: sendEmailViaBot });
     const r = await handle(req.body || {}, m ? m[1] : null, Date.now() + 480000);
     res.status(r.status).send(r.json);
 });
