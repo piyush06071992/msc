@@ -276,6 +276,30 @@
                         <h2 class="text-xl sm:text-2xl font-black text-slate-900 uppercase">Manual Grade Entry</h2>
                         <p class="text-xs font-bold text-slate-500 uppercase tracking-widest mt-1">Directly input subjective scores (UT/Terminal)</p>
                     </div>
+                    <button id="ct-toggle" onclick="ctToggle()" class="hidden bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest shadow-md">➕ Class test (not in date sheet)</button>
+                </div>
+
+                <div id="ct-panel" class="hidden mb-6 bg-emerald-50/60 p-4 rounded-2xl border border-emerald-200">
+                    <p class="text-[10px] font-black text-emerald-800 uppercase tracking-widest mb-3">Class test you took in your own class · only your timetable classes · not for date-sheet exams</p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+                        <div>
+                            <label class="block text-[10px] font-black text-emerald-800 uppercase tracking-widest mb-1.5">Test date</label>
+                            <input type="date" id="ct-date" onfocus="this.max = evTodayIso()" class="w-full p-2.5 bg-white border border-emerald-200 rounded-xl text-xs font-bold outline-none">
+                        </div>
+                        <div class="lg:col-span-2">
+                            <label class="block text-[10px] font-black text-emerald-800 uppercase tracking-widest mb-1.5">Class · Section · Subject</label>
+                            <select id="ct-combo" class="w-full p-2.5 bg-white border border-emerald-200 rounded-xl text-xs font-bold outline-none cursor-pointer"></select>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-black text-emerald-800 uppercase tracking-widest mb-1.5">Type</label>
+                            <select id="ct-type" class="w-full p-2.5 bg-white border border-emerald-200 rounded-xl text-xs font-bold outline-none cursor-pointer"><option value="UT">UT</option><option value="OT">OT</option></select>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-black text-emerald-800 uppercase tracking-widest mb-1.5">Title (optional)</label>
+                            <input type="text" id="ct-title" placeholder="e.g. Chapter 3 test" class="w-full p-2.5 bg-white border border-emerald-200 rounded-xl text-xs font-bold outline-none">
+                        </div>
+                    </div>
+                    <button onclick="ctOpen()" id="ct-open" class="mt-3 bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest shadow-md">Open marks sheet</button>
                 </div>
 
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6 bg-fuchsia-50/50 p-4 rounded-2xl border border-fuchsia-100">
@@ -3525,7 +3549,78 @@ function getGroupForStudent(stu, dateStr) {
 // ==========================================
         // SECTION 1.75: MANUAL GRADING ENGINE
         // ==========================================
+        // ---- Class tests: a teacher's own test, not in the date sheet (marks entered here) ----
+        // Saved as an exam record of type UT / OT marked isClassTest (+ isLegacyImport, so seating ignores it),
+        // one record per date + class + section + subject. Only the teacher's own timetable classes.
+        const CT_SKIP = /^(BREAK|LUNCH BREAK|FRUIT BREAK|ASSEMBLY|EXAM|UT|OT|TERMINAL EXAMS|PREBOARD|BOARD EXAM|EVENT|EXTRA DUTY|NONE|FREE)$/;
+        function ctMine(t) {
+            const me = activeStaff || {}, e = String(me.email || '').trim().toLowerCase(), te = String(t.teacherEmail || '').trim().toLowerCase();
+            if (te && e) return te === e;
+            const sm = (v) => String(v || "").split('(')[0].replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+            const my = sm(me.name || me.email);
+            return !!my && (sm(t.teacherName) === my || sm(t.teacher) === my);
+        }
+        async function ctToggle() {
+            const p = document.getElementById('ct-panel');
+            p.classList.toggle('hidden');
+            if (p.classList.contains('hidden')) return;
+            await evEnsureTimetable();
+            const struct = globalStructByBranch[String(activeCenter).toUpperCase()] || globalInstituteStructure || [];
+            const U = (x) => String(x || '').trim().toUpperCase();
+            const inBranch = (c, sec) => !struct.length || struct.some(st => U(st.className) === U(c) && U(st.sectionName || st.section) === U(sec));
+            const combos = new Map();
+            (globalTimetable || []).forEach(t => {
+                const sub = U(t.subject || t.title), c = t.className, sec = t.section || t.sectionName;
+                if (!sub || !c || !sec || CT_SKIP.test(sub) || !ctMine(t) || !inBranch(c, sec)) return;
+                combos.set(`${U(c)}|${U(sec)}|${sub}`, [String(c).trim(), String(sec).trim(), sub]);
+            });
+            const list = [...combos.values()].sort((a, b) => a.join(' ').localeCompare(b.join(' '), undefined, { numeric: true }));
+            document.getElementById('ct-combo').innerHTML = list.length
+                ? list.map(([c, sec, sub]) => `<option value="${evEsc(c)}||${evEsc(sec)}||${evEsc(sub)}">Class ${evEsc(c)} · ${evEsc(sec)} · ${evEsc(sub)}</option>`).join('')
+                : '<option value="">No classes of yours in the timetable</option>';
+            const d = document.getElementById('ct-date'); d.max = evTodayIso(); if (!d.value) d.value = evTodayIso();
+        }
+        async function ctOpen() {
+            const date = document.getElementById('ct-date').value;
+            const combo = document.getElementById('ct-combo').value;
+            const type = document.getElementById('ct-type').value || 'UT';
+            const title = document.getElementById('ct-title').value.trim();
+            if (!date) return alert("Please choose the test date.");
+            if (date > evTodayIso()) return alert("A class test can only be entered for today or an earlier date.");
+            if (!combo) return alert("Please choose the class, section and subject.");
+            const [cls, sec, sub] = combo.split('||');
+            const U = (x) => String(x || '').trim().toUpperCase();
+            const btn = document.getElementById('ct-open'), orig = btn.innerHTML;
+            btn.innerHTML = '⏳ Checking…'; btn.disabled = true;
+            try {
+                const prefix = evPrefix(activeCenter);
+                // a date-sheet exam of the same class + section + subject that day → enter it from the date list instead
+                const sched = await evScheduledOn(prefix, date);
+                const clash = sched.find(g => U(g.className) === U(cls) && U(g.section) === U(sec) && (g.subjects || []).map(U).includes(U(sub)));
+                if (clash) return alert(`⛔ ${sub} for Class ${cls} · ${sec} is in the date sheet on ${date} (${clash.type || 'exam'}).\n\nChoose ${date} in "1. Exam Date" above to enter these marks. Class tests are only for tests that are not in the date sheet.`);
+                const id = `ct_${activeCenter}_${date}_${cls}_${sec}_${sub}`.replace(/[^a-zA-Z0-9_]/g, '_');
+                const ex = await db.collection(prefix + "exam_schedules").doc(id).get();
+                const K = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                const rec = ex.exists ? ex.data() : {
+                    className: cls, section: sec, date, type, title: title || 'Class Test', subjects: [sub],
+                    isClassTest: true, isLegacyImport: true, branches: [activeCenter], mode: 'Offline',
+                    secMonths: [`${K(cls)}|${K(sec)}|${date.slice(0, 7)}`],
+                    createdByEmail: (activeStaff && activeStaff.email) || '', createdBy: (activeStaff && activeStaff.name) || '', createdAt: Date.now()
+                };
+                if (ex.exists && U(rec.type) !== U(type)) alert(`This class test was saved earlier as ${rec.type}. It stays ${rec.type}.`);
+                manualActiveGroup = { id, ...rec, branches: rec.branches || [activeCenter], __classTest: ex.exists ? null : rec };
+                manualActiveSection = sec;
+                const subSel = document.getElementById('manual-sub-select');
+                subSel.innerHTML = `<option value="${evEsc(sub)}">${evEsc(sub)}</option>`; subSel.value = sub;
+                await loadManualGradingGrid();
+                document.getElementById('manual-modal-subtitle').innerText = `${sub} · Class test · ${rec.type}${rec.title ? ' · ' + rec.title : ''} · ${date}`;
+            } catch (e) { console.error(e); alert("Could not open the class test: " + e.message); }
+            finally { btn.innerHTML = orig; btn.disabled = false; }
+        }
+
       async function populateManualDates() {
+            const ctBtn = document.getElementById('ct-toggle');
+            if (ctBtn) ctBtn.classList.toggle('hidden', !!isAdmin || !activeStaff);
             const sel = document.getElementById('manual-date-select');
             try {
                 if (!isAdmin) await evEnsureTimetable();
@@ -3543,7 +3638,7 @@ function getGroupForStudent(stu, dateStr) {
 
                     // ONLY exclude OT (Objective Tests). Allow UT, Terminal, Preboard, etc.
                     const type = String(data.type || '').trim().toUpperCase();
-                    if (type === 'OT') return; 
+                    if (type === 'OT' && !data.isClassTest) return; 
 
                     let teachesHere = false;
                     if (isAdmin) {
@@ -3604,7 +3699,7 @@ function getGroupForStudent(stu, dateStr) {
                 activeDateGroups = grpSnap.docs.map(d => ({id: d.id, ...d.data()})).filter(data => {
                     const type = String(data.type || '').trim().toUpperCase();
                     const myOpt = evOptPapersFor(data.className, data.section).filter(p => isAdmin || evMayGradeOptional(p, data.className, data.section));
-                    if (type === 'OT') { if (!myOpt.length) return false; data.__onlyOptional = true; return true; }   // OT day: only its subjective optional paper
+                    if (type === 'OT' && !data.isClassTest) { if (!myOpt.length) return false; data.__onlyOptional = true; return true; }   // OT day: only its subjective optional paper
                     if (myOpt.length) return true;
                     
                     if (isAdmin) return true;
@@ -4188,6 +4283,9 @@ function closeManualGradingModal() {
                 const batch = db.batch();
                 const draftDocRef = db.collection("manual_grading_drafts").doc(`${manualActiveGroup.id}_${manualActiveSubject}`);
 
+                // a new class test: its exam record is created with the first save
+                if (manualActiveGroup.__classTest) batch.set(db.collection(evPrefix(activeCenter) + "exam_schedules").doc(manualActiveGroup.id), manualActiveGroup.__classTest, { merge: true });
+
                 // 1. Save Max Marks
                 const keyRef = db.collection("exam_answer_keys").doc(manualActiveGroup.id);
                 batch.set(keyRef, {
@@ -4221,6 +4319,7 @@ function closeManualGradingModal() {
 
                 // Wait for explicit cloud confirmation before alerting success
                 await batch.commit();
+                if (manualActiveGroup.__classTest) manualActiveGroup.__classTest = null;
 
                 if (isDraftSave) {
                     alert("📝 Saved as draft only due to incomplete student marks. \n\nWill save in main database only once all marks are filled.");
