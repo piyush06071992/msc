@@ -1222,7 +1222,8 @@
         // an optional-subject paper (IT / P.ED ...) counts only for students with that optional subject
         const optM = (a) => { const x = nm(a), y = nm(stu.optionalSubject); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
         // a main paper with skipOptional is not written by those optional subjects' students (they write their own paper)
-        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !(g.skipOptional || []).some(optM); return optM(g.optionalSubject); };
+        const skipsOf = (g) => { const by = g.skipBySection; if (!by || !Object.keys(by).length) return g.skipOptional || []; const k = Object.keys(by).find(x => x.split('|').map(nm).join('|') === want); return k ? by[k] : []; };
+        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !skipsOf(g).some(optM); return optM(g.optionalSubject); };
         const listed = (g) => listedExtra(g) && optOk(g);
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
         if (hit) return hit.id;
