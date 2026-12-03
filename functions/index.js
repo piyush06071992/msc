@@ -162,6 +162,10 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         (g.sectionKeys || []).some(k => { const p = String(k).split('|'); return norm(p[0]) === norm(center) && norm(p[1]) === norm(stu.className) && norm(p[2]) === norm(stu.section); }) &&
         optSubMatch(g.optionalSubject, stu.optionalSubject));
     let optSubTasks = [];
+    // a full optional paper (e.g. PCM + P.ED for P.ED students): the main paper of its sections skips these students,
+    // so they get ONLY their optional paper (one paper per student)
+    const mainGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.optionalSubject && !g.isExtra && (g.skipOptional || []).length);
+    osGroups.forEach(g => { g._replaces = mainGroups.some(m => (m.skipOptional || []).some(o => optSubMatch(o, g.optionalSubject)) && (m.sectionKeys || []).some(k => (g.sectionKeys || []).includes(k))); });
 
     let papersBySection = {}; 
     let layoutBySection = {};
@@ -283,6 +287,21 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
         // the student's optional-subject paper (printed right after their common paper)
         const osg = docType === 'qp' ? optSubjectFor(student) : null;
+        if (osg && osg._replaces) {                  // writes only the optional paper
+            const osSeries = Object.keys(osg._papers).sort();
+            if (!osSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${osg.optionalSubject} students' optional paper not uploaded`); continue; }
+            const osLayout = osg._layout || 'A4_STANDARD';
+            const tk = 'OPTSUB|' + osg.id;
+            if (subjectCounters[tk] === undefined) subjectCounters[tk] = 0;
+            const ser = osSeries[subjectCounters[tk]++ % osSeries.length];
+            const lbl = String(osg.optionalSubject || '').toUpperCase() + ' · OPTIONAL PAPER';
+            if (osLayout === 'A4_HALF_SPLIT') {
+                const bk = osg._papers[ser].qp;
+                if (!bulkSplitCounts[bk]) bulkSplitCounts[bk] = { pdfUrl: bk, layout: osLayout, count: 0, matchedSubKey: lbl };
+                bulkSplitCounts[bk].count++;
+            } else seatSpecificTasks.push({ seatId, student, assignedSeries: ser, pdfUrl: osg._papers[ser].qp, layout: osLayout, matchedSubKey: lbl });
+            continue;
+        }
         if (osg) {
             const osSeries = Object.keys(osg._papers).sort();
             if (osSeries.length) {

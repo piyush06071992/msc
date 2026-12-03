@@ -664,6 +664,8 @@ async function akFindPaperGroups() {
             if (own.some(pg => pg.optionalSubject && !pg.isExtra)) return own;
         }
         return snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => {
+            // an optional-subject paper (own PDF, e.g. PCM + P.ED) is linked only through its own paper code
+            if (pg.optionalSubject && !pg.isExtra) return !!g.sharedGroupCode && n(pg.combinedCode) === n(g.sharedGroupCode);
             // an extra paper for selected students shares sections + subject with the normal paper:
             // it belongs only to its own upload (same paper code), and never takes the normal paper's key
             if (pg.isExtra || g.sharedGroupCode) {
