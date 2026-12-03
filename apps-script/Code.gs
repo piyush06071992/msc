@@ -454,7 +454,7 @@ function doPost(e) {
       `;
       sendBotEmailNoSentClutter(to, "Minerva Study Circle: Password Reset Code",
         `Your Minerva password reset code is ${code}. It is valid for ${mins} minutes. If you did not ask for it, ignore this email.`, { htmlBody: htmlBody });
-      return ok();
+      return ok({ sent: true });   // the login page shows "code sent" only on this
     }
 
     // =================================================================
