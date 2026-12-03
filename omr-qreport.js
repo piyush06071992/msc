@@ -57,7 +57,7 @@
     }
 
     // ---------------- the table ----------------
-    const LABEL = { right: '✓ correct', wrong: '✗ wrong', blank: '— blank', bonus: '★ bonus', drop: 'dropped', manual: '✎ marks set', doubt: '? doubt', notcounted: 'not counted (choice)' };
+    const LABEL = { right: '✓ correct', wrong: '✗ wrong', blank: '— blank', bonus: '★ bonus', drop: 'dropped', manual: '✎ marks set', doubt: '✗ wrong (unclear / double mark)', notcounted: 'not counted (choice)' };
     function css() {
         if (document.getElementById('mq-css')) return;
         const s = document.createElement('style'); s.id = 'mq-css';
