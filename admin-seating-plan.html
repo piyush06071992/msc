@@ -635,6 +635,8 @@
                             }
                         }
 
+                        const ownP = seatOwnPaper(stu);
+                        if (ownP) optSub = ownP.label;
                         const opPaper = omrOptionalPaperOf(stu);
                         if (opPaper) optSub = `${opPaper.subject} · OPTIONAL PAPER`;          // its own copies
                         if (!breakdown[classSec].optionals[optSub]) breakdown[classSec].optionals[optSub] = 0;
@@ -1218,10 +1220,16 @@ async function onExamDateChange() {
                 examSnap.forEach(doc => {
                     const data = doc.data();
                     if (data.isLegacyImport) return;   // made by the Evaluator's old-marks import: no seating needed
-                    const proc = (cName, sName, subs) => {
+                    const proc = (cName, sName, subs, optPapers) => {
                         rawPairs.set(`${cName}|${sName}`, [cName, sName]);
                         const key = `${norm(cName)}|${norm(sName)}`;
                         if (!sectionPaperMap[key]) sectionPaperMap[key] = [];
+                        // optional papers staged for this section: ONE entry per paper; its students write only that paper
+                        (optPapers || []).forEach(op => {
+                            if (sectionPaperMap[key].some(e => e.fullOptional && e.optionalSubject === op.optionalSubject)) return;
+                            sectionPaperMap[key].push({ subject: op.subjects.length === 1 ? op.subjects[0] : `${op.optionalSubject} STUDENTS PAPER (${op.subjects.join(' + ')})`,
+                                subjects: op.subjects, optionalSubject: op.optionalSubject, fullOptional: true, code: 'UNMAPPED', hasQp: false, hasOmr: !!permanentOmrMap[key], groupKey: null });
+                        });
                         subs.forEach(sub => {
                             const subUpper = sub.toUpperCase();
                             const upData = (uploadedPapersMap[key] && uploadedPapersMap[key][subUpper]) ? uploadedPapersMap[key][subUpper] : null;
@@ -1230,9 +1238,7 @@ async function onExamDateChange() {
                                 code: 'UNMAPPED', 
                                 hasQp: upData ? upData.hasQp : false,
                                 hasOmr: (upData && upData.hasOmr) ? true : !!permanentOmrMap[key],
-                                groupKey: upData ? upData.groupKey : null,
-                                // staged on the "Optional paper" screen: only students with this optional subject
-                                optionalSubject: (data.optionalStaged || []).some(x => norm(x) === norm(sub)) ? subUpper : undefined
+                                groupKey: upData ? upData.groupKey : null
                             });
                         });
                     };
@@ -1244,7 +1250,8 @@ async function onExamDateChange() {
                             proc(t.className, secName, subs);
                         }));
                     } else if (data.className && data.section) {
-                        proc(data.className, data.section, data.subjects || []);
+                        const pp = seatPapersOf(data);
+                        proc(data.className, data.section, pp.main, pp.opt);
                     }
                 });
 
@@ -1256,12 +1263,19 @@ async function onExamDateChange() {
                         if (parts.length < 3) return;
                         const key = `${norm(parts[1])}|${norm(parts[2])}`;
                         
+                   const fullOpt = sectionPaperMap[key] && g.optionalSubject && !g.isExtra && sectionPaperMap[key].find(e => e.fullOptional && omrOptMatch(e.optionalSubject, g.optionalSubject));
+                   if (fullOpt) {          // a full optional paper: its code / upload / key belong to that one entry
+                        const os = optSubById[doc.id];
+                        fullOpt.code = g.combinedCode || 'UNMAPPED'; fullOpt.mode = g.mode || 'Offline'; fullOpt.pgId = doc.id;
+                        if (os) { fullOpt.subjective = os.paperType === 'SUBJECTIVE'; if (os.upload) Object.assign(fullOpt, os.upload); }
+                        return;
+                   }
                    if (sectionPaperMap[key]) {
                             (g.subjects||[]).forEach(sub => {
                                 const detail = (g.subExams && g.subExams[sub]) ? g.subExams[sub] : {};
                                 const code = detail.shortCode || 'UNMAPPED';
                               const mode = detail.mode || g.mode || 'Offline';
-                        const entry = sectionPaperMap[key].find(e => e.subject === sub.toUpperCase());
+                        const entry = sectionPaperMap[key].find(e => e.subject === sub.toUpperCase() && !e.fullOptional);
                         if (entry) { entry.code = code; entry.mode = mode; }
                         const os = g.optionalSubject && !g.isExtra && optSubById[doc.id];
                         if (entry && os) {
@@ -1276,6 +1290,7 @@ async function onExamDateChange() {
                 if (dateStr >= '2026-12-03' && typeof globalStructureData !== 'undefined') Object.keys(sectionPaperMap).forEach(key => {
                     const st = (globalStructureData || []).find(x => `${norm(x.className)}|${norm(x.sectionName || x.section)}` === key);
                     const opts = ((st && st.optionalSubjects) || []).map(x => norm(x));
+                    if (sectionPaperMap[key].some(e => e.fullOptional)) return;      // optional papers staged: the main paper stays one paper
                     sectionPaperMap[key].forEach(e => { if (!e.optionalSubject && opts.includes(norm(e.subject))) e.optionalSubject = e.subject; });
                 });
                 // a combined (FULL PAPER) upload fills the common subjects that have no own upload
@@ -3346,7 +3361,7 @@ async function printSingleStudentQP(seatId) {
 
     // Validate QP exists before calling cloud function
     const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
-    const papers = sectionPaperMap[secKey] || [];
+    const papers = seatPapersToCheck(stu);
     let missing = false, missingSub = "";
     
     if (papers.length === 0) {
@@ -3404,7 +3419,7 @@ async function printSingleStudentOMR(seatId) {
 
     // Validate OMR exists before calling cloud function
     const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
-    const papers = sectionPaperMap[secKey] || [];
+    const papers = seatPapersToCheck(stu);
     let missing = false, missingSub = "";
     
     if (papers.length === 0) {
@@ -3478,6 +3493,8 @@ function omrPaperForStudent(stu) {
     if (ex) return { subject: ex.subject + ' · Optional paper', code: ex.code, groupKey: ex.groupKey, mode: ex.mode, extra: true, subjective: ex.paperType === 'SUBJECTIVE' };
     const papers = sectionPaperMap[secKey] || [];
     if (!papers.length) return null;
+    const own = seatOwnPaper(stu);
+    if (own) return own.paper;
     let p = null;
     if (papers.length === 1) p = papers[0];
     else {
@@ -3490,9 +3507,42 @@ function omrPaperForStudent(stu) {
 // every paper this student writes: the common paper + the paper of their own optional subject (IT / P.ED ...).
 // Returns { papers, missingOptional } — missingOptional: the optional subjects on the date when the student has none set / matching.
 const omrOptMatch = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
+// an exam_schedules record → main paper subjects + optional papers (each written ONLY by one optional subject's students)
+function seatPapersOf(d) {
+    const U = (x) => String(x || '').trim().toUpperCase();
+    const all = (d.subjects || []).map(U);
+    if (Array.isArray(d.optionalPapers)) return { main: Array.isArray(d.mainSubjects) ? d.mainSubjects.map(U) : all,
+        opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))] })).filter(p => p.optionalSubject && p.subjects.length) };
+    const legacy = (d.optionalStaged || []).map(U);
+    return { main: all.filter(x => !legacy.includes(x)), opt: legacy.map(x => ({ optionalSubject: x, subjects: [x] })) };
+}
+// papers to check before printing for this student (sections with optional papers: only the paper they write)
+function seatPapersToCheck(stu) {
+    const all = sectionPaperMap[`${norm(stu.className)}|${norm(stu.section)}`] || [];
+    const own = seatOwnPaper(stu);
+    if (!own) return all;
+    return own.paper && own.paper.fullOptional ? [own.paper] : all.filter(x => !x.optionalSubject);
+}
+// section with optional papers staged: the student's ONE paper — own optional subject's paper, else the main paper
+function seatOwnPaper(stu) {
+    const all = sectionPaperMap[`${norm(stu.className)}|${norm(stu.section)}`] || [];
+    const full = all.filter(x => x.fullOptional);
+    if (!full.length) return null;
+    const live = stu.id && typeof allApprovedStudents !== 'undefined' ? allApprovedStudents.find(x => x.id === stu.id) : null;
+    const myOpt = (live && live.optionalSubject) || stu.optionalSubject || '';
+    const mine = full.find(x => omrOptMatch(x.optionalSubject, myOpt));
+    if (mine) return { paper: mine, papers: [mine], label: mine.subject + ' · OPTIONAL PAPER' };
+    const main = all.filter(x => !x.optionalSubject);
+    const c = main.find(x => x.groupKey) || main.find(x => x.subject === 'FULL PAPER' || x.subject === 'UNMAPPED EXAM') || main[0];
+    const out = c ? [c] : [];
+    main.forEach(x => { if (x.groupKey && !out.some(o => o.groupKey === x.groupKey)) out.push(x); });
+    return { paper: c || null, papers: out, label: 'MAIN PAPER (' + main.map(x => x.subject).join(' + ') + ')' };
+}
 function omrPapersForStudent(stu) {
     const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
     const all = sectionPaperMap[secKey] || [];
+    const own = !omrOptionalPaperOf(stu) && seatOwnPaper(stu);
+    if (own) return { papers: own.papers, missingOptional: null };
     const optEntries = all.filter(x => x.optionalSubject);
     if (!optEntries.length || omrOptionalPaperOf(stu)) { const p = omrPaperForStudent(stu); return { papers: p ? [p] : [], missingOptional: null }; }
     const common = all.filter(x => !x.optionalSubject);
@@ -3628,7 +3678,7 @@ async function printRoomOMRsSeatWise() {
                 
                 // Cross-reference with the Paper Map
                 const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
-                const papers = sectionPaperMap[secKey] || [];
+                const papers = seatPapersToCheck(stu);
                 
                 const isOnline = papers.some(p => p.mode === 'Online');
                 if (isOnline) {
@@ -3689,7 +3739,10 @@ async function printRoomAnswerKeys() {
                     const availableSubjects = papers.map(p => p.subject);
                     let matchedSubKey = null;
 
-                    if (availableSubjects.length === 1) {
+                    const ownP = seatOwnPaper(stu);
+                    if (ownP) {
+                        matchedSubKey = ownP.paper ? ownP.paper.subject : null;
+                    } else if (availableSubjects.length === 1) {
                         matchedSubKey = availableSubjects[0];
                     } else if (availableSubjects.length > 1) {
                         const studentOpt = norm(stu.optionalSubject || "");
@@ -4009,7 +4062,7 @@ async function downloadRoomPrintPackage() {
             if (stu && omrOptionalPaperOf(stu)) return;          // optional paper: its own print file (below)
             if (stu && stu.className && stu.section) {
                 const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
-                const papers = sectionPaperMap[secKey] || [];
+                const papers = seatPapersToCheck(stu);
                 
                 if (papers.length === 0) {
                     missingUploads.add(`Class ${stu.className} Sec ${stu.section} (No subjects mapped)`);

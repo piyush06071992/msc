@@ -1220,7 +1220,9 @@
         // an extra paper for selected students (admin-exam → Exam Mapping) counts only for the students on its list
         const listedExtra = (g) => !g.isExtra || (stu.id && (g.onlyStudentIds || []).includes(stu.id)) || (g.onlyRolls || []).map(r => String(r).toUpperCase()).includes(`${String(activeCenter).toUpperCase()}|${digits(stu.rollNo)}`);
         // an optional-subject paper (IT / P.ED ...) counts only for students with that optional subject
-        const optOk = (g) => { if (!g.optionalSubject || g.isExtra) return true; const x = nm(g.optionalSubject), y = nm(stu.optionalSubject); return !!y && (x === y || x.includes(y) || y.includes(x)); };
+        const optM = (a) => { const x = nm(a), y = nm(stu.optionalSubject); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
+        // a main paper with skipOptional is not written by those optional subjects' students (they write their own paper)
+        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !(g.skipOptional || []).some(optM); return optM(g.optionalSubject); };
         const listed = (g) => listedExtra(g) && optOk(g);
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
         if (hit) return hit.id;
