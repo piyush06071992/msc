@@ -2501,6 +2501,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
 
                 // Now sort back by date ascending for UI rendering
                 latestGroups.sort((a, b) => a.date.localeCompare(b.date));
+                window._coordGroupById = Object.fromEntries(latestGroups.map(g => [g.id, g]));
                 const myLatest = latestGroups.filter(isMine);
                 const st = await coordPaperStatus(myLatest);
 
@@ -3952,6 +3953,10 @@ let secCodes = r.packets.map(p => {
                         <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">PDF File</label>
                         <input type="file" id="coord-upload-file" accept="application/pdf" class="w-full text-xs file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-[10px] file:font-black file:uppercase file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer border border-slate-300 bg-white p-1 rounded-xl h-[42px]">
                     </div>
+                    <div>
+                        <label class="block text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-1.5">OMR PDF (Optional)</label>
+                        <input type="file" id="coord-omr-file" accept="application/pdf" class="w-full text-xs file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-[10px] file:font-black file:uppercase file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100 cursor-pointer border border-slate-300 bg-white p-1 rounded-xl h-[42px]">
+                    </div>
                 </div>
                 <button onclick="executeCoordinatorUpload()" id="btn-coord-upload" class="w-full py-3.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-black uppercase tracking-widest text-xs shadow-md transition-all active:scale-95 flex justify-center items-center gap-2">
                     ☁️ Upload to All Assigned Sections
@@ -4061,6 +4066,9 @@ let secCodes = r.packets.map(p => {
 
             if (!file) return alert("Please select a PDF file to upload.");
             if (file.type !== "application/pdf") return alert("Only PDF files are allowed.");
+            const omrInput = document.getElementById('coord-omr-file');
+            const omrFile = omrInput && omrInput.files[0];
+            if (omrFile && omrFile.type !== "application/pdf") return alert("OMR must be a PDF file.");
 
             const sections = JSON.parse(decodeURIComponent(sectionsRaw));
             if (sections.length === 0) return alert("No sections found for this assignment.");
@@ -4080,6 +4088,12 @@ let secCodes = r.packets.map(p => {
                 
                 await fileRef.put(file);
                 const url = await fileRef.getDownloadURL();
+                let omr = {};
+                if (omrFile) {
+                    const omrRef = storageRef.child(`question_papers/COMBINED/${date}/${safeCode}/OMR_${series}_${Date.now()}_${omrFile.name.replace(/[^a-zA-Z0-9.\-]/g, '_')}`);
+                    await omrRef.put(omrFile);
+                    omr = { omrUrl: await omrRef.getDownloadURL(), omrStoragePath: omrRef.fullPath, omrFileName: omrFile.name };
+                }
                 const expiresAt = Date.now() + (30 * 24 * 60 * 60 * 1000);
                 const uploaderName = (typeof activeStaff !== 'undefined' && activeStaff) ? (activeStaff.name || activeStaff.email || "Coordinator") : "Coordinator";
 
@@ -4104,7 +4118,8 @@ let secCodes = r.packets.map(p => {
                         uploadedByEmail: String(activeStaff.email || '').toLowerCase(),
                         layout: document.getElementById('coord-upload-layout').value || 'A4_STANDARD',
                         paperGroupId: (window._coordCtx && window._coordCtx.pgId) || '',
-                        sharedGroupCode: code
+                        sharedGroupCode: code,
+                        ...omr
                     });
                 });
                 
@@ -4112,6 +4127,7 @@ let secCodes = r.packets.map(p => {
 
                 alert("✅ Master Paper successfully uploaded and distributed to all sections!");
                 fileInput.value = "";
+                if (omrInput) omrInput.value = "";
                 document.getElementById('coord-upload-series').value = "Series A";
                 loadCoordUploadedPapers(date, code);
             } catch (e) {
@@ -4156,6 +4172,8 @@ let secCodes = r.packets.map(p => {
                 const keyOf = {};
                 await Promise.all(papers.map(async p => { try { const d = await db.collection(prefix + 'answer_keys').doc(coordGroupKey(p.storagePath)).get(); keyOf[p.storagePath] = d.exists ? d.data() : null; } catch (e) { keyOf[p.storagePath] = null; } }));
                 window._coordKeys = keyOf;
+                const ctxPg = (window._coordGroupById || {})[(window._coordCtx || {}).pgId] || {};
+                const subjective = ctxPg.paperType === 'SUBJECTIVE';      // written paper: no answer key, marks go in the Evaluator
                 const layoutName = { A4_STANDARD: 'A4', A3_BOOKLET: 'A3 booklet', A5_BOOKLET: 'A5 booklet', A4_HALF_SPLIT: 'A4 half-split' };
                 listDiv.innerHTML = papers.map(p => `
                     <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between shadow-sm gap-4">
@@ -4164,12 +4182,13 @@ let secCodes = r.packets.map(p => {
                             <div>
                                 <h4 class="font-black text-slate-800 uppercase tracking-tight text-sm">Combined Master Paper <span class="text-blue-600 ml-1">(${p.series})</span></h4>
                                 <p class="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-1">Uploaded by ${p.uploadedBy} · ${layoutName[p.layout] || 'A4'}</p>
-                                <p class="text-[10px] font-black mt-1 ${keyOf[p.storagePath] ? 'text-emerald-700' : 'text-amber-700'}">${keyOf[p.storagePath] ? '🔑 Answer key saved' + (keyOf[p.storagePath].updatedBy ? ' by ' + keyOf[p.storagePath].updatedBy : '') : '🔑 No answer key yet (optional now)'}</p>
+                                ${subjective ? '<p class="text-[10px] font-black mt-1 text-emerald-700">✍️ Subjective paper — no answer key needed (marks in the Evaluator)</p>' : `<p class="text-[10px] font-black mt-1 ${keyOf[p.storagePath] ? 'text-emerald-700' : 'text-amber-700'}">${keyOf[p.storagePath] ? '🔑 Answer key saved' + (keyOf[p.storagePath].updatedBy ? ' by ' + keyOf[p.storagePath].updatedBy : '') : '🔑 No answer key yet (optional now)'}</p>`}
                             </div>
                         </div>
                     <div class="flex items-center gap-2 shrink-0">
                             <button onclick="window.open('${p.url}', '_blank')" class="bg-white border border-slate-200 text-slate-600 hover:text-blue-600 hover:border-blue-300 px-3 py-2 rounded-lg font-black text-[10px] uppercase transition-colors shadow-sm">👁️ View</button>
-                            <button onclick="coordOpenKey('${p.storagePath}')" class="bg-amber-500 hover:bg-amber-400 text-slate-900 px-3 py-2 rounded-lg font-black text-[10px] uppercase">${keyOf[p.storagePath] ? (window.teExamEditor ? '🔑 Edit key' : '🔑 View key') : '🔑 Add answer key'}</button>
+                            ${p.omrUrl ? `<button onclick="window.open('${p.omrUrl}', '_blank')" class="bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white px-3 py-2 rounded-lg font-black text-[10px] uppercase">⭕ OMR</button>` : ''}
+                            ${subjective ? '' : `<button onclick="coordOpenKey('${p.storagePath}')" class="bg-amber-500 hover:bg-amber-400 text-slate-900 px-3 py-2 rounded-lg font-black text-[10px] uppercase">${keyOf[p.storagePath] ? (window.teExamEditor ? '🔑 Edit key' : '🔑 View key') : '🔑 Add answer key'}</button>`}
                             <button onclick="deleteCoordinatorPaper('${p.storagePath}', '${date}', '${code}')" class="bg-white border border-slate-200 text-slate-600 hover:text-rose-600 hover:border-rose-300 hover:bg-rose-50 px-3 py-2 rounded-lg font-black text-[10px] uppercase transition-colors shadow-sm">🗑️ Delete</button>
                         </div>
                     </div>
@@ -4195,7 +4214,9 @@ let secCodes = r.packets.map(p => {
                     .get();
 
                 const batch = db.batch();
+                let omrPath = '';
                 snap.forEach(doc => {
+                    if (doc.data().omrStoragePath) omrPath = doc.data().omrStoragePath;
                     batch.delete(doc.ref);
                 });
                 
@@ -4205,6 +4226,7 @@ let secCodes = r.packets.map(p => {
                 // 3. Delete the physical file from Firebase Storage
                 try {
                     await firebase.storage().ref(storagePath).delete();
+                    if (omrPath) await firebase.storage().ref(omrPath).delete();
                 } catch (storageErr) {
                     console.warn("File might already be deleted from storage or missing:", storageErr);
                 }
