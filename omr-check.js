@@ -761,11 +761,27 @@
         } catch (e) { console.warn('auto save failed', e); sh.notes.push('Could not save automatically: ' + e.message); return false; }
     }
 
+    // Rule: more than one mark in a question, or a number with a gap between its digits, is WRONG
+    // (negative marks of that paper) straight away — not a doubt to review. '?' never equals the key.
+    // Only a very light mark stays a doubt. Admin can still change the answer in Review.
+    const AUTO_WRONG = { multi: 'more than one mark', gap: 'digits with a gap' };
+    function applyAutoWrong(sh) {
+        const keep = [];
+        sh.autoWrong = [];
+        (sh.doubts || []).forEach(d => {
+            if (AUTO_WRONG[d.reason]) { sh.answers[d.q] = '?'; sh.autoWrong.push({ q: d.q, reason: d.reason, suggestion: d.suggestion || '' }); }
+            else keep.push(d);
+        });
+        sh.doubts = keep;
+        return sh;
+    }
+
     // meta {file, page, label}; res = what the reader found (plain data); imgUrl = review picture
     function addSheet(R, meta, res, imgUrl) {
         const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: meta.label, error: res.error || '', warnings: res.warnings || [],
             qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
             img: imgUrl || '', stuId: '', file: meta.file, page: meta.page };
+        applyAutoWrong(sh);
         R.sheets.push(sh);
         return sh;
     }
@@ -1044,6 +1060,9 @@
               <div class="text-[11px] text-slate-500 mb-3">Bubbled roll: <b class="font-mono">${esc(sh.roll || (sh.rollStatus ? (sh.rollSuggestion ? sh.rollSuggestion + '? ' : '') + '(' + sh.rollStatus + ')' : '—'))}</b>${sh.qr ? ` · Printed (QR) roll: <b class="font-mono">${esc(sh.qr.roll)}</b>` : ' · QR not read'}</div>
               ${sh.keyId ? '' : `<div class="text-xs font-bold text-rose-700 mb-2">This sheet could not be read (no answer key matched).${sh.file ? ' Choose the student above and press Apply: the sheet is read again with that student\'s paper.' : ' Check it by hand.'}</div>`}
               ${sh.doubts.length ? `<div class="text-xs font-black uppercase text-amber-700 mb-1">Doubtful answers — look at the picture and choose</div><table class="w-full mb-3">${doubtRows}</table>` : (sh.keyId ? '<div class="text-xs font-bold text-emerald-700 mb-3">No doubtful answers.</div>' : '')}
+              ${(sh.autoWrong || []).length ? `<div class="text-xs font-black uppercase text-rose-700 mb-1">Counted wrong automatically (negative marks)</div>
+                <div class="mb-3 text-[11px] font-bold text-slate-600 flex flex-wrap gap-1.5">${sh.autoWrong.map(a => `<span class="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700">Q${a.q}: ${esc(AUTO_WRONG[a.reason] || a.reason)}${a.suggestion ? ` (looks like ${esc(a.suggestion)})` : ''}</span>`).join('')}</div>
+                <div class="-mt-2 mb-3 text-[10px] font-bold text-slate-400">To change one, type the answer in the question-wise table below.</div>` : ''}
               ${key ? `<div class="text-xs font-black uppercase text-slate-700 mb-1 mt-1">Question-wise ${sh.doubts.length ? '<span class="normal-case font-bold text-amber-700">(doubts count as wrong until fixed above)</span>' : ''}</div><div id="oc-qtable"></div>` : ''}
               ${ro ? '' : `<button onclick="ocReviewSave('${sh.id}')" class="mt-3 w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-lg text-xs font-black uppercase">Apply</button>`}
             </div></div></div>`;
@@ -1099,6 +1118,7 @@
         if (!res || !res.layout) { alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
         Object.assign(sh, { error: '', keyId: res.keyId, answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
             matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
+        applyAutoWrong(sh);
         return true;
     }
     window.ocReviewSave = function (id) {
@@ -1147,6 +1167,7 @@
                 const v = t.resp[q];
                 if (v === undefined || v === '' || v === '?') delete sh.answers[q]; else sh.answers[q] = v;
                 sh.doubts = sh.doubts.filter(d => String(d.q) !== String(q));
+                sh.autoWrong = (sh.autoWrong || []).filter(a => String(a.q) !== String(q) || sh.answers[q] === '?');
             });
             if (OC.mode === 'admin') sh.overrides = { ...t.overrides, ...doubtMarks };
         }
@@ -1223,6 +1244,7 @@
             studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
             center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
             doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
+            autoWrong: (it.sh.autoWrong || []).filter(a => it.sh.answers[a.q] === '?'),
             ...(Object.keys(ovr).length ? { marksOverride: ovr, marksOverrideBy: who.name } : {}),
             ...(it.auto ? { autoSaved: true } : {}),
             checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now() } };
@@ -1380,9 +1402,10 @@
                 if (!x.studentId || have.has(x.studentId)) continue;
                 await getKey(x.answerKeyId);
                 R.sheets = R.sheets.filter(s => !(s.earlier && s.stuId === x.studentId));      // full saved result replaces the "saved earlier" line
-                const answers = {}; Object.keys(x.responses || {}).forEach(q => { if (x.responses[q] !== '?') answers[q] = x.responses[q]; });
-                const doubts = Object.keys(x.responses || {}).filter(q => x.responses[q] === '?').map(q => ({ q: +q, type: 'MCQ', reason: 'saved as doubt', suggestion: '' }));
-                R.sheets.push({ id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, answers, doubts, overrides: x.marksOverride || {}, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
+                const aw = new Set((x.autoWrong || []).map(a => String(a.q)));
+                const answers = {}; Object.keys(x.responses || {}).forEach(q => { if (x.responses[q] !== '?' || aw.has(String(q))) answers[q] = x.responses[q]; });
+                const doubts = Object.keys(x.responses || {}).filter(q => x.responses[q] === '?' && !aw.has(String(q))).map(q => ({ q: +q, type: 'MCQ', reason: 'saved as doubt', suggestion: '' }));
+                R.sheets.push({ autoWrong: (x.autoWrong || []).slice(), id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, answers, doubts, overrides: x.marksOverride || {}, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
                 added++;
             }
             if (p) p.innerHTML = `<div class="text-xs font-bold text-indigo-700">${added} saved result(s) loaded${snap.size - added ? `, ${snap.size - added} already on screen` : ''}.</div>`;
