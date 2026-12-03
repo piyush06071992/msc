@@ -165,7 +165,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     // a full optional paper (e.g. PCM + P.ED for P.ED students): the main paper of its sections skips these students,
     // so they get ONLY their optional paper (one paper per student)
     const mainGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.optionalSubject && !g.isExtra && (g.skipOptional || []).length);
-    osGroups.forEach(g => { g._replaces = mainGroups.some(m => (m.skipOptional || []).some(o => optSubMatch(o, g.optionalSubject)) && (m.sectionKeys || []).some(k => (g.sectionKeys || []).includes(k))); });
+    // skips per section (skipBySection); old records: skipOptional for all their sections
+    const skipsAt = (m, k) => (m.skipBySection && Object.keys(m.skipBySection).length) ? (m.skipBySection[k] || []) : (m.skipOptional || []);
+    osGroups.forEach(g => { g._replaces = mainGroups.some(m => (m.sectionKeys || []).some(k => (g.sectionKeys || []).includes(k) && skipsAt(m, k).some(o => optSubMatch(o, g.optionalSubject)))); });
 
     let papersBySection = {}; 
     let layoutBySection = {};
