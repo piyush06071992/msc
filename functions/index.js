@@ -153,6 +153,16 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     let optionalSeats = 0;
     const missingOptional = new Set();
 
+    // optional-subject papers (IT / P.ED ...): only students with that optional subject write them, on top of the common paper
+    const osGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.optionalSubject && !g.isExtra);
+    const osByCode = {}, osById = {};
+    osGroups.forEach(g => { if (g.combinedCode) osByCode[norm(g.combinedCode)] = g; osById[g.id] = g; g._papers = {}; g._layout = null; });
+    const optSubMatch = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
+    const optSubjectFor = (stu) => osGroups.find(g =>
+        (g.sectionKeys || []).some(k => { const p = String(k).split('|'); return norm(p[0]) === norm(center) && norm(p[1]) === norm(stu.className) && norm(p[2]) === norm(stu.section); }) &&
+        optSubMatch(g.optionalSubject, stu.optionalSubject));
+    let optSubTasks = [];
+
     let papersBySection = {}; 
     let layoutBySection = {};
 
@@ -164,6 +174,13 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             const series = qp.series ? qp.series.toUpperCase() : "SERIES A";
             og._papers[series] = { qp: qp.url };
             if (qp.layout) og._layout = qp.layout;
+            return;
+        }
+        const os = osById[qp.paperGroupId] || (qp.sharedGroupCode && osByCode[norm(qp.sharedGroupCode)]);
+        if (os) {                                   // an optional subject's own upload: never replaces the common paper
+            const series = qp.series ? qp.series.toUpperCase() : "SERIES A";
+            os._papers[series] = { qp: qp.url };
+            if (qp.layout) os._layout = qp.layout;
             return;
         }
 
@@ -264,6 +281,24 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
         if (part === 'optional') continue;                                  // 'optional' part: only the optional papers
 
+        // the student's optional-subject paper (printed right after their common paper)
+        const osg = docType === 'qp' ? optSubjectFor(student) : null;
+        if (osg) {
+            const osSeries = Object.keys(osg._papers).sort();
+            if (osSeries.length) {
+                const osLayout = osg._layout || 'A4_STANDARD';
+                const tk = 'OPTSUB|' + osg.id;
+                if (subjectCounters[tk] === undefined) subjectCounters[tk] = 0;
+                const ser = osSeries[subjectCounters[tk]++ % osSeries.length];
+                const lbl = String(osg.optionalSubject || '').toUpperCase();
+                if (osLayout === 'A4_HALF_SPLIT') {
+                    const bk = osg._papers[ser].qp;
+                    if (!bulkSplitCounts[bk]) bulkSplitCounts[bk] = { pdfUrl: bk, layout: osLayout, count: 0, matchedSubKey: lbl };
+                    bulkSplitCounts[bk].count++;
+                } else optSubTasks.push({ seatId, student, assignedSeries: ser, pdfUrl: osg._papers[ser].qp, layout: osLayout, matchedSubKey: lbl });
+            }
+        }
+
         const availableSubjects = papersBySection[secKey] ? Object.keys(papersBySection[secKey]) : [];
         let matchedSubKey = null;
 
@@ -330,6 +365,16 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             
             seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl, layout, matchedSubKey });
         }
+    }
+
+    if (optSubTasks.length) {                    // each seat: common paper, then its optional-subject paper
+        const merged = [];
+        seatSpecificTasks.forEach(t => {
+            merged.push(t);
+            optSubTasks.filter(o => o.seatId === t.seatId && !o._done).forEach(o => { o._done = true; merged.push(o); });
+        });
+        optSubTasks.filter(o => !o._done).forEach(o => merged.push(o));
+        seatSpecificTasks = merged;
     }
 
     if (docType === 'omr' && missingOmrSections.size > 0) {

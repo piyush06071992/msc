@@ -1175,6 +1175,14 @@ async function onExamDateChange() {
                     window._extraPapers.push(e); extraByCode[norm(e.code)] = e;
                 });
 
+                // optional-subject papers (IT / P.ED ...): their own upload, only for students with that optional subject
+                const optSubById = {}, optSubByCode = {};
+                groupSnap.forEach(doc => {
+                    const g = doc.data(); if (g.isExtra || !g.optionalSubject) return;
+                    const o = { id: doc.id, optionalSubject: String(g.optionalSubject).toUpperCase(), paperType: g.paperType || 'OBJECTIVE', upload: null };
+                    optSubById[doc.id] = o; if (g.combinedCode) optSubByCode[norm(g.combinedCode)] = o;
+                });
+
                 let uploadedPapersMap = {};
                 if (qpSnap) {
                     qpSnap.forEach(doc => {
@@ -1182,6 +1190,12 @@ async function onExamDateChange() {
                         const ex = data.sharedGroupCode && extraByCode[norm(data.sharedGroupCode)];
                         if (ex) {            // the extra paper's own upload: never replaces the section's normal paper
                             ex.groupKey = btoa(encodeURIComponent((data.storagePath || "NO_QP") + "|||" + (data.omrStoragePath || "NO_OMR"))).replace(/=/g, '');
+                            return;
+                        }
+                        const os = optSubById[data.paperGroupId] || (data.sharedGroupCode && optSubByCode[norm(data.sharedGroupCode)]);
+                        if (os) {            // an optional subject's own upload: never replaces the common paper
+                            os.upload = { hasQp: !!(data.storagePath || data.url), hasOmr: !!(data.omrStoragePath || data.omrUrl),
+                                groupKey: btoa(encodeURIComponent((data.storagePath || "NO_QP") + "|||" + (data.omrStoragePath || "NO_OMR"))).replace(/=/g, '') };
                             return;
                         }
                         const key = `${norm(data.className)}|${norm(data.section)}`;
@@ -1246,9 +1260,25 @@ async function onExamDateChange() {
                               const mode = detail.mode || g.mode || 'Offline';
                         const entry = sectionPaperMap[key].find(e => e.subject === sub.toUpperCase());
                         if (entry) { entry.code = code; entry.mode = mode; }
+                        const os = g.optionalSubject && !g.isExtra && optSubById[doc.id];
+                        if (entry && os) {
+                            entry.optionalSubject = os.optionalSubject; entry.subjective = os.paperType === 'SUBJECTIVE'; entry.pgId = doc.id;
+                            if (os.upload) Object.assign(entry, os.upload);
+                        }
                             });
                         }
                     });
+                });
+                // from 3 Dec 2026 an optional subject (admin-classes) is its own paper, even before its paper group is saved
+                if (dateStr >= '2026-12-03' && typeof globalStructureData !== 'undefined') Object.keys(sectionPaperMap).forEach(key => {
+                    const st = (globalStructureData || []).find(x => `${norm(x.className)}|${norm(x.sectionName || x.section)}` === key);
+                    const opts = ((st && st.optionalSubjects) || []).map(x => norm(x));
+                    sectionPaperMap[key].forEach(e => { if (!e.optionalSubject && opts.includes(norm(e.subject))) e.optionalSubject = e.subject; });
+                });
+                // a combined (FULL PAPER) upload fills the common subjects that have no own upload
+                Object.keys(sectionPaperMap).forEach(key => {
+                    const full = uploadedPapersMap[key] && uploadedPapersMap[key]['FULL PAPER'];
+                    if (full) sectionPaperMap[key].forEach(e => { if (!e.groupKey && !e.optionalSubject) Object.assign(e, full); });
                 });
             } catch (e) {
                 console.error("Error building paper map:", e);
@@ -3454,6 +3484,27 @@ function omrPaperForStudent(stu) {
     }
     return p;
 }
+// every paper this student writes: the common paper + the paper of their own optional subject (IT / P.ED ...).
+// Returns { papers, missingOptional } — missingOptional: the optional subjects on the date when the student has none set / matching.
+const omrOptMatch = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
+function omrPapersForStudent(stu) {
+    const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
+    const all = sectionPaperMap[secKey] || [];
+    const optEntries = all.filter(x => x.optionalSubject);
+    if (!optEntries.length || omrOptionalPaperOf(stu)) { const p = omrPaperForStudent(stu); return { papers: p ? [p] : [], missingOptional: null }; }
+    const common = all.filter(x => !x.optionalSubject);
+    let out = [];
+    if (common.length) {
+        const c = common.find(x => x.groupKey) || common.find(x => x.subject === 'FULL PAPER' || x.subject === 'UNMAPPED EXAM') || common[0];
+        out.push(c);
+        common.forEach(x => { if (x.groupKey && !out.some(o => o.groupKey === x.groupKey)) out.push(x); });   // separately uploaded common subjects
+    }
+    const live = stu.id && typeof allApprovedStudents !== 'undefined' ? allApprovedStudents.find(x => x.id === stu.id) : null;   // the latest choice (Students Manager)
+    const myOpt = (live && live.optionalSubject) || stu.optionalSubject || '';
+    const mine = optEntries.find(x => omrOptMatch(x.optionalSubject, myOpt));
+    if (mine) out.push(mine);
+    return { papers: out, missingOptional: mine ? null : optEntries.map(x => x.optionalSubject).join(' / ') };
+}
 const omrKeyCache = {};
 async function omrGetKey(groupKey) {
     if (!groupKey) return null;
@@ -3474,19 +3525,22 @@ function omrSeatOrder(a, b) {
 }
 // seats -> sheets. Returns { sheets, problems, useOld }
 async function omrBuildSheets(seatIds, date) {
-    const problems = [], plan = [];
+    const problems = [], plan = [], warnings = [];
     for (const seatId of seatIds) {
         const stu = currentAllocations[seatId]; if (!stu || !stu.className) continue;
-        const p = omrPaperForStudent(stu);
-        if (!p) { problems.push(`Seat ${seatId}: ${stu.name || stu.rollNo} — Class ${stu.className} ${stu.section} has no paper on this date`); continue; }
-        if (p.subjective) continue;          // subjective optional paper: no OMR sheet (marks are entered in the Evaluator)
-        plan.push({ seatId, stu, paper: p });
+        const { papers, missingOptional } = omrPapersForStudent(stu);
+        if (missingOptional) warnings.push(`Seat ${seatId}: ${stu.name || stu.rollNo} (${stu.className} ${stu.section}) — no optional subject set (${missingOptional})`);
+        if (!papers.length) { if (!missingOptional) problems.push(`Seat ${seatId}: ${stu.name || stu.rollNo} — Class ${stu.className} ${stu.section} has no paper on this date`); continue; }
+        papers.forEach(p => {
+            if (p.subjective) return;          // subjective paper: no OMR sheet (marks are entered in the Evaluator)
+            plan.push({ seatId, stu, paper: p });
+        });
     }
     const keys = {};
     for (const it of plan) if (it.paper.groupKey && keys[it.paper.groupKey] === undefined) keys[it.paper.groupKey] = await omrGetKey(it.paper.groupKey);
     const offline = plan.filter(it => it.paper.mode !== 'Online');
     const newCount = offline.filter(it => omrIsNewKey(keys[it.paper.groupKey])).length;
-    if (offline.length && newCount === 0) return { sheets: [], problems, useOld: true };
+    if (offline.length && newCount === 0) return { sheets: [], problems, warnings, useOld: true };
     offline.forEach(it => { if (!omrIsNewKey(keys[it.paper.groupKey])) problems.push(`Class ${it.stu.className} ${it.stu.section} (${it.paper.subject}): answer key with OMR settings not saved yet (admin-exam → Manage Uploads → Answer Key)`); });
     // paper code for the sheets
     let codes = {};
@@ -3511,7 +3565,7 @@ async function omrBuildSheets(seatIds, date) {
             room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date, paperCode: code, branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
             qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll, rollDigits: rd[gk] }) } });
     });
-    return { sheets, problems: [...new Set(problems)], useOld: false, skippedOnline: plan.length - offline.length };
+    return { sheets, problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length };
 }
 // The room's sheets as ONE small PDF (made here, no browser print): opens in a new tab to print or save.
 async function omrPrintSheets(sheets, title) {
@@ -3539,6 +3593,7 @@ async function printRoomOMRsNew(seatIds, date, title) {
     const r = await omrBuildSheets(seatIds.slice().sort(omrSeatOrder), date);
     if (r.useOld) { alert('🚨 CANNOT PRINT OMR SHEETS\n\nThe answer key of these papers is not uploaded yet. Upload it in Exam Manager → Manage Uploads → 🔑 Answer Key; the OMR sheets are made from it.'); return 'DONE'; }
     if (r.problems.length) { alert(`🚨 CANNOT PRINT OMR SHEETS\n\n- ${r.problems.slice(0, 15).join('\n- ')}`); return 'DONE'; }
+    if (r.warnings && r.warnings.length && !confirm(`⚠️ ${r.warnings.length} student(s) have no optional subject set (Students Manager). They get only the common OMR sheet:\n\n- ${r.warnings.slice(0, 15).join('\n- ')}${r.warnings.length > 15 ? '\n…' : ''}\n\nPrint anyway?`)) return 'DONE';
     if (!r.sheets.length) { alert('No paper (offline) OMR sheets to print here.'); return 'DONE'; }
     await omrPrintSheets(r.sheets, title);
     if (r.skippedOnline) alert(`${r.skippedOnline} student(s) with an online exam were skipped.`);

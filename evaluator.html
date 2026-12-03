@@ -1336,7 +1336,7 @@ window.onload = async () => {
                         const sch = Object.values(groupMetaMap).find(g => !g.__pg && g.date === pg.date && secs.includes(String(g.section || '').trim().toUpperCase()));
                         if (!sch) return;   // its schedule did not pass the type filter
                         validGroupIds.push(doc.id);
-                        groupMetaMap[doc.id] = { ...sch, __pg: true };
+                        groupMetaMap[doc.id] = { ...sch, __pg: true, ...(pg.optionalSubject && !pg.isExtra ? { __optMax: Number(pg.maxMarks) || 0 } : {}) };
                     });
                 } catch (e) { console.warn('Paper groups not read for report cards', e); }
 
@@ -3691,7 +3691,10 @@ function getGroupForStudent(stu, dateStr) {
                     db.collection(prefix + "exam_schedules").where("date", "==", date).get(),
                     db.collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] }))
                 ]);
-                manualOptPapers = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isOptionalPaper && g.paperType === 'SUBJECTIVE' && String(g.examType || 'UT').toUpperCase() !== 'OT');
+                const pgAll = pgSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+                manualOptPapers = pgAll.filter(g => (g.isOptionalPaper && g.paperType === 'SUBJECTIVE' && String(g.examType || 'UT').toUpperCase() !== 'OT')
+                    || (g.optionalSubject && !g.isExtra && g.paperType === 'SUBJECTIVE'));      // optional subject (IT / P.ED ...) written paper
+                manualOptSubAll = pgAll.filter(g => g.optionalSubject && !g.isExtra);          // every optional-subject paper (OMR or written)
                 
                 const smartMatch = (val) => String(val || "").split('(')[0].replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
                 const myName = activeStaff ? smartMatch(activeStaff.name || activeStaff.email) : "ADMIN";
@@ -3789,13 +3792,17 @@ function getGroupForStudent(stu, dateStr) {
             });
 
             if (manualActiveGroup.__onlyOptional) validSubjects = [];          // OT day: the normal paper is OMR
+            // an optional subject with its own paper: its marks go only through that paper (below), never twice
+            const nS = (v) => String(v || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+            const ownOptSubs = (manualOptSubAll || []).filter(p => (p.sectionKeys || []).some(k => { const x = String(k).split('|'); return nS(x[0]) === nS(activeCenter) && nS(x[1]) === nS(manualActiveGroup.className) && nS(x[2]) === nS(sec); })).map(p => nS(p.optionalSubject));
+            validSubjects = validSubjects.filter(v => !ownOptSubs.includes(nS(v)));
             const optItems = evOptPapersFor(manualActiveGroup.className, sec).filter(p => isAdmin || evMayGradeOptional(p, manualActiveGroup.className, sec));
             if (validSubjects.length === 0 && !optItems.length) {
                 subSelect.innerHTML = '<option value="">Not assigned to any subjects here</option>';
             } else {
                 subSelect.innerHTML = '<option value="">-- Select Subject --</option>' + validSubjects.map(s => `
                     <option value="${s}">${s}</option>
-                `).join('') + optItems.map(p => `<option value="OPT::${p.id}">${(p.subjects || [])[0] || ''} · Optional paper</option>`).join('');
+                `).join('') + optItems.map(p => `<option value="OPT::${p.id}">${(p.subjects || [])[0] || ''} · ${p.optionalSubject ? 'Optional subject' : 'Optional paper'}</option>`).join('');
             }
         }
 
@@ -3825,6 +3832,13 @@ function toggleManualNA(rollNo, cb) {
             });
         }
 
+let manualOptSubAll = [];
+// optional-subject paper (IT / P.ED ...): does this student take that subject?
+function evTakesOptSub(p, stu) {
+    const n = (v) => String(v || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    const x = n(p.optionalSubject), y = n(stu && stu.optionalSubject);
+    return !!x && !!y && (x === y || x.includes(y) || y.includes(x));
+}
 // optional papers (subjective) of the selected date that include this class + section
 function evOptPapersFor(cls, sec) {
     const n = (v) => String(v || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
@@ -3861,7 +3875,7 @@ async function loadManualGradingGrid() {
 
             // Set Fullscreen Modal Headers
             document.getElementById('manual-modal-title').innerText = `${manualActiveGroup.className} - ${manualActiveSection}`;
-            document.getElementById('manual-modal-subtitle').innerText = manualActiveGroup.__optional ? `${sub} · Optional paper` : sub;
+            document.getElementById('manual-modal-subtitle').innerText = manualActiveGroup.__optional ? `${sub} · ${manualActiveGroup.__optional.optionalSubject ? 'Optional subject' : 'Optional paper'}` : sub;
 
             tbody.innerHTML = `<tr><td colspan="6" class="text-center py-20"><span class="loader"></span><p class="mt-4 text-xs font-bold text-slate-400 uppercase tracking-widest">Loading Roster...</p></td></tr>`;
             workspace.classList.remove('hidden');
@@ -3940,7 +3954,8 @@ async function loadManualGradingGrid() {
                     }
 
                     // Optional paper: its own students only; the normal paper leaves them out
-                    if (manualActiveGroup.__optional) { if (!(manualActiveGroup.__optional.onlyStudentIds || []).includes(s.id)) return false; }
+                    if (manualActiveGroup.__optional && manualActiveGroup.__optional.optionalSubject) { if (!evTakesOptSub(manualActiveGroup.__optional, s)) return false; }
+                    else if (manualActiveGroup.__optional) { if (!(manualActiveGroup.__optional.onlyStudentIds || []).includes(s.id)) return false; }
                     else if (evOptPapersFor(manualActiveGroup.className, manualActiveSection).some(p => normMatchLoc((p.subjects || [])[0]) === normMatchLoc(sub) && (p.onlyStudentIds || []).includes(s.id))) return false;
 
                     // Optional Subject Check: Exclude student if this subject is optional and they haven't opted for it
@@ -4522,13 +4537,15 @@ function onResultSectionChange() {
                 return hasSecKey || hasClassSec;
             });
             // the section's normal paper first; an extra paper for selected students is its own choice below
-            currentMatchedPG = secPGs.find(pg => !pg.isExtra) || null;
-            evSecExtras = secPGs.filter(pg => pg.isExtra);
+            currentMatchedPG = secPGs.find(pg => !pg.isExtra && !pg.optionalSubject) || null;
+            evSecExtras = secPGs.filter(pg => pg.isExtra || pg.optionalSubject);    // own choices: optional paper / optional subject
 
             if (groupSelect) {
                 if (groupSelect.parentElement) groupSelect.parentElement.classList.remove('hidden');
                 const main = currentMatchedPG && currentMatchedPG.combinedCode ? `<option value="${currentMatchedPG.id}" selected>🔗 ${currentMatchedPG.combinedCode}</option>` : `<option value="" selected>Single Paper (No Club Code)</option>`;
-                groupSelect.innerHTML = main + evSecExtras.map(pg => `<option value="${pg.id}">📝 ${(pg.subjects || []).join(', ')} · Optional paper · ${pg.onlyCount || (pg.onlyStudentIds || []).length} students</option>`).join('');
+                groupSelect.innerHTML = main + evSecExtras.map(pg => pg.optionalSubject
+                    ? `<option value="${pg.id}">🎯 ${pg.optionalSubject} · Optional subject${pg.paperType === 'SUBJECTIVE' ? ' (written)' : ''}</option>`
+                    : `<option value="${pg.id}">📝 ${(pg.subjects || []).join(', ')} · Optional paper · ${pg.onlyCount || (pg.onlyStudentIds || []).length} students</option>`).join('');
             }
 
            if (matchedSched || currentMatchedPG) {
@@ -4606,14 +4623,14 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                 const sameDate = (activeDateGroups || []).length && activeDateGroups.every(g => g.date === examDate);
                 const schList = sameDate ? activeDateGroups : (await db.collection(prefix + "exam_schedules").where("date", "==", examDate).get()).docs.map(d => ({ id: d.id, ...d.data() }));
                 const pgList = (activeAdminPaperGroups || []).length && activeAdminPaperGroups.every(g => g.date === examDate) ? activeAdminPaperGroups : (await db.collection("admin_paper_groups").where("date", "==", examDate).get()).docs.map(d => ({ id: d.id, ...d.data() }));
-                if (currentMatchedPG && currentMatchedPG.isExtra) {
+                if (currentMatchedPG && (currentMatchedPG.isExtra || currentMatchedPG.optionalSubject)) {
                     // its own paper group only
                 } else if (currentMatchedPG && currentMatchedPG.sectionKeys) {
                     const keys = currentMatchedPG.sectionKeys.map(k => String(k).trim().toUpperCase());
                     schList.forEach(sd => { if (keys.includes(`${activeCenter}|${sd.className}|${sd.section}`.toUpperCase())) queryGroupIds.push(sd.id); });
                 } else {
                     const target = `${activeCenter}|${gData.className}|${gData.section}`.toUpperCase();
-                    pgList.forEach(pg => { if (!pg.isExtra && (pg.sectionKeys || []).map(k => String(k).trim().toUpperCase()).includes(target)) queryGroupIds.push(pg.id); });
+                    pgList.forEach(pg => { if (!pg.isExtra && !pg.optionalSubject && (pg.sectionKeys || []).map(k => String(k).trim().toUpperCase()).includes(target)) queryGroupIds.push(pg.id); });
                 }
                 queryGroupIds = [...new Set(queryGroupIds)];
 
@@ -4639,7 +4656,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
             }
             const keyData = cached.keyData;
             // subjective optional paper: max marks from its setup until marks are saved with their own max
-            if (currentMatchedPG && currentMatchedPG.isOptionalPaper && currentMatchedPG.paperType === 'SUBJECTIVE' && currentMatchedPG.maxMarks && !Object.keys(keyData.directMaxMarks || {}).length && !(keyData.structure || []).length)
+            if (currentMatchedPG && (currentMatchedPG.isOptionalPaper || currentMatchedPG.optionalSubject) && currentMatchedPG.paperType === 'SUBJECTIVE' && currentMatchedPG.maxMarks && !Object.keys(keyData.directMaxMarks || {}).length && !(keyData.structure || []).length)
                 keyData.directMaxMarks = { [String((currentMatchedPG.subjects || [])[0] || 'PAPER').toUpperCase()]: Number(currentMatchedPG.maxMarks) };
             const submissionsMap = cached.submissionsMap;
             const answers = keyData.answers || {};
@@ -4748,7 +4765,8 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
             const examDate = gData.date || document.getElementById('res-date-select').value;
             // optional paper: only its own students; the normal paper leaves them out (unless a normal result exists)
             const rollU = String(s.rollNo || '').trim().toUpperCase();
-            if (currentMatchedPG && currentMatchedPG.isExtra) { if (!(currentMatchedPG.onlyStudentIds || []).includes(s.id)) return false; }
+            if (currentMatchedPG && currentMatchedPG.optionalSubject && !currentMatchedPG.isExtra) { if (!evTakesOptSub(currentMatchedPG, s) && !submissionsMap[rollU]) return false; }
+            else if (currentMatchedPG && currentMatchedPG.isExtra) { if (!(currentMatchedPG.onlyStudentIds || []).includes(s.id)) return false; }
             else if (!submissionsMap[rollU] && (activeAdminPaperGroups || []).some(pg => pg.isExtra && pg.date === examDate && (pg.onlyStudentIds || []).includes(s.id))) return false;
             if (s.isActive === false) {
                 const roll = String(s.rollNo || '').trim().toUpperCase();
@@ -6592,6 +6610,6 @@ alert(`✅ Action successful. Student exam ${decision}.`);
             }
         }
     </script>
-    <script src="omr-check.js?v=15"></script>
+    <script src="omr-check.js?v=16"></script>
 </body>
 </html>

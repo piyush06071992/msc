@@ -398,6 +398,19 @@
                         <option value="Online">Online</option>
                     </select>
                 </div>
+                <div id="coord-optsub-wrap" class="hidden flex items-end gap-2">
+                    <div>
+                        <div id="coord-optsub-label" class="text-[9px] font-black text-amber-300 uppercase tracking-widest mb-1">Optional subject paper</div>
+                        <select id="coord-paper-type" class="p-2 bg-indigo-800 border border-amber-400 rounded-lg text-xs font-bold text-white outline-none cursor-pointer min-w-[150px]">
+                            <option value="OBJECTIVE">Objective (OMR)</option>
+                            <option value="SUBJECTIVE">Subjective (no OMR)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <div class="text-[9px] font-black text-amber-300 uppercase tracking-widest mb-1">Max marks</div>
+                        <input id="coord-max-marks" type="number" min="0" placeholder="e.g. 50" class="p-2 w-20 bg-indigo-800 border border-amber-400 rounded-lg text-xs font-bold text-white outline-none">
+                    </div>
+                </div>
                 <button onclick="saveCoordinatorAssignment()" class="bg-teal-500 hover:bg-teal-400 text-white px-5 py-2.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg transition-all active:scale-95">✅ Save & Generate Code</button>
                 <button onclick="closeCoordinatorPanel()" class="bg-white/10 hover:bg-rose-500 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase">Cancel</button>
             </div>
@@ -1660,6 +1673,16 @@
             
             const modeSel = document.getElementById('coord-mode');
             if (modeSel) modeSel.value = g.mode || 'Offline';
+            // optional subject (IT / P.ED ...): its own paper, objective (OMR) or subjective
+            const ow = document.getElementById('coord-optsub-wrap');
+            if (ow) {
+                ow.classList.toggle('hidden', !g.optionalSubject);
+                if (g.optionalSubject) {
+                    document.getElementById('coord-optsub-label').innerText = 'Optional subject: ' + g.optionalSubject;
+                    document.getElementById('coord-paper-type').value = g.paperType || 'OBJECTIVE';
+                    document.getElementById('coord-max-marks').value = g.maxMarks || '';
+                }
+            }
 
             // populate dept dropdown
             let depts = new Set(availableDepartments);
@@ -1717,7 +1740,16 @@
             const dParts = date.split('-');
             if (dParts.length === 3) dSuffix = `/${dParts[2]}${dParts[1]}`;
 
-            const combinedCode = `${examType}/${uniqueSecCodes.join('/')}${dSuffix}`.toUpperCase();
+            // an optional-subject paper gets its subject in the code, so it never equals the common paper's code
+            const optTag = g.optionalSubject ? '/' + String(g.optionalSubject).replace(/[^A-Z0-9]/gi, '') : '';
+            const combinedCode = `${examType}/${uniqueSecCodes.join('/')}${optTag}${dSuffix}`.toUpperCase();
+            let optFields = {};
+            if (g.optionalSubject) {
+                const pt = document.getElementById('coord-paper-type').value || 'OBJECTIVE';
+                const mm = Number(document.getElementById('coord-max-marks').value) || 0;
+                if (pt === 'SUBJECTIVE' && !mm) return alert('Enter the max marks of this subjective paper (marks are entered in the Evaluator).');
+                optFields = { optionalSubject: g.optionalSubject, paperType: pt, maxMarks: mm };
+            }
 
        // Save to Firestore: admin_paper_groups collection
             try {
@@ -1742,7 +1774,8 @@
                     mode: mode,
                     subExams: subExamsData,
                     coordinatorBranch:branch, coordinatorDept:dept,
-                    coordinatorPerson:person, timestamp:Date.now()
+                    coordinatorPerson:person, timestamp:Date.now(),
+                    ...optFields
                 }, {merge:true});
                 closeCoordinatorPanel();
                 showAdminCopyToast('✅ Saved! Code: '+combinedCode);
@@ -1871,14 +1904,33 @@
 
                 // Group sections by their exact set of staged subjects and their HOD short codes
                 let fingerprintGroups = {}; // fingerprint -> [secKeys]
+                let fpSubjects = {};        // fingerprint -> subjects of that paper
+                let fpOptional = {};        // fingerprint -> optional subject (its own paper)
+
+                // optional subjects of each section (admin-classes); from 3 Dec 2026 each one is its own paper
+                const optBySec = {};
+                const nnS = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+                codes.forEach((c, i) => perBranch[i][2].forEach(d => {
+                    const st = d.data();
+                    if (st.className && (st.sectionName || st.section)) optBySec[`${c}|${nnS(st.className)}|${nnS(st.sectionName || st.section)}`] = new Set((st.optionalSubjects || []).map(nnS).filter(Boolean));
+                }));
+                const splitOptional = date >= AX_OPTSUB_FROM;
 
                 Object.keys(sectionSubjects).forEach(secKey => {
-                    const subjects = Array.from(sectionSubjects[secKey]).sort();
+                    const all = Array.from(sectionSubjects[secKey]).sort();
+                    const [sb, sc, ss] = secKey.split('|');
+                    const opts = splitOptional ? (optBySec[`${sb}|${nnS(sc)}|${nnS(ss)}`] || new Set()) : new Set();
+                    const subjects = all.filter(sub => !opts.has(nnS(sub)));
+                    const add = (fp, subs, opt) => {
+                        if (!fingerprintGroups[fp]) fingerprintGroups[fp] = [];
+                        fingerprintGroups[fp].push(secKey);
+                        fpSubjects[fp] = fpSubjects[fp] || new Set();
+                        subs.forEach(x => fpSubjects[fp].add(x));
+                        if (opt) fpOptional[fp] = opt;
+                    };
                     // Fingerprint combines subject name and its mapped shortCode (or empty if unassigned)
-                    const fp = subjects.map(sub => sub + ':' + ((hodMap[secKey+'|'+sub] || {}).shortCode || '')).join('||');
-                    
-                    if (!fingerprintGroups[fp]) fingerprintGroups[fp] = [];
-                    fingerprintGroups[fp].push(secKey);
+                    if (subjects.length) add(subjects.map(sub => sub + ':' + ((hodMap[secKey+'|'+sub] || {}).shortCode || '')).join('||'), subjects, '');
+                    all.filter(sub => opts.has(nnS(sub))).forEach(sub => add('OPTSUB|' + sub + ':' + ((hodMap[secKey+'|'+sub] || {}).shortCode || ''), [sub], sub));
                 });
 
               Object.keys(fingerprintGroups).forEach(fp => {
@@ -1898,13 +1950,7 @@
                         if (!branchClassSections[branch][cName]) branchClassSections[branch][cName] = new Set();
                         branchClassSections[branch][cName].add(sName);
                     });
-                    let subjectSet = new Set();
-                    secKeys.forEach(sk => {
-                        if (sectionSubjects[sk]) {
-                            sectionSubjects[sk].forEach(sub => subjectSet.add(sub));
-                        }
-                    });
-                    const subjects = Array.from(subjectSet).sort();
+                    const subjects = Array.from(fpSubjects[fp] || []).sort();
 
                    let subjectDetails = {};
                     let groupMode = examModeBySection[secKeys[0]] || 'Offline';
@@ -1949,7 +1995,10 @@
                         coordinator: saved ? saved.coordinatorPerson : '',
                         coordinatorBranch: saved ? saved.coordinatorBranch : '',
                         coordinatorDept: saved ? saved.coordinatorDept : '',
-                        coordinatorPerson: saved ? saved.coordinatorPerson : ''
+                        coordinatorPerson: saved ? saved.coordinatorPerson : '',
+                        optionalSubject: fpOptional[fp] || '',
+                        paperType: saved ? (saved.paperType || '') : '',
+                        maxMarks: saved ? (saved.maxMarks || 0) : 0
                     };
                     paperGroups.push(g);
                     window._paperGroupMap[groupKey] = g;
@@ -2351,6 +2400,13 @@ window._examMapView = 'class'; // Default view mode
             renderExamMappingViews();
         }
 
+        // optional subject (IT / P.ED ...) papers are split from the common paper from this date
+        const AX_OPTSUB_FROM = '2026-12-03';
+        function axOptSubBadge(g) {
+            if (!g.optionalSubject) return '';
+            const t = g.paperType === 'SUBJECTIVE' ? ' · subjective' : (g.paperType === 'OBJECTIVE' ? ' · OMR' : '');
+            return ' <span class="bg-amber-100 text-amber-800 border border-amber-300 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="Only students whose optional subject is '+g.optionalSubject+' write this paper">🎯 Optional subject: '+g.optionalSubject+t+'</span>';
+        }
         function renderExamMappingViews() {
             const groups = window.adminPaperGroups || [];
             const container = document.getElementById('exam-mapping-table-container');
@@ -2460,9 +2516,9 @@ window._examMapView = 'class'; // Default view mode
                     ? '<span class="bg-amber-100 text-amber-700 border border-amber-300 px-2 py-0.5 rounded text-[9px] font-black uppercase">🟡 Partial</span>'
                     : '<span class="bg-rose-100 text-rose-700 border border-rose-300 px-2 py-0.5 rounded text-[9px] font-black uppercase">🔴 Pending</span>';
 
-                const combinedBadge = g.isCombined
+                const combinedBadge = (g.isCombined
                     ? '<span class="bg-indigo-600 text-white px-2 py-0.5 rounded text-[9px] font-black uppercase">🔗 Combined</span>'
-                    : '<span class="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[9px] font-black uppercase">Single</span>';
+                    : '<span class="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[9px] font-black uppercase">Single</span>') + axOptSubBadge(g);
 
                 const branchChips = Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' ');
                 
@@ -2534,7 +2590,7 @@ window._examMapView = 'class'; // Default view mode
                     });
                 });
 
-                return '<div class="bg-white border-2 '+statusColor+' rounded-2xl p-4 shadow-sm"><div class="flex items-center justify-between mb-2"><div class="flex flex-wrap gap-1.5 items-center"><span class="font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded text-[10px]">#'+(index+1)+'</span> '+statusIcon+' '+(g.isCombined?'<span class="bg-indigo-600 text-white px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">🔗 Combined</span>':'<span class="bg-slate-200 text-slate-600 px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">Single</span>')+(Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' '))+'</div></div><div class="space-y-1.5 mb-3 bg-slate-50 p-2.5 rounded-xl border border-slate-100">'+mobileSectionsBreakdown+'</div><div class="bg-slate-50 rounded-xl p-3 mb-3 border border-slate-100">'+subRows+'</div>'+(g.combinedCode?'<div class="bg-slate-900 rounded-xl p-3 flex items-center justify-between gap-2 mb-3"><span class="font-mono font-black text-white text-xs tracking-wider flex-1 break-all">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-500 text-white px-3 py-2 rounded-lg font-black text-[9px] uppercase">📋 Copy</button></div>':'')+(g.status==='ready'?'<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all">'+(g.coordinator?'👤 '+g.coordinator+' — Change Coordinator':'+ Assign Coordinator & Generate Code')+'</button>':'<div class="text-center text-[10px] font-black text-slate-400 uppercase py-2">Awaiting HOD mappings...</div>')+'</div>';
+                return '<div class="bg-white border-2 '+statusColor+' rounded-2xl p-4 shadow-sm"><div class="flex items-center justify-between mb-2"><div class="flex flex-wrap gap-1.5 items-center"><span class="font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded text-[10px]">#'+(index+1)+'</span> '+statusIcon+' '+(g.isCombined?'<span class="bg-indigo-600 text-white px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">🔗 Combined</span>':'<span class="bg-slate-200 text-slate-600 px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">Single</span>')+axOptSubBadge(g)+(Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' '))+'</div></div><div class="space-y-1.5 mb-3 bg-slate-50 p-2.5 rounded-xl border border-slate-100">'+mobileSectionsBreakdown+'</div><div class="bg-slate-50 rounded-xl p-3 mb-3 border border-slate-100">'+subRows+'</div>'+(g.combinedCode?'<div class="bg-slate-900 rounded-xl p-3 flex items-center justify-between gap-2 mb-3"><span class="font-mono font-black text-white text-xs tracking-wider flex-1 break-all">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-500 text-white px-3 py-2 rounded-lg font-black text-[9px] uppercase">📋 Copy</button></div>':'')+(g.status==='ready'?'<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all">'+(g.coordinator?'👤 '+g.coordinator+' — Change Coordinator':'+ Assign Coordinator & Generate Code')+'</button>':'<div class="text-center text-[10px] font-black text-slate-400 uppercase py-2">Awaiting HOD mappings...</div>')+'</div>';
             });
 
             container.innerHTML =
@@ -3046,6 +3102,9 @@ async function fetchMasterUploadsForDate() {
         const optByCode = {};
         pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isOptionalPaper && mdOptSecs(g).length).forEach(g => { optByCode[mdU(g.combinedCode)] = g; });
         window._mdManageOpt = Object.values(optByCode);
+        // optional-subject papers (IT / P.ED ...): only for students with that optional subject
+        const osByCode = {};
+        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.optionalSubject && !g.isExtra && g.combinedCode).forEach(g => { osByCode[mdU(g.combinedCode)] = g; });
 
         window._loadedAnswerKeys = {};
         akSnap.forEach(doc => {
@@ -3081,6 +3140,7 @@ async function fetchMasterUploadsForDate() {
                     uploadedBy: data.uploadedBy || 'Unknown',
                     sharedGroupCode: data.sharedGroupCode || '',      // a coordinator's upload: its paper group's code
                     optional: optByCode[mdU(data.sharedGroupCode)] || null,   // an optional paper's upload
+                    optSub: osByCode[mdU(data.sharedGroupCode)] || null,       // an optional subject's paper
                     targets: []
                 };
             }
@@ -3155,6 +3215,7 @@ function renderMasterUploadGroups() {
     const groupsList = Object.values(window._masterUploadGroups || {});
     const missingAnswerKeys = groupsList.filter(g => {
         if (g.optional && g.optional.paperType === 'SUBJECTIVE') return false;   // subjective: no answer key
+        if (g.optSub && g.optSub.paperType === 'SUBJECTIVE') return false;
         return !window._loadedAnswerKeys || !window._loadedAnswerKeys[g.groupKey];
     });
     // optional papers with no upload yet
@@ -3168,7 +3229,7 @@ function renderMasterUploadGroups() {
             let links = [];
             if (g.qpUrl) links.push(`<a href="${g.qpUrl}" target="_blank" class="bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">📄 QP PDF</a>`);
            if (g.omrUrl) links.push(`<a href="${g.omrUrl}" target="_blank" class="bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">⭕ OMR PDF</a>`);
-                if (!(g.optional && g.optional.paperType === 'SUBJECTIVE')) links.push(`<button onclick="openAnswerKeyModal('${g.groupKey}')" class="bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">🔑 Answer Key</button>`);
+                if (!(g.optional && g.optional.paperType === 'SUBJECTIVE') && !(g.optSub && g.optSub.paperType === 'SUBJECTIVE')) links.push(`<button onclick="openAnswerKeyModal('${g.groupKey}')" class="bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">🔑 Answer Key</button>`);
 
             let targetsHtml = g.targets.map(t => `
                 <div class="bg-white border border-slate-200 px-3 py-2 rounded-xl flex items-center justify-between shadow-2xs gap-2">
@@ -3195,6 +3256,8 @@ function renderMasterUploadGroups() {
                                 <span class="bg-indigo-600 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">Batch #${idx + 1}</span>
                                 ${g.optional
                                     ? `<span class="bg-violet-600 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">📝 Optional paper · ${mdEsc((g.optional.subjects || [])[0] || '')} · ${mdOptCount(g.optional)} student(s)${g.optional.paperType === 'SUBJECTIVE' ? ' · ✍️ Subjective' : ''}</span>`
+                                    : g.optSub
+                                    ? `<span class="bg-amber-500 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">🎯 Optional subject · ${mdEsc(g.optSub.optionalSubject)}${g.optSub.paperType === 'SUBJECTIVE' ? ' · ✍️ Subjective' : ''}</span>`
                                     : `<span class="bg-blue-50 text-blue-700 px-2.5 py-1 rounded-lg text-xs font-black uppercase border border-blue-200">📄 Normal paper</span>`}
                                 <span class="bg-slate-100 text-slate-800 px-2.5 py-1 rounded-lg text-xs font-black uppercase border border-slate-200">SERIES ${g.series || 'A'}</span>
                                 <span class="bg-slate-100 text-slate-600 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border border-slate-200">${(g.layout || 'A4_STANDARD').replace(/_/g, ' ')}</span>
@@ -3393,9 +3456,9 @@ function renderMasterUploadGroups() {
             </div>
         </div>
     </div>
-    <script src="answer-key-editor.js?v=1"></script>
+    <script src="answer-key-editor.js?v=2"></script>
     <script src="paper-extra.js?v=2"></script>
-    <script src="omr-check.js?v=15"></script>
+    <script src="omr-check.js?v=16"></script>
     <script src="exam-index.js?v=2"></script>
 
     <script>
