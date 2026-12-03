@@ -1218,7 +1218,10 @@
         const gs = (await Promise.all(ids.map(paperGroup))).filter(Boolean);
         const want = [activeCenter, stu.className, stu.section].map(nm).join('|');
         // an extra paper for selected students (admin-exam → Exam Mapping) counts only for the students on its list
-        const listed = (g) => !g.isExtra || (stu.id && (g.onlyStudentIds || []).includes(stu.id)) || (g.onlyRolls || []).map(r => String(r).toUpperCase()).includes(`${String(activeCenter).toUpperCase()}|${digits(stu.rollNo)}`);
+        const listedExtra = (g) => !g.isExtra || (stu.id && (g.onlyStudentIds || []).includes(stu.id)) || (g.onlyRolls || []).map(r => String(r).toUpperCase()).includes(`${String(activeCenter).toUpperCase()}|${digits(stu.rollNo)}`);
+        // an optional-subject paper (IT / P.ED ...) counts only for students with that optional subject
+        const optOk = (g) => { if (!g.optionalSubject || g.isExtra) return true; const x = nm(g.optionalSubject), y = nm(stu.optionalSubject); return !!y && (x === y || x.includes(y) || y.includes(x)); };
+        const listed = (g) => listedExtra(g) && optOk(g);
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
         if (hit) return hit.id;
         // one paper group without a section list (old data): use it; otherwise this sheet belongs to another paper

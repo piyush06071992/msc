@@ -658,6 +658,11 @@ async function akFindPaperGroups() {
     }
     try {
         const snap = await db.collection('admin_paper_groups').where('date', '==', date).get();
+        // a coordinator's upload (paper code) belongs to its own paper group(s) only — e.g. an optional subject's paper
+        if (g.sharedGroupCode) {
+            const own = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => n(pg.combinedCode) === n(g.sharedGroupCode));
+            if (own.some(pg => pg.optionalSubject && !pg.isExtra)) return own;
+        }
         return snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => {
             // an extra paper for selected students shares sections + subject with the normal paper:
             // it belongs only to its own upload (same paper code), and never takes the normal paper's key
