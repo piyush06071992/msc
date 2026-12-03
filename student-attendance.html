@@ -223,6 +223,7 @@
                     <div class="flex-1">
                         <h3 class="font-black text-lg sm:text-xl uppercase tracking-widest text-orange-50 leading-none">Missing Attendance Alert</h3>
                         <p class="text-[10px] sm:text-xs font-bold text-orange-200 mt-1.5 uppercase tracking-widest"><span id="missing-count" class="px-1 font-black text-white">0</span> Classes ended 30+ mins ago with no attendance logged <span id="missing-since" class="normal-case"></span>.</p>
+                        <div id="missing-tally" class="mt-2"></div>
                     </div>
                 </div>
                 <div class="shrink-0 relative z-10 w-full sm:w-auto">
@@ -1152,6 +1153,14 @@
             }
             return out;
         }
+        // the day is saved: every approved unlock of this register + date is used up (also duplicates)
+        async function closeApprovedRequestsFor(c, sec, sub, ds) {
+            try {
+                const sn = await getCollection("attendance_edit_requests").where("date", "==", ds).where("className", "==", c)
+                    .where("section", "==", sec).where("subject", "==", sub).where("status", "==", "APPROVED").get();
+                await Promise.all(sn.docs.map(d => d.ref.update({ status: "USED", usedAt: Date.now() })));
+            } catch (e) { console.warn('Closing approved requests skipped', e); }
+        }
         const attPretty = (ds) => new Date(ds + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
         function attBacklogBanner(list) {
             let el = document.getElementById('att-backlog-banner');
@@ -1163,7 +1172,7 @@
             el.innerHTML = `<div class="font-black text-sm mb-1">🔒 Today's attendance is blocked</div>
                 <div class="text-xs font-bold leading-relaxed">Attendance of this register is <b>not marked</b> on: ${list.map(x => `<b>${attPretty(x.date)}</b>${x.sub ? ` (class taken by substitute <b>${x.sub}</b>)` : ''}`).join(', ')}.<br>
                 Fill the previous date(s) first. ${approved.length ? `<b>${approved.map(x => attPretty(x.date)).join(', ')}</b> ${approved.length > 1 ? 'are' : 'is'} unlocked now — pick ${approved.length > 1 ? 'them' : 'it'} in the date box above and fill.` : ''}
-                ${list.length > approved.length ? 'An edit request for each date has been sent to the admin automatically — please contact the admin.' : ''}<br>
+                ${list.length > approved.length ? `<b>${list.filter(x => x.status !== 'APPROVED').map(x => attPretty(x.date)).join(', ')}</b> ${list.length - approved.length > 1 ? 'are' : 'is'} not unlocked yet — <b>contact the admin to unlock the previous date first</b> (the request has already been sent automatically).` : ''}<br>
                 <span class="text-rose-900">📝 Please note today's attendance with you (on paper) so you can fill it by this evening.</span></div>`;
         }
 
@@ -5714,6 +5723,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
         window.approvedEditUnlocked = false;
         window.activeEditTokenId = null;
     }
+    if (navigator.onLine && dateStr < todayISO) closeApprovedRequestsFor(currentReg.c, currentReg.s, currentReg.sub, dateStr);
         
         document.getElementById('exclusion-warning-banner').classList.add('hidden');
         document.getElementById('exclusion-warning-banner').classList.remove('flex');
@@ -7202,7 +7212,9 @@ schedule.forEach(slot => {
                     };
                     const tally = {};
                     missingLogs.forEach(l => { const t = tagOf(l); tally[t] = (tally[t] || 0) + 1; });
-                    let html = `<div class="w-full text-[11px] font-black text-orange-100 uppercase tracking-widest flex flex-wrap gap-2">${Object.keys(TAGS).filter(t => tally[t]).map(t => `<span class="${TAGS[t][1]} text-white px-2 py-1 rounded">${tally[t]} × ${TAGS[t][0]}</span>`).join('')}</div>`;
+                    const tallyHtml = `<div class="w-full text-[10px] font-black text-orange-100 uppercase tracking-widest flex flex-wrap gap-2">${Object.keys(TAGS).filter(t => tally[t]).map(t => `<span class="${TAGS[t][1]} text-white px-2 py-1 rounded">${tally[t]} × ${TAGS[t][0]}</span>`).join('')}</div>`;
+                    const tallyEl = document.getElementById('missing-tally'); if (tallyEl) tallyEl.innerHTML = tallyHtml;
+                    let html = tallyHtml;
                     missingLogs.forEach(log => {
                         const tg = TAGS[tagOf(log)];
                         const prettyDate = new Date(log.date).toLocaleDateString('en-GB', {day:'numeric', month:'short'});
@@ -7274,20 +7286,34 @@ schedule.forEach(slot => {
             if (!box) return;
             try {
                 const snap = await db.collection("attendance_edit_requests").where("center", "==", activeCenter).where("status", "==", "APPROVED").get();
-                const list = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(r => r.requestType !== 'CORRECTION')
-                    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+                // older approvals (before the missed-day rule, 1 Dec 2026) are left alone and not listed
+                let list = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+                    .filter(r => r.requestType !== 'CORRECTION' && !r.examRoom && r.date >= ATT_BACKLOG_FROM && r.date < todayISO);
                 if (!list.length) { box.innerHTML = ''; return; }
-                const marks = {};
-                await Promise.all([...new Set(list.map(r => r.date))].map(async d => { try { marks[d] = await getDailyMarks(d, true); } catch (e) { marks[d] = {}; } }));
+                // filled? read the register itself (one doc per register + month), not only the daily list
+                const recsOf = {};
+                await Promise.all([...new Set(list.map(r => `att_${activeCenter}_${normDoc(r.className)}_${normDoc(r.section)}_${normDoc(r.subject)}_${r.date.slice(0, 7).replace('-', '_')}`))].map(async id => {
+                    try { const d = await getCollection("attendance_records").doc(id).get({ source: 'server' }); recsOf[id] = d.exists ? (d.data().records || {}) : {}; } catch (e) { recsOf[id] = null; }
+                }));
+                const dayRecs = (r) => { const m = recsOf[`att_${activeCenter}_${normDoc(r.className)}_${normDoc(r.section)}_${normDoc(r.subject)}_${r.date.slice(0, 7).replace('-', '_')}`]; return m === null ? null : (m[r.date] || {}); };
+                // filled days (and duplicate approvals of a filled day) close themselves
+                const done = list.filter(r => { const d = dayRecs(r); return d && Object.keys(d).length && !(r.autoFillBlank > 0); });
+                await Promise.all(done.map(r => db.collection("attendance_edit_requests").doc(r.id).update({ status: "USED", usedAt: Date.now(), closedBy: 'filled-check' }).catch(() => {})));
+                list = list.filter(r => !done.includes(r));
+                // one row per register + date
+                const seen = new Set();
+                list = list.filter(r => { const k = `${r.date}|${markKey(r.className, r.section, r.subject)}`; if (seen.has(k)) return false; seen.add(k); return true; })
+                    .sort((x, y) => String(x.date).localeCompare(String(y.date)));
+                if (!list.length) { box.innerHTML = ''; return; }
                 const when = (ms) => ms ? new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '?';
                 box.innerHTML = `<details class="bg-emerald-50 border border-emerald-200 rounded-xl" open>
-                    <summary class="cursor-pointer p-4 font-black text-emerald-800 text-xs uppercase tracking-widest">🔓 Unlocked, waiting to be filled (${list.length})</summary>
+                    <summary class="cursor-pointer p-4 font-black text-emerald-800 text-xs uppercase tracking-widest">🔓 Unlocked, waiting for the teacher to fill (${list.length})</summary>
                     <div class="px-4 pb-4 space-y-2">${list.map(r => {
-                        const m = r.examRoom ? null : (marks[r.date] || {})[markKey(r.className, r.section, r.subject)];
+                        const d = dayRecs(r);
                         const state = r.autoFillBlank ? `Auto-filled ${r.autoFillCount || 0} · <b class="text-rose-600">${r.autoFillBlank} student(s) still blank</b>`
-                                    : m ? `<b class="text-emerald-700">Saved (${m.p} P · ${m.l} L)</b>` : '<b class="text-rose-600">Not filled yet</b>';
+                                    : d === null ? 'Could not check' : '<b class="text-rose-600">Not filled yet</b>';
                         return `<div class="bg-white border border-emerald-100 rounded-lg p-3 text-xs flex flex-col sm:flex-row sm:justify-between gap-1">
-                            <div><b class="uppercase text-slate-800">${r.examRoom ? `🏫 Exam room ${r.section}` : `${r.className} | Sec ${r.section} <span class="text-purple-600">(${r.subject})</span>`}</b>
+                            <div><b class="uppercase text-slate-800">${r.className} | Sec ${r.section} <span class="text-purple-600">(${r.subject})</span></b>
                             · <b>${new Date(r.date + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}</b>
                             <div class="text-[10px] font-bold text-slate-500">Teacher: ${r.teacherName || r.teacherEmail || '?'} · approved ${when(r.approvedAt)}</div></div>
                             <div class="text-[10px] font-bold text-slate-600 sm:text-right">${state}</div></div>`;
@@ -7579,7 +7605,7 @@ schedule.forEach(slot => {
                 console.error(e);
                 el.innerHTML = `<div class="bg-white rounded-2xl p-6 max-w-sm w-full"><p class="font-black text-rose-600 text-sm">Could not read the registers (${e.message || e}).</p>
                     <div class="flex gap-2 mt-4"><button onclick="closeAutoFill()" class="flex-1 bg-slate-100 px-4 py-2.5 rounded-lg font-black text-xs uppercase">Cancel</button>
-                    <button onclick="closeAutoFill();approveOnly('${req.id}')" class="flex-1 bg-emerald-600 text-white px-4 py-2.5 rounded-lg font-black text-xs uppercase">Approve only</button></div></div>`;
+                    <button onclick="closeAutoFill();approveOnly('${req.id}')" class="flex-1 bg-emerald-600 text-white px-4 py-2.5 rounded-lg font-black text-xs uppercase">Approve — teacher fills manually</button></div></div>`;
                 return;
             }
             afPlan = plan;
@@ -7588,7 +7614,7 @@ schedule.forEach(slot => {
             const chip = (v) => v ? `<span class="font-black px-2 py-0.5 rounded ${v === 'P' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">${v}</span>` : `<span class="font-black px-2 py-0.5 rounded bg-slate-100 text-slate-400">—</span>`;
             el.innerHTML = `<div class="bg-white rounded-2xl w-full max-w-lg max-h-[90vh] flex flex-col shadow-2xl">
                 <div class="p-5 border-b border-slate-200">
-                    <h3 class="font-black text-slate-800 uppercase text-sm">Approve &amp; auto-fill</h3>
+                    <h3 class="font-black text-slate-800 uppercase text-sm">Approve — choose how to fill</h3>
                     <p class="text-xs font-bold text-slate-600 mt-1">${req.className} | Sec ${req.section} <span class="text-purple-600">(${req.subject})</span> · ${pretty}</p>
                     <p class="text-[10px] font-bold text-slate-500 mt-1">Class time: ${plan.slots.length ? plan.slots.map(t => t.label).join(', ') : 'not found in that day\'s timetable'} · Source: Class Incharge register of that day</p>
                     <div class="flex flex-wrap gap-2 mt-3 text-[10px] font-black uppercase tracking-widest">
@@ -7597,15 +7623,15 @@ schedule.forEach(slot => {
                         <span class="bg-slate-100 text-slate-600 px-2 py-1 rounded">${plan.blank.length} blank — teacher fills</span>
                         ${plan.kept.length ? `<span class="bg-sky-100 text-sky-700 px-2 py-1 rounded">${plan.kept.length} already marked (kept)</span>` : ''}
                     </div>
-                    ${plan.inchargeFound ? '' : `<p class="mt-3 text-xs font-black text-rose-600">No Class Incharge attendance found for that day — nothing can be filled. Use "Approve only"; the teacher fills it by hand.</p>`}
+                    ${plan.inchargeFound ? '' : `<p class="mt-3 text-xs font-black text-rose-600">No Class Incharge attendance found for that day — nothing can be filled. Use "Approve — teacher fills manually".</p>`}
                 </div>
                 <div class="overflow-y-auto px-5 py-2 flex-1">${plan.rows.map(r => `<div class="flex justify-between items-center gap-2 border-b border-slate-100 py-1.5 text-xs">
                         <div class="min-w-0"><div class="font-bold text-slate-700 truncate">#${r.stu.rollNo || '-'} ${r.stu.name || r.stu.id}</div>
                         <div class="text-[10px] text-slate-400 font-bold">Incharge: ${r.inc || '—'} · ${r.why}</div></div>${chip(r.val)}</div>`).join('') || '<p class="text-xs text-slate-400 font-bold py-4 text-center">No students found for this register.</p>'}</div>
                 <div class="p-4 border-t border-slate-200 flex flex-col sm:flex-row gap-2">
                     <button onclick="closeAutoFill()" class="flex-1 bg-slate-100 text-slate-600 px-4 py-2.5 rounded-lg font-black text-xs uppercase tracking-widest">Cancel</button>
-                    <button onclick="closeAutoFill();approveOnly('${req.id}')" class="flex-1 bg-white text-emerald-700 border border-emerald-300 px-4 py-2.5 rounded-lg font-black text-xs uppercase tracking-widest">Approve only</button>
-                    ${plan.fill.length ? `<button id="af-go" onclick="applyAutoFill()" class="flex-1 bg-emerald-600 text-white px-4 py-2.5 rounded-lg font-black text-xs uppercase tracking-widest shadow-md">Approve &amp; auto-fill (${plan.fill.length})</button>` : ''}
+                    <button onclick="closeAutoFill();approveOnly('${req.id}')" class="flex-1 bg-white text-emerald-700 border border-emerald-300 px-4 py-2.5 rounded-lg font-black text-xs uppercase tracking-widest">Approve — teacher fills manually</button>
+                    ${plan.fill.length ? `<button id="af-go" onclick="applyAutoFill()" class="flex-1 bg-emerald-600 text-white px-4 py-2.5 rounded-lg font-black text-xs uppercase tracking-widest shadow-md">Approve — auto-fill from Class Incharge (${plan.fill.length})</button>` : ''}
                 </div></div>`;
         }
         function closeAutoFill() { const el = document.getElementById('autofill-modal'); if (el) { el.classList.add('hidden'); el.classList.remove('flex'); } }
