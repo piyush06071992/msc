@@ -278,10 +278,13 @@ function createPortal({ db, FieldValue, sendEmail, now }) {
     };
 }
 
+// returns the bot's reply ({ status: "success", sent: true, ... }) or { status: "error", message }
 async function sendEmailViaBot(payload) {
     try {
-        await fetch(EMAIL_BOT_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), redirect: "follow" });
-    } catch (e) { console.error("Email bot error:", e.message); }
+        const r = await fetch(EMAIL_BOT_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), redirect: "follow" });
+        const text = await r.text();
+        try { return JSON.parse(text); } catch (e) { return { status: "error", message: `HTTP ${r.status}: ${text.slice(0, 200)}` }; }
+    } catch (e) { console.error("Email bot error:", e.message); return { status: "error", message: e.message }; }
 }
 
 module.exports = { createPortal, sendEmailViaBot, viewOf, stageOf };

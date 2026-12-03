@@ -171,7 +171,15 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         if (((d.resetCode || {}).sentAt || 0) > clock() - 120000) return fail("WAIT", "A code was sent just now. Please check your email (and Spam), or try again in 2 minutes.", 429);
         const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
         await doc.ref.update({ resetCode: { hash: sha(doc.id + ":" + code), exp: clock() + CODE_MIN * 60000, tries: 0, sentAt: clock() } });
-        await sendEmail({ type: "APPLICANT_OTP", email: normEmail(d.email), applicantName: nameOf(d) || "Staff member", code, minutes: CODE_MIN });
+        const sent = await sendEmail({ type: "APPLICANT_OTP", email: normEmail(d.email), applicantName: nameOf(d) || "Staff member", code, minutes: CODE_MIN });
+        // only say "sent" when the email bot really sent it (an old bot without this email type, or a full
+        // daily Gmail limit, used to answer "success" / an error that was never checked)
+        if (!sent || sent.status !== "success" || sent.sent !== true) {
+            console.error("staffAuth forgot: reset email NOT sent", doc.id, JSON.stringify(sent || {}).slice(0, 300));
+            await doc.ref.update({ resetCode: FV.delete(), resetMailError: { at: clock(), reason: String((sent && (sent.message || sent.skipped)) || (sent && sent.status === "success" ? "email bot has no APPLICANT_OTP (old version)" : "no reply")).slice(0, 300) } });
+            return fail("EMAIL_FAILED", "Sorry, the code email could not be sent right now. Please ask the office for a one-time password.", 503);
+        }
+        if (d.resetMailError) await doc.ref.update({ resetMailError: FV.delete() });
         return ok({ sentTo: maskEmail(normEmail(d.email)) });
     }
     async function resetWithCode(b) {
