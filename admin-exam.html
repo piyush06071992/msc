@@ -607,7 +607,7 @@
             const all = (d.subjects || []).map(U);
             if (Array.isArray(d.optionalPapers)) return {
                 main: Array.isArray(d.mainSubjects) ? d.mainSubjects.map(U) : all,
-                opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))] })).filter(p => p.optionalSubject && p.subjects.length)
+                opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))], ...(p.mergeKey ? { mergeKey: p.mergeKey } : {}) })).filter(p => p.optionalSubject && p.subjects.length)
             };
             const legacy = (d.optionalStaged || []).map(U);       // first version: the optional subject alone
             return { main: all.filter(x => !legacy.includes(x)), opt: legacy.map(x => ({ optionalSubject: x, subjects: [x] })) };
@@ -670,10 +670,10 @@
                     const proc = (c, s, subs, type, mode) => {
                         const key = c+'|'+s;
                         if (!window.stagedContext[key]) window.stagedContext[key] = { subjects: [], type: type || 'UT', mode: mode || 'Offline' };
-                        if (!window.stagedOptContext[key]) window.stagedOptContext[key] = { subjects: [], papers: {}, type: type || 'UT', mode: mode || 'Offline' };
+                        if (!window.stagedOptContext[key]) window.stagedOptContext[key] = { subjects: [], papers: {}, merge: {}, type: type || 'UT', mode: mode || 'Offline' };
                         const oc = window.stagedOptContext[key];
                         window.stagedContext[key].subjects.push(...(pp ? pp.main : (subs||[]).map(sub=>sub.toUpperCase())));
-                        if (pp) pp.opt.forEach(p => { oc.papers[p.optionalSubject] = [...new Set([...(oc.papers[p.optionalSubject] || []), ...p.subjects])]; oc.subjects.push(...p.subjects); });
+                        if (pp) pp.opt.forEach(p => { if (p.mergeKey) oc.merge[p.optionalSubject] = p.mergeKey; oc.papers[p.optionalSubject] = [...new Set([...(oc.papers[p.optionalSubject] || []), ...p.subjects])]; oc.subjects.push(...p.subjects); });
                         window.stagedContext[key].subjects = [...new Set(window.stagedContext[key].subjects)];
                         oc.subjects = [...new Set(oc.subjects)];
                         if (!window.stagedDocsContext[key]) window.stagedDocsContext[key] = [];
@@ -999,14 +999,16 @@
                     const cName = di.getAttribute('data-class'), sName = di.getAttribute('data-sec');
                     const raw = JSON.parse(di.value);
                     // optional screen: {optional subject: [subjects of its paper]}
-                    const optPapersNew = window._stageOpt ? Object.entries(raw || {}).filter(([, v]) => v.length).map(([k, v]) => ({ optionalSubject: k, subjects: v })) : null;
+                    const mergeOf = (o) => (((window.stagedOptContext[cName+'|'+sName] || {}).merge || {})[o]);
+                    const withMerge = (k, v) => ({ optionalSubject: k, subjects: v, ...(mergeOf(k) ? { mergeKey: mergeOf(k) } : {}) });
+                    const optPapersNew = window._stageOpt ? Object.entries(raw || {}).filter(([, v]) => v.length).map(([k, v]) => withMerge(k, v)) : null;
                     const subs = window._stageOpt ? [] : raw;
                     const type = document.getElementById('type_'+safeId).value;
                     const mode = document.getElementById('mode_'+safeId).value;
                     
                     const key = cName+'|'+sName;
                     const oldDocs = window.stagedDocsContext[key] || [];
-                    const prevPapers = Object.entries((window.stagedOptContext[key] || {}).papers || {}).filter(([, v]) => v.length).map(([k, v]) => ({ optionalSubject: k, subjects: v }));
+                    const prevPapers = Object.entries((window.stagedOptContext[key] || {}).papers || {}).filter(([, v]) => v.length).map(([k, v]) => withMerge(k, v));
                     const normalSubs = window._stageOpt ? (window.stagedContext[key] || { subjects: [] }).subjects : subs;
                     const optionalPapers = window._stageOpt ? optPapersNew : prevPapers;
                     if (window._stageOpt ? (!optPapersNew.length && !prevPapers.length) : !subs.length) return;      // nothing to save here
@@ -1968,6 +1970,9 @@
                     });
                 };
                 codes.forEach((c, i) => processExSnap(perBranch[i][0], c));
+                // section → its exam_schedules records (admin merges optional papers there)
+                window._axSchedDocs = {};
+                codes.forEach((c, i) => perBranch[i][0].forEach(d => { const x = d.data(); if (x.className && x.section) (window._axSchedDocs[`${c}|${x.className}|${x.section}`] = window._axSchedDocs[`${c}|${x.className}|${x.section}`] || []).push({ branch: c, id: d.id, data: x }); }));
 
      // ── 2. BUILD HOD MAPPING: section+subject → shortCode (Cross-Branch Universal Lookup) ────
                 let hodMap = {};
@@ -2038,7 +2043,8 @@
                 let fingerprintGroups = {}; // fingerprint -> [secKeys]
                 let fpSubjects = {};        // fingerprint -> subjects of that paper
                 let fpOptional = {};        // fingerprint -> optional subject (its own paper)
-                let fpSkip = {};            // fingerprint -> optional subjects whose students do NOT write this (main) paper
+                let fpSkip = {};
+                let fpOptPaper = {};        // fingerprint -> merge key ('' = not merged) of a staged optional paper            // fingerprint -> optional subjects whose students do NOT write this (main) paper
 
                 // optional subjects of each section (admin-classes); from 3 Dec 2026 each one is its own paper
                 const optBySec = {};
@@ -2070,8 +2076,9 @@
                     if (subjects.length) { const fp = subjects.map(sub => sub + ':' + code(sub)).join('||') + (skip.length ? '##SKIP:' + skip.join(',') : ''); add(fp, subjects, ''); if (skip.length) fpSkip[fp] = skip; }
                     explicit.forEach(op => {
                         const subs = op.subjects.slice().sort();
-                        const fp = (subs.length === 1 && subs[0] === op.optionalSubject) ? 'OPTSUB|' + subs[0] + ':' + code(subs[0]) : 'OPTPAPER|' + op.optionalSubject + '|' + subs.map(sub => sub + ':' + code(sub)).join('||');
+                        const fp = 'OPTPAPER|' + op.optionalSubject + '|' + (op.mergeKey ? 'M:' + op.mergeKey : secKey);
                         add(fp, subs, op.optionalSubject);
+                        fpOptPaper[fp] = op.mergeKey || '';
                     });
                     all.filter(sub => opts.has(nnS(sub))).forEach(sub => add('OPTSUB|' + sub + ':' + ((hodMap[secKey+'|'+sub] || {}).shortCode || ''), [sub], sub));
                 });
@@ -2097,7 +2104,8 @@
 
                    let subjectDetails = {};
                     let groupMode = examModeBySection[secKeys[0]] || 'Offline';
-                    subjects.forEach(sub => {
+                    const isOptPaper = fp in fpOptPaper;
+                    if (!isOptPaper) subjects.forEach(sub => {
                         for (const sk of secKeys) {
                             const hd = hodMap[sk+'|'+sub];
                             if (hd) { 
@@ -2110,7 +2118,7 @@
                    // Determine if ready (all subjects have short codes) or partial/pending
                     let allMapped = subjects.every(sub => (subjectDetails[sub] && subjectDetails[sub].shortCode));
                     let someMapped = subjects.some(sub => (subjectDetails[sub] && subjectDetails[sub].shortCode));
-                    let status = allMapped ? 'ready' : (someMapped ? 'partial' : 'pending');
+                    let status = isOptPaper ? 'ready' : (allMapped ? 'ready' : (someMapped ? 'partial' : 'pending'));   // optional paper: coordinator straight away
 
                     const isCombined = secKeys.length > 1 || branches.size > 1;
                     
@@ -2141,6 +2149,7 @@
                         coordinatorPerson: saved ? saved.coordinatorPerson : '',
                         optionalSubject: fpOptional[fp] || '',
                         skipOptional: fpSkip[fp] || [],
+                        isOptPaper, mergeKey: fpOptPaper[fp] || '',
                         paperType: saved ? (saved.paperType || '') : '',
                         maxMarks: saved ? (saved.maxMarks || 0) : 0
                     };
@@ -2546,6 +2555,60 @@ window._examMapView = 'class'; // Default view mode
 
         // optional subject (IT / P.ED ...) papers are split from the common paper from this date
         const AX_OPTSUB_FROM = '2026-12-03';
+        // optional paper card: subjects without HOD codes (it is its own exam)
+        function axOptSubRow(sub, g) {
+            return '<div class="flex items-center gap-2 py-1 border-b border-slate-100 last:border-0"><span class="font-black text-indigo-700 text-[10px] uppercase w-24 shrink-0">'+sub+'</span><span class="text-[9px] font-black text-amber-700 uppercase">🎯 optional paper · no HOD code</span></div>';
+        }
+        function axOptMergeBtns(g) {
+            if (!g.isOptPaper || window.examAccessLevel === 'view') return '';
+            const others = (window.adminPaperGroups || []).filter(x => x.isOptPaper && x.groupKey !== g.groupKey && x.optionalSubject === g.optionalSubject);
+            return '<div class="flex flex-wrap gap-1 my-1">'
+                + (others.length ? '<button onclick="axOptMergeOpen(\''+g.groupKey+'\')" class="ax-btn bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100" title="Make one paper for these sections">🔗 Merge</button>' : '')
+                + (g.mergeKey ? '<button onclick="axOptUnmerge(\''+g.groupKey+'\')" class="ax-btn bg-white text-rose-600 border-rose-200 hover:bg-rose-50" title="Each section gets its own paper again">✂️ Un-merge</button>' : '')
+                + '</div>';
+        }
+        // write mergeKey on the optional paper (this optional subject) of every section of these cards
+        async function axOptSetMerge(groups, mergeKey) {
+            const batch = db.batch(); let n = 0;
+            groups.forEach(g => (g.sectionKeys || []).forEach(sk => (window._axSchedDocs[sk] || []).forEach(rec => {
+                const ops = Array.isArray(rec.data.optionalPapers) ? rec.data.optionalPapers : axPapersOf(rec.data).opt;
+                if (!ops.some(p => String(p.optionalSubject).toUpperCase() === g.optionalSubject)) return;
+                const next = ops.map(p => { const q = { optionalSubject: p.optionalSubject, subjects: p.subjects }; if (String(p.optionalSubject).toUpperCase() === g.optionalSubject && mergeKey) q.mergeKey = mergeKey; else if (String(p.optionalSubject).toUpperCase() !== g.optionalSubject && p.mergeKey) q.mergeKey = p.mergeKey; return q; });
+                const upd = { optionalPapers: next, optionalStaged: [] };
+                if (!Array.isArray(rec.data.mainSubjects)) upd.mainSubjects = axPapersOf(rec.data).main;
+                batch.update(db.collection(axPrefix(rec.branch) + 'exam_schedules').doc(rec.id), upd); n++;
+            })));
+            if (!n) return alert('No staged optional paper found for these sections.');
+            await batch.commit();
+            await loadExamMappingData();
+        }
+        function axOptMergeOpen(groupKey) {
+            const g = adminPaperGroups.find(x => x.groupKey === groupKey); if (!g) return;
+            const others = adminPaperGroups.filter(x => x.isOptPaper && x.groupKey !== g.groupKey && x.optionalSubject === g.optionalSubject);
+            let m = document.getElementById('ax-optmerge');
+            if (!m) { m = document.createElement('div'); m.id = 'ax-optmerge'; m.className = 'fixed inset-0 z-[400] bg-slate-900/70 flex items-center justify-center p-4'; document.body.appendChild(m); }
+            const secTxt = (x) => x.sectionKeys.map(k => k.split('|').slice(1).join(' ')).join(', ');
+            m.innerHTML = '<div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-5"><div class="font-black text-slate-900 uppercase tracking-widest text-sm mb-1">🔗 Merge optional paper · '+g.optionalSubject+' students</div>'
+                + '<div class="text-[11px] font-bold text-slate-500 mb-3">This card: '+secTxt(g)+'. Tick the cards that write the <b>same</b> paper. They get one code, one coordinator and one PDF.</div>'
+                + others.map(x => '<label class="flex items-center gap-2 p-2 border border-slate-200 rounded-lg mb-1.5 cursor-pointer hover:bg-amber-50"><input type="checkbox" class="ax-optmerge-cb accent-amber-500" value="'+x.groupKey+'"><span class="text-xs font-black text-slate-700">'+secTxt(x)+'</span><span class="text-[10px] font-bold text-slate-400 ml-auto">'+[...x.subjectSet].join(', ')+'</span></label>').join('')
+                + '<div class="flex gap-2 justify-end mt-4"><button onclick="document.getElementById(\'ax-optmerge\').classList.add(\'hidden\')" class="ax-btn bg-white text-slate-600 border-slate-300">Cancel</button><button onclick="axOptMergeSave(\''+groupKey+'\')" class="ax-btn bg-amber-500 text-white border-amber-500">🔗 Merge</button></div></div>';
+            m.classList.remove('hidden');
+        }
+        async function axOptMergeSave(groupKey) {
+            const g = adminPaperGroups.find(x => x.groupKey === groupKey);
+            const picked = [...document.querySelectorAll('.ax-optmerge-cb:checked')].map(c => adminPaperGroups.find(x => x.groupKey === c.value)).filter(Boolean);
+            if (!picked.length) return alert('Tick at least one card to merge with.');
+            const all = [g, ...picked];
+            const key = all.map(x => x.mergeKey).find(Boolean) || ('m' + Date.now().toString(36));
+            if (all.some(x => x.coordinator) && !confirm('A coordinator or code already set on one of these cards will have to be assigned again on the merged card. Continue?')) return;
+            document.getElementById('ax-optmerge').classList.add('hidden');
+            try { await axOptSetMerge(all, key); } catch (e) { alert('Could not merge: ' + e.message); }
+        }
+        async function axOptUnmerge(groupKey) {
+            const g = adminPaperGroups.find(x => x.groupKey === groupKey); if (!g) return;
+            if (!confirm('Un-merge? Each section gets its own optional paper card again (coordinator and code are assigned per card).')) return;
+            try { await axOptSetMerge([g], ''); } catch (e) { alert('Could not un-merge: ' + e.message); }
+        }
         function axOptSubBadge(g) {
             if (!g.optionalSubject) return (g.skipOptional && g.skipOptional.length) ? ' <span class="bg-slate-100 text-slate-700 border border-slate-300 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="Students of these optional subjects write their own optional paper instead">📄 Main paper · not for '+g.skipOptional.join(', ')+' students</span>' : '';
             const t = g.paperType === 'SUBJECTIVE' ? ' · subjective' : (g.paperType === 'OBJECTIVE' ? ' · OMR' : '');
@@ -2684,6 +2747,7 @@ window._examMapView = 'class'; // Default view mode
 
                 const subjects = Array.from(g.subjectSet).sort().filter(sub => selectedSubject === 'ALL' || sub === selectedSubject);
              const subjectRows = subjects.map(sub=>{
+                    if (g.isOptPaper) return axOptSubRow(sub, g);
                     const hd = g.subjectDetails[sub]||{};
                     const hascode = hd.shortCode?true:false;
                     const isOnline = g.mode === 'Online';
@@ -2699,12 +2763,13 @@ window._examMapView = 'class'; // Default view mode
                         ? '<div class="text-[9px] font-black text-teal-800 uppercase mb-1">👤 '+g.coordinator+'</div><button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="text-[9px] font-black text-indigo-600 hover:underline uppercase">Change</button>'
                         : '<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded-lg text-[9px] font-black uppercase shadow-sm transition-all">+ Assign</button>')
                     : '<span class="text-[9px] text-slate-400 font-bold uppercase">Awaiting HODs</span>';
+                const mergeBtns = axOptMergeBtns(g);
 
             const codeCell = g.combinedCode
                     ? '<div class="flex items-center gap-1.5"><span class="font-black text-teal-700 text-[10px] tracking-widest font-mono bg-teal-50 border border-teal-200 px-2 py-1 rounded">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-600 hover:bg-teal-500 text-white w-7 h-7 rounded font-black text-xs flex items-center justify-center">📋</button></div>'
                     : (g.status==='ready'?'<span class="text-amber-600 text-[9px] font-black uppercase">Assign coordinator to generate</span>':'<span class="text-slate-400 text-[9px] font-black uppercase">—</span>');
 
-                tableRows += '<tr class="hover:bg-slate-50/80 transition-colors border-b border-slate-100"><td class="p-3 font-black text-slate-400 text-xs text-center">'+(index+1)+'</td><td class="p-3">'+statusBadge+'<br>'+combinedBadge+'</td><td class="p-3">'+branchChips+'</td><td class="p-3 text-xs">'+classColHtml+'</td><td class="p-3 text-xs">'+sectionsColHtml+'</td><td class="p-3"><div class="space-y-0.5">'+subjectRows+'</div></td><td class="p-3">'+codeCell+'</td><td class="p-3">'+coordCell+'</td></tr>';
+                tableRows += '<tr class="hover:bg-slate-50/80 transition-colors border-b border-slate-100"><td class="p-3 font-black text-slate-400 text-xs text-center">'+(index+1)+'</td><td class="p-3">'+statusBadge+'<br>'+combinedBadge+'</td><td class="p-3">'+branchChips+'</td><td class="p-3 text-xs">'+classColHtml+'</td><td class="p-3 text-xs">'+sectionsColHtml+'</td><td class="p-3"><div class="space-y-0.5">'+subjectRows+'</div></td><td class="p-3">'+codeCell+'</td><td class="p-3">'+coordCell+mergeBtns+'</td></tr>';
             });
 
             const desktopHtml = '<div class="bg-white border border-slate-200 rounded-[2rem] shadow-sm overflow-hidden"><div class="overflow-x-auto custom-scroll"><table class="w-full text-left border-collapse" style="min-width:900px"><thead class="bg-slate-100 text-slate-500 text-[9px] uppercase tracking-widest font-black border-b border-slate-200"><tr><th class="p-3 w-10 text-center">#</th><th class="p-3">Status</th><th class="p-3">Branch</th><th class="p-3">Class</th><th class="p-3">Sections</th><th class="p-3">Subjects & HOD Codes</th><th class="p-3">Combined Code</th><th class="p-3">Coordinator</th></tr></thead><tbody class="divide-y divide-slate-100 text-xs font-bold text-slate-700">'+tableRows+'</tbody></table></div></div>';
@@ -2715,6 +2780,7 @@ window._examMapView = 'class'; // Default view mode
                 const statusIcon = g.status==='ready'?'🟢':g.status==='partial'?'🟡':'🔴';
 
               const subRows = subjects.map(sub=>{
+                    if (g.isOptPaper) return axOptSubRow(sub, g);
                     const hd=g.subjectDetails[sub]||{};
                     const isOnline = g.mode === 'Online';
                     const modeBadge = isOnline 
@@ -2735,7 +2801,7 @@ window._examMapView = 'class'; // Default view mode
                     });
                 });
 
-                return '<div class="bg-white border-2 '+statusColor+' rounded-2xl p-4 shadow-sm"><div class="flex items-center justify-between mb-2"><div class="flex flex-wrap gap-1.5 items-center"><span class="font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded text-[10px]">#'+(index+1)+'</span> '+statusIcon+' '+(g.isCombined?'<span class="bg-indigo-600 text-white px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">🔗 Combined</span>':'<span class="bg-slate-200 text-slate-600 px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">Single</span>')+axOptSubBadge(g)+(Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' '))+'</div></div><div class="space-y-1.5 mb-3 bg-slate-50 p-2.5 rounded-xl border border-slate-100">'+mobileSectionsBreakdown+'</div><div class="bg-slate-50 rounded-xl p-3 mb-3 border border-slate-100">'+subRows+'</div>'+(g.combinedCode?'<div class="bg-slate-900 rounded-xl p-3 flex items-center justify-between gap-2 mb-3"><span class="font-mono font-black text-white text-xs tracking-wider flex-1 break-all">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-500 text-white px-3 py-2 rounded-lg font-black text-[9px] uppercase">📋 Copy</button></div>':'')+(g.status==='ready'?'<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all">'+(g.coordinator?'👤 '+g.coordinator+' — Change Coordinator':'+ Assign Coordinator & Generate Code')+'</button>':'<div class="text-center text-[10px] font-black text-slate-400 uppercase py-2">Awaiting HOD mappings...</div>')+'</div>';
+                return '<div class="bg-white border-2 '+statusColor+' rounded-2xl p-4 shadow-sm"><div class="flex items-center justify-between mb-2"><div class="flex flex-wrap gap-1.5 items-center"><span class="font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded text-[10px]">#'+(index+1)+'</span> '+statusIcon+' '+(g.isCombined?'<span class="bg-indigo-600 text-white px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">🔗 Combined</span>':'<span class="bg-slate-200 text-slate-600 px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">Single</span>')+axOptSubBadge(g)+(Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' '))+'</div></div><div class="space-y-1.5 mb-3 bg-slate-50 p-2.5 rounded-xl border border-slate-100">'+mobileSectionsBreakdown+'</div><div class="bg-slate-50 rounded-xl p-3 mb-3 border border-slate-100">'+subRows+'</div>'+(g.combinedCode?'<div class="bg-slate-900 rounded-xl p-3 flex items-center justify-between gap-2 mb-3"><span class="font-mono font-black text-white text-xs tracking-wider flex-1 break-all">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-500 text-white px-3 py-2 rounded-lg font-black text-[9px] uppercase">📋 Copy</button></div>':'')+axOptMergeBtns(g)+(g.status==='ready'?'<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all">'+(g.coordinator?'👤 '+g.coordinator+' — Change Coordinator':'+ Assign Coordinator & Generate Code')+'</button>':'<div class="text-center text-[10px] font-black text-slate-400 uppercase py-2">Awaiting HOD mappings...</div>')+'</div>';
             });
 
             container.innerHTML =
