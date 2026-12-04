@@ -230,7 +230,20 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     // size of one paper and prints/spools fast. Unusual papers (rotated or offset pages)
     // fall back to the old full copy.
     const paperCache = {};
+    // every student's paper must start on a NEW sheet when printed on both sides: a paper with an odd
+    // page count (old uploads) gets one blank page at the end. OMR sheets are printed one-sided: not padded.
     async function addPaperCopy(pdfUrl) {
+        const pages = await addPaperCopyRaw(pdfUrl);
+        if (docType !== 'omr' && pages.length % 2) {
+            const last = pages[pages.length - 1], { width, height } = last.getSize();
+            const blank = mergedPdf.addPage([width, height]);
+            blank.drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: rgb(1, 1, 1) });   // keeps the page valid for later merging
+            if (last.getRotation().angle) blank.setRotation(last.getRotation());
+            pages.push(blank);
+        }
+        return pages;
+    }
+    async function addPaperCopyRaw(pdfUrl) {
         if (!paperCache[pdfUrl]) {
             if (!pdfBytesCache[pdfUrl]) pdfBytesCache[pdfUrl] = await loadPdfBytes(pdfUrl);
             const src = await PDFDocument.load(pdfBytesCache[pdfUrl]);
