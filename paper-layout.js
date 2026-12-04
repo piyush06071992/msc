@@ -77,5 +77,46 @@
         return pages.length % 2 === 0;
     }
 
-    g.MinervaPaperLayout = { prepare, isPrepared, BOOKLETS };
+    // ---------- one uploaded paper file, in EVERY branch ----------
+    // A coordinator's combined paper has one record per section, in each section's own branch;
+    // all point to the same file (storagePath). Delete / replace must handle all of them.
+    const DB = () => (typeof db !== 'undefined' ? db : g.firebase.firestore());     // the page's Firestore
+    function allPrefixes() {
+        const C = g.ExamCtx, M = g.MinervaContext;
+        const list = (C && C.branches && C.branches.length) ? C.branches.map(b => M.branchCode(b)) : ['GHUMARWIN', 'DHARAMSHALA'];
+        const out = new Set(list.map(code => C && C.prefixOf ? C.prefixOf(code) : (code === 'GHUMARWIN' ? '' : code.toLowerCase() + '_')));
+        if (C && C.prefix) out.add(C.prefix());
+        return [...out];
+    }
+    async function recordsOfFile(storagePath) {
+        const refs = [];
+        for (const p of allPrefixes()) {
+            try { (await DB().collection(p + 'question_papers').where('storagePath', '==', storagePath).get()).forEach(d => refs.push(d)); } catch (e) { console.warn('read', p, e); }
+        }
+        return refs;
+    }
+    async function commitInChunks(docs, fn) {
+        for (let i = 0; i < docs.length; i += 400) { const b = DB().batch(); docs.slice(i, i + 400).forEach(d => fn(b, d)); await b.commit(); }
+    }
+    // delete every record of this file (all branches), then the file(s). The answer key is kept.
+    async function deleteEverywhere(storagePath) {
+        const docs = await recordsOfFile(storagePath);
+        const omr = new Set(docs.map(d => d.data().omrStoragePath).filter(Boolean));
+        await commitInChunks(docs, (b, d) => b.delete(d.ref));
+        try { await g.firebase.storage().ref(storagePath).delete(); } catch (e) { console.warn('file', e); }
+        for (const o of omr) { try { await g.firebase.storage().ref(o).delete(); } catch (e) { } }
+        return docs.length;
+    }
+    // put a NEW PDF in place of the old one (same file place → the answer key stays linked)
+    async function replaceEverywhere(storagePath, file, layout) {
+        const bytes = await prepare(file, layout);
+        const ref = g.firebase.storage().ref(storagePath);
+        await ref.put(new Blob([bytes], { type: 'application/pdf' }));
+        const url = await ref.getDownloadURL();
+        const docs = await recordsOfFile(storagePath);
+        await commitInChunks(docs, (b, d) => b.update(d.ref, { url, layout, fileName: file.name, replacedAt: Date.now() }));
+        return docs.length;
+    }
+
+    g.MinervaPaperLayout = { prepare, isPrepared, BOOKLETS, allPrefixes, recordsOfFile, deleteEverywhere, replaceEverywhere };
 })(window);
