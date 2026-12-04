@@ -13,6 +13,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js"></script>
     <script src="planner-date-rules.js?v=1"></script>
     <script src="teacher-match.js?v=1"></script>
+    <script src="teacher-flow.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; overflow-x: hidden; }
@@ -1029,8 +1030,10 @@ try {
                         ${isExam ? `<span class="text-[8px] sm:text-[9px] font-black text-rose-600 bg-rose-100 px-2 py-0.5 rounded border border-rose-200 uppercase tracking-widest">Exam Duty</span>` : ''}
                         ${isBlinking && !isExam ? `<span class="text-[8px] font-black text-amber-700 uppercase tracking-widest bg-amber-100 px-1.5 rounded">Starting Now</span>` : ''}
                     </div>
-                </div>`;
+                </div>${isExam ? '' : tfChipsFor(slot)}`;
             });
+            html += tfDayReportRow(schedule);
+            tfLoadTodayStatus(schedule);
 
             if (examDutyCount > 0) {
                 html = `<div class="bg-gradient-to-r from-rose-600 to-rose-700 text-white p-4 rounded-2xl mb-4 flex items-center justify-between shadow-[0_4px_20px_-4px_rgba(225,29,72,0.4)] border border-rose-500">
@@ -1045,6 +1048,77 @@ try {
             }
 
             listContainer.innerHTML = html;
+        }
+        // ---------- TODAY list (teacher-flow.js): attendance ✅ / planner ✅ per class + day report ----------
+        // Status: this device first (no read), then once per visit: today's "attendance marked" list (1 read)
+        // and the planners of today's started classes that are not known as done yet.
+        window._tfStatus = window._tfStatus || {};
+        const tfStaff = () => { try { return JSON.parse(localStorage.getItem('minervaActiveStaff')) || null; } catch (e) { return null; } };
+        const tfReady = () => { if (!window.TeacherFlow || !tfStaff()) return false; TeacherFlow.init(tfStaff()); return true; };
+        const tfSlotOk = (slot) => slot && slot.className && slot.subject && slot.start24 && !['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'EVENT', 'EXTRA DUTY'].includes(String(slot.subject).toUpperCase());
+        function tfDone(kind, slot) {
+            if (!window.TeacherFlow) return false;
+            const k = TeacherFlow.key(slot.className, slot.section, slot.subject);
+            return TeacherFlow.has(kind, slot.className, slot.section, slot.subject) || !!(window._tfStatus[k] || {})[kind];
+        }
+        function tfChipsFor(slot) {
+            if (!tfReady() || !tfSlotOk(slot)) return '';
+            const started = TeacherFlow.nowMins() >= (TeacherFlow.toMins(slot.start24) || 0) - 15;
+            const chip = (kind, label, page) => {
+                const ok = tfDone(kind, slot);
+                const cls = ok ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : started ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100' : 'bg-white text-slate-400 border-slate-200';
+                const inner = `${ok ? '✅' : '⬜'} ${label}`;
+                return ok || !started ? `<span class="px-2 py-1 rounded-lg border text-[9px] font-black uppercase tracking-widest ${cls}">${inner}</span>`
+                    : `<a href="${TeacherFlow.link(page, slot.className, slot.section, slot.subject)}" class="px-2 py-1 rounded-lg border text-[9px] font-black uppercase tracking-widest ${cls}">${inner} →</a>`;
+            };
+            return `<div class="flex gap-1.5 -mt-1.5 mb-1 pl-12">${chip('att', 'Attendance', 'student-attendance.html')}${chip('plan', 'Planner', 'teacher-lesson-planner.html')}</div>`;
+        }
+        function tfDayReportRow(schedule) {
+            if (!tfReady()) return '';
+            const cls = (schedule || []).filter(tfSlotOk);
+            if (!cls.length || TeacherFlow.has('report', 'day', '', '')) return '';
+            const lastEnd = Math.max(...cls.map(x => TeacherFlow.toMins(x.end24) || 0));
+            const allDone = cls.every(x => tfDone('att', x) && tfDone('plan', x));
+            if (!allDone && TeacherFlow.nowMins() < lastEnd) return '';
+            return `<a href="teacher-daily-report.html" class="mt-1 flex items-center justify-between gap-3 p-4 rounded-2xl border-2 ${allDone ? 'border-indigo-300 bg-indigo-50' : 'border-slate-200 bg-white'}">
+                <span class="font-black text-[12px] uppercase tracking-widest text-indigo-900">🌇 ${allDone ? 'All classes done — day report' : 'Classes over — day report'}</span>
+                <span class="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase">Open →</span></a>`;
+        }
+        let tfStatusLoaded = false;
+        async function tfLoadTodayStatus(schedule) {
+            if (tfStatusLoaded || !tfReady() || !(schedule || []).length) return;
+            tfStatusLoaded = true;
+            try {
+                const staff = tfStaff();
+                const today = TeacherFlow.today(), now = TeacherFlow.nowMins();
+                const cls = (schedule || []).filter(tfSlotOk).filter(x => now >= (TeacherFlow.toMins(x.start24) || 0) - 15);
+                TeacherFlow.setSessions((schedule || []).filter(tfSlotOk).map(x => ({ c: x.className, s: x.section, sub: x.subject, start: TeacherFlow.toMins(x.start24), end: TeacherFlow.toMins(x.end24) })));
+                if (!cls.length) return;
+                const set = (k, kind) => { (window._tfStatus[k] = window._tfStatus[k] || {})[kind] = true; };
+                if (cls.some(x => !tfDone('att', x))) {
+                    const d = await getCollection('attendance_daily_marks').doc(today).get();
+                    const marks = d.exists ? (d.data().marks || {}) : {};
+                    cls.forEach(x => { const k = TeacherFlow.key(x.className, x.section, x.subject); if (marks[k]) { set(k, 'att'); TeacherFlow.mark('att', x.className, x.section, x.subject); } });
+                }
+                const needPlan = cls.filter(x => !tfDone('plan', x));
+                const structs = needPlan.length ? (portalCacheGet(`minerva_portal_struct_${staff.center || 'GHUMARWIN'}`, 12 * 60 * 60 * 1000) || []) : [];
+                const N = TeacherFlow.norm;
+                await Promise.all(needPlan.map(async x => {
+                    let st = structs.find(y => N(y.className) === N(x.className) && N(y.sectionName) === N(x.section));
+                    if (!st) {          // class list not cached on this phone: look up this one class (1 read)
+                        const q = await getCollection('institute_structure').where('className', '==', x.className).where('sectionName', '==', x.section).limit(1).get();
+                        if (q.empty) return; st = { id: q.docs[0].id, ...q.docs[0].data() };
+                    }
+                    const sub = (st.subjects || []).find(y => N(y) === N(x.subject)) || x.subject;
+                    const d = await getCollection('lesson_planners').doc(`${st.id}_${sub}`.replace(/\s+/g, '_')).get();
+                    if (!d.exists) return;
+                    const p = d.data();
+                    if ((p.syllabusData || []).some(r => r.chapterStartDate === today || (r.isDone && r.completedDate === today)) || (p.activityLogs || []).some(l => l.date === today)) {
+                        set(TeacherFlow.key(x.className, x.section, x.subject), 'plan'); TeacherFlow.mark('plan', x.className, x.section, x.subject);
+                    }
+                }));
+                renderTodaysScheduleUI(schedule, false, '');
+            } catch (e) { console.warn('today status', e); }
         }
         function checkUpcomingClasses() {
             if (todaysSchedule.length === 0) return;

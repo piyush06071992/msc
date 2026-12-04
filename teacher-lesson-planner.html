@@ -10,6 +10,7 @@
     <script src="staff-session-guard.js?v=1"></script>
     <script src="planner-date-rules.js?v=1"></script>
     <script src="teacher-match.js?v=1"></script>
+    <script src="teacher-flow.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -618,6 +619,7 @@
                 window.allPlanners = plannerDocs.filter(d => d.exists).map(d => ({ id: d.id, ...d.data() }));
 
                 renderClassesGrid();
+                tfSetupPlannerDay();
             } catch(e) { 
                 console.error(e); 
                 document.getElementById('classes-grid').innerHTML = `<div class="col-span-full text-center py-20 text-rose-500 font-bold uppercase text-[11px] tracking-widest">Error fetching data. Check connection and refresh.</div>`;
@@ -1757,6 +1759,7 @@ const offset = new Date().getTimezoneOffset() * 60000;
                     await bumpPlannerVersion();
                     
                     alert(`✅ SYNC SUCCESSFUL\n\nCloud handshake complete. Your data was safely secured.`);
+                    tfAfterPlanner(activeSubjectId, newActivityLogs);
                     closeModal('syllabus-modal');
                     fetchTodayData(); 
 
@@ -1829,6 +1832,63 @@ async function autoRequestUnlock(dateStr) {
                 btn.innerText = "Made a Mistake? Request Admin Unlock"; btn.disabled = false;
             }
         }
+        // ---------- what's next (teacher-flow.js): lesson planner → attendance → day report ----------
+        const tfTodayIso = () => plannerLocalIso();
+        function tfSetupPlannerDay() {
+            if (typeof TeacherFlow === 'undefined' || isDemoMode || !activeStaff) return;
+            TeacherFlow.init(activeStaff);
+            TeacherFlow.setSessions(mySessions.map(x => ({ c: x.className, s: x.section, sub: x.subject, start: TeacherFlow.toMins(x.start), end: TeacherFlow.toMins(x.end) })));
+            // opened from a suggestion: open that class's planner on the next topic
+            const want = TeacherFlow.openParam();
+            if (!want) return;
+            TeacherFlow.clearOpenParam();
+            const N = TeacherFlow.norm;
+            const sess = mySessions.find(x => N(x.className) === N(want.c) && N(x.section) === N(want.s) && N(x.subject) === N(want.sub));
+            if (!sess) return alert(`${want.c} ${want.s} · ${want.sub} is not in today's classes, so its planner is not opened here.`);
+            openModeSelection(sess.assignmentId, `${sess.className} - ${sess.section} | ${sess.subject}`, sess.duration, `${sess.start} - ${sess.end}`);
+            openSyllabusChecklist().catch(() => {});
+            // the chapter list is drawn after its data arrives: wait for it, then go to the next topic
+            let tries = 0;
+            const t = setInterval(() => {
+                const box = document.getElementById('chapter-accordion-container');
+                const ready = box && [...box.querySelectorAll('details summary')].some(x => /ONGOING|PENDING/.test(x.innerText || ''));
+                if (ready || ++tries > 40) { clearInterval(t); if (ready) setTimeout(tfFocusNextTopic, 700); }
+            }, 300);
+        }
+        // the next topic after the last one logged: open its chapter, scroll to it and highlight it
+        function tfFocusNextTopic() {
+            const box = document.getElementById('chapter-accordion-container'); if (!box) return;
+            const chapters = [...box.querySelectorAll('details')].filter(d => { const t = (d.querySelector('summary') || {}).innerText || ''; return /ONGOING|PENDING/.test(t); });
+            const ch = chapters.find(d => /ONGOING/.test(d.querySelector('summary').innerText)) || chapters[0];
+            if (!ch) return;
+            ch.open = true;
+            const cb = [...ch.querySelectorAll('input[type="checkbox"][data-idx]')].find(x => !x.checked);
+            const row = cb ? (cb.closest('label') || cb.closest('tr') || cb.parentElement.parentElement || cb.parentElement) : ch.querySelector('summary');
+            setTimeout(() => {
+                row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                row.style.outline = '3px solid #6366f1'; row.style.outlineOffset = '2px'; row.style.borderRadius = '10px';
+                setTimeout(() => { row.style.outline = ''; }, 6000);
+            }, 250);
+        }
+        async function tfAfterPlanner(assignmentId, newLogs) {
+            try {
+                if (typeof TeacherFlow === 'undefined' || isDemoMode || !activeStaff) return;
+                const today = tfTodayIso();
+                const forToday = (newLogs || []).some(l => l.date === today) ||
+                    (currentPlannerData || []).some(r => r.chapterStartDate === today || (r.isDone && r.completedDate === today));
+                if (!forToday) return;                                  // a catch-up of earlier days only
+                const sess = mySessions.find(x => x.assignmentId === assignmentId);
+                if (!sess) return;
+                TeacherFlow.init(activeStaff);
+                await TeacherFlow.next({ from: 'plan', c: sess.className, s: sess.section, sub: sess.subject,
+                    otherHref: TeacherFlow.link('student-attendance.html', sess.className, sess.section, sess.subject),
+                    otherDone: async () => {                            // 1 read: today's "attendance marked" list
+                        const d = await getCollection('attendance_daily_marks').doc(today).get();
+                        return !!(d.exists && (d.data().marks || {})[TeacherFlow.key(sess.className, sess.section, sess.subject)]);
+                    } });
+            } catch (e) { console.warn('teacher flow', e); }
+        }
+
         function getMockSyllabus() {
             return [
                 { "CHAPTER NAME": "Logarithms", "LECTURE NUMBER": "1", "SUBTOPICS": "Bracket Notations", "isDone": true, "chapterStartDate": "2026-04-01", "completedMinutes": "90", "completedDate": "2026-04-01", "Target days for chapter": "3", "Target Minutes For Chapter": "270" },

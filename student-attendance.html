@@ -10,6 +10,7 @@
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="teacher-match.js?v=1"></script>
+    <script src="teacher-flow.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -2433,6 +2434,7 @@ function switchMainTab(tab) {
                     window.showAllAttendanceRegisters = false; // Default to showing only their own registers
 
                     renderBookshelfView();
+                    try { tfSetupTeacherDay(); } catch (e) { console.warn('teacher flow', e); }
                 }
             } catch (e) { console.error(e); }
             finally { if (window.__masterReadyMark) { window.__masterReadyMark(); window.__masterReadyMark = null; } }
@@ -5291,6 +5293,54 @@ async function backgroundSyncClassIncharge(dateStr, monthKey, className, section
     }
 }
 
+// ---------- what's next (teacher-flow.js): attendance → lesson planner → day report ----------
+function tfSetupTeacherDay() {
+    if (typeof TeacherFlow === 'undefined' || isAdmin || activeStudent || !activeStaff) return;
+    TeacherFlow.init(activeStaff);
+    const snap = getScheduleSnapshotForDate(todayISO);
+    const dayName = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date(todayISO + "T00:00:00").getDay()];
+    const me = MinervaTeacher.me(activeStaff);
+    const mine = new Set((window.myRegistersCache || []).filter(r => !r.isSub && r.sub !== 'CLASS INCHARGE').map(r => markKey(r.c, r.s, r.sub)));   // my own registers
+    const SKIP = ['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'EXAM', 'EVENT', 'EXTRA DUTY'];
+    const list = (snap.schedule || []).filter(t => (snap.isOverride || t.day === dayName) && t.start24 && t.end24 &&
+        !SKIP.includes(String(t.subject || t.title || '').toUpperCase()) &&
+        (MinervaTeacher.isMine(t, me) || mine.has(markKey(t.className, t.section || t.sectionName, t.subject || t.title))))
+        .map(t => ({ c: t.className, s: t.section || t.sectionName, sub: t.subject || t.title, start: hhmmToMins(t.start24), end: hhmmToMins(t.end24) }));
+    TeacherFlow.setSessions(list);
+    // opened from a suggestion: open that register
+    const want = TeacherFlow.openParam();
+    if (want) {
+        TeacherFlow.clearOpenParam();
+        const reg = (window.myRegistersCache || []).find(x => normMatch(x.c) === normMatch(want.c) && normMatch(x.s) === normMatch(want.s) && normMatch(x.sub) === normMatch(want.sub));
+        if (reg) openRegister(reg.c, reg.s, reg.sub, reg.canEdit);
+    }
+}
+async function tfAfterAttendance(c, sections, sub) {
+    try {
+        if (typeof TeacherFlow === 'undefined' || isAdmin || !activeStaff || currentReg.isExamRoom || sub === 'CLASS INCHARGE') return;
+        TeacherFlow.init(activeStaff);
+        const reg0 = { ...currentReg };
+        await new Promise(r => setTimeout(r, 1800));          // the "Attendance saved" popup opens first; the card waits for it to close
+        const secs = [...new Set([reg0.s, ...(sections || [])])];
+        secs.forEach(sec => TeacherFlow.mark('att', c, sec, sub));
+        const reg = (window.myRegistersCache || []).find(x => normMatch(x.c) === normMatch(c) && normMatch(x.s) === normMatch(reg0.s) && normMatch(x.sub) === normMatch(sub));
+        const s = reg0.s;
+        await TeacherFlow.next({ from: 'att', c, s, sub, waitFor: '#wa-modal',
+            noOther: !!(reg && reg.isSub),                         // substitution class: no planner of your own
+            otherHref: TeacherFlow.link('teacher-lesson-planner.html', c, s, sub),
+            otherDone: async () => {                                // 1 read: this class's planner, logged today?
+                const st = (window.instituteStructures || []).find(x => normMatch(x.className) === normMatch(c) && normMatch(x.sectionName) === normMatch(s));
+                if (!st) return false;
+                const exactSub = (st.subjects || []).find(x => normMatch(x) === normMatch(sub)) || sub;
+                const d = await getCollection('lesson_planners').doc(`${st.id}_${exactSub}`.replace(/\s+/g, '_')).get();
+                if (!d.exists) return false;
+                const p = d.data();
+                return (p.syllabusData || []).some(r => r.chapterStartDate === todayISO || (r.isDone && r.completedDate === todayISO)) ||
+                    (p.activityLogs || []).some(l => l.date === todayISO);
+            } });
+    } catch (e) { console.warn('teacher flow', e); }
+}
+
 async function saveDailyAttendance() {
     if(!currentReg.canEdit || activeStudent || isAdmin) return;
     const dateStr = document.getElementById('daily-date-picker').value;
@@ -5715,6 +5765,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
 
         const totP = Object.values(todaysData).filter(v => v === 'P').length, totL = Object.values(todaysData).filter(v => v === 'L' || v === 'A').length;
         btn.innerHTML = `✅ Saved on server ${fmtTime(Date.now())} · ${totP} P · ${totL} L`;
+        if (dateStr === todayISO) tfAfterAttendance(currentReg.c, Object.keys(recordsBySection), currentReg.sub);
     } catch (afterErr) {
         // the attendance itself is confirmed on the server; only the follow-up steps had a problem
         console.warn("Saved; follow-up step failed:", afterErr);
