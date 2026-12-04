@@ -45,7 +45,8 @@
                    <div class="grid grid-cols-1 gap-4">
                         <div>
                             <label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Subsheet / Tab Name</label>
-                            <select id="ak-sheet-select" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold outline-none cursor-pointer uppercase"></select>
+                            <select id="ak-sheet-select" onchange="akSheetChanged()" class="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold outline-none cursor-pointer"></select>
+                            <p id="ak-sheet-hint" class="text-[11px] font-bold mt-1.5 hidden"></p>
                         </div>
                     </div>
 
@@ -324,9 +325,15 @@ function handleExcelFileSelect(e) {
             window._loadedWorkbook = XLSX.read(data, { type: 'array' });
             
             // Populate sheet select options
+            // every tab, with its exact Excel name; the tab that looks most like an answer key is picked
             const sheetNames = window._loadedWorkbook.SheetNames;
             const sheetSelect = document.getElementById('ak-sheet-select');
-            sheetSelect.innerHTML = sheetNames.map(s => `<option value="${s}">${s}</option>`).join('');
+            const escA = (x) => String(x).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+            sheetSelect.innerHTML = sheetNames.map((s, i) => `<option value="${escA(s)}">${i + 1}. ${escA(s)}</option>`).join('');
+            let best = null;
+            sheetNames.forEach(name => { const g = akGuessLayout(name); if (g && (!best || g.count > best.count)) best = { ...g, name }; });
+            if (best) sheetSelect.value = best.name;
+            akSheetChanged(true);
 
             document.getElementById('ak-excel-config').classList.remove('hidden');
             document.getElementById('ak-preview-box').classList.add('hidden');
@@ -336,6 +343,50 @@ function handleExcelFileSelect(e) {
         }
     };
     reader.readAsArrayBuffer(file);
+}
+
+// ---- find the answer key inside a tab: a column 1, 2, 3 … with the answer (1–6 / A–F) in the next column ----
+const AK_OPTION = /^([1-6]|[A-Fa-f])$/;
+function akColLetter(i) { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
+function akGuessLayout(sheetName) {
+    const ws = window._loadedWorkbook && window._loadedWorkbook.Sheets[sheetName];
+    if (!ws) return null;
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    let best = null;
+    const width = Math.min(60, rows.reduce((m, r) => Math.max(m, (r || []).length), 0));
+    for (let c = 0; c + 1 < width; c++) {
+        for (let r = 0; r < rows.length; r++) {
+            const q = parseInt((rows[r] || [])[c]);
+            if (q !== 1) continue;                               // a key starts at question 1
+            let n = 0;
+            while (r + n < rows.length) {
+                const row = rows[r + n] || [];
+                if (parseInt(row[c]) !== n + 1 || !AK_OPTION.test(String(row[c + 1]).trim())) break;
+                n++;
+            }
+            if (n >= 5 && (!best || n > best.count)) best = { startRow: r + 1, qCol: akColLetter(c), ansCol: akColLetter(c + 1), count: n };
+        }
+    }
+    return best;
+}
+function akSheetChanged(auto) {
+    const name = document.getElementById('ak-sheet-select').value;
+    const hint = document.getElementById('ak-sheet-hint');
+    const g = akGuessLayout(name);
+    if (g) {
+        document.getElementById('ak-start-row').value = g.startRow;
+        document.getElementById('ak-q-col').value = g.qCol;
+        document.getElementById('ak-ans-col').value = g.ansCol;
+        hint.className = 'text-[11px] font-bold mt-1.5 text-emerald-700';
+        hint.innerText = `✅ Answer key found here: ${g.count} questions (Q.No in column ${g.qCol}, answers in ${g.ansCol}, from row ${g.startRow}). Check and click Extract.`;
+    } else {
+        hint.className = 'text-[11px] font-bold mt-1.5 text-amber-700';
+        hint.innerText = auto ? '⚠️ No tab looks like an answer key (Q.No 1, 2, 3… with answers 1–4 / A–D). Choose the tab and enter the row and columns yourself.'
+                              : '⚠️ This tab does not look like an answer key. Check the tab, or enter the row and columns yourself.';
+    }
+    hint.classList.remove('hidden');
+    document.getElementById('ak-preview-box').classList.add('hidden');
+    document.getElementById('btn-save-ak').classList.add('hidden');
 }
 
 // Convert Excel column letter to 0-based index (e.g. 'A' -> 0, 'B' -> 1)
@@ -386,6 +437,9 @@ function parseExcelAnswerKey() {
     if (count === 0) {
         return alert("No valid answers found using these coordinates. Please check your start row and column letters.");
     }
+    // names, phone numbers… instead of options → most likely the wrong tab or column
+    const notOption = Object.values(globalAnswers).filter(a => !AK_OPTION.test(a)).length;
+    if (notOption > count * 0.2 && !confirm(`${notOption} of ${count} answers are not options like 1–4 or A–D (for example "${Object.values(globalAnswers).find(a => !AK_OPTION.test(a))}").\n\nThis may be the wrong tab or column. Continue anyway?`)) return;
 
     // Build Preview HTML numerically
     let previewHtml = '';
