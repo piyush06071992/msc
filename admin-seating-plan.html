@@ -22,7 +22,7 @@
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
-    <script src="print-guide.js?v=2"></script>
+    <script src="print-guide.js?v=3"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -3897,28 +3897,31 @@ async function runPrintRoom() {
     }
 
     document.getElementById('pr-modal').remove();
-    const w = window.open('', '_blank');           // opened now so the pop-up blocker allows it
-    if (w) w.document.write(`<!doctype html><title>Making the room print…</title><body style="margin:0;font:15px system-ui,sans-serif;background:#f8fafc;color:#0f172a">
-        <div style="max-width:560px;margin:80px auto;padding:28px;background:#fff;border-radius:18px;box-shadow:0 10px 30px rgba(0,0,0,.08)">
-        <div style="font-size:11px;font-weight:900;letter-spacing:.12em;color:#64748b">🖨️ ROOM ${prEsc(room.name)} · ${prEsc(date)}</div>
-        <div style="font-size:20px;font-weight:900;margin:6px 0 18px">Making the room print…</div>
-        <div style="height:14px;background:#e2e8f0;border-radius:99px;overflow:hidden"><div id="bar" style="height:100%;width:2%;background:#4f46e5;border-radius:99px;transition:width .4s"></div></div>
-        <div style="display:flex;justify-content:space-between;margin-top:10px;font-weight:700"><span id="msg">Starting…</span><span id="pct">0%</span></div>
-        <p style="margin-top:18px;font-size:12px;color:#64748b">Keep this tab open. The PDF opens here when it is ready.</p></div></body>`);
-    const modal = document.getElementById('cloud-loading-modal'), modalText = document.getElementById('cloud-loading-text');
-    // progress: main page message + bar in the new tab. Each step moves the bar inside its own share.
+    // progress stays on THIS page: Chrome slows down a tab that is not in front, so no second tab while working
+    const old = document.getElementById('pr-progress'); if (old) old.remove();
+    const pv = document.createElement('div');
+    pv.id = 'pr-progress';
+    pv.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[100001] flex items-center justify-center p-4';
+    pv.innerHTML = `<div class="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-6">
+        <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">🖨️ Room ${prEsc(room.name)} · ${prEsc(date)}</div>
+        <div id="pr-title" class="text-xl font-black text-slate-900 mt-1 mb-4">Making the room print…</div>
+        <div class="h-3.5 bg-slate-200 rounded-full overflow-hidden"><div id="pr-bar" class="h-full bg-indigo-600 rounded-full transition-all duration-300" style="width:2%"></div></div>
+        <div class="flex justify-between mt-2 text-sm font-bold text-slate-700"><span id="pr-msg">Starting…</span><span id="pr-pct">0%</span></div>
+        <div id="pr-done" class="hidden mt-5 grid gap-2"></div>
+        <p id="pr-hint" class="mt-4 text-[11px] font-semibold text-slate-500">Stay on this page until it is ready: Chrome slows down pages that are not in front.</p></div>`;
+    document.body.appendChild(pv);
+    // progress bar: each step moves the bar inside its own share
     let pctNow = 0;
     const say = (t, pct) => {
         if (typeof pct === 'number') pctNow = Math.max(pctNow, Math.min(100, Math.round(pct)));
-        if (modalText) modalText.innerText = `${t} (${pctNow}%)`;
-        try { if (w && w.document) { const d = w.document; const b = d.getElementById('bar'); if (b) { b.style.width = Math.max(2, pctNow) + '%'; d.getElementById('msg').textContent = t; d.getElementById('pct').textContent = pctNow + '%'; } } } catch (e) { }
+        const g = (id) => document.getElementById(id);
+        if (g('pr-bar')) { g('pr-bar').style.width = Math.max(2, pctNow) + '%'; g('pr-msg').textContent = t; g('pr-pct').textContent = pctNow + '%'; }
     };
     // share of the bar for each ticked part
     const share = { omr: o.omr ? 25 : 0, qp: o.qp ? 50 : 0, att: o.att ? 5 : 0, ak: o.ak ? 5 : 0, join: 10 };
     const tot = Object.values(share).reduce((a, b) => a + b, 0);
     const startOf = {}; let acc = 0; ['omr', 'qp', 'att', 'ak', 'join'].forEach(k => { startOf[k] = acc / tot * 100; acc += share[k]; });
     const at = (k, frac) => startOf[k] + (share[k] / tot * 100) * Math.min(1, frac || 0);
-    if (modal) modal.classList.replace('hidden', 'flex');
     const notes = [];
     try {
         const { PDFDocument, rgb } = window.PDFLib;
@@ -4008,20 +4011,33 @@ async function runPrintRoom() {
         MinervaPrintGuide.setPrefs(out, { duplex: true });
         const sizes = { a3: 0, a4: 0 };
         out.getPages().forEach(pg => { const { width, height } = pg.getSize(); const big = Math.max(width, height); if (Math.abs(big - 1190.55) < 40) sizes.a3++; else sizes.a4++; });
-        const bytes = await out.save();
-        say("Ready", 100);
+        const bytes = await out.save({ objectsPerTick: Infinity });     // in one go (no pauses between objects)
+        say('Ready', 100);
         const fileName = `Room ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
         const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-        if (w) { w.document.title = fileName; w.location.href = url; }
-        const a = document.createElement('a'); a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove();
+        const dl = () => { const a = document.createElement('a'); a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove(); };
+        dl();                                                              // saved to Downloads (for Adobe Reader)
         setTimeout(() => URL.revokeObjectURL(url), 30 * 60 * 1000);
-        MinervaPrintGuide.show('room', { paperSizes: sizes, notes });
+        // ready: buttons (a click may open a tab; an automatic new tab would be blocked)
+        document.getElementById('pr-title').textContent = '✅ Room print ready';
+        document.getElementById('pr-hint').textContent = `${out.getPageCount()} pages · saved in your Downloads as "${fileName}". Open it in Adobe Acrobat Reader to print.`;
+        const done = document.getElementById('pr-done');
+        done.classList.remove('hidden');
+        done.innerHTML = `<button type="button" id="pr-open" class="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-sm">📄 Open PDF</button>
+            <div class="grid grid-cols-2 gap-2"><button type="button" id="pr-dl" class="py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-xs uppercase tracking-widest text-slate-700">⬇ Download again</button>
+            <button type="button" id="pr-close" class="py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-xs uppercase tracking-widest text-slate-700">Close</button></div>`;
+        document.getElementById('pr-open').onclick = () => window.open(url, '_blank');
+        document.getElementById('pr-dl').onclick = dl;
+        document.getElementById('pr-close').onclick = () => pv.remove();
+        // print settings for this file, inside the same window
+        const st = MinervaPrintGuide.steps('room', { paperSizes: sizes, notes });
+        done.insertAdjacentHTML('beforeend', `<div class="mt-2 p-3 rounded-2xl border-2 ${st.mixed ? 'border-amber-400 bg-amber-50' : 'border-indigo-200 bg-indigo-50/50'}">
+            <div class="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-1">🖨️ Print settings (already saved in the file)</div>
+            <table class="w-full text-xs">${st.rows.map(r => `<tr><td class="py-0.5 pr-2 font-black text-slate-500 whitespace-nowrap align-top">${prEsc(r[0])}</td><td class="py-0.5 font-bold text-slate-800">${prEsc(r[1])}</td></tr>`).join('')}</table>
+            ${st.note ? `<div class="mt-1.5 text-[11px] font-semibold text-slate-600">${prEsc(st.note)}</div>` : ''}</div>`);
     } catch (e) {
-        console.error(e); if (w) w.close();
+        console.error(e); pv.remove();
         alert('🚨 Could not make the room print\n\n' + e.message);
-    } finally {
-        if (modal) modal.classList.replace('flex', 'hidden');
-        say('Stamping student details onto the uploaded PDFs. This will take a few seconds.');
     }
 }
 

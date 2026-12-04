@@ -38,7 +38,7 @@
         const old = document.getElementById('minerva-print-guide'); if (old) old.remove();
         const box = document.createElement('div');
         box.id = 'minerva-print-guide';
-        box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;max-width:420px;width:calc(100% - 32px);background:#fff;color:#0f172a;border:2px solid ' + (s.mixed ? '#f59e0b' : '#4f46e5') + ';border-radius:16px;box-shadow:0 20px 50px rgba(0,0,0,.25);font:13px/1.45 system-ui,sans-serif;padding:16px';
+        box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:100002;max-width:420px;width:calc(100% - 32px);background:#fff;color:#0f172a;border:2px solid ' + (s.mixed ? '#f59e0b' : '#4f46e5') + ';border-radius:16px;box-shadow:0 20px 50px rgba(0,0,0,.25);font:13px/1.45 system-ui,sans-serif;padding:16px';
         const esc = (t) => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
         box.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
