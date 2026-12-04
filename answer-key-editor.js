@@ -90,8 +90,8 @@
                     </div>
                     <div class="flex flex-wrap items-end gap-4">
                         <div><label class="block text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">Highest numeric digits</label>
-                            <input type="number" id="ak-num-digits" min="1" max="8" oninput="akRefresh()" class="w-24 p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-black text-center"></div>
-                        <p class="text-[10px] font-bold text-slate-400 flex-1 min-w-[180px]">Every numeric question on the sheet gets this many digit columns (same for all, so the grid gives no hint).</p>
+                            <input type="number" id="ak-num-digits" min="4" max="8" oninput="akRefresh()" class="w-24 p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-black text-center"></div>
+                        <p class="text-[10px] font-bold text-slate-400 flex-1 min-w-[180px]">Every numeric question on the sheet gets this many digit columns (at least 4, same for all, so the grid gives no hint). Longer answers get more columns.</p>
                     </div>
                     <div class="space-y-2">
                         <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Marking for the whole paper</p>
@@ -543,7 +543,9 @@ function akAfterParse(answers, saved) {
     else { const per = Math.ceil(total / subs.length); akSubjRows = subs.map((su, i) => ({ subject: su, from: i * per + 1, to: Math.min(total, (i + 1) * per) })); }
     // digits: saved value, else the longest numeric answer
     const numLens = vals.filter(v => AK_NUM_RE.test(v) && !/^[1-4]$/.test(v)).map(v => v.replace(/[^0-9]/g, '').length);
-    document.getElementById('ak-num-digits').value = (o && o.numericDigits) || Math.max(1, ...numLens, 1);
+    // at least 4 boxes, so a short answer (e.g. 25) cannot be guessed from the number of boxes
+    window._akSavedDigits = (o && o.numericDigits) || 0;
+    document.getElementById('ak-num-digits').value = (o && o.numericDigits) || Math.max(AK_MIN_DIGITS, ...numLens);
     document.getElementById('ak-omr-box').classList.remove('hidden');
     const bc = (saved && saved.bonusConfig) || {}, qsOf = (r) => Object.keys(bc).filter(q => bc[q] === r).map(Number);
     document.getElementById('ak-bonus-all').value = akCompactRanges(qsOf('ALL'));
@@ -637,6 +639,7 @@ function akAddSubject() {
     akRenderSubjects(); akRefresh();
 }
 
+const AK_MIN_DIGITS = 4;                        // numeric answers: never fewer boxes than this on the OMR sheet
 const AK_NUM_RE = /^-?(\d+\.?\d*|\.\d+)$/;     // 25, 2.5, 0.25, .5, -3
 function akCompute() {
     const raw = window._tempGlobalAnswers || {};
@@ -670,7 +673,12 @@ function akCompute() {
         } else answers[q] = v;
         questions.push({ q, type });
     }
-    if (!nd || nd < 1 || nd > 8) { if (questions.some(x => x.type === 'NUM')) errors.push('Set "Highest numeric digits" (1–8)'); }
+    if (!nd || nd < 1 || nd > 8) { if (questions.some(x => x.type === 'NUM')) errors.push('Set "Highest numeric digits" (4–8)'); }
+    else if (nd < AK_MIN_DIGITS && questions.some(x => x.type === 'NUM')) {
+        // keys saved before the 4-box rule: OMR sheets may already be printed with fewer boxes, so only a warning
+        if (window._akSavedDigits && nd === window._akSavedDigits) warnings.push(`Numeric questions have only ${nd} digit box${nd === 1 ? '' : 'es'}: students can guess the answer length. If the OMR sheets are NOT printed yet, set "Highest numeric digits" to ${AK_MIN_DIGITS} and save. If they are already printed, keep ${nd}.`);
+        else errors.push(`Use at least ${AK_MIN_DIGITS} digit boxes for numeric questions, so students cannot guess the answer length`);
+    }
     if (decimals.length) warnings.push(`Q${akCompactRanges(decimals)}: decimal / negative answer. The OMR sheet has only digit bubbles (no "." or "−"), so OMR checking will mark these wrong — check them by hand or correct later in Student result.`);
     const num = (id) => Number(document.getElementById(id).value);
     const marking = { mcq: { c: num('ak-mcq-c'), w: num('ak-mcq-w'), u: num('ak-mcq-u') }, num: { c: num('ak-num-c'), w: num('ak-num-w'), u: num('ak-num-u') }, rules: akRuleRows.map(r => ({ from: +r.from, to: +r.to, c: +r.c, w: +r.w, u: +r.u })) };
