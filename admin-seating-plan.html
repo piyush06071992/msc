@@ -22,7 +22,7 @@
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
-    <script src="print-guide.js?v=1"></script>
+    <script src="print-guide.js?v=2"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -178,6 +178,7 @@
                         <p id="active-room-timing" class="text-[10px] text-white font-black uppercase tracking-widest mt-1">🕒 Room Timing: Not Assigned</p>
                     </div>
           <div class="relative z-10 flex items-center gap-2 flex-wrap justify-end">
+                    <button onclick="openPrintRoomModal()" class="sp-room-btn bg-indigo-600 hover:bg-indigo-500 border-indigo-400" title="Attendance sheet, OMR sheets, question papers and answer keys: one file, one print command">🖨️ Print Room</button>
                     <button onclick="printRoomOMRsSeatWise()" class="sp-room-btn bg-blue-600 hover:bg-blue-500 border-blue-400" title="OMR sheets for every seat of this room (PDF)">🖨️ Room OMRs</button>
                     <button onclick="downloadRoomPrintPackage()" id="btn-download-room-print" class="sp-room-btn bg-emerald-600 hover:bg-emerald-500 border-emerald-400 hidden" title="Question papers of this room (PDF)">📥 Room Papers</button>
                     <button onclick="downloadRoomOptionalPapers()" id="btn-room-optional-print" class="sp-room-btn bg-teal-600 hover:bg-teal-500 border-teal-400 hidden" title="Optional paper copies of this room (separate PDF: paper size may differ)">📝 Optional paper print</button>
@@ -3734,7 +3735,265 @@ async function printRoomOMRsSeatWise() {
     }
 }
 
-async function printRoomAnswerKeys() {
+// =====================================================================================
+// 🖨️ PRINT ROOM — everything a room needs in ONE file and ONE print command
+//   tick: attendance sheet · OMR sheets · question papers (+ optional papers) · answer key chits
+//   order: by type (attendance, all OMRs, all papers, chits) or by student (each seat: OMR + paper)
+// The whole file prints "both sides, flip on long edge", tray by page size, actual size:
+//   • one-side items (OMR, answer key chits) get an EMPTY back page, so nothing is printed behind them
+//   • attendance sheet uses both sides, padded to an even page count
+//   • every student's paper already starts on a new sheet (cloud pads odd papers)
+// =====================================================================================
+const PR_OPTS_KEY = 'minervaPrintRoomOpts';
+function prLoadOpts() {
+    let o = null; try { o = JSON.parse(localStorage.getItem(PR_OPTS_KEY) || 'null'); } catch (e) { }
+    return Object.assign({ att: true, omr: true, qp: true, ak: false, order: 'type' }, o || {});
+}
+function openPrintRoomModal() {
+    const date = document.getElementById('seating-exam-date').value;
+    const room = roomsDatabase.find(r => r.id === activeRoomId);
+    if (!date || !room) return alert("Select an exam date and active room first.");
+    const o = prLoadOpts();
+    const old = document.getElementById('pr-modal'); if (old) old.remove();
+    const m = document.createElement('div');
+    m.id = 'pr-modal';
+    m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[100000] flex items-center justify-center p-4';
+    const tick = (id, label, sub) => `<label class="flex items-start gap-3 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer"><input type="checkbox" id="pr-${id}" ${o[id] ? 'checked' : ''} class="mt-0.5 w-5 h-5 accent-indigo-600"><span><b class="block text-sm text-slate-800">${label}</b><span class="text-[11px] font-semibold text-slate-500">${sub}</span></span></label>`;
+    const radio = (v, label, sub) => `<label class="flex items-start gap-3 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer"><input type="radio" name="pr-order" value="${v}" ${o.order === v ? 'checked' : ''} class="mt-0.5 w-5 h-5 accent-indigo-600"><span><b class="block text-sm text-slate-800">${label}</b><span class="text-[11px] font-semibold text-slate-500">${sub}</span></span></label>`;
+    m.innerHTML = `
+      <div class="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto">
+        <div class="flex items-start justify-between gap-3">
+          <div><div class="text-[10px] font-black uppercase tracking-widest text-slate-400">One file · one print command</div>
+          <h3 class="text-xl font-black text-slate-900">🖨️ Print Room ${prEsc(room.name)}</h3></div>
+          <button type="button" onclick="document.getElementById('pr-modal').remove()" class="w-9 h-9 rounded-xl bg-slate-100 font-black">✕</button>
+        </div>
+        <div class="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-500">Include</div>
+        <div class="mt-2 grid gap-2">
+          ${tick('att', '📋 Attendance sheet', 'Seat, roll no, name, class, paper code, present / absent, signature')}
+          ${tick('omr', '📝 OMR sheets', 'One per student (empty back page)')}
+          ${tick('qp', '📄 Question papers', 'Optional papers included, each with seat, name and roll no')}
+          ${tick('ak', '🔑 Answer key chits', 'At the end of the file, to cut (empty back page)')}
+        </div>
+        <div class="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-500">Order</div>
+        <div class="mt-2 grid gap-2">
+          ${radio('type', 'By type', 'Attendance, then all OMRs, then all papers (seat order). OMRs can be handed out first, papers at the start time.')}
+          ${radio('student', 'By student', 'Attendance, then for each seat: OMR + paper together.')}
+        </div>
+        <button type="button" onclick="runPrintRoom()" class="mt-5 w-full py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-sm">Make PDF</button>
+        <p class="mt-2 text-[11px] font-semibold text-slate-500 text-center">Print it with: both sides, flip on long edge · paper by PDF page size · actual size (already saved in the file).</p>
+      </div>`;
+    document.body.appendChild(m);
+}
+function prEsc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+
+async function prFetchBytes(url) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('Could not download the paper file (' + r.status + ')');
+    return new Uint8Array(await r.arrayBuffer());
+}
+async function prCloud(payload) {
+    const response = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/compileSingleRoomOnDemand", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'The cloud could not make the file.');
+    return result;
+}
+
+// attendance sheet: A4, both sides, even page count
+async function prAttendancePdf(room, date, seats, codeOf) {
+    const { PDFDocument, rgb, StandardFonts } = window.PDFLib;
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica), bold = await doc.embedFont(StandardFonts.HelveticaBold);
+    const safe = (f, s) => { let out = ''; for (const ch of String(s == null ? '' : s)) { try { f.encodeText(ch); out += ch; } catch (e) { out += '?'; } } return out; };
+    const fit = (f, s, size, w) => { s = safe(f, s); while (s.length > 1 && f.widthOfTextAtSize(s, size) > w) s = s.slice(0, -1); return s; };
+    const W = 595.28, H = 841.89, L = 28, R = W - 28;
+    const cols = [['#', 22], ['SEAT', 52], ['ROLL NO', 58], ['NAME', 140], ['CLASS', 70], ['PAPER CODE', 94], ['P / A', 34], ['SIGNATURE', 0]];
+    cols[cols.length - 1][1] = (R - L) - cols.slice(0, -1).reduce((a, c) => a + c[1], 0);
+    const rowH = 22, top = H - 150, bottomLimit = 110;
+    const perPage = Math.floor((top - rowH - bottomLimit) / rowH);
+    const pages = Math.max(1, Math.ceil(seats.length / perPage));
+    const branch = (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter;
+    const timing = (typeof resolveRoomTimings === 'function' ? (resolveRoomTimings(room.name) || {}).text : '') || '';
+    const pretty = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+    const ink = rgb(0, 0, 0), grey = rgb(0.45, 0.45, 0.45), line = rgb(0.6, 0.6, 0.6);
+    for (let p = 0; p < pages; p++) {
+        const pg = doc.addPage([W, H]);
+        pg.drawText(safe(bold, 'MINERVA STUDY CIRCLE, ' + String(branch).toUpperCase()), { x: L, y: H - 44, size: 14, font: bold, color: ink });
+        pg.drawText('ATTENDANCE SHEET', { x: R - bold.widthOfTextAtSize('ATTENDANCE SHEET', 14), y: H - 44, size: 14, font: bold, color: ink });
+        pg.drawText(safe(bold, `ROOM: ${room.name}`), { x: L, y: H - 70, size: 11, font: bold, color: ink });
+        pg.drawText(safe(font, `DATE: ${pretty}`), { x: L + 200, y: H - 70, size: 11, font, color: ink });
+        pg.drawText(safe(font, `Page ${p + 1} of ${pages}`), { x: R - font.widthOfTextAtSize(`Page ${p + 1} of ${pages}`, 10), y: H - 70, size: 10, font, color: grey });
+        pg.drawText(fit(font, timing.replace(/^🕒\s*/, ''), 10, R - L), { x: L, y: H - 88, size: 10, font, color: grey });
+        pg.drawText(safe(font, `Students in this room: ${seats.length}`), { x: L, y: H - 104, size: 10, font, color: grey });
+        pg.drawText('Mark P (present) or A (absent). Every present student signs.', { x: L, y: H - 120, size: 9, font, color: grey });
+        // header row
+        let x = L, y = top;
+        pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, color: rgb(0.9, 0.9, 0.9), borderColor: line, borderWidth: 0.7 });
+        cols.forEach(([t, w]) => { pg.drawText(t, { x: x + 4, y: y - 15, size: 8, font: bold, color: ink }); x += w; });
+        y -= rowH;
+        const chunk = seats.slice(p * perPage, (p + 1) * perPage);
+        chunk.forEach((s, i) => {
+            const stu = s.stu, seatM = s.seatId.match(/(R\d+-S\d+)$/);
+            const cells = [String(p * perPage + i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), `${stu.className} - ${stu.section}`, codeOf(s) || '', '', ''];
+            pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, borderColor: line, borderWidth: 0.5 });
+            let cx = L;
+            cols.forEach(([, w], c) => {
+                if (c) pg.drawLine({ start: { x: cx, y }, end: { x: cx, y: y - rowH }, thickness: 0.5, color: line });
+                const size = c === 3 ? 8.5 : 8;
+                if (cells[c]) pg.drawText(fit(c === 3 ? bold : font, cells[c], size, w - 6), { x: cx + 3, y: y - 14.5, size, font: c === 3 ? bold : font, color: ink });
+                cx += w;
+            });
+            y -= rowH;
+        });
+        // footer
+        pg.drawText('Present: ________      Absent: ________', { x: L, y: 78, size: 10, font: bold, color: ink });
+        pg.drawText("Invigilator's name: ______________________________", { x: L, y: 52, size: 10, font, color: ink });
+        pg.drawText('Signature: ____________________', { x: R - font.widthOfTextAtSize('Signature: ____________________', 10), y: 52, size: 10, font, color: ink });
+    }
+    if (doc.getPageCount() % 2) doc.addPage([W, H]).drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: rgb(1, 1, 1) });   // even: both sides
+    return doc;
+}
+
+async function runPrintRoom() {
+    const o = {
+        att: document.getElementById('pr-att').checked, omr: document.getElementById('pr-omr').checked,
+        qp: document.getElementById('pr-qp').checked, ak: document.getElementById('pr-ak').checked,
+        order: (document.querySelector('input[name="pr-order"]:checked') || {}).value || 'type'
+    };
+    if (!o.att && !o.omr && !o.qp && !o.ak) return alert('Tick at least one item.');
+    try { localStorage.setItem(PR_OPTS_KEY, JSON.stringify(o)); } catch (e) { }
+    const date = document.getElementById('seating-exam-date').value;
+    const room = roomsDatabase.find(r => r.id === activeRoomId);
+    if (!date || !room) return alert("Select an exam date and active room first.");
+    const shifted = getShiftedRoomName(room.name);
+    const seats = Object.keys(currentAllocations)
+        .filter(id => id.startsWith(`${shifted}-`) && currentAllocations[id] && currentAllocations[id].className)
+        .sort(omrSeatOrder).map(seatId => ({ seatId, stu: currentAllocations[seatId] }));
+    if (!seats.length) return alert(`No students are seated in ${room.name}.`);
+
+    // papers missing? (same check as the room paper button)
+    if (o.qp) {
+        const missing = new Set();
+        seats.forEach(({ stu }) => {
+            if (omrOptionalPaperOf(stu)) return;
+            const papers = seatPapersToCheck(stu);
+            if (!papers.length) missing.add(`Class ${stu.className} Sec ${stu.section} (No subjects mapped)`);
+            else papers.forEach(p => { if (!p.hasQp && p.mode !== 'Online') missing.add(`Class ${stu.className} Sec ${stu.section} (${p.subject})`); });
+        });
+        if (missing.size) return alert(`🚨 CANNOT PRINT: question papers missing\n\n- ${[...missing].join('\n- ')}\n\nUpload them in the Exam Manager (if you just uploaded, press F5 here).`);
+    }
+
+    document.getElementById('pr-modal').remove();
+    const w = window.open('', '_blank');           // opened now so the pop-up blocker allows it
+    if (w) w.document.write('<p style="font:16px sans-serif;padding:30px">Making the room print…</p>');
+    const modal = document.getElementById('cloud-loading-modal'), modalText = document.getElementById('cloud-loading-text');
+    const say = (t) => { if (modalText) modalText.innerText = t; };
+    if (modal) modal.classList.replace('hidden', 'flex');
+    const notes = [];
+    try {
+        const { PDFDocument, rgb } = window.PDFLib;
+        const parts = {};     // name -> { doc, map: [{ seatId, from, count }], oneSided }
+
+        // OMR sheets (also gives the paper codes for the attendance sheet)
+        let omrRes = null;
+        if (o.omr || o.att) { say('Reading answer keys…'); omrRes = await omrBuildSheets(seats.map(s => s.seatId), date); }
+        if (o.omr) {
+            if (omrRes.useOld) {
+                say('Making OMR sheets on the cloud…');
+                const online = seats.filter(({ stu }) => seatPapersToCheck(stu).some(p => p.mode === 'Online')).map(s => s.seatId);
+                const r = await prCloud({ center: activeCenter, date, roomName: shifted, type: 'omr', ...(online.length ? { skipSeatIds: online } : {}) });
+                parts.omr = { doc: await PDFDocument.load(await prFetchBytes(r.url)), map: (r.pageMap || []).filter(x => x.seatId), oneSided: true };
+            } else {
+                if (omrRes.problems.length) throw new Error(`OMR sheets:\n- ${omrRes.problems.slice(0, 12).join('\n- ')}`);
+                if (omrRes.warnings && omrRes.warnings.length) notes.push(`${omrRes.warnings.length} student(s) have no optional subject set: only the common OMR sheet.`);
+                if (omrRes.sheets.length) {
+                    const bytes = await MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`));
+                    parts.omr = { doc: await PDFDocument.load(bytes), map: omrRes.sheets.map((sh, i) => ({ seatId: sh.seatId, from: i, count: 1 })), oneSided: true };
+                }
+                if (omrRes.skippedOnline) notes.push(`${omrRes.skippedOnline} online-exam student(s): no OMR sheet.`);
+            }
+        }
+        // question papers (+ optional papers), made fresh on the cloud
+        if (o.qp) {
+            say('Stamping question papers on the cloud… (big rooms take up to a minute)');
+            const r = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'normal' });
+            parts.qp = { doc: await PDFDocument.load(await prFetchBytes(r.url)), map: r.pageMap || [], oneSided: false };
+            if (r.optionalSeats) {
+                say('Stamping optional papers…');
+                const r2 = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'optional' });
+                if (r2.missingOptional && r2.missingOptional.length) notes.push(`Optional paper not uploaded: ${r2.missingOptional.join(', ')}`);
+                if (r2.url) parts.opt = { doc: await PDFDocument.load(await prFetchBytes(r2.url)), map: r2.pageMap || [], oneSided: false };
+            }
+        }
+        // attendance sheet
+        if (o.att) {
+            say('Making the attendance sheet…');
+            const codes = {};
+            ((omrRes && omrRes.sheets) || []).forEach(sh => { const l = codes[sh.seatId] = codes[sh.seatId] || []; if (sh.data.paperCode && !l.includes(sh.data.paperCode)) l.push(sh.data.paperCode); });
+            const codeOf = (s) => (codes[s.seatId] || []).join(' + ') || omrPapersForStudent(s.stu).papers.map(p => p.subject).join(' + ');
+            parts.att = { doc: await prAttendancePdf(room, date, seats, codeOf), oneSided: false };
+            parts.att.map = [{ seatId: null, from: 0, count: parts.att.doc.getPageCount() }];
+        }
+        // answer key chits
+        if (o.ak) {
+            say('Making answer key chits…');
+            const akDoc = await printRoomAnswerKeys(true);
+            if (akDoc) parts.ak = { doc: akDoc, map: [{ seatId: null, from: 0, count: akDoc.getPageCount() }], oneSided: true };
+            else notes.push('No answer key chits: no uploaded answer key for this room.');
+        }
+        if (!Object.keys(parts).length) throw new Error('Nothing to print for this room.');
+
+        // put it together
+        say('Putting the room file together…');
+        const out = await PDFDocument.create();
+        const copied = {};
+        for (const k of Object.keys(parts)) copied[k] = await out.copyPages(parts[k].doc, parts[k].doc.getPageIndices());
+        const add = (k, from, count) => {
+            const P = parts[k];
+            for (let i = from; i < from + count; i++) {
+                const pg = copied[k][i]; if (!pg) continue;
+                out.addPage(pg);
+                if (P.oneSided) {                                    // empty back: nothing printed behind an OMR / chit
+                    const { width, height } = pg.getSize();
+                    const b = out.addPage([width, height]); b.drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: rgb(1, 1, 1) });
+                    if (pg.getRotation().angle) b.setRotation(pg.getRotation());
+                }
+            }
+        };
+        const addAll = (k) => { if (parts[k]) add(k, 0, parts[k].doc.getPageCount()); };
+        const addSeat = (k, seatId) => { if (parts[k]) parts[k].map.filter(x => x.seatId === seatId).forEach(x => add(k, x.from, x.count)); };
+        const addShared = (k) => { if (parts[k]) parts[k].map.filter(x => !x.seatId).forEach(x => add(k, x.from, x.count)); };
+        addAll('att');
+        if (o.order === 'student') {
+            addShared('qp'); addShared('opt');                    // shared copies (A4 half split): not one per seat
+            seats.forEach(({ seatId }) => { addSeat('omr', seatId); addSeat('qp', seatId); addSeat('opt', seatId); });
+            // anything the map could not place (safety): at the end of its block
+            ['omr', 'qp', 'opt'].forEach(k => { if (!parts[k]) return; const known = new Set(seats.map(s => s.seatId)); parts[k].map.filter(x => x.seatId && !known.has(x.seatId)).forEach(x => add(k, x.from, x.count)); });
+        } else { addAll('omr'); addAll('qp'); addAll('opt'); }
+        addAll('ak');
+
+        MinervaPrintGuide.setPrefs(out, { duplex: true });
+        const sizes = { a3: 0, a4: 0 };
+        out.getPages().forEach(pg => { const { width, height } = pg.getSize(); const big = Math.max(width, height); if (Math.abs(big - 1190.55) < 40) sizes.a3++; else sizes.a4++; });
+        const bytes = await out.save();
+        const fileName = `Room ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        if (w) { w.document.title = fileName; w.location.href = url; }
+        const a = document.createElement('a'); a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30 * 60 * 1000);
+        MinervaPrintGuide.show('room', { paperSizes: sizes, notes });
+    } catch (e) {
+        console.error(e); if (w) w.close();
+        alert('🚨 Could not make the room print\n\n' + e.message);
+    } finally {
+        if (modal) modal.classList.replace('flex', 'hidden');
+        say('Stamping student details onto the uploaded PDFs. This will take a few seconds.');
+    }
+}
+
+// returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
+async function printRoomAnswerKeys(returnDoc) {
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
@@ -3796,7 +4055,7 @@ async function printRoomAnswerKeys() {
         }
     });
 
-    if (Object.keys(printGroups).length === 0) return alert("No valid subjects mapped for students in this room.");
+    if (Object.keys(printGroups).length === 0) { if (returnDoc) throw new Error("Answer keys: no valid subjects mapped for students in this room."); return alert("No valid subjects mapped for students in this room."); }
 
     const btn = document.getElementById('btn-room-ak');
     const orig = btn.innerHTML;
@@ -3820,6 +4079,7 @@ async function printRoomAnswerKeys() {
 
         if (missingUploads.size > 0) {
             const missingList = Array.from(missingUploads).join('\n- ');
+            if (returnDoc) throw new Error(`Answer keys missing for:\n- ${missingList}`);
             alert(`🚨 CANNOT PRINT ANSWER KEYS\n\nThe Answer Keys for the following sections are missing:\n\n- ${missingList}\n\nPlease upload them in the Exam Manager to proceed.`);
             btn.innerHTML = orig;
             btn.disabled = false;
@@ -3992,11 +4252,13 @@ async function printRoomAnswerKeys() {
         });
 
         if (!chitsFound) {
+            if (returnDoc) return null;
             alert("No uploaded answer keys found for the subjects allocated in this room.");
             return;
         }
 
         // Compile and output the PDF
+        if (returnDoc) return pdfDoc;
         if (window.MinervaPrintGuide) MinervaPrintGuide.setPrefs(pdfDoc, { duplex: false });
         const pdfBytes = await pdfDoc.save();
         if (window.MinervaPrintGuide) MinervaPrintGuide.show('ak');
@@ -4007,6 +4269,7 @@ async function printRoomAnswerKeys() {
 
     } catch (e) {
         console.error("Error generating answer keys:", e);
+        if (returnDoc) throw e;
         alert("Failed to generate answer keys: " + e.message);
     } finally {
         btn.innerHTML = orig;

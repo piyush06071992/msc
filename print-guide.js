@@ -18,6 +18,11 @@
         const sz = (info && info.paperSizes) || {};
         if (kind === 'omr') return { title: 'OMR sheets', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'One side only'], ['Size', 'Actual size / 100% (never "Fit")']], note: 'The bubbles must keep their exact size, or the scanner cannot read them.' };
         if (kind === 'ak') return { title: 'Answer key chits', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'One side only (they are cut)'], ['Size', 'Actual size / 100%']] };
+        if (kind === 'room') return {
+            title: 'Room print: everything in one file', mixed: sz.a3 > 0 && sz.a4 > 0,
+            rows: [['Paper', sz.a3 > 0 && sz.a4 > 0 ? 'Choose paper source by PDF page size (A4 tray + A3 tray, tray = Auto)' : (sz.a3 > 0 ? 'A3' : 'A4')], ['Orientation', 'Auto portrait / landscape'], ['Sides', 'Both sides, flip on long edge'], ['Size', 'Actual size / 100%']],
+            note: [`${sz.a4 || 0} A4 page(s)${sz.a3 ? ` and ${sz.a3} A3 page(s)` : ''}. OMR sheets and answer key chits have an EMPTY back page on purpose, so the whole file is one both-sides print.`].concat((info && info.notes) || []).join(' ')
+        };
         const a3 = sz.a3 > 0, a4 = sz.a4 > 0;
         if (a3 && a4) return {
             title: 'Question papers: A3 booklets + A4 papers (mixed)', mixed: true,
