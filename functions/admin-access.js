@@ -45,10 +45,12 @@ function createAdminAccess({ admin, clock = () => Date.now() }) {
             return t;
         } catch (e) { return null; }
     }
+    // a field typed by hand in the console: "name", "Name", "name " ... all count
+    const field = (d, key) => { const k = Object.keys(d || {}).find(x => x.trim().toLowerCase() === key); return k ? clean(d[k], 120) : ""; };
     // the access of one login: { role: 'owner' | 'subadmin', ... } or null
     async function roleOf(uid) {
         const o = await db.collection("owners").doc(uid).get();
-        if (o.exists) { const d = o.data() || {}; return { role: "owner", name: d.name || "", email: d.email || "", branches: ["ALL"], mustChangePassword: false }; }
+        if (o.exists) { const d = o.data() || {}; return { role: "owner", name: field(d, "name"), email: field(d, "email"), branches: ["ALL"], mustChangePassword: false }; }
         const s = await db.collection("sub_admins").doc(uid).get();
         if (s.exists && s.data().active === true) {
             const d = s.data();
@@ -81,7 +83,7 @@ function createAdminAccess({ admin, clock = () => Date.now() }) {
     // ---------- owner ----------
     async function list() {
         const [ow, sa] = await Promise.all([db.collection("owners").get(), db.collection("sub_admins").get()]);
-        const owners = ow.docs.map(d => ({ uid: d.id, name: d.data().name || "", email: d.data().email || "" }));
+        const owners = ow.docs.map(d => ({ uid: d.id, name: field(d.data(), "name"), email: field(d.data(), "email") }));
         const known = new Set([...ow.docs.map(d => d.id), ...sa.docs.map(d => d.id)]);
         const users = {};
         const others = [];

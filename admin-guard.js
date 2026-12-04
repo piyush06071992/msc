@@ -16,8 +16,8 @@
 
     const role = get('minervaAdminRole');
     const adminSession = get('minervaAdminAuth') === 'true';
-    let delegated = !!get('minervaDelegatedAdmin') || !!get('minervaActiveStaff');
-    try { delegated = delegated || !!localStorage.getItem('minervaActiveStaff'); } catch (e) { }
+    // a teacher who opened an admin screen through their own access (attendance / exam pages set this flag)
+    const delegated = !!get('minervaDelegatedAdmin');
 
     function toLogin(msg) {
         try { SS.clear(); } catch (e) { }
