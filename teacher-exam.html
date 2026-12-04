@@ -22,9 +22,9 @@
     <script src="paper-mapping-view.js?v=2"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="answer-key-editor.js?v=4"></script>
+    <script src="answer-key-editor.js?v=5"></script>
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
-    <script src="paper-layout.js?v=1"></script>
+    <script src="paper-layout.js?v=2"></script>
     <script>
         // optional-subject paper (IT / P.ED ...): only students with that optional subject write it
         function teTakesOptSub(pg, stu, branch) {
@@ -4208,6 +4208,7 @@ let secCodes = r.packets.map(p => {
                             <button onclick="window.open('${p.url}', '_blank')" class="bg-white border border-slate-200 text-slate-600 hover:text-blue-600 hover:border-blue-300 px-3 py-2 rounded-lg font-black text-[10px] uppercase transition-colors shadow-sm">👁️ View</button>
                             ${p.omrUrl ? `<button onclick="window.open('${p.omrUrl}', '_blank')" class="bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white px-3 py-2 rounded-lg font-black text-[10px] uppercase">⭕ OMR</button>` : ''}
                             ${subjective ? '' : `<button onclick="coordOpenKey('${p.storagePath}')" class="bg-amber-500 hover:bg-amber-400 text-slate-900 px-3 py-2 rounded-lg font-black text-[10px] uppercase">${keyOf[p.storagePath] ? (window.teExamEditor ? '🔑 Edit key' : '🔑 View key') : '🔑 Add answer key'}</button>`}
+                            <button onclick="replaceCoordinatorPaper('${p.storagePath}', '${date}', '${code}')" class="bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-600 hover:text-white px-3 py-2 rounded-lg font-black text-[10px] uppercase" title="Put a new PDF in place of this one. The answer key stays.">🔁 Replace PDF</button>
                             <button onclick="deleteCoordinatorPaper('${p.storagePath}', '${date}', '${code}')" class="bg-white border border-slate-200 text-slate-600 hover:text-rose-600 hover:border-rose-300 hover:bg-rose-50 px-3 py-2 rounded-lg font-black text-[10px] uppercase transition-colors shadow-sm">🗑️ Delete</button>
                         </div>
                     </div>
@@ -4218,6 +4219,29 @@ let secCodes = r.packets.map(p => {
             }
         }
 
+        // new PDF in place of the uploaded one (Print Format chosen above); answer key and sections stay
+        function replaceCoordinatorPaper(storagePath, date, code) {
+            const sel = document.getElementById('coord-upload-layout');
+            const layout = (sel && sel.value) || 'A4_STANDARD';
+            const name = sel && sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : layout;
+            if (!confirm(`Replace this paper with a new PDF?\n\nPrint format: ${name}\n(change "Print Format" above first if needed)\n\nThe answer key and all sections stay as they are.`)) return;
+            const inp = document.createElement('input');
+            inp.type = 'file'; inp.accept = 'application/pdf';
+            inp.onchange = async () => {
+                const file = inp.files[0]; if (!file) return;
+                if (file.type !== 'application/pdf') return alert('Only PDF files are allowed.');
+                const listDiv = document.getElementById('coord-uploaded-list');
+                listDiv.innerHTML = '<div class="text-center py-6"><span class="loader border-t-indigo-600"></span><p class="text-[10px] font-bold text-slate-400 mt-2 uppercase tracking-widest">Formatting & replacing...</p></div>';
+                try {
+                    const n = await MinervaPaperLayout.replaceEverywhere(storagePath, file, layout);
+                    alert(`✅ Paper replaced (${name}) for ${n} section record(s). The answer key is kept.`);
+                } catch (e) { console.error(e); alert('Replace failed: ' + e.message); }
+                loadCoordUploadedPapers(date, code);
+                coordRefreshStatus();
+            };
+            inp.click();
+        }
+
         async function deleteCoordinatorPaper(storagePath, date, code) {
             if (!confirm("🚨 Are you sure you want to delete this master paper? It will be removed for ALL sections linked to this code.")) return;
             
@@ -4225,31 +4249,8 @@ let secCodes = r.packets.map(p => {
             listDiv.innerHTML = '<div class="text-center py-6"><span class="loader border-t-rose-600"></span><p class="text-[10px] font-bold text-slate-400 mt-2 uppercase tracking-widest">Deleting...</p></div>';
 
             try {
-                const prefix = ExamCtx.prefix();
-                
-                // 1. Find all firestore records pointing to this exact physical file
-                const snap = await db.collection(prefix + "question_papers")
-                    .where("storagePath", "==", storagePath)
-                    .get();
-
-                const batch = db.batch();
-                let omrPath = '';
-                snap.forEach(doc => {
-                    if (doc.data().omrStoragePath) omrPath = doc.data().omrStoragePath;
-                    batch.delete(doc.ref);
-                });
-                
-                // 2. Execute batch delete of database records
-                await batch.commit();
-
-                // 3. Delete the physical file from Firebase Storage
-                try {
-                    await firebase.storage().ref(storagePath).delete();
-                    if (omrPath) await firebase.storage().ref(omrPath).delete();
-                } catch (storageErr) {
-                    console.warn("File might already be deleted from storage or missing:", storageErr);
-                }
-
+                // every record of this file in EVERY branch, then the file (paper-layout.js). The answer key is kept.
+                await MinervaPaperLayout.deleteEverywhere(storagePath);
                 alert("✅ Master paper deleted successfully.");
             } catch (e) {
                 console.error("Error deleting paper:", e);

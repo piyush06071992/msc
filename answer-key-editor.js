@@ -240,7 +240,9 @@ async function deleteMasterUploadBatch(groupKey) {
         });
         await batch.commit();
 
-        if (group.qpPath) await firebase.storage().ref(group.qpPath).delete().catch(e => console.log("Storage QP delete error:", e));
+        // a shared (coordinator) paper also has records in the other branches: delete them too, then the file
+        if (group.qpPath && window.MinervaPaperLayout && MinervaPaperLayout.deleteEverywhere) await MinervaPaperLayout.deleteEverywhere(group.qpPath);
+        else if (group.qpPath) await firebase.storage().ref(group.qpPath).delete().catch(e => console.log("Storage QP delete error:", e));
         if (group.omrPath) await firebase.storage().ref(group.omrPath).delete().catch(e => console.log("Storage OMR delete error:", e));
 
         alert("✅ Master batch and physical files successfully deleted.");
@@ -248,6 +250,28 @@ async function deleteMasterUploadBatch(groupKey) {
     } catch (e) {
         alert("Delete failed: " + e.message);
     }
+}
+
+// new PDF in place of a batch's paper (all branches); the answer key stays linked
+function replaceMasterUploadPdf(groupKey) {
+    const group = window._masterUploadGroups[groupKey];
+    if (!group || !group.qpPath) return alert('This batch has no question paper file.');
+    const sel = document.getElementById('rep-layout-' + groupKey);
+    const layout = (sel && sel.value) || group.layout || 'A4_STANDARD';
+    const name = sel && sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : layout;
+    if (!confirm(`Replace this paper with a new PDF?\n\nPrint format: ${name}\n\nThe answer key and all linked sections (every branch) stay as they are.`)) return;
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = 'application/pdf';
+    inp.onchange = async () => {
+        const file = inp.files[0]; if (!file) return;
+        if (file.type !== 'application/pdf') return alert('Only PDF files are allowed.');
+        try {
+            const n = await MinervaPaperLayout.replaceEverywhere(group.qpPath, file, layout);
+            alert(`✅ Paper replaced (${name}) for ${n} section record(s). The answer key is kept.`);
+        } catch (e) { console.error(e); alert('Replace failed: ' + e.message); }
+        akRefreshList();
+    };
+    inp.click();
 }
 
 async function removeSingleTargetFromMaster(groupKey, docId) {
