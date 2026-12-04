@@ -1,23 +1,22 @@
 // =====================================================================================
-// ONE-TIME FIX — papers uploaded by coordinators BEFORE the shared layout fix.
-// They were saved as the plain A4 PDF although "A3 booklet" (or A5 booklet) was chosen,
-// and A4 papers were not padded to an even page count.
+// ONE-TIME FIX — coordinator papers uploaded BEFORE the shared layout fix.
+// A coordinator who chose "A3 booklet" (or A5 booklet) got the plain A4 PDF saved.
 //
-// HOW TO RUN
-//   1. Open admin-exam.html (logged in as owner / admin).
-//   2. Press F12 → Console. If Chrome asks, type:  allow pasting
-//   3. Paste ALL of this file and press Enter.  → DRY RUN: it only LISTS what it would fix.
-//   4. To really fix, run:   await fixPaperLayouts({ apply: true })
+// SAFE BY DESIGN
+//   • ONLY papers uploaded with "A3 booklet" / "A5 booklet" chosen are looked at
+//   • papers uploaded with "A4 standard" / "A4 half split" are NEVER changed
+//   • a paper that is already an A3/A5 booklet (all admin uploads, papers already fixed) is skipped
+//   • the original file is kept (…_ORIGINAL.pdf); the converted file goes to the same place,
+//     so answer keys stay linked; every section using it (all branches) gets the new link
 //
-// What it does (all branches, exam dates from today on; another start: { from: '2026-12-01' }):
-//   • every uploaded paper whose file is NOT yet in its layout is converted with paper-layout.js
-//     (exactly the same code as every upload now)
-//   • the original file is kept next to it (…_ORIGINAL.pdf) as a backup
-//   • the converted file is written at the SAME place, so answer keys stay linked
-//   • every section that uses the file gets the new link
-// Papers already in the right layout (all admin uploads) are never touched.
+// HOW TO RUN (admin-exam.html → F12 → Console; if Chrome asks, type: allow pasting)
+//   1. load + DRY RUN (only lists):
+//        s=document.createElement('script');s.src='/tools/fix-paper-layouts.console.js?'+Date.now();document.head.appendChild(s)
+//   2. fix them:          await fixPaperLayouts({ apply: true })
+//   Earlier dates too:    await fixPaperLayouts({ apply: true, from: '2026-12-01' })
+//   Only one date:        await fixPaperLayouts({ apply: true, from: '2026-12-07', to: '2026-12-07' })
 // =====================================================================================
-window.fixPaperLayouts = async function ({ apply = false, from = null } = {}) {
+window.fixPaperLayouts = async function ({ apply = false, from = null, to = null } = {}) {
     if (!window.MinervaPaperLayout || !window.PDFLib) { console.error('Open admin-exam.html first (paper-layout.js not loaded).'); return; }
     const today = from || new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     const storage = firebase.storage();
@@ -27,6 +26,7 @@ window.fixPaperLayouts = async function ({ apply = false, from = null } = {}) {
 
     // 1. all paper docs of every branch, grouped by file
     const files = {};      // storagePath -> { layout, docs: [ref, ...], url, label }
+    const skippedA4 = new Set();
     for (const b of branches) {
         const code = MinervaContext.branchCode(b);
         const col = (ExamCtx.prefixOf ? ExamCtx.prefixOf(code) : MinervaContext.sessionDataPrefix(b, MinervaContext.currentSession(b).session)) + 'question_papers';
@@ -34,13 +34,16 @@ window.fixPaperLayouts = async function ({ apply = false, from = null } = {}) {
         snap.forEach(d => {
             const x = d.data();
             if (!x.storagePath || !x.url) return;
+            if (to && x.date > to) return;
+            if (!MinervaPaperLayout.BOOKLETS.includes(x.layout)) { skippedA4.add(x.storagePath); return; }   // A4 standard / half split: never touched
             const f = files[x.storagePath] = files[x.storagePath] || { layout: x.layout || 'A4_STANDARD', docs: [], url: x.url, label: '' };
             f.docs.push(d.ref);
             f.label = `${x.date} · ${x.uploadedBy || '?'} · ${x.layout || 'A4_STANDARD'} · ${x.className}-${x.section}${f.docs.length > 1 ? ' +' + (f.docs.length - 1) : ''} · ${x.fileName || ''}`;
         });
     }
     const all = Object.entries(files);
-    console.log(`📄 ${all.length} paper file(s) from ${today} in ${branches.length} branch(es). Checking…`);
+    skippedA4.forEach(p => { if (files[p]) skippedA4.delete(p); });
+    console.log(`📄 ${all.length} A3/A5 booklet paper file(s) from ${today}${to ? ' to ' + to : ''} in ${branches.length} branch(es) to check. ${skippedA4.size} A4 paper file(s) left as they are.`);
 
     const todo = [], problems = [];
     for (const [path, f] of all) {
@@ -52,9 +55,9 @@ window.fixPaperLayouts = async function ({ apply = false, from = null } = {}) {
         } catch (e) { problems.push(`${f.label}: ${e.message}`); }
     }
     if (!apply) {
-        console.log(`\nDRY RUN: ${todo.length} file(s) need fixing, ${all.length - todo.length - problems.length} already fine, ${problems.length} could not be read.`);
+        console.log(`\nDRY RUN: ${todo.length} booklet file(s) are still plain A4 and need converting, ${all.length - todo.length - problems.length} already correct booklets, ${problems.length} could not be read. A4 papers: not touched.`);
         problems.forEach(p => console.warn('⚠️', p));
-        if (todo.length) console.log('To fix them now run:   await fixPaperLayouts({ apply: true' + (from ? `, from: '${from}'` : '') + ' })');
+        if (todo.length) console.log('To fix them now run:   await fixPaperLayouts({ apply: true' + (from ? `, from: '${from}'` : '') + (to ? `, to: '${to}'` : '') + ' })');
         return { todo: todo.length, problems };
     }
 
