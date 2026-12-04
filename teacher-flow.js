@@ -54,24 +54,25 @@
             if (o.id) TF.setShown(o.id);
             const show = () => {
                 const old = document.getElementById('tf-card'); if (old) old.remove();
+                const esc = (x) => String(x || '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+                // a clear popup in the middle of the screen (dark background), big buttons for a phone
                 const el = document.createElement('div');
                 el.id = 'tf-card';
-                el.setAttribute('role', 'status');
-                el.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483000;width:min(440px,calc(100vw - 32px));' +
-                    'background:#fff;border:2px solid #6366f1;border-radius:18px;box-shadow:0 18px 40px rgba(15,23,42,.35);padding:14px 16px;font-family:inherit;';
-                const esc = (s) => String(s || '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
-                el.innerHTML = `<div style="display:flex;gap:10px;align-items:flex-start">
-                        <div style="font-size:26px;line-height:1">${esc(o.icon || '✅')}</div>
-                        <div style="flex:1;min-width:0">
-                            <div style="font-weight:900;font-size:14px;color:#0f172a">${esc(o.title)}</div>
-                            ${o.text ? `<div style="font-weight:700;font-size:12px;color:#475569;margin-top:3px">${esc(o.text)}</div>` : ''}
-                            <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-                                ${o.go ? `<a id="tf-go" href="${esc(o.go.href)}" style="flex:1;min-width:150px;text-align:center;background:#4f46e5;color:#fff;font-weight:900;font-size:12px;padding:10px 12px;border-radius:12px;text-decoration:none">${esc(o.go.label)}</a>` : ''}
-                                <button id="tf-later" type="button" style="background:#f1f5f9;color:#475569;font-weight:900;font-size:12px;padding:10px 14px;border-radius:12px;border:0;cursor:pointer">${o.go ? 'Later' : 'OK'}</button>
-                            </div>
+                el.setAttribute('role', 'dialog');
+                el.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.72);display:flex;align-items:center;justify-content:center;padding:16px;font-family:inherit;';
+                el.innerHTML = `<div style="background:#fff;border-radius:24px;width:min(420px,100%);box-shadow:0 25px 60px rgba(0,0,0,.45);overflow:hidden;text-align:center">
+                        <div style="background:linear-gradient(135deg,#4f46e5,#7c3aed);padding:22px 18px 18px">
+                            <div style="font-size:46px;line-height:1">${esc(o.icon || '✅')}</div>
+                            <div style="font-weight:900;font-size:18px;color:#fff;margin-top:10px;line-height:1.3">${esc(o.title)}</div>
+                        </div>
+                        <div style="padding:18px">
+                            ${o.text ? `<div style="font-weight:800;font-size:15px;color:#1e293b;line-height:1.45">${esc(o.text)}</div>` : ''}
+                            ${o.go ? `<a id="tf-go" href="${esc(o.go.href)}" style="display:block;margin-top:16px;background:#4f46e5;color:#fff;font-weight:900;font-size:16px;padding:16px;border-radius:16px;text-decoration:none;box-shadow:0 8px 20px rgba(79,70,229,.4)">${esc(o.go.label)}</a>` : ''}
+                            <button id="tf-later" type="button" style="display:block;width:100%;margin-top:10px;background:#f1f5f9;color:#475569;font-weight:900;font-size:14px;padding:13px;border-radius:14px;border:0;cursor:pointer">${o.go ? 'Later' : 'OK'}</button>
                         </div></div>`;
                 document.body.appendChild(el);
                 el.querySelector('#tf-later').onclick = () => el.remove();
+                el.addEventListener('click', (e) => { if (e.target === el) el.remove(); });
             };
             // wait until a "saved" popup on the page is closed, so the card is not hidden behind it
             const blocked = () => { const m = o.waitFor && document.querySelector(o.waitFor); if (!m) return false; const st = getComputedStyle(m); return st.display !== 'none' && !m.classList.contains('hidden'); };
@@ -91,15 +92,11 @@
             if (!otherDone && o.otherDone) { try { otherDone = !!(await o.otherDone()); } catch (e) { otherDone = false; } if (otherDone) TF.mark(other, c, s, sub); }
             const label = `${c} ${s} · ${sub}`.replace(/\s+/g, ' ').trim();
             const thanks = from === 'att' ? 'Attendance saved — thanks!' : 'Lesson planner saved — thanks!';
-            if (!otherDone) {
-                if (TF.inWindow(sess)) {
-                    return TF.card({ id: `${from}>${other}|${key(c, s, sub)}`, icon: '✅', title: thanks, waitFor: o.waitFor,
-                        text: `Next: ${other === 'plan' ? 'lesson planner' : 'attendance'} for ${label}`,
-                        go: { label: other === 'plan' ? '📘 Open lesson planner →' : '📋 Mark attendance →', href: o.otherHref } });
-                }
-                return TF.card({ id: `${from}>today|${key(c, s, sub)}`, icon: '✅', title: thanks, waitFor: o.waitFor,
-                    text: `${other === 'plan' ? 'Lesson planner' : 'Attendance'} for ${label} is still pending.`,
-                    go: { label: "📋 Today's list →", href: 'teacher-portal.html#todays-schedule-card' } });
+            if (!otherDone) {          // always straight to the other page (attendance / planner) of this class
+                const late = sess && !TF.inWindow(sess);
+                return TF.card({ id: `${from}>${other}|${key(c, s, sub)}`, icon: '✅', title: thanks, waitFor: o.waitFor,
+                    text: `Next: ${other === 'plan' ? 'fill the lesson planner' : 'mark attendance'} for ${label}${late ? ' (still pending)' : ''}.`,
+                    go: { label: other === 'plan' ? '📘 Open lesson planner →' : '📋 Mark attendance →', href: o.otherHref } });
             }
             if (!(sess && TF.isLast(sess) && !TF.has('report', 'day', '', ''))) {
                 return TF.card({ id: `both|${key(c, s, sub)}`, icon: '✅', title: thanks, waitFor: o.waitFor, text: `Attendance and lesson planner are both done for ${label}.` });
