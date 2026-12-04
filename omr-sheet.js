@@ -141,7 +141,8 @@
                 if (k < n - 1) { const dot = from + slot * (k + 1); fixed.push(rot ? { t: 'circle', cx: at - (rot < 0 ? 0.55 : -0.55), cy: dot, r: 0.35, fill: '#000' } : { t: 'circle', cx: dot, cy: at - 0.55, r: 0.35, fill: '#000' }); }
             }
         };
-        run(SY0 + 2, SY1 - 2, SX0, -90);          // left side only (reads bottom to top)
+        // left side only, ONCE, in the middle (reads bottom to top)
+        fixed.push({ t: 'text', x: SX0, y: (SY0 + SY1) / 2, s: brandText, size: BS * 1.25, bold: true, fill: '#000', anchor: 'middle', maxW: SY1 - SY0 - 20, rot: -90 });
         // written fields, pre-printed with the student's details
         const field = (label, x, y, w, h, val) => {
             fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });
