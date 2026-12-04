@@ -371,11 +371,19 @@ function handleExcelFileSelect(e) {
 
 // ---- find the answer key inside a tab: a column 1, 2, 3 … with the answer (1–6 / A–F) in the next column ----
 const AK_OPTION = /^([1-6]|[A-Fa-f])$/;
+const AK_ANSWER = /^([A-Fa-f]|-?\d{1,5}(\.\d+)?)$/;          // an option, or a numeric answer (not a phone number)
+// all cells from Excel row 1 / column A, so rows[r] is Excel row r+1 even when the sheet starts with empty rows
+function akRows(ws) {
+    const ref = ws && ws['!ref'];
+    if (!ref) return [];
+    const r = XLSX.utils.decode_range(ref); r.s.r = 0; r.s.c = 0;
+    return XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', range: XLSX.utils.encode_range(r) });
+}
 function akColLetter(i) { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
 function akGuessLayout(sheetName) {
     const ws = window._loadedWorkbook && window._loadedWorkbook.Sheets[sheetName];
     if (!ws) return null;
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    const rows = akRows(ws);
     let best = null;
     const width = Math.min(60, rows.reduce((m, r) => Math.max(m, (r || []).length), 0));
     for (let c = 0; c + 1 < width; c++) {
@@ -385,7 +393,7 @@ function akGuessLayout(sheetName) {
             let n = 0;
             while (r + n < rows.length) {
                 const row = rows[r + n] || [];
-                if (parseInt(row[c]) !== n + 1 || !AK_OPTION.test(String(row[c + 1]).trim())) break;
+                if (parseInt(row[c]) !== n + 1 || !AK_ANSWER.test(String(row[c + 1]).trim())) break;
                 n++;
             }
             if (n >= 5 && (!best || n > best.count)) best = { startRow: r + 1, qCol: akColLetter(c), ansCol: akColLetter(c + 1), count: n };
@@ -405,7 +413,7 @@ function akSheetChanged(auto) {
         hint.innerText = `✅ Answer key found here: ${g.count} questions (Q.No in column ${g.qCol}, answers in ${g.ansCol}, from row ${g.startRow}). Check and click Extract.`;
     } else {
         hint.className = 'text-[11px] font-bold mt-1.5 text-amber-700';
-        hint.innerText = auto ? '⚠️ No tab looks like an answer key (Q.No 1, 2, 3… with answers 1–4 / A–D). Choose the tab and enter the row and columns yourself.'
+        hint.innerText = auto ? '⚠️ No tab looks like an answer key (Q.No 1, 2, 3… with answers A–D / 1–4 / numbers). Choose the tab and enter the row and columns yourself.'
                               : '⚠️ This tab does not look like an answer key. Check the tab, or enter the row and columns yourself.';
     }
     hint.classList.remove('hidden');
@@ -435,7 +443,7 @@ function parseExcelAnswerKey() {
     const ansColIdx = colLetterToIndex(ansColLetter);
 
     const worksheet = window._loadedWorkbook.Sheets[sheetName];
-    const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+    const rows = akRows(worksheet);
 
     let globalAnswers = {};
     let count = 0;
@@ -462,8 +470,8 @@ function parseExcelAnswerKey() {
         return alert("No valid answers found using these coordinates. Please check your start row and column letters.");
     }
     // names, phone numbers… instead of options → most likely the wrong tab or column
-    const notOption = Object.values(globalAnswers).filter(a => !AK_OPTION.test(a)).length;
-    if (notOption > count * 0.2 && !confirm(`${notOption} of ${count} answers are not options like 1–4 or A–D (for example "${Object.values(globalAnswers).find(a => !AK_OPTION.test(a))}").\n\nThis may be the wrong tab or column. Continue anyway?`)) return;
+    const notOption = Object.values(globalAnswers).filter(a => !AK_ANSWER.test(a)).length;
+    if (notOption > count * 0.2 && !confirm(`${notOption} of ${count} answers are not options like 1–4 or A–D (for example "${Object.values(globalAnswers).find(a => !AK_ANSWER.test(a))}").\n\nThis may be the wrong tab or column. Continue anyway?`)) return;
 
     // Build Preview HTML numerically
     let previewHtml = '';
