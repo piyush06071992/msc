@@ -2456,6 +2456,41 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 };
                 schedCodes.forEach((c, i) => parseValidSched(schedSnaps[i], c));
 
+                // current HOD short codes (same lookup as admin-exam's paper group engine):
+                // "date|class|section|SUBJECT" -> newest shortCode. A saved group whose codes no longer
+                // match is an OLD grouping and must not hide the current one.
+                const mapSnaps = await Promise.all(schedCodes.map(c => db.collection(ExamCtx.prefixOf(c)+"exam_mappings").where("date", "in", myDates).get().catch(()=>({forEach:()=>{}}))));
+                const nnK = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+                const curCode = {};
+                mapSnaps.forEach(ms => ms.forEach(doc => {
+                    const m = doc.data();
+                    const subject = String(m.subject || '').trim().toUpperCase();
+                    if (!subject || !m.date) return;
+                    const rec = { code: String(m.shortCode || '').trim(), ts: m.timestamp || 0 };
+                    const put = (cName, sName) => {
+                        if (!cName || !sName) return;
+                        const k = `${m.date}|${nnK(cName)}|${nnK(sName)}|${subject}`;
+                        if (!curCode[k] || curCode[k].ts <= rec.ts) curCode[k] = rec;
+                    };
+                    const secs = m.sections || [];
+                    if (secs.length) secs.forEach(sec => (typeof sec === 'object' && sec !== null) ? put(sec.className, sec.section) : put(m.className, sec));
+                    else put(m.className, m.section || m.sectionName);
+                }));
+                // does this saved group still match today's HOD codes? (unknown codes are not held against it)
+                const matchesCurrentCodes = (g) => {
+                    let fp = String(g.fingerprint || '');
+                    if (!fp || fp.startsWith('OPTPAPER|') || g.isExtra) return true;
+                    if (fp.startsWith('OPTSUB|')) fp = fp.slice(7);
+                    const pairs = fp.split('||').map(x => { const i = x.indexOf(':'); return i < 0 ? null : [x.slice(0, i).trim().toUpperCase(), x.slice(i + 1).trim()]; }).filter(Boolean);
+                    return (g.sectionKeys || []).every(sk => {
+                        const [, cName, sName] = sk.split('|');
+                        return pairs.every(([sub, code]) => {
+                            const cur = curCode[`${g.date}|${nnK(cName)}|${nnK(sName)}|${sub}`];
+                            return !cur || cur.code === code;
+                        });
+                    });
+                };
+
                 let studentsMap = Object.fromEntries(teBranchCodes().map(c => [c, []]));
                 stuSnaps.forEach(([b, sn]) => sn.forEach(d => { const s = { ...d.data(), __id: d.id }; if (s.isActive !== false) (studentsMap[b] = studentsMap[b] || []).push(s); }));
 
@@ -2468,6 +2503,13 @@ function renderAssignedPaperCard(r, index, totalCards) {
 
                 let latestGroups = [];
                 let seenSectionsForDate = new Set();
+
+                // 1. only the newest save of each paper (same fingerprint), as admin-exam does
+                const fpKey = (g) => g.date + '#' + (g.isExtra ? g.id : (g.fingerprint || g.id));
+                const newestByFp = {};
+                allGroups.forEach(g => { if (!newestByFp[fpKey(g)]) newestByFp[fpKey(g)] = g; });
+                // 2. drop old groupings whose HOD codes have changed since (they were hiding the current group)
+                allGroups = allGroups.filter(g => newestByFp[fpKey(g)] === g && matchesCurrentCodes(g));
 
                 allGroups.forEach(data => {
                     // If any of this group's sections have already been processed for this date by a NEWER record, it's stale
