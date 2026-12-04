@@ -220,6 +220,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     }
 
     const mergedPdf = await PDFDocument.create();
+    const pageMap = [];
     const font = await mergedPdf.embedFont(StandardFonts.HelveticaBold);
     const availableSeries = ["SERIES A", "SERIES B", "SERIES C", "SERIES D"];
 
@@ -423,7 +424,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         
         try {
             for (let c = 0; c < copiesNeeded; c++) {
+                const fromPage = mergedPdf.getPageCount();
                 const copiedPages = await addPaperCopy(bulkData.pdfUrl);
+                pageMap.push({ seatId: null, from: fromPage, count: copiedPages.length });   // shared copies (A4 half split): no seat
                 
                 copiedPages.forEach(page => {
                     const { width, height } = page.getSize();
@@ -454,7 +457,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 // PASS 3: Render Seat Specific Tasks
     for (const task of seatSpecificTasks) {
         try {
+            const fromPage = mergedPdf.getPageCount();
             const copiedPages = await addPaperCopy(task.pdfUrl);
+            pageMap.push({ seatId: task.seatId, from: fromPage, count: copiedPages.length });   // which pages belong to which seat
             
             copiedPages.forEach((page, pageIdx) => {
                 
@@ -542,7 +547,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         vp.setDuplex(docType === 'omr' ? Duplex.Simplex : Duplex.DuplexFlipLongEdge);
         vp.setPickTrayByPDFSize(true);
     } catch (e) { console.warn('print settings', e.message); }
-    const extra = { optionalSeats, missingOptional: Array.from(missingOptional), paperSizes };
+    const extra = { optionalSeats, missingOptional: Array.from(missingOptional), paperSizes, pageMap };
     if (mergedPdf.getPageCount() > 0) {
         const mergedPdfBytes = await mergedPdf.save();
         return { bytes: mergedPdfBytes, ...extra };
@@ -648,7 +653,7 @@ exports.compileSingleRoomOnDemand = onRequest({
         
         const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined);
         const mergedPdfBytes = pkg && pkg.bytes;
-        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], paperSizes: (pkg && pkg.paperSizes) || null, docType };
+        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], docType };
 
         if (!mergedPdfBytes) {
             if (pkgInfo.optionalSeats && part === 'optional') { res.status(200).send({ success: true, url: null, ...pkgInfo }); return; }   // optional paper(s) not uploaded: listed, nothing to print
