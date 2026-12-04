@@ -527,7 +527,22 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
     }
 
-    const extra = { optionalSeats, missingOptional: Array.from(missingOptional) };
+    // printer settings stored IN the PDF (Adobe Reader fills its print window with them):
+    // question papers both sides / flip on long edge (A4 and the A3 booklets alike), tray chosen by page size,
+    // actual size; OMR sheets one side. paperSizes tells the page which print instructions to show.
+    const paperSizes = { a3: 0, a4: 0, other: 0 };
+    mergedPdf.getPages().forEach(pg => {
+        const { width, height } = pg.getSize(), big = Math.max(width, height);
+        if (Math.abs(big - 1190.55) < 40) paperSizes.a3++; else if (Math.abs(big - 841.89) < 40) paperSizes.a4++; else paperSizes.other++;
+    });
+    try {
+        const { PrintScaling, Duplex } = require("pdf-lib");
+        const vp = mergedPdf.catalog.getOrCreateViewerPreferences();
+        vp.setPrintScaling(PrintScaling.None);
+        vp.setDuplex(docType === 'omr' ? Duplex.Simplex : Duplex.DuplexFlipLongEdge);
+        vp.setPickTrayByPDFSize(true);
+    } catch (e) { console.warn('print settings', e.message); }
+    const extra = { optionalSeats, missingOptional: Array.from(missingOptional), paperSizes };
     if (mergedPdf.getPageCount() > 0) {
         const mergedPdfBytes = await mergedPdf.save();
         return { bytes: mergedPdfBytes, ...extra };
@@ -633,7 +648,7 @@ exports.compileSingleRoomOnDemand = onRequest({
         
         const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined);
         const mergedPdfBytes = pkg && pkg.bytes;
-        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [] };
+        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], paperSizes: (pkg && pkg.paperSizes) || null, docType };
 
         if (!mergedPdfBytes) {
             if (pkgInfo.optionalSeats && part === 'optional') { res.status(200).send({ success: true, url: null, ...pkgInfo }); return; }   // optional paper(s) not uploaded: listed, nothing to print

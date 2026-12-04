@@ -299,6 +299,7 @@
             st.own.forEach(o => draw(page, o));
             if (onProgress && (i % 5 === 4 || i === sheets.length - 1)) { onProgress(i + 1, sheets.length); await new Promise(r => setTimeout(r, 0)); }
         }
+        if (global.MinervaPrintGuide) global.MinervaPrintGuide.setPrefs(doc, { duplex: false });   // A4, one side, actual size
         return doc.save();
     }
 
