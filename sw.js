@@ -8,6 +8,9 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
+  // only this site's own files: downloads from other sites (Firebase Storage, Firestore, CDNs) go straight
+  // to the browser, so a real error is shown instead of a fake "503 offline" answer
+  if (new URL(e.request.url).origin !== self.location.origin) return;
   e.respondWith(
     fetch(e.request).catch((error) => {
       console.error('Network request failed, but we caught it!', error);
