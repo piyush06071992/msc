@@ -778,3 +778,21 @@ exports.staffAuth = onRequest({
     const r = await handle(req.body || {}, m ? m[1] : null, Date.now() + 480000);
     res.status(r.status).send(r.json);
 });
+
+// ============================================================================
+// ADMIN ACCESS (see admin-access.js): owner + sub admins. Only the owner (owners/{uid},
+// added in the Firebase console) can create, change or revoke sub admins.
+// ============================================================================
+const { createAdminAccess } = require("./admin-access");
+exports.adminAccess = onRequest({
+    region: "asia-south1",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 10,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+    const r = await createAdminAccess({ admin })(req.body || {}, m ? m[1] : null);
+    res.status(r.status).send(r.json);
+});

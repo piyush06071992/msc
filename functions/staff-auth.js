@@ -25,6 +25,7 @@
 // =====================================================================================
 "use strict";
 const crypto = require("crypto");
+const { isActiveAdmin } = require("./admin-access");
 
 const API_KEY = "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ";   // public web key (same as the pages)
 const MAX_FAILS = 6, LOCK_MIN = 15, SETUP_MIN = 30, MIN_LEN = 6;
@@ -220,6 +221,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
             const t = await auth.verifyIdToken(idToken);
             if (t.staff || t.student) return null;
             if (((t.firebase || {}).sign_in_provider) !== "password") return null;
+            if (!(await isActiveAdmin(admin, t.uid))) return null;      // only the owner or an active sub admin
             return t;
         } catch (e) { return null; }
     }
