@@ -3737,7 +3737,7 @@ async function printRoomOMRsSeatWise() {
 //   📝 OMR sheets        A4 portrait, one side
 //   📄 question papers   A3 only: A3 landscape, both sides, flip on long edge
 //                        A4 only: A4 portrait, both sides, flip on long edge
-//                        A3 + A4: tray by PDF page size (auto), both sides, flip on long edge
+//                        A3 + A4: TWO files (A4 papers, A3 papers): the printer cannot switch trays by itself
 //                        (optional papers come after the main papers, in the same file)
 //   🔑 answer key chits  A4 portrait, one side (they are cut)
 // The settings are saved inside each PDF (Adobe Acrobat Reader fills them in) and shown on screen.
@@ -3761,7 +3761,7 @@ function openPrintRoomModal() {
         <div class="mt-4 grid gap-2">
           ${item('att', '📋 Attendance sheet', 'A4 portrait · both sides')}
           ${item('omr', '📝 OMR sheets', 'A4 portrait · one side')}
-          ${item('qp', '📄 Question papers', 'Optional papers included · A3 only: A3 landscape, flip on long edge · A3 + A4: auto')}
+          ${item('qp', '📄 Question papers', 'Optional papers included · all A3: A3 landscape, flip on long edge · all A4: A4 portrait · A3 + A4: two prints, one per size')}
           ${item('ak', '🔑 Answer key chits', 'A4 portrait · one side (to cut)')}
         </div>
         <p class="mt-3 text-[11px] font-semibold text-slate-500 text-center">The print settings are saved inside each file and shown when it is ready.</p>
@@ -3905,6 +3905,7 @@ async function runPrintRoom(kind) {
     const countSizes = (doc) => { const s = { a3: 0, a4: 0 }; doc.getPages().forEach(pg => { const { width, height } = pg.getSize(); if (Math.abs(Math.max(width, height) - 1190.55) < 40) s.a3++; else s.a4++; }); return s; };
     try {
         let bytes, guideKind = kind, sizes = null;
+        const files = [];       // more than one file: question papers with A3 and A4 (one print per size)
 
         if (kind === 'att') {
             say('Making the attendance sheet…', 30);
@@ -3945,18 +3946,36 @@ async function runPrintRoom(kind) {
             }
             say('Downloading the question papers…', 78);
             const main = await prFetchBytes(r.url);
-            if (!r2) {
-                bytes = main;                                            // the cloud file already has its print settings
-                sizes = r.paperSizes || countSizes(await PDFDocument.load(main));
+            const known = r.paperSizes && !r2 && (r.paperSizes.a3 || 0) + (r.paperSizes.a4 || 0) > 0 ? r.paperSizes : null;
+            if (known && !(known.a3 > 0 && known.a4 > 0)) {
+                bytes = main;                                            // one size only: the cloud file already has its print settings
+                sizes = known;
             } else {
-                say('Adding the optional papers…', 88);
-                const out = await PDFDocument.load(main);
-                const opt = await PDFDocument.load(await prFetchBytes(r2.url));
-                (await out.copyPages(opt, opt.getPageIndices())).forEach(pg => out.addPage(pg));
-                sizes = countSizes(out);
-                MinervaPrintGuide.setPrefs(out, { duplex: true });
-                say('Saving the PDF…', 94);
-                bytes = await out.save({ objectsPerTick: Infinity });
+                const all = await PDFDocument.load(main);
+                if (r2) {
+                    say('Adding the optional papers…', 84);
+                    const opt = await PDFDocument.load(await prFetchBytes(r2.url));
+                    (await all.copyPages(opt, opt.getPageIndices())).forEach(pg => all.addPage(pg));
+                }
+                const isA3 = (pg) => Math.abs(Math.max(pg.getWidth(), pg.getHeight()) - 1190.55) < 40;
+                const idx = { a4: [], a3: [] };
+                all.getPages().forEach((pg, i) => idx[isA3(pg) ? 'a3' : 'a4'].push(i));
+                if (idx.a3.length && idx.a4.length) {
+                    // printer cannot switch trays: one file per paper size, printed one after the other
+                    for (const sz of ['a4', 'a3']) {
+                        say(`Making the ${sz.toUpperCase()} file…`, sz === 'a4' ? 88 : 94);
+                        const d = await PDFDocument.create();
+                        (await d.copyPages(all, idx[sz])).forEach(pg => d.addPage(pg));
+                        MinervaPrintGuide.setPrefs(d, { duplex: true });
+                        const ps = { a3: sz === 'a3' ? idx.a3.length : 0, a4: sz === 'a4' ? idx.a4.length : 0 };
+                        files.push({ label: `${sz.toUpperCase()} papers`, pages: idx[sz].length, bytes: await d.save({ objectsPerTick: Infinity }), st: MinervaPrintGuide.steps('qp', { paperSizes: ps }) });
+                    }
+                } else {
+                    sizes = { a3: idx.a3.length, a4: idx.a4.length };
+                    MinervaPrintGuide.setPrefs(all, { duplex: true });
+                    say('Saving the PDF…', 94);
+                    bytes = await all.save({ objectsPerTick: Infinity });
+                }
             }
         }
 
@@ -3970,31 +3989,51 @@ async function runPrintRoom(kind) {
         }
 
         say('Ready', 100);
-        const fileName = `${NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
-        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-        const dl = () => { const a = document.createElement('a'); a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove(); };
-        dl();                                                              // saved to Downloads (for Adobe Reader)
-        setTimeout(() => URL.revokeObjectURL(url), 30 * 60 * 1000);
-        document.getElementById('pr-title').textContent = `✅ ${NAMES[kind]} ready`;
-        document.getElementById('pr-hint').textContent = `Saved in your Downloads as "${fileName}". Open it in Adobe Acrobat Reader to print.`;
-        const done = document.getElementById('pr-done');
-        done.classList.remove('hidden');
-        done.innerHTML = `<button type="button" id="pr-open" class="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-sm">📄 Open PDF</button>
-            <div class="grid grid-cols-3 gap-2"><button type="button" id="pr-dl" class="py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-[11px] uppercase tracking-widest text-slate-700">⬇ Download again</button>
-            <button type="button" id="pr-more" class="py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-[11px] uppercase tracking-widest text-slate-700">🖨️ Print another</button>
-            <button type="button" id="pr-close" class="py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-[11px] uppercase tracking-widest text-slate-700">Close</button></div>`;
-        document.getElementById('pr-open').onclick = () => window.open(url, '_blank');
-        document.getElementById('pr-dl').onclick = dl;
-        document.getElementById('pr-more').onclick = () => { pv.remove(); openPrintRoomModal(); };
-        document.getElementById('pr-close').onclick = () => pv.remove();
-        // print settings for this file, inside the same window
-        const st = MinervaPrintGuide.steps(guideKind, { paperSizes: sizes || {} });
-        const note = [st.note].concat(notes).filter(Boolean).join(' ');
-        done.insertAdjacentHTML('beforeend', `<div class="mt-2 p-3 rounded-2xl border-2 ${st.mixed ? 'border-amber-400 bg-amber-50' : 'border-indigo-200 bg-indigo-50/50'}">
+        if (!files.length) files.push({ label: NAMES[kind], bytes, st: MinervaPrintGuide.steps(guideKind, { paperSizes: sizes || {} }) });
+        const multi = files.length > 1;
+        const btn = 'py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-[11px] uppercase tracking-widest text-slate-700';
+        const settingsBox = (st, extra) => {
+            const note = [st.note].concat(extra || []).filter(Boolean).join(' ');
+            return `<div class="mt-2 p-3 rounded-2xl border-2 border-indigo-200 bg-indigo-50/50">
             <div class="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-1">🖨️ Print settings (already saved in the file)</div>
             <div class="text-sm font-black text-slate-900 mb-1">${prEsc(st.title)}</div>
             <table class="w-full text-xs">${st.rows.map(r => `<tr><td class="py-0.5 pr-2 font-black text-slate-500 whitespace-nowrap align-top">${prEsc(r[0])}</td><td class="py-0.5 font-bold text-slate-800">${prEsc(r[1])}</td></tr>`).join('')}</table>
-            ${note ? `<div class="mt-1.5 text-[11px] font-semibold text-slate-600">${prEsc(note)}</div>` : ''}</div>`);
+            ${note ? `<div class="mt-1.5 text-[11px] font-semibold text-slate-600">${prEsc(note)}</div>` : ''}</div>`;
+        };
+        files.forEach(f => {
+            f.name = `${multi ? 'Question papers ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+            f.url = URL.createObjectURL(new Blob([f.bytes], { type: 'application/pdf' }));
+            f.dl = () => { const a = document.createElement('a'); a.href = f.url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); };
+            setTimeout(() => URL.revokeObjectURL(f.url), 30 * 60 * 1000);
+        });
+        const done = document.getElementById('pr-done');
+        done.classList.remove('hidden');
+        if (!multi) {
+            const f = files[0];
+            f.dl();                                                        // saved to Downloads (for Adobe Reader)
+            document.getElementById('pr-title').textContent = `✅ ${NAMES[kind]} ready`;
+            document.getElementById('pr-hint').textContent = `Saved in your Downloads as "${f.name}". Open it in Adobe Acrobat Reader to print.`;
+            done.innerHTML = `<button type="button" id="pr-open-0" class="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-sm">📄 Open PDF</button>
+            <div class="grid grid-cols-3 gap-2"><button type="button" id="pr-dl-0" class="${btn}">⬇ Download again</button>
+            <button type="button" id="pr-more" class="${btn}">🖨️ Print another</button>
+            <button type="button" id="pr-close" class="${btn}">Close</button></div>` + settingsBox(f.st, notes);
+        } else {
+            // A3 and A4 in one room: the printer cannot switch trays, so one print command per paper size
+            document.getElementById('pr-title').textContent = '✅ Question papers ready: 2 prints';
+            document.getElementById('pr-hint').textContent = notes.join(' ');
+            done.innerHTML = `<div class="p-3 rounded-2xl border-2 border-amber-400 bg-amber-50 text-xs font-bold text-amber-900">This room has A4 and A3 papers. Your printer cannot switch trays by itself, so print them one after the other: load the paper, open the file, print. Every copy has the seat number and name on it.</div>` + files.map((f, i) => `<div class="p-3 rounded-2xl border-2 border-slate-200">
+                <div class="flex items-center justify-between gap-2"><b class="text-sm text-slate-900">Print ${i + 1}: ${prEsc(f.label)}</b><span class="text-[11px] font-bold text-slate-500">${f.pages} page(s)</span></div>
+                <div class="grid grid-cols-2 gap-2 mt-2"><button type="button" id="pr-open-${i}" class="py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] uppercase tracking-widest">📄 Open ${prEsc(f.label.split(' ')[0])} PDF</button>
+                <button type="button" id="pr-dl-${i}" class="${btn}">⬇ Download</button></div>
+                ${settingsBox(f.st)}</div>`).join('') + `<div class="grid grid-cols-2 gap-2"><button type="button" id="pr-more" class="${btn}">🖨️ Print another</button>
+                <button type="button" id="pr-close" class="${btn}">Close</button></div>`;
+        }
+        files.forEach((f, i) => {
+            document.getElementById('pr-open-' + i).onclick = () => window.open(f.url, '_blank');
+            document.getElementById('pr-dl-' + i).onclick = f.dl;
+        });
+        document.getElementById('pr-more').onclick = () => { pv.remove(); openPrintRoomModal(); };
+        document.getElementById('pr-close').onclick = () => pv.remove();
     } catch (e) {
         console.error(e); pv.remove();
         alert(`🚨 Could not make: ${NAMES[kind]}\n\n` + e.message);
