@@ -120,7 +120,7 @@ async function impose(bytes, layout) {
 // ---------- the joined answer key (evaluator format, like answer-key-editor.js) ----------
 function joinedKey(rows, parts, pattern) {
     const answers = {}, structure = [];
-    const c = Number(pattern.marksPerQ) || 4, w = -Math.abs(Number(pattern.negPerQ) || 0);
+    const c = Number(pattern.marksPerQ) || 4, w = -Math.abs(Number(pattern.negPerQ) || 0), wn = -Math.abs(Number(pattern.negNumPerQ) || 0);
     rows.forEach((r, i) => {
         const a = parts[i].info.answers || {};
         const vals = Object.values(a).map(up);
@@ -135,7 +135,7 @@ function joinedKey(rows, parts, pattern) {
     rows.forEach((r) => {
         for (let q = r.start; q <= r.end; q++) {
             const t = /^[A-D]$/.test(answers[q]) ? "MCQ" : "Numeric";
-            const mk = t === "MCQ" ? { correctMarks: c, wrongMarks: w, unattemptedMarks: 0 } : { correctMarks: c, wrongMarks: 0, unattemptedMarks: 0 };
+            const mk = t === "MCQ" ? { correctMarks: c, wrongMarks: w, unattemptedMarks: 0 } : { correctMarks: c, wrongMarks: wn, unattemptedMarks: 0 };
             const last = structure[structure.length - 1];
             if (last && last.end === q - 1 && last.type === t && last.subject === r.subject) last.end = q;
             else structure.push({ subject: r.subject, start: q, end: q, type: t, ...mk, ...(t === "Numeric" ? { digits: numLen } : { options: 4, labels: "A,B,C,D" }) });
@@ -154,7 +154,7 @@ async function buildGroup(admin, date, groupKey) {
     const pgDoc = await fs.collection("admin_paper_groups").doc(pgId).get();
     const pg = pgDoc.exists ? pgDoc.data() : null;
     const partsSnap = await fs.collection("paper_parts").where("date", "==", date).where("groupKey", "==", groupKey).get();
-    const parts = {}; partsSnap.forEach((d) => { parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });
+    const parts = {}; partsSnap.forEach((d) => { if (d.data().storagePath) parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });   // an "unlock only" record has no file yet
     if (!pg || !pg.combinedCode) return status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) });
 
     const pd = await fs.collection("paper_patterns").doc(patternKey(pg.className, pg.subjects)).get();
@@ -171,7 +171,13 @@ async function buildGroup(admin, date, groupKey) {
     const unpublish = async () => {
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
             const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
-            const batch = fs.batch(); old.forEach((d) => batch.delete(d.ref)); if (!old.empty) await batch.commit();
+            const batch = fs.batch();
+            old.forEach((d) => {
+                batch.delete(d.ref);
+                const kid = Buffer.from(encodeURIComponent((d.data().storagePath || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
+                batch.delete(fs.collection(prefixOf(b) + "answer_keys").doc(kid));   // its key copy goes with it
+            });
+            if (!old.empty) await batch.commit();
         }
     };
     const base = { patternKey: patternKey(pg.className, pg.subjects), combinedCode: pg.combinedCode, className: pg.className || "", order: rows.map((r) => ({ subject: r.subject, start: r.start, end: r.end, uploaded: !!parts[r.subject], by: parts[r.subject] ? parts[r.subject].uploadedBy || "" : "", version: parts[r.subject] ? parts[r.subject].version || 1 : 0 })) };
@@ -229,6 +235,18 @@ async function buildGroup(admin, date, groupKey) {
     const keyRef = fs.collection("exam_answer_keys").doc(pgId), old = await keyRef.get();
     const keyState = !old.exists || old.data().source === "parts" ? "saved" : "kept (edited by hand)";
     if (keyState === "saved") await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, answers: key.answers, bonusConfig: {}, choiceRules: [], omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+
+    // the same key on the uploaded paper (answer_keys of each branch, id from the paper file like every upload):
+    // coordinator status and Manage Uploads show "answer key ✓" and can open it
+    const fileKeyId = (path) => Buffer.from(encodeURIComponent((path || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
+    const nums = Object.keys(key.answers).filter((q) => !/^[A-D]$/.test(key.answers[q])).map(Number);
+    const numDigits = (key.structure.find((x) => x.type === "Numeric") || {}).digits || 4;
+    for (const b of branches) {
+        const kc = fs.collection(prefixOf(b) + "answer_keys");
+        if (prev.exists && prev.data().printPath) await kc.doc(fileKeyId(prev.data().printPath)).delete().catch(() => {});
+        await kc.doc(fileKeyId(print.path)).set({ groupKey: fileKeyId(print.path), date, answers: key.answers, structure: key.structure, bonusConfig: {}, choiceRules: [],
+            omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: nums }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+    }
 
     // old built files are not needed any more
     if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath]) if (p) await bucket.file(p).delete().catch(() => {});

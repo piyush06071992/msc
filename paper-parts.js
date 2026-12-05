@@ -46,7 +46,7 @@
             className: norm(className), subjects: [...new Set(subjects.map(norm))].sort(),
             subjectsKey: id.split('__')[1],
             order: p.order.map(norm), counts: p.counts || {},
-            marksPerQ: Number(p.marksPerQ) || 0, negPerQ: Number(p.negPerQ) || 0, duration: Number(p.duration) || 0,
+            marksPerQ: Number(p.marksPerQ) || 0, negPerQ: Number(p.negPerQ) || 0, negNumPerQ: Number(p.negNumPerQ) || 0, duration: Number(p.duration) || 0,
             updatedAt: Date.now(), updatedBy: p.by || ''
         };
         await DB().collection('paper_patterns').doc(id).set(data);
@@ -223,5 +223,45 @@
         return out;
     }
 
-    g.MinervaParts = { patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs };
+    // ---------- saving a part (teacher, or admin for a teacher) ----------
+    const partId = (date, groupKey, subject) => ('pp_' + date + '_' + groupKey + '_' + norm(subject)).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140);
+    const pgIdOf = (date, groupKey) => ('pg_' + date + '_' + groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
+    // ctx: { date, groupKey, combinedCode, className, subjects, subject, shortCode, want:{start,count,title} }
+    async function savePart(ctx, file, info, who, opts) {
+        opts = opts || {};
+        const id = partId(ctx.date, ctx.groupKey, ctx.subject), ref = DB().collection('paper_parts').doc(id);
+        const prev = await ref.get(), p = prev.exists ? prev.data() : {};
+        if (!opts.admin) {
+            const lock = await lockInfo(ctx.date);
+            if (lock.locked && !(p.unlockedUntil > Date.now())) throw new Error('Uploads for this exam are closed. Ask the admin.');
+        }
+        const subj = norm(ctx.subject), version = (p.version || 0) + 1, at = Date.now();
+        const sref = g.firebase.storage().ref().child(`question_papers/PARTS/${ctx.date}/${ctx.groupKey}/${subj.replace(/[^A-Z0-9]/g, '_')}_v${version}_${at}.pdf`);
+        await sref.put(file, { contentType: 'application/pdf' });
+        const url = await sref.getDownloadURL();
+        const by = (who && (who.name || who.email)) || (opts.admin ? 'Admin' : 'Teacher');
+        const doc = {
+            date: ctx.date, groupKey: ctx.groupKey, paperGroupId: pgIdOf(ctx.date, ctx.groupKey),
+            combinedCode: ctx.combinedCode || '', className: ctx.className || '', subjects: ctx.subjects || [], subject: subj, shortCode: ctx.shortCode || p.shortCode || '',
+            start: ctx.want.start, count: ctx.want.count, title: !!ctx.want.title,
+            pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName || '',
+            titleBoxes: info.titleBoxes || {}, footer: info.footer || null,
+            answers: info.answers, url, storagePath: sref.fullPath, fileName: file.name, version,
+            uploadedAt: at, uploadedBy: by + (opts.admin ? ' (admin)' : ''), uploadedByEmail: String((who && who.email) || '').toLowerCase(),
+            unlockedUntil: 0,
+            history: g.firebase.firestore.FieldValue.arrayUnion({ version, at, by: by + (opts.admin ? ' (admin)' : ''), storagePath: sref.fullPath, fileName: file.name })
+        };
+        await ref.set(doc, { merge: true });
+        return { id, doc };
+    }
+    // admin: let the teacher upload again after the lock (for some hours)
+    async function unlockPart(ctx, hours, who) {
+        const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject));
+        const until = Date.now() + hours * 3600 * 1000;
+        await ref.set({ date: ctx.date, groupKey: ctx.groupKey, paperGroupId: pgIdOf(ctx.date, ctx.groupKey), subject: norm(ctx.subject), combinedCode: ctx.combinedCode || '',
+            unlockedUntil: until, history: g.firebase.firestore.FieldValue.arrayUnion({ at: Date.now(), by: ((who && (who.name || who.email)) || 'Admin') + ' (admin)', unlockedUntil: until }) }, { merge: true });
+        return until;
+    }
+
+    g.MinervaParts = { patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, unlockPart, partId, pgIdOf };
 })(window);
