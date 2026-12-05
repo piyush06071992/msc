@@ -3,7 +3,7 @@
 //        (Adobe Acrobat Reader fills its print window with them: both sides / one side, actual size,
 //         tray chosen by page size)
 //   MinervaPrintGuide.show(kind, info)              show a small box with the settings for this file
-//        kind: 'qp' (question papers, info.paperSizes = { a3, a4 }), 'omr', 'ak' (answer key chits)
+//        kind: 'qp' (question papers, info.paperSizes = { a3, a4 }), 'omr', 'ak' (answer key chits), 'att' (attendance)
 (function (g) {
     function setPrefs(pdfDoc, o) {
         try {
@@ -17,6 +17,7 @@
     function steps(kind, info) {
         const sz = (info && info.paperSizes) || {};
         if (kind === 'omr') return { title: 'OMR sheets', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'One side only'], ['Size', 'Actual size / 100% (never "Fit")']], note: 'The bubbles must keep their exact size, or the scanner cannot read them.' };
+        if (kind === 'att') return { title: 'Attendance sheet', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'Both sides, flip on long edge'], ['Size', 'Actual size / 100%']] };
         if (kind === 'ak') return { title: 'Answer key chits', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'One side only (they are cut)'], ['Size', 'Actual size / 100%']] };
         if (kind === 'room') return {
             title: 'Room print: everything in one file', mixed: sz.a3 > 0 && sz.a4 > 0,
