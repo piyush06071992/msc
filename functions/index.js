@@ -829,3 +829,34 @@ exports.adminAccess = onRequest({
     const r = await createAdminAccess({ admin })(req.body || {}, m ? m[1] : null);
     res.status(r.status).send(r.json);
 });
+
+// ============================================================================
+// PAPER PARTS: each subject teacher uploads his part; the parts of a paper group are joined here
+// (see parts-build.js). Rebuilt when a part, the admin's pattern or the paper group changes.
+// ============================================================================
+const partsBuild = require("./parts-build");
+const partsOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "1GiB", timeoutSeconds: 300, retry: false });
+const rebuildParts = async (date, groupKey) => {
+    if (!date || !groupKey) return;
+    try { await partsBuild.buildGroup(admin, date, groupKey); }
+    catch (e) {
+        console.error("parts build", date, groupKey, e);
+        await admin.firestore().collection("paper_builds").doc(partsBuild.pgIdOf(date, groupKey)).set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now() }, { merge: true });
+    }
+};
+exports.paperPartsBuild = onDocumentWritten(partsOpts("paper_parts/{id}"), async (event) => {
+    const before = event.data.before.exists ? event.data.before.data() : null, after = event.data.after.exists ? event.data.after.data() : null;
+    if (after) await rebuildParts(after.date, after.groupKey);
+    if (before && (!after || before.date !== after.date || before.groupKey !== after.groupKey)) await rebuildParts(before.date, before.groupKey);
+});
+exports.paperPartsPatternChanged = onDocumentWritten(partsOpts("paper_patterns/{id}"), async (event) => {
+    const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const snap = await admin.firestore().collection("paper_builds").where("patternKey", "==", event.params.id).get();
+    for (const d of snap.docs) if ((d.data().date || "") >= today) await rebuildParts(d.data().date, d.data().groupKey);
+});
+exports.paperPartsGroupChanged = onDocumentWritten(partsOpts("admin_paper_groups/{id}"), async (event) => {
+    const g = event.data.after.exists ? event.data.after.data() : null;
+    if (!g || !g.date || !g.groupKey) return;
+    const has = await admin.firestore().collection("paper_parts").where("date", "==", g.date).where("groupKey", "==", g.groupKey).limit(1).get();
+    if (!has.empty) await rebuildParts(g.date, g.groupKey);
+});
