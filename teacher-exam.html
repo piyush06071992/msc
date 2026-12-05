@@ -848,7 +848,7 @@ window.onload = async () => {
                     
                    if (isMySubject) {
                         const existingSyllabus = (packet.syllabi && packet.syllabi[sub]) ? packet.syllabi[sub] : "";
-                        myTasks.push({ id: packet.id, className: packet.className, section: packet.section, subject: sub, syllabus: existingSyllabus });
+                        myTasks.push({ id: packet.id, className: packet.className, section: packet.section, subject: sub, syllabus: existingSyllabus, locked: teSyllOf(packet.syllabusLocked, sub) === true });
                     }
                 });
             });
@@ -864,7 +864,7 @@ window.onload = async () => {
                     let textAreaHtml = "";
                     let buttonsHtml = "";
 
-                   if (isEditable) {
+                   if (isEditable && !task.locked) {
                         textAreaHtml = `<textarea id="${safeId}" readonly class="w-full bg-slate-50 border border-indigo-200 rounded-lg p-4 text-xs sm:text-sm font-bold text-slate-700 outline-none resize-y min-h-[120px] shadow-inner leading-relaxed cursor-default" placeholder="Use 📖 Pick from Sheet to choose chapters and topics">${task.syllabus}</textarea>`;
                         buttonsHtml = `
                             <div class="flex flex-wrap gap-2 w-full sm:w-auto">
@@ -879,7 +879,7 @@ window.onload = async () => {
                         textAreaHtml = `<textarea id="${safeId}" class="w-full bg-slate-50 border border-slate-200 rounded-lg p-4 text-xs sm:text-sm font-bold text-slate-500 outline-none resize-y min-h-[120px] cursor-not-allowed leading-relaxed" placeholder="No syllabus provided..." readonly>${task.syllabus}</textarea>`;
                         buttonsHtml = `
                             <div class="flex gap-2 w-full sm:w-auto items-center">
-                                <span class="text-[10px] font-black text-rose-500 uppercase tracking-widest bg-rose-50 px-3 py-2 rounded-lg border border-rose-100">🔒 Editing Locked</span>
+                                <span class="text-[10px] font-black text-rose-500 uppercase tracking-widest bg-rose-50 px-3 py-2 rounded-lg border border-rose-100">${isEditable && task.locked ? '🔒 Locked: paper mapped by HOD. Ask your HOD to unlock it to change.' : '🔒 Editing Locked'}</span>
                             </div>
                         `;
                     }
@@ -1533,6 +1533,7 @@ window.onload = async () => {
                 await Promise.all(branches.map(async b => { snaps[b] = await db.collection(psBranchColl(b)).where('date', '==', paper.date).get(); }));
                 const subjN = psNorm(paper.subject);
                 const targets = {};   // ref path -> { ref, key, existing, sections[] }
+                let psLocked = false;
                 const rows = paper.sections.map(sec => {
                     const b = String(sec.branch || 'GHUMARWIN').toUpperCase();
                     const hits = [];
@@ -1550,6 +1551,7 @@ window.onload = async () => {
                         if (!match) return;
                         const subjList = Array.isArray(match[2]) ? match[2] : [match[2]];
                         const key = subjList.find(x => psNorm(x) === subjN) || paper.subject;   // the schedule's own spelling
+                        if (teSyllOf(d.syllabusLocked, paper.subject) === true) psLocked = true;
                         const syl = d.syllabi || {};
                         const sameKeys = Object.keys(syl).filter(k => psNorm(k) === subjN);
                         const existing = sameKeys.map(k => String(syl[k] || '').trim()).find(Boolean) || '';
@@ -1563,7 +1565,8 @@ window.onload = async () => {
                 const texts = [...new Set(rows.filter(r => r.existing).map(r => r.existing))];
                 if (texts.length === 1) document.getElementById('ps-text').value = texts[0];   // everyone already has the same syllabus
                 renderPaperSyllabusRows();
-                document.getElementById('ps-save').disabled = !psState.targets.length;
+                document.getElementById('ps-save').disabled = !psState.targets.length || psLocked;
+                if (psLocked) document.getElementById('ps-sections').insertAdjacentHTML('afterbegin', '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-[11px] font-black text-rose-700">🔒 Locked: this paper is mapped. The HOD can unlock the syllabus on the mapping screen.</div>');
             } catch (e) {
                 console.error(e);
                 document.getElementById('ps-sections').innerHTML = `<p class="text-xs font-bold text-rose-600">Could not load the sections: ${e.message}</p>`;
@@ -1746,6 +1749,7 @@ window.onload = async () => {
                 let html = "";
                 snap.docs.forEach(doc => {
                     const data = doc.data();
+                    if (teSyllOf(data.syllabusLocked, subject) === true) { html += `<div class="p-3 bg-slate-50 border border-slate-200 rounded-xl mb-2 text-sm font-black text-slate-400 uppercase">Section ${data.section} · 🔒 locked (mapped)</div>`; return; }
                     html += `
                         <label class="flex items-center gap-3 p-3 bg-white border border-slate-200 rounded-xl mb-2 cursor-pointer hover:bg-sky-50 transition-colors">
                             <input type="checkbox" class="syll-sec-cb w-5 h-5 accent-sky-600" value="${doc.id}" checked>
@@ -2959,7 +2963,10 @@ async function loadExamMappingData() {
                                 hasStagedMode: Boolean(stagedModeByKey[rowKey]),
                                 savedCBranch: saved.creatorBranch || p.branch,
                                 savedCDept: saved.creatorDept || "",
-                                savedCPerson: saved.creatorPerson || ""
+                                savedCPerson: saved.creatorPerson || "",
+                                schedId: p.id, schedBranch: p.branch,
+                                syllabus: teSyllOf(p.syllabi, cleanSub),
+                                sylLocked: teSyllOf(p.syllabusLocked, cleanSub) === true
                             });
                         });
                     };
@@ -3216,6 +3223,7 @@ async function loadExamMappingData() {
 
                 tableHtml += `</tbody></table></div></div>`;
                 container.innerHTML = tableHtml;
+                teSyllGate();
             } catch(e) {
                 console.error(e);
                 container.innerHTML = `<div class="text-center py-12 text-rose-500 font-bold uppercase text-xs">Error loading mapping configuration.</div>`;
@@ -3241,6 +3249,50 @@ async function loadExamMappingData() {
                 const name = nKey ? st.details[nKey] : st.email;
                 return `<option value="${name}">${name}</option>`;
             }).join('');
+        }
+
+        // ---------- syllabus gate: HOD maps a section only after its syllabus is set; mapping locks the syllabus ----------
+        function teSyllOf(map, subject) {
+            if (!map) return '';
+            const n = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase(), want = n(subject);
+            const k = Object.keys(map).find(k => n(k) === want);
+            return k === undefined ? '' : (map[k] === true ? true : (typeof map[k] === 'string' ? map[k] : ''));
+        }
+        function teRowPackets(row) { try { return JSON.parse(row.getAttribute('data-packets').replace(/&quot;/g, '"').replace(/&apos;/g, "'")); } catch (e) { return []; } }
+        function teSyllGate() {
+            const container = document.getElementById('exam-mapping-table-container'); if (!container) return;
+            const pendingList = [];
+            container.querySelectorAll('.mapping-row-item').forEach(row => {
+                const packets = teRowPackets(row), subject = row.getAttribute('data-subject');
+                const pending = packets.filter(p => !String(p.syllabus || '').trim());
+                const secCell = row.children[4];
+                const lab = (p) => `${p.className}-${p.section}${packets.some(x => x.branch !== p.branch) ? ' (' + p.branch + ')' : ''}`;
+                if (pending.length && pending.some(p => !p.savedSNo)) {
+                    row.classList.add('syll-blocked', 'bg-rose-50');
+                    row.querySelectorAll('input, select, button').forEach(el => { el.disabled = true; });
+                    row.title = 'Syllabus pending: the HOD can map this section after the teacher picks the syllabus';
+                    secCell.insertAdjacentHTML('beforeend', `<div class="mt-1.5 text-[9px] font-black uppercase tracking-wide text-rose-700 bg-rose-100 border border-rose-300 rounded px-1.5 py-1 inline-block">⏳ Syllabus pending: ${pending.map(lab).join(', ')}</div>`);
+                    pending.forEach(p => pendingList.push(`${lab(p)} · ${subject}`));
+                } else if (pending.length) {
+                    secCell.insertAdjacentHTML('beforeend', `<div class="mt-1.5 text-[9px] font-black uppercase text-amber-700">⚠️ No syllabus: ${pending.map(lab).join(', ')}</div>`);
+                }
+                if (packets.some(p => p.sylLocked)) secCell.insertAdjacentHTML('beforeend', `<div class="mt-1.5"><button type="button" onclick="teUnlockSyllabus(this)" class="text-[9px] font-black uppercase tracking-wide text-slate-600 bg-white border border-slate-300 hover:bg-amber-50 rounded px-1.5 py-1" title="Let the teachers change the syllabus of these sections">🔒 Syllabus locked · Unlock</button></div>`);
+            });
+            const old = document.getElementById('te-syll-banner'); if (old) old.remove();
+            if (pendingList.length) container.insertAdjacentHTML('afterbegin', `<div id="te-syll-banner" class="mb-3 bg-rose-50 border-2 border-rose-200 rounded-2xl p-3">
+                <div class="text-[11px] font-black uppercase tracking-widest text-rose-700">⏳ Syllabus pending for ${pendingList.length} section(s): these rows can be mapped after the teacher picks the syllabus</div>
+                <div class="flex flex-wrap gap-1.5 mt-2">${pendingList.map(x => `<span class="bg-white border border-rose-200 text-rose-800 px-2 py-0.5 rounded text-[10px] font-black uppercase">${x}</span>`).join('')}</div></div>`);
+        }
+        async function teUnlockSyllabus(btn) {
+            const row = btn.closest('tr'), subject = row.getAttribute('data-subject');
+            if (!confirm(`Unlock the ${subject} syllabus of these sections?\n\nTeachers can change it again. After they do, check the clubbing and press Save: saving locks it again.`)) return;
+            const batch = db.batch(), seen = new Set();
+            teRowPackets(row).forEach(p => {
+                if (!p.schedId || seen.has(p.schedBranch + p.schedId)) return; seen.add(p.schedBranch + p.schedId);
+                batch.update(db.collection(ExamCtx.prefixOf(p.schedBranch) + "exam_schedules").doc(p.schedId), new firebase.firestore.FieldPath('syllabusLocked', subject), false);
+            });
+            try { await batch.commit(); btn.parentElement.innerHTML = '<span class="text-[9px] font-black uppercase text-emerald-700">🔓 Unlocked</span>'; }
+            catch (e) { alert('Could not unlock: ' + e.message); }
         }
 
        async function saveAllExamMappings() {
@@ -3273,7 +3325,10 @@ async function loadExamMappingData() {
                 }
                 // -----------------------------------------------
 
+                const lockRefs = {};   // syllabus of mapped sections locks (teachers ask the HOD to unlock)
+                let skippedPending = 0;
                 rows.forEach(row => {
+                    if (row.classList.contains('syll-blocked')) { skippedPending++; return; }
                     const subject = row.getAttribute('data-subject');
                     const sNo = row.querySelector('.sno-input').value.trim() || "S.No. 01";
                     const shortCode = row.querySelector('.code-input').value.trim();
@@ -3285,6 +3340,7 @@ async function loadExamMappingData() {
                     
                     const packetsJson = row.getAttribute('data-packets');
                     const packets = JSON.parse(packetsJson.replace(/&quot;/g, '"').replace(/&apos;/g, "'"));
+                    packets.forEach(p => { if (p.schedId && p.schedBranch) lockRefs[`${p.schedBranch}|${p.schedId}|${subject}`] = [p.schedBranch, p.schedId, subject]; });
 
                     const selectedTeacher = (window.globalStaffList || []).find(t => {
                         const nKey = Object.keys(t.details || {}).find(k => k.toLowerCase().includes('name'));
@@ -3332,8 +3388,9 @@ async function loadExamMappingData() {
                 });
 
                 if (savedAnything) {
+                    Object.values(lockRefs).forEach(([b, id, sub]) => batch.update(db.collection(ExamCtx.prefixOf(b) + "exam_schedules").doc(id), new firebase.firestore.FieldPath('syllabusLocked', sub), true));
                     await batch.commit();
-                    alert("✅ All Exam Mappings and Clubbed Assignments successfully saved!");
+                    alert("✅ All Exam Mappings and Clubbed Assignments successfully saved!" + (skippedPending ? `\n\n⏳ ${skippedPending} row(s) not saved: syllabus pending.` : ''));
                     closeExamMappingModal();
                     if (typeof listenForExams === 'function') listenForExams();
                 } else {
@@ -3360,6 +3417,9 @@ async function loadExamMappingData() {
             });
 
             if (!isCompatible) return alert("You can only club exams of the same subject.");
+            const sylTexts = new Set();
+            checkedBoxes.forEach(cb => teRowPackets(cb.closest('tr')).forEach(p => sylTexts.add(String(p.syllabus || '').trim())));
+            if (sylTexts.size > 1 && !confirm("⚠️ These sections have DIFFERENT syllabi. One paper will be made for all of them.\n\nClub anyway?")) return;
 
             const allSNos = Array.from(document.querySelectorAll('.sno-input')).map(input => input.value.trim());
             let maxNum = 0;
@@ -3679,6 +3739,7 @@ let secCodes = r.packets.map(p => {
 
             tableHtml += `</tbody></table></div></div>`;
             container.innerHTML = tableHtml;
+            teSyllGate();
         }
 
         function exportExamMappingExcel() {
