@@ -109,5 +109,106 @@
         return { lastDay: last, locked: today > last, daysLeft: left, settings: s };
     }
 
-    g.MinervaParts = { patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay };
+    // ---------- reading an uploaded part (website PDF "Assignment + Answer Key") ----------
+    const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+    let pdfjsReady = null;
+    function loadPdfJs() {
+        if (g.pdfjsLib) return Promise.resolve(g.pdfjsLib);
+        if (!pdfjsReady) pdfjsReady = new Promise((ok, bad) => {
+            const s = document.createElement('script'); s.src = PDFJS + 'pdf.min.js';
+            s.onload = () => { g.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js'; ok(g.pdfjsLib); };
+            s.onerror = () => { pdfjsReady = null; bad(new Error('Could not load the PDF reader. Check the internet and try again.')); };
+            document.head.appendChild(s);
+        });
+        return pdfjsReady;
+    }
+    // text of a page as rows (top to bottom) of words with x centres
+    async function pageRows(page) {
+        const tc = await page.getTextContent();
+        const words = [];
+        tc.items.forEach(it => {
+            const str = String(it.str || ''); if (!str.trim()) return;
+            const x = it.transform[4], y = it.transform[5], w = it.width || 0;
+            // split "1 2 3" drawn as one item into words, spreading the width over the characters
+            let pos = 0;
+            str.split(/(\s+)/).forEach(tok => {
+                if (tok.trim()) words.push({ t: tok, x: x + w * (pos + tok.length / 2) / str.length, y });
+                pos += tok.length;
+            });
+        });
+        words.sort((a, b) => b.y - a.y || a.x - b.x);
+        const rows = [];
+        words.forEach(w => {
+            const r = rows.find(r => Math.abs(r.y - w.y) < 3);
+            if (r) r.words.push(w); else rows.push({ y: w.y, words: [w] });
+        });
+        rows.forEach(r => { r.words.sort((a, b) => a.x - b.x); r.text = r.words.map(w => w.t).join(' '); });
+        return rows;
+    }
+    // answer key tables: a "Q. No" row and the "Answer" row under it; answers matched by column
+    function keyFromRows(rows) {
+        const answers = {};
+        rows.forEach((r, i) => {
+            if (!/^Q\s*\.?\s*No\.?/i.test(r.text)) return;
+            const ans = rows.slice(i + 1, i + 3).find(x => /^Ans(wer)?\b/i.test(x.text)); if (!ans) return;
+            const qs = r.words.filter(w => /^\d+$/.test(w.t));
+            const as = ans.words.filter(w => !/^Ans(wer)?:?$/i.test(w.t));
+            qs.forEach(q => {
+                let best = null, bd = 1e9;
+                as.forEach(a => { const d = Math.abs(a.x - q.x); if (d < bd) { bd = d; best = a; } });
+                if (best && bd < 25) answers[+q.t] = best.t.toUpperCase();
+            });
+        });
+        return answers;
+    }
+    // → { pages, questionPages, keyPages, titled, examName, answers {q: 'A'|'12'}, firstQ, lastQ, count, paperQs }
+    async function readPart(file) {
+        const lib = await loadPdfJs();
+        const pdf = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+        const n = pdf.numPages, rowsOf = [];
+        for (let i = 1; i <= n; i++) rowsOf.push(await pageRows(await pdf.getPage(i)));
+        // key pages: the last pages that carry the "Answer Key" table
+        let firstKey = n;
+        for (let i = n - 1; i >= 0; i--) {
+            const t = rowsOf[i].map(r => r.text).join('\n');
+            if (/Answer\s*Key/i.test(t) || rowsOf[i].some(r => /^Q\s*\.?\s*No/i.test(r.text))) firstKey = i; else break;
+        }
+        const answers = {};
+        rowsOf.slice(firstKey).forEach(rows => Object.assign(answers, keyFromRows(rows)));
+        const qs = Object.keys(answers).map(Number).sort((a, b) => a - b);
+        // title page: "Exam Name: <code>  Subject: …"
+        let titled = false, examName = '';
+        const first = rowsOf[0] || [];
+        const er = first.find(r => /Exam\s*Name\s*:/i.test(r.text));
+        if (er) { titled = true; examName = (er.text.split(/Exam\s*Name\s*:/i)[1] || '').split(/Subject\s*:/i)[0].trim(); }
+        // question numbers printed in the paper ("Q51.")
+        const paperQs = new Set();
+        rowsOf.slice(0, firstKey).forEach(rows => rows.forEach(r => (r.text.match(/\bQ\s?(\d{1,3})\s?\./g) || []).forEach(m => paperQs.add(+m.replace(/\D/g, '')))));
+        return {
+            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers,
+            firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
+        };
+    }
+    // checks of a read part against what the admin set: [{ ok, msg }]
+    function checkPart(info, want) {
+        const out = [], add = (ok, msg) => out.push({ ok, msg });
+        if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again as "Assignment + Answer Key".'); return out; }
+        if (!info.questionPages) add(false, 'The PDF has only the answer key page, no questions.');
+        const gaps = []; for (let q = info.firstQ; q <= info.lastQ; q++) if (!(q in info.answers)) gaps.push(q);
+        if (gaps.length) add(false, `Answer key has no answer for Q${gaps.slice(0, 5).join(', Q')}${gaps.length > 5 ? '…' : ''}.`);
+        if (want.start && info.firstQ !== want.start) add(false, `Your questions start at Q${info.firstQ} but must start at Q${want.start}. Download again with start number ${want.start}.`);
+        else if (want.start) add(true, `Starts at Q${want.start} ✓`);
+        if (want.count && info.count !== want.count) add(false, `Your part has ${info.count} questions; the admin set ${want.count} for this subject (Q${want.start}–Q${want.start + want.count - 1}).`);
+        else if (want.count) add(true, `${want.count} questions ✓`);
+        if (want.title) {
+            if (!info.titled) add(false, 'Your part must have the title page (you are the first subject). Download "with title".');
+            else if (want.code && String(info.examName).replace(/\s+/g, '').toUpperCase() !== String(want.code).replace(/\s+/g, '').toUpperCase())
+                add(false, `Exam Name on the title page is "${info.examName}". It must be the combined code ${want.code}: change the exam name on the website and download again.`);
+            else add(true, 'Title page with the combined code ✓');
+        } else if (info.titled) add(false, 'Your part must NOT have the title page (only the first subject has it). Download "without title".');
+        else add(true, 'Without title ✓');
+        return out;
+    }
+
+    g.MinervaParts = { patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs };
 })(window);
