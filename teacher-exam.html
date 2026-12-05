@@ -25,6 +25,7 @@
     <script src="answer-key-editor.js?v=7"></script>
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
+    <script src="paper-parts.js?v=2"></script>
     <script>
         // optional-subject paper (IT / P.ED ...): only students with that optional subject write it
         function teTakesOptSub(pg, stu, branch) {
@@ -2137,6 +2138,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                     <div class="text-[11px] font-bold text-slate-700 mb-1.5 flex flex-wrap items-center gap-1.5">Action: <span class="bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-md font-black">Hand over 1 Master Copy</span></div>
                                     <div class="text-[11px] font-bold text-slate-700 mb-1">Deliver to: <span class="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md font-black uppercase text-[10px]">👤 Coordinator: ${d.coordinator}</span></div>
                                     <div class="text-[10px] text-slate-500 font-bold mt-1 flex items-center gap-1.5 flex-wrap">To be merged into final booklet: <span class="font-mono font-black text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200 break-all">${d.combinedCode}</span></div>
+                                    ${tePartBox(r, d)}
                                 </div>
                             </div>
                         `;
@@ -2214,6 +2216,121 @@ function renderAssignedPaperCard(r, index, totalCards) {
                     ${dispatchHtml}
                 </div>
             `;
+        }
+
+        // ---------- parts workflow: each subject teacher uploads his own part of a paper group ----------
+        // A part = the website PDF "Assignment + Answer Key" of one subject for one paper group (combined code).
+        // Saved in `paper_parts`; the server joins the parts of a group in the admin's subject order (next step).
+        const teUp = (x) => String(x || '').trim().toUpperCase();
+        function tePartId(date, groupKey, subject) { return ('pp_' + date + '_' + groupKey + '_' + teUp(subject)).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140); }
+        async function tePartsPrepare(rows) {
+            window._teParts = {};
+            if (!window.MinervaParts) return;
+            const jobs = [];
+            rows.forEach(r => Object.values(r.dispatches || {}).forEach(d => {
+                if (!d.isAssigned || d.mode === 'Online' || !d.groupKey || !d.combinedCode) return;
+                const id = tePartId(d.date, d.groupKey, r.subject);
+                jobs.push(Promise.all([
+                    MinervaParts.loadPattern(d.className, d.subjects),
+                    MinervaParts.lockInfo(d.date).catch(() => null),
+                    db.collection('paper_parts').doc(id).get().then(x => x.exists ? x.data() : null).catch(() => null)
+                ]).then(([pattern, lock, saved]) => {
+                    let want = null;
+                    if (pattern && pattern.exact !== false) {
+                        const row = MinervaParts.withStarts(pattern.order, pattern.counts).find(x => x.subject === teUp(r.subject));
+                        if (row && row.count) want = { start: row.start, count: row.count, end: row.end, title: pattern.order[0] === teUp(r.subject), code: d.combinedCode, order: pattern.order };
+                    }
+                    d.part = { id, want, lock, saved };
+                    window._teParts[id] = { id, r, d, want, lock, saved };
+                }));
+            }));
+            await Promise.all(jobs);
+        }
+        function tePartBox(r, d) {
+            const p = d.part; if (!p) return '';
+            const box = (cls, inner) => `<div class="mt-3 rounded-xl border-2 ${cls} p-3">${inner}</div>`;
+            const head = `<div class="text-[10px] font-black uppercase tracking-widest text-violet-700 mb-1.5">📄 Your part of this paper</div>`;
+            if (!p.want) return box('border-amber-300 bg-amber-50', head + `<div class="text-[11px] font-black text-amber-800">⏳ Waiting for the admin to set the subject order and question numbers. Check again later.</div>`);
+            const w = p.want, lk = p.lock;
+            const lockLine = !lk ? '' : lk.locked
+                ? `<div class="text-[11px] font-black text-rose-700 mt-1.5">🔒 Uploads closed on ${teNiceDate(lk.lastDay)}. Ask the admin to change your part.</div>`
+                : `<div class="text-[11px] font-black ${lk.daysLeft <= 1 ? 'text-rose-700' : 'text-slate-700'} mt-1.5">⏰ Upload by ${teNiceDate(lk.lastDay)} · ${lk.daysLeft} working day${lk.daysLeft === 1 ? '' : 's'} left</div>`;
+            const s = p.saved;
+            const status = s
+                ? `<div class="flex items-center gap-2 flex-wrap mt-2"><span class="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-1 rounded-lg text-[10px] font-black uppercase">✅ Uploaded · version ${s.version || 1}</span><span class="text-[10px] font-bold text-slate-500">${new Date(s.uploadedAt || 0).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>${s.url ? `<a href="${s.url}" target="_blank" class="text-[10px] font-black text-indigo-700 underline">View</a>` : ''}</div>`
+                : `<div class="mt-2"><span class="bg-rose-100 text-rose-700 border border-rose-300 px-2 py-1 rounded-lg text-[10px] font-black uppercase">Not uploaded yet</span></div>`;
+            const btn = lk && lk.locked ? '' : `<button type="button" onclick="teUploadPart('${p.id}')" class="mt-2 w-full bg-violet-600 hover:bg-violet-700 text-white py-2.5 rounded-xl font-black text-[11px] uppercase tracking-widest">${s ? '🔁 Replace my part' : '⬆️ Upload my part (PDF)'}</button>`;
+            return box('border-violet-200 bg-violet-50/60', head + `
+                <div class="grid grid-cols-2 gap-2 text-[11px] font-bold text-slate-700">
+                    <div class="bg-white rounded-lg p-2 border border-violet-100"><div class="text-[9px] font-black text-slate-400 uppercase">Your questions</div><div class="text-sm font-black text-violet-800">Q${w.start} – Q${w.end}</div><div class="text-[10px]">${w.count} questions · start number <b>${w.start}</b></div></div>
+                    <div class="bg-white rounded-lg p-2 border border-violet-100"><div class="text-[9px] font-black text-slate-400 uppercase">Title page</div>${w.title
+                        ? `<div class="text-sm font-black text-indigo-700">WITH title</div><div class="text-[10px]">Exam Name = <span class="font-mono font-black break-all">${w.code}</span></div>`
+                        : `<div class="text-sm font-black text-slate-800">WITHOUT title</div><div class="text-[10px]">${w.order[0]} takes the title page</div>`}</div>
+                </div>
+                <div class="text-[10px] font-bold text-slate-500 mt-1.5">On the paper website: Numbered, start number ${w.start}, ${w.title ? 'with title' : 'without title'}, download “Assignment + Answer Key”.</div>
+                ${lockLine}${status}${btn}`);
+        }
+        function teNiceDate(iso) { return iso ? new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' }) : ''; }
+        function teUploadPart(id) {
+            const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'application/pdf';
+            inp.onchange = () => { if (inp.files[0]) teCheckPart(id, inp.files[0]); };
+            inp.click();
+        }
+        async function teCheckPart(id, file) {
+            const P = (window._teParts || {})[id]; if (!P) return;
+            const old = document.getElementById('te-part-modal'); if (old) old.remove();
+            const m = document.createElement('div'); m.id = 'te-part-modal';
+            m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[600] flex items-center justify-center p-4';
+            const shell = (inner) => `<div class="bg-white w-full max-w-md rounded-3xl shadow-2xl p-5 max-h-[92vh] overflow-y-auto"><div class="flex items-start justify-between gap-2 mb-3"><div><div class="text-[10px] font-black uppercase tracking-widest text-violet-600">${P.r.subject} · ${P.d.combinedCode}</div><h3 class="text-lg font-black text-slate-900">📄 ${file.name}</h3></div><button type="button" onclick="document.getElementById('te-part-modal').remove()" class="w-9 h-9 rounded-xl bg-slate-100 font-black shrink-0">✕</button></div>${inner}</div>`;
+            m.innerHTML = shell('<div class="text-center py-8 text-sm font-black text-slate-500">⏳ Reading your PDF…</div>');
+            document.body.appendChild(m);
+            if (file.type !== 'application/pdf') { m.innerHTML = shell('<div class="text-sm font-black text-rose-700">Only PDF files.</div>'); return; }
+            let info;
+            try { info = await MinervaParts.readPart(file); }
+            catch (e) { m.innerHTML = shell(`<div class="text-sm font-black text-rose-700">Could not read this PDF: ${e.message}</div>`); return; }
+            const checks = MinervaParts.checkPart(info, P.want);
+            const ok = checks.every(c => c.ok);
+            const keyTxt = Object.entries(info.answers).map(([q, a]) => `<span class="inline-block bg-slate-100 rounded px-1 mr-1 mb-1"><b>${q}</b> ${a}</span>`).join('');
+            m.innerHTML = shell(`
+                <div class="space-y-1.5">${checks.map(c => `<div class="text-[12px] font-black ${c.ok ? 'text-emerald-700' : 'text-rose-700'}">${c.ok ? '✅' : '❌'} ${c.msg}</div>`).join('')}</div>
+                <div class="mt-3 text-[10px] font-bold text-slate-500">${info.questionPages} question page(s) + ${info.keyPages} answer key page(s). Answer key read from your PDF:</div>
+                <div class="mt-1 text-[10px] font-mono max-h-32 overflow-y-auto border border-slate-200 rounded-lg p-2">${keyTxt || '—'}</div>
+                ${ok ? `<button type="button" id="te-part-go" class="mt-4 w-full py-3 rounded-2xl bg-violet-600 hover:bg-violet-700 text-white font-black uppercase tracking-widest text-sm">⬆️ Upload</button>`
+                     : `<div class="mt-4 text-[11px] font-black text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3">Fix the points marked ❌ on the paper website, download again and choose the new file.</div>
+                        <button type="button" onclick="document.getElementById('te-part-modal').remove();teUploadPart('${id}')" class="mt-3 w-full py-3 rounded-2xl bg-slate-800 text-white font-black uppercase tracking-widest text-sm">Choose another file</button>`}`);
+            if (ok) document.getElementById('te-part-go').onclick = () => teSavePart(id, file, info);
+        }
+        async function teSavePart(id, file, info) {
+            const P = window._teParts[id], d = P.d;
+            const btn = document.getElementById('te-part-go'); btn.disabled = true; btn.textContent = '⏳ Uploading…';
+            try {
+                const lock = await MinervaParts.lockInfo(d.date);
+                if (lock.locked) throw new Error('Uploads for this exam closed on ' + teNiceDate(lock.lastDay) + '. Ask the admin.');
+                const subj = teUp(P.r.subject);
+                const version = ((P.saved && P.saved.version) || 0) + 1;
+                const ref = firebase.storage().ref().child(`question_papers/PARTS/${d.date}/${d.groupKey}/${subj.replace(/[^A-Z0-9]/g, '_')}_v${version}_${Date.now()}.pdf`);
+                await ref.put(file, { contentType: 'application/pdf' });
+                const url = await ref.getDownloadURL();
+                const who = (typeof activeStaff !== 'undefined' && activeStaff) ? activeStaff : {};
+                const doc = {
+                    date: d.date, groupKey: d.groupKey, paperGroupId: ('pg_' + d.date + '_' + d.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80),
+                    combinedCode: d.combinedCode, className: d.className, subjects: d.subjects, subject: subj, shortCode: P.r.shortCode || '',
+                    start: P.want.start, count: P.want.count, title: P.want.title,
+                    pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName,
+                    answers: info.answers, url, storagePath: ref.fullPath, fileName: file.name, version,
+                    uploadedAt: Date.now(), uploadedBy: who.name || who.email || 'Teacher', uploadedByEmail: String(who.email || '').toLowerCase(),
+                    history: firebase.firestore.FieldValue.arrayUnion({ version, at: Date.now(), by: who.name || who.email || '', storagePath: ref.fullPath })
+                };
+                await db.collection('paper_parts').doc(id).set(doc, { merge: true });
+                // the same file fits other paper groups of this paper with the same numbers and no title
+                const twins = Object.values(window._teParts).filter(x => x.id !== id && x.r === P.r && x.want && !x.want.title && !P.want.title && x.want.start === P.want.start && x.want.count === P.want.count && !(x.lock && x.lock.locked));
+                if (twins.length && confirm(`The same file also fits ${twins.map(x => x.d.combinedCode).join(', ')} (same question numbers, no title).\n\nUse it there too?`)) {
+                    for (const x of twins) await db.collection('paper_parts').doc(x.id).set({ ...doc, date: x.d.date, groupKey: x.d.groupKey, paperGroupId: ('pg_' + x.d.date + '_' + x.d.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80), combinedCode: x.d.combinedCode, className: x.d.className, subjects: x.d.subjects, version: ((x.saved && x.saved.version) || 0) + 1, history: firebase.firestore.FieldValue.arrayUnion({ version: ((x.saved && x.saved.version) || 0) + 1, at: Date.now(), by: who.name || who.email || '', storagePath: ref.fullPath }) }, { merge: true });
+                }
+                document.getElementById('te-part-modal').remove();
+                if (typeof showCopyToast === 'function') showCopyToast('✅ Your part is uploaded');
+                loadMyAssignedPapers();
+            } catch (e) { btn.disabled = false; btn.textContent = '⬆️ Upload'; alert('Upload failed: ' + e.message); }
         }
 
         async function loadMyAssignedPapers() {
@@ -2365,6 +2482,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                     coordinator: matchingGroup.coordinatorPerson,
                                     combinedCode: matchingGroup.combinedCode,
                                     mode: matchingGroup.mode || 'Offline',
+                                    groupKey: matchingGroup.groupKey || '', className: matchingGroup.className || sp.className,
+                                    subjects: matchingGroup.subjects || [], date: g.date,
                                     sections: [],
                                     totalStrength: 0,
                                     isAssigned: true
@@ -2395,6 +2514,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 const counterElement = document.getElementById('total-papers-count');
                 if (counterElement) counterElement.innerText = rows.length;
 
+                await tePartsPrepare(rows);
                 container.innerHTML = rows.map((r, i) => renderAssignedPaperCard(r, i, rows.length)).join('');
                 card.classList.remove('hidden');
             } catch(e) {
