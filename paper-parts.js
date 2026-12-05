@@ -132,7 +132,7 @@
             // split "1 2 3" drawn as one item into words, spreading the width over the characters
             let pos = 0;
             str.split(/(\s+)/).forEach(tok => {
-                if (tok.trim()) words.push({ t: tok, x: x + w * (pos + tok.length / 2) / str.length, y });
+                if (tok.trim()) words.push({ t: tok, x: x + w * (pos + tok.length / 2) / str.length, x0: x + w * pos / str.length, x1: x + w * (pos + tok.length) / str.length, y, size: Math.abs(it.transform[3]) || Math.abs(it.transform[0]) || 10 });
                 pos += tok.length;
             });
         });
@@ -181,11 +181,24 @@
         const first = rowsOf[0] || [];
         const er = first.find(r => /Exam\s*Name\s*:/i.test(r.text));
         if (er) { titled = true; examName = (er.text.split(/Exam\s*Name\s*:/i)[1] || '').split(/Subject\s*:/i)[0].trim(); }
+        // where the title values and the page number sit (the server rewrites them when joining)
+        const r1 = (n) => Math.round(n * 10) / 10;
+        const titleBoxes = {};
+        if (titled) {
+            const labels = [['marks', /^Marks:?$/i], ['duration', /^Duration:?$/i], ['total', /^Ques:?$/i], ['subject', /^Subject:?$/i]];
+            first.forEach(r => r.words.forEach((w, i) => {
+                const hit = labels.find(([k, re]) => re.test(w.t) && !titleBoxes[k]); if (!hit) return;
+                const vals = []; for (let j = i + 1; j < r.words.length && !/:$/.test(r.words[j].t) && !/^(Duration|Total|Subject|Marks)/i.test(r.words[j].t); j++) vals.push(r.words[j]);
+                if (vals.length) titleBoxes[hit[0]] = { x0: r1(vals[0].x0), x1: r1(vals[vals.length - 1].x1), y: r1(r.y), size: r1(vals[0].size) };
+            }));
+        }
+        let footer = null;
+        (rowsOf[0] || []).forEach(r => { if (!footer && r.y < 40 && /^Page\s*No/i.test(r.text)) footer = { x0: r1(r.words[0].x0), x1: r1(r.words[r.words.length - 1].x1), y: r1(r.y), size: r1(r.words[0].size) }; });
         // question numbers printed in the paper ("Q51.")
         const paperQs = new Set();
         rowsOf.slice(0, firstKey).forEach(rows => rows.forEach(r => (r.text.match(/\bQ\s?(\d{1,3})\s?\./g) || []).forEach(m => paperQs.add(+m.replace(/\D/g, '')))));
         return {
-            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers,
+            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer,
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
         };
     }
