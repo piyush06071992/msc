@@ -26,7 +26,7 @@
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-publish.js?v=1"></script>
-    <script src="paper-parts.js?v=10"></script>
+    <script src="paper-parts.js?v=11"></script>
     <script src="paper-group-engine.js?v=5"></script>
     <script src="syllabus-view.js?v=1"></script>
     <script>
@@ -2271,6 +2271,12 @@ function renderAssignedPaperCard(r, index, totalCards) {
         // Saved in `paper_parts`; the server joins the parts of a group in the admin's subject order (next step).
         const teUp = (x) => String(x || '').trim().toUpperCase();
         function tePartId(date, groupKey, subject) { return ('pp_' + date + '_' + groupKey + '_' + teUp(subject)).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140); }
+        // the uploaded parts of one paper (every subject): { SUBJECT: part }
+        async function teOtherParts(date, groupKey) {
+            const out = {};
+            try { (await db.collection('paper_parts').where('date', '==', date).where('groupKey', '==', groupKey).get()).forEach(x => { const v = x.data(); if (v.storagePath) out[teUp(v.subject)] = v; }); } catch (e) { }
+            return out;
+        }
         async function tePartsPrepare(rows) {
             window._teParts = {};
             if (!window.MinervaParts) return;
@@ -2282,13 +2288,16 @@ function renderAssignedPaperCard(r, index, totalCards) {
                     MinervaParts.loadPattern(d.className, d.subjects),
                     MinervaParts.lockInfo(d.date).catch(() => null),
                     db.collection('paper_parts').doc(id).get().then(x => x.exists ? x.data() : null).catch(() => null),
-                    db.collection('paper_builds').doc(MinervaParts.pgIdOf(d.date, d.groupKey)).get().then(x => x.exists ? x.data() : null).catch(() => null)
-                ]).then(([pattern, lock, saved, build]) => {
+                    db.collection('paper_builds').doc(MinervaParts.pgIdOf(d.date, d.groupKey)).get().then(x => x.exists ? x.data() : null).catch(() => null),
+                    teOtherParts(d.date, d.groupKey)
+                ]).then(([pattern, lock, saved, build, others]) => {
                     let want = null;
                     if (pattern && (pattern.order || []).includes(teUp(r.subject))) {
-                        // numbers in the whole paper are known once the paper is joined
-                        const row = build && build.status === 'ready' ? (build.order || []).find(x => x.subject === teUp(r.subject)) : null;
-                        want = { title: pattern.order[0] === teUp(r.subject), code: d.combinedCode, order: pattern.order, start: row ? row.start : 0, end: row ? row.end : 0 };
+                        // the teacher numbers the questions; the subjects uploaded already show which numbers are used
+                        const rows = MinervaParts.ownRanges(pattern.order, others);
+                        const me = rows.find(x => x.subject === teUp(r.subject)) || {};
+                        want = { title: pattern.order[0] === teUp(r.subject), code: d.combinedCode, order: pattern.order, subject: teUp(r.subject), rows,
+                            taken: rows.filter(x => x.uploaded && x.subject !== teUp(r.subject)), hint: MinervaParts.startHint(rows, r.subject), start: me.start || 0, end: me.end || 0 };
                     }
                     d.part = { id, want, lock, saved, build };
                     window._teParts[id] = { id, r, d, want, lock, saved };
@@ -2322,12 +2331,12 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 : `<button type="button" onclick="teUploadPart('${p.id}')" class="mt-2 w-full bg-violet-600 hover:bg-violet-700 text-white py-2.5 rounded-xl font-black text-[11px] uppercase tracking-widest">⬆️ Upload my part (PDF)</button>`;
             return box('border-violet-200 bg-violet-50/60', head + `
                 <div class="grid grid-cols-2 gap-2 text-[11px] font-bold text-slate-700">
-                    <div class="bg-white rounded-lg p-2 border border-violet-100"><div class="text-[9px] font-black text-slate-400 uppercase">Your questions</div><div class="text-sm font-black text-violet-800">Number from Q1</div><div class="text-[10px]">${w.start ? `In the whole paper: <b>Q${w.start} – Q${w.end}</b>` : 'The portal numbers the whole paper'}</div></div>
+                    <div class="bg-white rounded-lg p-2 border border-violet-100"><div class="text-[9px] font-black text-slate-400 uppercase">Your questions</div><div class="text-sm font-black text-violet-800">${w.start ? `Q${w.start} – Q${w.end}` : w.hint ? `Start from Q${w.hint}` : 'Number as agreed'}</div><div class="text-[10px]">${(w.rows || []).filter(x => x.uploaded).map(x => `${teEsc(x.subject)} Q${x.start}–${x.end}`).join(' · ') || 'No subject uploaded yet'}</div></div>
                     <div class="bg-white rounded-lg p-2 border border-violet-100"><div class="text-[9px] font-black text-slate-400 uppercase">Title page</div>${w.title
                         ? `<div class="text-sm font-black text-indigo-700">WITH title</div><div class="text-[10px]">Exam Name: anything — the portal writes the paper code</div>`
                         : `<div class="text-sm font-black text-slate-800">WITHOUT title</div><div class="text-[10px]">${w.order[0]} takes the title page</div>`}</div>
                 </div>
-                <div class="text-[10px] font-bold text-slate-500 mt-1.5">On the paper website: Numbered, start number 1, ${w.title ? 'with title' : 'without title'}, download “Assignment + Answer Key”. You choose the marks per question while uploading.</div>
+                <div class="text-[10px] font-bold text-slate-500 mt-1.5">On the paper website: Numbered, with the start number of your subject in this paper${w.title ? ' (Q1)' : w.hint ? ' (Q' + w.hint + ')' : ''}, ${w.title ? 'with title' : 'without title'}, download “Assignment + Answer Key”. The portal joins the subjects as numbered. You choose the marks per question while uploading.</div>
                 ${unlocked ? unl : lockLine}${status}${teBuildLine(p.build)}${btn}`);
         }
         function teBuildLine(b) {
@@ -2396,6 +2405,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
             let info;
             try { info = await MinervaParts.readPart(file); }
             catch (e) { m.innerHTML = shell(`<div class="text-sm font-black text-rose-700">Could not read this PDF: ${e.message}</div>`); return; }
+            // the other subjects as uploaded now (a colleague may have uploaded meanwhile)
+            if (P.want && P.want.order) { const rows = MinervaParts.ownRanges(P.want.order, await teOtherParts(P.d.date, P.d.groupKey)); P.want.rows = rows; P.want.taken = rows.filter(x => x.uploaded && x.subject !== teUp(P.r.subject)); }
             const checks = MinervaParts.checkPart(info, P.want);
             const ok = checks.every(c => c.ok);
             const keyTxt = Object.entries(info.answers).map(([q, a]) => `<span class="inline-block bg-slate-100 rounded px-1 mr-1 mb-1"><b>${q}</b> ${a}</span>`).join('');
@@ -2427,8 +2438,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 const ctx = (x) => ({ date: x.d.date, groupKey: x.d.groupKey, combinedCode: x.d.combinedCode, className: x.d.className, subjects: x.d.subjects, subject: P.r.subject, shortCode: P.r.shortCode || '', want: x.want, marking, duration });
                 await MinervaParts.savePart(ctx(P), file, info, who);
                 // the same file fits the other paper groups of this paper without title (numbers are set when joining)
-                const twins = Object.values(window._teParts).filter(x => x.id !== id && x.r === P.r && x.want && !x.want.title && !P.want.title && teCanUpload(x));
-                if (twins.length && confirm(`The same file also fits ${twins.map(x => x.d.combinedCode).join(', ')} (no title: the portal numbers each paper).\n\nUse it there too?`)) {
+                const twins = Object.values(window._teParts).filter(x => x.id !== id && x.r === P.r && x.want && !x.want.title && !P.want.title && teCanUpload(x) && MinervaParts.checkPart(info, x.want).every(c => c.ok));
+                if (twins.length && confirm(`The same file also fits ${twins.map(x => x.d.combinedCode).join(', ')} (same question numbers fit there).\n\nUse it there too?`)) {
                     for (const x of twins) await MinervaParts.savePart(ctx(x), file, info, who);
                 }
                 document.getElementById('te-part-modal').remove();

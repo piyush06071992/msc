@@ -5,8 +5,8 @@
 //
 //   • pattern of a subject combination (class + subjects): only the subject order (the first subject takes the
 //     title page). Saved once in `paper_patterns` and used again for every later exam with the same class + subjects.
-//     Question counts come from the uploaded parts; every teacher may number from Q1, the server renumbers when
-//     joining. Marks per question (default +4 / −1) are chosen by each teacher while uploading; the duration by the
+//     Each teacher numbers the questions as agreed (Physics Q1–25, Chemistry Q26–50 ...); the server joins the
+//     parts as numbered and stops only when two subjects use the same numbers. Marks per question (default +4 / −1) are chosen by each teacher while uploading; the duration by the
 //     teacher of the first subject.
 //   • lock period: uploads close N working days before the exam (Sundays and staff-off holidays of
 //     the main branch's `school_holidays` are not working days). Saved in `exam_settings/paper_parts`.
@@ -31,6 +31,22 @@
             if (best) return { ...best, id, className, exact: false };
         } catch (e) { console.warn('pattern', e); }
         return null;
+    }
+    // each subject with the numbers its teacher gave (uploaded parts): [{ subject, count, start, end, uploaded }]
+    function ownRanges(order, parts) {
+        return (order || []).map(s => {
+            const p = (parts || {})[norm(s)] || (parts || {})[s];
+            if (!p || !p.storagePath || !p.count) return { subject: s, count: 0, start: 0, end: 0, uploaded: false };
+            const start = Number(p.start) || 1;
+            return { subject: s, count: Number(p.count), start, end: start + Number(p.count) - 1, uploaded: true };
+        });
+    }
+    // the number a subject should start from: after the subject uploaded just before it (if that one is uploaded)
+    function startHint(rows, subject) {
+        const i = rows.findIndex(r => norm(r.subject) === norm(subject));
+        if (i <= 0) return i === 0 ? 1 : 0;
+        const prev = rows[i - 1];
+        return prev.uploaded ? prev.end + 1 : 0;
     }
     // order + counts → start numbers: [{ subject, count, start, end }]
     function withStarts(order, counts) {
@@ -199,7 +215,7 @@
         }
         let footer = null;
         (rowsOf[0] || []).forEach(r => { if (!footer && r.y < 40 && /^Page\s*No/i.test(r.text)) footer = { x0: r1(r.words[0].x0), x1: r1(r.words[r.words.length - 1].x1), y: r1(r.y), size: r1(r.words[0].size) }; });
-        // question numbers printed in the paper ("Q51."): their places, so the server can renumber them
+        // question numbers printed in the paper ("Q51."): their places (kept for reference; nothing is renumbered now)
         const paperQs = new Set(), qLabels = [], seenQ = {};
         rowsOf.slice(0, firstKey).forEach((rows, p) => rows.forEach(r => {
             (r.text.match(/\bQ\s?(\d{1,3})\s?\./g) || []).forEach(m => paperQs.add(+m.replace(/\D/g, '')));
@@ -228,19 +244,24 @@
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
         };
     }
-    // checks of a read part: [{ ok, msg }]. want: { title, code }. Any start number is fine (the server renumbers).
+    // checks of a read part: [{ ok, msg }]. want: { title, code, subject, taken: [{subject, start, end}] }.
+    // The teacher numbers the questions (Physics Q1–25, Chemistry Q26–50 ...): the portal keeps these numbers,
+    // it only checks they do not clash with a subject uploaded already (taken: other subjects, in the paper's order).
     function checkPart(info, want) {
         const out = [], add = (ok, msg) => out.push({ ok, msg });
         if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again as "Assignment + Answer Key".'); return out; }
         if (!info.questionPages) add(false, 'The PDF has only the answer key page, no questions.');
         const gaps = []; for (let q = info.firstQ; q <= info.lastQ; q++) if (!(q in info.answers)) gaps.push(q);
         if (gaps.length) add(false, `Answer key has no answer for Q${gaps.slice(0, 5).join(', Q')}${gaps.length > 5 ? '…' : ''}.`);
-        // every question number must be printed once in the paper, so it can be renumbered in the whole paper
-        const lc = info.labelCounts || {}, noLab = [], twice = [];
-        for (let q = info.firstQ; q <= info.lastQ; q++) { if (!lc[q]) noLab.push(q); else if (lc[q] > 1) twice.push(q); }
-        if (noLab.length) add(false, `Question number${noLab.length > 1 ? 's' : ''} Q${noLab.slice(0, 5).join(', Q')}${noLab.length > 5 ? '…' : ''} not found in the paper. Download again with "Numbered" questions.`);
-        else if (twice.length) add(false, `Q${twice.slice(0, 5).join(', Q')} appear${twice.length > 1 ? '' : 's'} twice in the paper. Check the paper on the website and download again.`);
-        else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ numbered again in the whole paper`);
+        // the other subjects uploaded already: numbers must not clash, and follow the paper's subject order
+        const order = (want.order || []).map(norm), me = order.indexOf(norm(want.subject));
+        const bad = (want.taken || []).filter(t => t && t.end >= t.start && norm(t.subject) !== norm(want.subject)).filter(t => {
+            const ti = order.indexOf(norm(t.subject));
+            if (me >= 0 && ti >= 0) return ti < me ? info.firstQ <= t.end : info.lastQ >= t.start;   // before me: I start after it; after me: I end before it
+            return info.firstQ <= t.end && info.lastQ >= t.start;
+        });
+        if (bad.length) add(false, `Your questions Q${info.firstQ}–Q${info.lastQ} clash with ${bad.map(t => `${t.subject} Q${t.start}–Q${t.end}`).join(', ')} (uploaded already). Number your questions on the website as agreed and download again.`);
+        else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ used as numbered`);
         if (want.title) {
             if (!info.titled) add(false, 'Your part must have the title page (you are the first subject). Download "with title".');
             else add(true, 'Title page ✓ (the portal writes the paper code, all subjects, marks, questions and duration on it)');
@@ -331,12 +352,13 @@
     // b = paper_builds doc (or null), uploaded = number of parts uploaded
     function buildStatus(b, uploaded) {
         uploaded = uploaded || 0;
-        if (b && b.status === 'ready') return { tone: 'ready', text: `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}` };
+        if (b && b.status === 'ready') return { tone: 'ready', text: `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}${(b.gaps || []).length ? ' · ⚠️ unused numbers ' + b.gaps.join('; ') : ''}` };
         if (b && b.status === 'manual') return { tone: 'manual', text: '✋ Full paper uploaded by hand (parts not used)' };
         if (b && b.status === 'error') return { tone: 'error', text: '⚠️ Joining failed' + (b.reason ? ': ' + b.reason : '') };
         if (b && b.status === 'waiting') {
             const n = (b.order || []).length;
-            return { tone: 'waiting', text: `⏳ ${uploaded}/${n || '?'} parts${(b.missing || []).length ? ' · missing ' + b.missing.join(', ') : ''}${(b.outdated || []).length ? ' · re-upload ' + b.outdated.join(', ') : ''}${!n && b.reason ? ' · ' + b.reason : ''}` };
+            if ((b.clash || []).length) return { tone: 'error', text: '⚠️ Question numbers clash: ' + b.clash.join('; ') };
+            return { tone: 'waiting', text: `⏳ ${uploaded}/${n || '?'} parts${(b.missing || []).length ? ' · missing ' + b.missing.join(', ') : ''}${!n && b.reason ? ' · ' + b.reason : ''}` };
         }
         if (uploaded) return { tone: 'waiting', text: `⏳ ${uploaded} part(s) uploaded` };
         return { tone: 'none', text: '📦 Parts: none uploaded yet' };
@@ -358,7 +380,7 @@
             const ans = flatAnswers(s.answers);
             const qs = Object.keys(ans).map(Number).filter(n => n > 0).sort((a, b) => a - b);
             const subOf = (q) => { const r = (s.ranges || []).find(r => q >= Number(r.start || r.from) && q <= Number(r.end || r.to)); return r ? r.subject : (s.subject || ''); };
-            const hasShift = s.shift !== undefined && s.shift !== null;
+            const hasShift = s.shift !== undefined && s.shift !== null && Number(s.shift) !== 0;
             const head = ['Q No', 'Answer', 'Subject', 'Type'];
             if (hasShift) head.push('Q No in whole paper');
             if (s.marking) head.push('Marks if correct', 'Minus if wrong');
@@ -385,5 +407,5 @@
         return true;
     }
 
-    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);

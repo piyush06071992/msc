@@ -2,8 +2,9 @@
 //
 //   trigger: any write to paper_parts/{id}  →  rebuild that paper group (date + groupKey)
 //   needs:   admin_paper_groups/{pg_date_groupKey} (combinedCode, sections) and the admin's pattern
-//            (paper_patterns: subject order only). Question counts come from the parts; every part may be numbered
-//            from Q1: its printed numbers ("Q1.") are replaced by the numbers in the whole paper. Marks per question
+//            (paper_patterns: subject order only). Teachers number their own questions (Physics Q1–25, Chemistry
+//            Q26–50 ...): the parts are joined as they are, nothing is renumbered. Numbers that clash between two
+//            subjects (or a later subject numbered before an earlier one) stop the join until a part is uploaded again. Marks per question
 //            come from each part (teacher's choice, default +4 / −1), the duration from the first subject's part.
 //   writes:  paper_builds/{pgId}            status for the admin (ready / waiting: which subjects are missing)
 //            question_papers (+ branch prefix), one doc per section, source 'parts'  → room printing uses it
@@ -55,6 +56,31 @@ const DEFAULT_FOOTER = { x0: 280.1, x1: 315.2, y: 3.4, size: 6.7 };
 function markingOf(part, pattern) {
     const m = part.marking || {}, n = (v, d) => (v === undefined || v === null || v === "" || !isFinite(Number(v)) ? d : Math.abs(Number(v)));
     return { correct: n(m.correct, n(pattern.marksPerQ, 4)) || 4, wrong: n(m.wrong, n(pattern.negPerQ, 1)), wrongNum: n(m.wrongNum, n(pattern.negNumPerQ, 1)) };
+}
+// each subject with the numbers its teacher gave: [{ subject, count, start, end, uploaded }] in the admin's order
+function ownRanges(order, parts) {
+    return (order || []).map((s) => {
+        const p = parts[s];
+        if (!p || !p.storagePath) return { subject: s, count: 0, start: 0, end: 0, uploaded: false };
+        const count = Number(p.count) || 0, start = Number(p.start) || 1;
+        return { subject: s, count, start, end: start + count - 1, uploaded: true };
+    });
+}
+// numbers used by two subjects, or a later subject numbered before an earlier one
+function clashes(rows) {
+    const up = rows.filter((r) => r.uploaded && r.count), out = [];
+    for (let i = 1; i < up.length; i++) {
+        const a = up[i - 1], b = up[i];
+        if (b.start <= a.end) out.push(`${b.subject} Q${b.start}–${b.end} must start after ${a.subject} Q${a.start}–${a.end} (from Q${a.end + 1})`);
+    }
+    return out;
+}
+// question numbers nobody used between two subjects (allowed, shown to the admin)
+function gapsOf(rows) {
+    const up = rows.filter((r) => r.uploaded && r.count), out = [];
+    if (up.length && up[0].start > 1) out.push(`Q1–${up[0].start - 1} before ${up[0].subject}`);
+    for (let i = 1; i < up.length; i++) if (up[i].start > up[i - 1].end + 1) out.push(`Q${up[i - 1].end + 1}–${up[i].start - 1} between ${up[i - 1].subject} and ${up[i].subject}`);
+    return out;
 }
 function withStarts(order, counts) {
     let n = 1;
@@ -245,7 +271,7 @@ async function impose(bytes, layout) {
 function joinedKey(rows, parts, pattern) {
     const answers = {}, structure = [];
     rows.forEach((r, i) => {
-        const a = parts[i].info.answers || {}, off = r.start - (Number(parts[i].info.start) || r.start);
+        const a = parts[i].info.answers || {}, off = r.start - (Number(parts[i].info.start) || r.start);    // 0: own numbers
         const vals = Object.values(a).map(up);
         const digitsOnly = vals.length && vals.every((v) => /^[1-4]$/.test(v));          // key downloaded as 1 2 3 4
         for (let q = r.start; q <= r.end; q++) {
@@ -321,16 +347,11 @@ async function buildGroup(admin, date, groupKey) {
         await fs.collection("paper_parts").doc(cid).set(copy);
         parts[sub] = { id: cid, ...copy };
     }
-    // question numbers in the whole paper: the subjects one after another, counts from the uploaded parts
-    const rows = withStarts(order, Object.fromEntries(order.map((s) => [s, parts[s] ? parts[s].count : 0])));
-    const missing = [], outdated = [];
-    rows.forEach((r, i) => {
-        const p = parts[r.subject];
-        if (!p) missing.push(r.subject);
-        // a title page on a later subject is whited out, a first subject without title gets a header: no re-upload
-        else if ((Number(p.start) || 0) !== r.start && !(p.qLabels || []).length) outdated.push(r.subject);   // old upload: numbers cannot be changed
-    });
-    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t2`;
+    // question numbers: each part keeps the numbers the teacher gave it
+    const rows = ownRanges(order, parts);
+    const missing = rows.filter((r) => !r.uploaded).map((r) => r.subject);
+    const clash = clashes(rows), gaps = gapsOf(rows);
+    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t3`;
     const unpublish = async () => {
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
             const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
@@ -343,10 +364,10 @@ async function buildGroup(admin, date, groupKey) {
             if (!old.empty) await batch.commit();
         }
     };
-    const base = { patternKey: patternKey(pg.className, pg.subjects), combinedCode: pg.combinedCode, className: pg.className || "", order: rows.map((r) => ({ subject: r.subject, start: r.start, end: r.end, uploaded: !!parts[r.subject], by: parts[r.subject] ? parts[r.subject].uploadedBy || "" : "", version: parts[r.subject] ? parts[r.subject].version || 1 : 0 })) };
-    if (missing.length || outdated.length) {
+    const base = { patternKey: patternKey(pg.className, pg.subjects), combinedCode: pg.combinedCode, className: pg.className || "", gaps, order: rows.map((r) => ({ subject: r.subject, start: r.start, end: r.end, uploaded: r.uploaded, by: parts[r.subject] ? parts[r.subject].uploadedBy || "" : "", version: parts[r.subject] ? parts[r.subject].version || 1 : 0 })) };
+    if (missing.length || clash.length) {
         await unpublish();
-        return status({ ...base, status: "waiting", missing, outdated, reason: missing.length ? "Parts missing" : "Parts must be uploaded again (question numbers or title changed)" });
+        return status({ ...base, status: "waiting", missing, clash, reason: clash.length ? "Question numbers clash: " + clash.join("; ") : "Parts missing" });
     }
     const prev = await buildRef.get();
     if (prev.exists && prev.data().sig === sig && prev.data().status === "ready") return null;   // nothing changed
@@ -370,10 +391,11 @@ async function buildGroup(admin, date, groupKey) {
 
     const ordered = rows.map((r) => parts[r.subject]);
     const loaded = [];
-    for (let i = 0; i < ordered.length; i++) { const p = ordered[i]; const [bytes] = await bucket.file(p.storagePath).download(); loaded.push({ bytes, info: p, offset: rows[i].start - (Number(p.start) || rows[i].start) }); }
-    const total = rows.reduce((a, r) => a + r.count, 0);
+    for (let i = 0; i < ordered.length; i++) { const p = ordered[i]; const [bytes] = await bucket.file(p.storagePath).download(); loaded.push({ bytes, info: p, offset: 0 }); }     // no renumbering: the teacher's numbers stay
+    const count = rows.reduce((a, r) => a + r.count, 0);
+    const total = Math.max(...rows.map((r) => r.end));         // the OMR sheet runs to the last question number
     const marks = rows.reduce((a, r, i) => a + r.count * markingOf(ordered[i], pattern).correct, 0);
-    const header = { code: pg.combinedCode, subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total };
+    const header = { code: pg.combinedCode, subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total: count };
     const joined = await joinParts(loaded, header);
     const layout = joined.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";
     const printBytes = await impose(joined.bytes, layout);
@@ -427,7 +449,7 @@ async function buildGroup(admin, date, groupKey) {
     // old built files are not needed any more
     if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath, ...(prev.data().order || []).map((o) => o.partPath)]) if (p) await bucket.file(p).delete().catch(() => {});
     base.order = base.order.map((o, i) => (partSaved[i] ? { ...o, partUrl: partSaved[i].url, partPath: partSaved[i].path } : o));
-    return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: total, keyState, builtAt: stamp });
+    return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp });
 }
 
-module.exports = { buildGroup, joinParts, impose, joinedKey, withStarts, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { buildGroup, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
