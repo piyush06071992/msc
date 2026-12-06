@@ -104,7 +104,15 @@
             } else proc(p.className, p.section, papersOf(p).main);
         }));
         const schedDocs = {};
-        codes.forEach((c, i) => sched[i].forEach(d => { const x = d.data(); if (x.className && x.section) (schedDocs[`${c}|${x.className}|${x.section}`] = schedDocs[`${c}|${x.className}|${x.section}`] || []).push({ branch: c, id: d.id, data: x }); }));
+        const addSched = (k, rec) => (schedDocs[k] = schedDocs[k] || []).push(rec);
+        codes.forEach((c, i) => sched[i].forEach(d => {
+            const x = d.data();
+            if (x.className && x.section) addSched(`${c}|${x.className}|${x.section}`, { branch: c, id: d.id, data: x });
+            else if (x.targets && x.targets.length) x.targets.forEach(t => (t.sections || []).forEach(s => {     // staged for several sections at once
+                const sn = typeof s === 'object' ? s.section : s;
+                if (t.className && sn) addSched(`${c}|${t.className}|${sn}`, { branch: c, id: d.id, data: x, viaTargets: true });
+            }));
+        }));
 
         // 2. HOD records
         const mapRes = resolveMappings(codes, input.maps);
