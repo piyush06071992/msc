@@ -8,6 +8,7 @@
     <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="teacher-match.js?v=1"></script>
@@ -666,6 +667,7 @@ async function checkSavedRoster(eDate, shiftCode) {
                     // Deep clone to prevent mutating the Firestore cache when switching shifts
                         generatedRoster = JSON.parse(JSON.stringify(rawRoster));
                         customInstructions = data.instructions || [];
+                        dutyPushRememberSaved(docId, rawRoster);
                     
                     document.getElementById('chart-main-title').innerText = "Exam Duty Chart";
                     const dObj = new Date(eDate);
@@ -680,6 +682,7 @@ async function checkSavedRoster(eDate, shiftCode) {
                     renderGeneratedGrid();
                     renderInstructions();
                 } else {
+                    dutyPushRememberSaved(docId, {});
                     document.getElementById('results-area').classList.add('hidden');
                     document.getElementById('results-placeholder').classList.remove('hidden');
                     document.getElementById('results-placeholder').innerHTML = `<div class="text-6xl sm:text-7xl mb-4">🤖</div><p class="font-bold uppercase tracking-widest text-sm leading-relaxed">No saved chart found for this shift.<br>Configure parameters and click generate.</p>`;
@@ -2634,12 +2637,23 @@ async function populateEditStaff() {
                 });
 
                 // 2. ACTUALLY SAVE THE ROSTER DATA
+                // Phone alerts: what was saved before (in memory when this chart was loaded, else one read)
+                let dutyPushBefore = null;
+                if (dutyPushSaved && dutyPushSaved.docId === docId) dutyPushBefore = dutyPushSaved.sigs;
+                else {
+                    try { const prevSnap = await getCollection("duty_rosters").doc(docId).get(); dutyPushBefore = dutyPushSigs(prevSnap.exists ? (prevSnap.data().rosterData || {}) : {}); }
+                    catch (e) { dutyPushBefore = {}; }
+                }
+
                 await getCollection("duty_rosters").doc(docId).set({
                     type: currentMode,
                     rosterData: generatedRoster,
                     instructions: customInstructions,
                     timestamp: Date.now()
                 });
+
+                dutyPushNotify(dutyPushBefore, generatedRoster, currentMode, targetDateStr, currentStaff ? currentStaff.email : "");
+                dutyPushRememberSaved(docId, generatedRoster);
 
                 let teachersToNotifyMap = new Map();
                 
@@ -2675,6 +2689,53 @@ async function populateEditStaff() {
                 alert("Database Error: " + e.message); 
                 if(btn) btn.innerText = originalText;
             }
+        }
+
+        // --- PHONE ALERTS (push-send.js): only staff whose duty was added or changed in this save ---
+        let dutyPushSaved = null; // { docId, sigs } of the roster last loaded from / saved to the database
+        function dutyPushSigs(roster) {
+            const out = {};
+            Object.keys(roster || {}).forEach(room => {
+                const cols = (roster[room] && roster[room].columns) || {};
+                Object.keys(cols).forEach(col => {
+                    const sh = cols[col];
+                    if (!sh || sh.status !== 'ASSIGNED' || !sh.staff || !sh.staff.email) return;
+                    const email = String(sh.staff.email).trim().toLowerCase();
+                    (out[email] = out[email] || []).push({ room, col, timing: sh.timing || "", sig: room + "|" + col + "|" + (sh.timing || "") });
+                });
+            });
+            return out;
+        }
+        function dutyPushRememberSaved(docId, roster) {
+            try { dutyPushSaved = { docId, sigs: dutyPushSigs(JSON.parse(JSON.stringify(roster || {}))) }; } catch (e) { dutyPushSaved = null; }
+        }
+        function dutyPushNotify(beforeSigs, roster, mode, dateIso, myEmail) {
+            try {
+                if (!window.MinervaPush) return;
+                const after = dutyPushSigs(roster);
+                const before = beforeSigs || {};
+                const key = (list) => (list || []).map(x => x.sig).sort().join("~");
+                const changed = Object.keys(after).filter(email => key(after[email]) !== key(before[email]));
+                if (!changed.length) return;
+                const isExam = mode === 'EXAM';
+                const when = isExam ? MinervaPush.fmtDate(dateIso) : "week of " + MinervaPush.fmtDate(dateIso);
+                const dutyName = isExam ? "Exam duty" : "Lunch duty";
+                const shiftTxt = (isExam && typeof currentShift !== "undefined" && currentShift && currentShift !== "STANDARD") ? ` (${currentShift})` : "";
+                const title = isExam ? "🧾 New exam duty assigned" : "🧾 New lunch duty assigned";
+                const link = "teacher-duties.html";
+                const CAP = 40; // one personalised alert per person up to this many, then one shared alert
+                if (changed.length <= CAP) {
+                    changed.forEach(email => {
+                        const slots = after[email].map(x => isExam ? `${x.room} ${x.timing}` : `${x.col} ${x.room} ${x.timing}`).join("; ");
+                        let body = `${dutyName} ${when}${shiftTxt}: ${slots}`;
+                        if (body.length > 160) body = body.slice(0, 157) + "...";
+                        MinervaPush.send({ kind: "DUTY", title, body, link, emails: [email], except: myEmail });
+                    });
+                } else {
+                    let body = `${dutyName} ${when}${shiftTxt} has been published. Open your duties to see your room and timing.`;
+                    MinervaPush.send({ kind: "DUTY", title, body: body.slice(0, 160), link, emails: changed, except: myEmail });
+                }
+            } catch (e) { console.warn("[push] duty", e && e.message); }
         }
 
         function sendDutyEmailNotification(teachers, mode, dateLabel) {

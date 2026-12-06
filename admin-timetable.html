@@ -8,6 +8,7 @@
   <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="leave-schedule.js?v=5"></script>
@@ -1796,6 +1797,7 @@ async function saveHoliday() {
                         type: "HOLIDAY_UPDATED",
                         doc_id: editingHolidayId
                     });
+                    holidayPush(data, "UPDATED");
                     alert("Holiday / Event Rule Updated!");
                 } else {
                     const docRef = await getCollection("school_holidays").add(data);
@@ -1806,6 +1808,7 @@ async function saveHoliday() {
                         type: "HOLIDAY_CREATED",
                         doc_id: docRef.id
                    });
+                    holidayPush(data, "CREATED");
                     alert("Holiday / Event Rule Saved!");
                 }
 
@@ -1816,6 +1819,65 @@ async function saveHoliday() {
                 renderDirectDashboard();
             } catch(e) { alert("Error saving rule: " + e.message); }
             finally { btn.innerText = editingHolidayId ? "💾 Update Exception" : "➕ Add Exception"; btn.disabled = false; }
+        }
+
+        // --- PHONE ALERTS (push-send.js) for a holiday / event saved or cancelled. Uses only data in memory. ---
+        function holidayPush(h, action) {
+            try {
+                if (!window.MinervaPush || !h || !h.startDate) return;
+                const todayIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split('T')[0];
+                const endIso = h.endDate || h.startDate;
+                if (endIso < todayIso) return; // past dates: nobody needs a phone alert
+                const F = MinervaPush.fmtDate;
+                const dates = endIso !== h.startDate ? `${F(h.startDate)}–${F(endIso)}` : F(h.startDate);
+                const timePart = h.isFullDay === false && h.startTime && h.endTime ? ` (${format12Hour(h.startTime)}–${format12Hour(h.endTime)})` : "";
+                const name = String(h.reason || "").trim();
+                const isEvent = h.type === 'EVENT';
+                const allClasses = !h.targetClasses || h.targetClasses.includes('ALL');
+
+                // Students: whole branch, or only the selected classes / sections (whole class when every section is picked)
+                const topics = [];      // student groups
+                const staffTopics = [];
+                if (h.suspendClasses !== false) {
+                    if (allClasses) topics.push(MinervaPush.branchTopic(activeCenter));
+                    else {
+                        const picked = {};
+                        h.targetClasses.forEach(v => { const [c, sec] = String(v).split('|'); (picked[c] = picked[c] || new Set()).add(sec); });
+                        let classTopics = [];
+                        Object.keys(picked).forEach(c => {
+                            const all = structureData.filter(st => st.className === c).map(st => st.sectionName);
+                            if (all.length && all.every(sec => picked[c].has(sec))) classTopics.push(MinervaPush.classTopic(activeCenter, c));
+                            else picked[c].forEach(sec => classTopics.push(MinervaPush.classTopic(activeCenter, c, sec)));
+                        });
+                        if (classTopics.length > 40) classTopics = Object.keys(picked).map(c => MinervaPush.classTopic(activeCenter, c));
+                        topics.push(...classTopics);
+                    }
+                }
+                // Staff: whole branch when the whole school / all staff are affected; named staff by email for a custom list
+                const emails = [];
+                const ts = h.targetStaff || ['ALL'];
+                if (h.staffStatus === 'CUSTOM' && !ts.includes('ALL')) {
+                    ts.forEach(n => { const t = allTeachers.find(x => x.name === n); if (t && t.email) emails.push(t.email); });
+                } else if (allClasses || h.staffStatus === 'OFF') staffTopics.push(MinervaPush.staffTopic(activeCenter));
+                if (!topics.length && !staffTopics.length && !emails.length) return;
+
+                let title, body;
+                if (action === "CANCELLED") {
+                    title = isEvent ? `📢 Event cancelled: ${name}` : `📢 Holiday cancelled — school open on ${dates}`;
+                    body = isEvent ? `${name} on ${dates}${timePart} is cancelled. Normal timetable applies.` : `${name} (${dates}) is cancelled. Normal timetable applies.`;
+                } else {
+                    title = `${isEvent ? '📅 Event' : '🏖️ Holiday'}${action === "UPDATED" ? ' changed' : ''}: ${name}`;
+                    const scope = allClasses ? '' : ' for selected classes';
+                    const staffNote = h.staffStatus === 'FULL' ? ' Staff on duty.' : (h.staffStatus === 'OFF' ? ' Staff off too.' : '');
+                    body = `${dates}${timePart}${scope}.` + (h.suspendClasses !== false ? ' Classes suspended.' : '') + staffNote;
+                }
+                if (title.length > 60) title = title.slice(0, 57) + '...';
+                if (body.length > 160) body = body.slice(0, 157) + '...';
+                const me = JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null');
+                const except = me && me.email;
+                if (topics.length) MinervaPush.send({ kind: "HOLIDAY", title, body, link: "student-portal.html", topics, except });
+                if (staffTopics.length || emails.length) MinervaPush.send({ kind: "HOLIDAY", title, body, link: "teacher-portal.html", topics: staffTopics, emails, except });
+            } catch (e) { console.warn("[push] holiday", e && e.message); }
         }
 
        function renderActiveHolidays() {
@@ -1871,6 +1933,7 @@ async function saveHoliday() {
 
     async function deleteHoliday(id) {
             if(!confirm("Remove this holiday? The original timetable will be restored immediately.")) return;
+            const cancelledHol = holidaysData.find(h => h.id === id);
             try {
                 const versionId = "v_hol_cancel_" + Date.now();
                 
@@ -1887,6 +1950,7 @@ async function saveHoliday() {
                     type: "HOLIDAY_CANCELLED",
                     doc_id: id
                 });
+                if (cancelledHol) holidayPush(cancelledHol, "CANCELLED");
 
                 await fetchHolidays();
                 renderActiveHolidays();

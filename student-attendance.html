@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="style.css">
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="staff-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
@@ -5977,6 +5978,7 @@ async function requestUnmarkAttendance() {
                     [`records.${dateStr}`]: firebase.firestore.FieldValue.delete()
                 });
                 await db.collection("attendance_edit_requests").doc(reqId).update({ status: "APPROVED_AND_UNMARKED", approvedAt: Date.now() });
+                editReqPush(editReqById(reqId), true, "attendance unmarked, you can mark it again.");
                 await removeDailyMark(dateStr, c, s, sub);
                 await bumpAttendanceMetadata(monthKey);
                 
@@ -6027,6 +6029,7 @@ async function requestUnmarkAttendance() {
                     }
                 }
                 await db.collection("attendance_edit_requests").doc(reqId).update({ status: "APPROVED_AND_UNMARKED", approvedAt: Date.now() });
+                editReqPush(reqDoc.exists ? { id: reqId, ...reqDoc.data() } : editReqById(reqId), true, "exam room attendance unmarked, you can mark it again.");
                 await bumpAttendanceMetadata(monthKey);
                 closeUnmarkModal();
                 alert(`✅ Exam room attendance unmarked (${list.length} students). The invigilator can mark it again.`);
@@ -7540,7 +7543,7 @@ schedule.forEach(slot => {
         async function approveCorrectionRequest(id) {
             const req = (window.pendingEditRequests || []).find(r => r.id === id);
             if (!req) return;
-            try { await applyCorrectionRequest(req); alert(`✅ Applied: #${req.rollNo || ''} ${req.studentName || ''} → ${req.newStatus === 'P' ? 'Present' : 'Leave'} (${req.date}).`); }
+            try { await applyCorrectionRequest(req); editReqPush(req, true, `correction applied: ${req.studentName || req.studentId || 'student'} → ${req.newStatus === 'P' ? 'Present' : 'Leave'}.`); alert(`✅ Applied: #${req.rollNo || ''} ${req.studentName || ''} → ${req.newStatus === 'P' ? 'Present' : 'Leave'} (${req.date}).`); }
             catch (e) { alert("Could not apply: " + e.message); }
             loadAttendanceEditRequests();
         }
@@ -7548,10 +7551,30 @@ schedule.forEach(slot => {
             const list = (window.pendingEditRequests || []).filter(r => r.requestType === 'CORRECTION');
             if (!list.length || !confirm(`Approve and apply all ${list.length} correction(s)?`)) return;
             let ok = 0; const failed = [];
-            for (const req of list) { try { await applyCorrectionRequest(req); ok++; } catch (e) { failed.push(`${req.studentName || req.studentId} (${req.date}): ${e.message}`); } }
+            const doneByTeacher = {};
+            for (const req of list) { try { await applyCorrectionRequest(req); ok++; if (req.teacherEmail) (doneByTeacher[req.teacherEmail] = doneByTeacher[req.teacherEmail] || []).push(req); } catch (e) { failed.push(`${req.studentName || req.studentId} (${req.date}): ${e.message}`); } }
+            Object.values(doneByTeacher).forEach(reqs => {
+                if (reqs.length === 1) return editReqPush(reqs[0], true, `correction applied: ${reqs[0].studentName || reqs[0].studentId || 'student'} → ${reqs[0].newStatus === 'P' ? 'Present' : 'Leave'}.`);
+                const dates = [...new Set(reqs.map(r => r.date))].sort();
+                editReqPush({ ...reqs[0], date: dates[0] }, true, `${reqs.length} corrections applied` + (dates.length > 1 ? ` (${dates.length} dates).` : '.'));
+            });
             alert(`✅ Applied ${ok} correction(s).` + (failed.length ? `\n\n⚠️ Not applied:\n${failed.join('\n')}` : ''));
             loadAttendanceEditRequests();
         }
+
+        // Phone alert to the teacher who asked (push-send.js); request data is already in memory.
+        function editReqPush(req, approved, note) {
+            try {
+                if (!window.MinervaPush || !req || !req.teacherEmail) return;
+                const cls = req.examRoom || req.className === 'EXAM_ROOM' ? `Exam room ${req.section || ''}`.trim()
+                    : `${req.className || ''}${req.section ? '-' + req.section : ''}${req.subject ? ' ' + req.subject : ''}`.trim();
+                let body = `${cls} · ${MinervaPush.fmtDate(req.date)}` + (note ? ` — ${note}` : '');
+                if (body.length > 160) body = body.slice(0, 157) + '...';
+                MinervaPush.send({ kind: "ATT_EDIT", title: approved ? "✅ Attendance edit approved" : "❌ Attendance edit rejected",
+                    body, link: "student-attendance.html", emails: [req.teacherEmail], except: activeStaff && activeStaff.email });
+            } catch (e) { console.warn("[push] att edit", e && e.message); }
+        }
+        const editReqById = (id) => (window.pendingEditRequests || []).find(r => r.id === id);
 
         async function approveEditRequest(id) {
             const req = (window.pendingEditRequests || []).find(r => r.id === id);
@@ -7561,6 +7584,7 @@ schedule.forEach(slot => {
         async function approveOnly(id, quiet) {
             try {
                 await db.collection("attendance_edit_requests").doc(id).update({ status: "APPROVED", approvedAt: Date.now() });
+                editReqPush(editReqById(id), true, "you can now unlock and save attendance for that date.");
                 if (!quiet) alert("✅ Edit access granted! Teacher can now unlock and save for that date.");
                 loadAttendanceEditRequests(); 
             } catch (e) { alert("Failed to approve"); }
@@ -7741,6 +7765,7 @@ schedule.forEach(slot => {
                     status: blank ? "APPROVED" : "AUTO_FILLED", approvedAt: Date.now(), autoFilledAt: Date.now(),
                     autoFillCount: plan.fill.length, autoFillBlank: blank, autoFillBy: sessionStorage.getItem('minervaAdminName') || 'Admin' });
             } catch (e) { return alert("Attendance was filled, but the request could not be updated. Approve it again."); }
+            editReqPush(req, true, blank ? `filled from Class Incharge register; ${blank} student(s) left blank for you to fill.` : "filled from the Class Incharge register.");
             closeAutoFill();
             alert(`✅ Filled ${plan.fill.length} student(s) from the Class Incharge register.` + (blank ? `\n\n${blank} student(s) are blank — the register stays unlocked for the teacher to fill them (and their today's register stays blocked until then).` : '\n\nThe register for that day is complete.'));
             loadAttendanceEditRequests();
@@ -7750,6 +7775,7 @@ schedule.forEach(slot => {
             if(!confirm("Reject this edit request?")) return;
             try {
                 await db.collection("attendance_edit_requests").doc(id).update({ status: "REJECTED", rejectedAt: Date.now() });
+                editReqPush(editReqById(id), false, "contact the office if you still need a change.");
                 loadAttendanceEditRequests(); 
             } catch (e) { alert("Failed to reject"); }
         }
