@@ -321,15 +321,22 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         };
         const e = loose(t.email);
         const approved = (d) => String(d.status || "").trim().toLowerCase() === "approved";
+        let scanned = 0;
         let docs = (await apps().where("email", "==", normEmail(t.email)).where("status", "==", "approved").get()).docs;
         if (!docs.length) {
-            const all = (await apps().get()).docs.filter(x => {
-                const d = x.data();
-                return loose(d.email) === e || Object.values(d.details || {}).some(v => typeof v === "string" && v.includes("@") && loose(v) === e);
-            });
+            // any text field holding an email, also inside nested maps / lists (old forms saved it in different places)
+            const hasEmail = (v, depth) => typeof v === "string" ? (v.includes("@") && loose(v) === e)
+                : (v && typeof v === "object" && depth < 4 && Object.values(v).some(x => hasEmail(x, depth + 1)));
+            const snapAll = await apps().get();
+            scanned = snapAll.size;
+            const all = snapAll.docs.filter(x => { const d = x.data(); return loose(d.email) === e || hasEmail(d, 0); });
             docs = all.filter(x => approved(x.data()));
             if (!docs.length && all.length) return fail("NOT_APPROVED", `Your staff record was found but its status is "${clean(all[0].data().status, 30) || "empty"}", not approved. Please ask the office.`, 403);
-        }        if (!docs.length) return fail("NOT_STAFF", "This Google account is not on any staff record. Ask the office to save this email on your record.", 404);
+        }
+        if (!docs.length) {
+            console.warn("staffAuth google: no record", { googleEmail: maskEmail(normEmail(t.email)), scanned });
+            return fail("NOT_STAFF", `This Google account (${maskEmail(normEmail(t.email))}) is not on any of the ${scanned} staff records. Ask the office to save this email on your record.`, 404);
+        }
         const doc = docs[0], d = doc.data();
         if ((d.staffLockUntil || 0) > clock()) return fail("LOCKED", `Too many wrong attempts. Please try again after ${LOCK_MIN} minutes.`, 429);
         if (d.authUid) {
