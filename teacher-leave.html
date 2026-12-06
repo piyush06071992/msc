@@ -7,6 +7,7 @@
     <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="staff-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
@@ -261,6 +262,21 @@
         const firebaseConfig = { apiKey: "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ", authDomain: "shop-portal-bbbbb.firebaseapp.com", projectId: "shop-portal-bbbbb", storageBucket: "shop-portal-bbbbb.firebasestorage.app", messagingSenderId: "701377739976", appId: "1:701377739976:web:99998220272090e56e79fd" };
         if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
         const db = firebase.firestore();
+
+        // --- Phone alerts (push-send.js). Never blocks the page: errors are only logged. ---
+        const pushSend = (p) => (window.MinervaPush ? MinervaPush.send(p) : Promise.resolve(false));
+        const pushDate = (iso) => (window.MinervaPush ? MinervaPush.fmtDate(iso) : String(iso || ""));
+        const pushClip = (s, n = 160) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+        const pushType = (t) => String(t || "").replace(/_/g, " ").toLowerCase();
+        function pushDates(l) { const s = pushDate(l.startDate), e = pushDate(l.endDate || l.startDate); return s === e ? s : `${s} – ${e}`; }
+        function pushSlot(a) {
+            const sub = String(a.sub || "").replace(/\s*\|\s*/g, " ").replace(/\s+/g, " ").trim();
+            return pushClip(a.type === 'OTHER' ? `${a.title || "Extra duty"}: ${sub}` : [sub, a.title].filter(Boolean).join(" "), 60) || "a class";
+        }
+        function pushWhen(a) {
+            const t = a.assignedTimeWindow || (typeof a.start === 'number' && typeof a.end === 'number' ? `${minsTo12H(a.start)} - ${minsTo12H(a.end)}` : "");
+            return `${pushDate(a.date)} ${t}`.trim();
+        }
 
     let activeStaff = null, leaveType = null;
         let staffData = [], holidaysData = [];
@@ -553,6 +569,11 @@
                 await db.collection(prefix + "leave_requests").doc(id).update({
                     modificationRequest: payload
                 });
+                const modLeave = myLeaveRecords.find(l => l.id === id) || {};
+                const modWhat = newType === 'CANCEL' ? "cancel" : newType === 'EARLY_RETURN' ? `return early (on ${pushDate(newEndDate)})` : newType === 'CHANGE_SUB' ? "change the substitute" : `change to ${pushType(newType)} leave`;
+                await pushSend({ kind: "LEAVE_MOD", title: "✏️ Leave change requested",
+                    body: pushClip(`${activeStaff.name || activeStaff.email} wants to ${modWhat} for ${pushType(modLeave.type)} leave ${pushDates(modLeave)}.`),
+                    link: "admin-staff-leaves.html", incharges: activeStaff.center || "GHUMARWIN", except: activeStaff.email });
                 alert("Modification request sent to Admin successfully!");
                 document.getElementById('mod-request-modal').classList.replace('flex', 'hidden');
             } catch(e) {
@@ -1458,6 +1479,31 @@ async function loadDatabases() {
                     endTime: finalEnd,
                     reason, adjustments: finalAdjustments, status: "PENDING", timestamp: Date.now()
                 });
+                // Phone alerts: each asked substitute (their slots in one message), and the leave incharges of this branch
+                try {
+                    const me = String(activeStaff.email || "").trim().toLowerCase();
+                    const who = activeStaff.name || activeStaff.email;
+                    const bySub = {};
+                    finalAdjustments.forEach(a => {
+                        const em = String(a.adjustedEmail || "").trim().toLowerCase();
+                        if (!em || a.isEmergency || em === me) return;
+                        (bySub[em] = bySub[em] || []).push(a);
+                    });
+                    const pushJobs = Object.keys(bySub).map(em => {
+                        const slots = bySub[em];
+                        const body = slots.length === 1
+                            ? `${who} asked you to take ${pushSlot(slots[0])} on ${pushWhen(slots[0])}. Open to accept or decline.`
+                            : `${who} asked you to take ${slots.length} classes on ${[...new Set(slots.map(a => pushDate(a.date)))].join(", ")}. Open to accept or decline.`;
+                        return pushSend({ kind: "SUB_REQUEST", title: "🔁 Substitution request", body: pushClip(body), link: "teacher-leave.html", emails: [em], except: me });
+                    });
+                    const leaveForPush = { startDate: rawStartDate, endDate: rawEndDate };
+                    const timesForPush = finalStart && finalEnd ? ` (${minsTo12H(timeToMins(finalStart))} - ${minsTo12H(timeToMins(finalEnd))})` : "";
+                    const needsCover = finalAdjustments.some(a => a.isEmergency === true);
+                    pushJobs.push(pushSend({ kind: "LEAVE_NEW", title: "📝 New leave applied",
+                        body: pushClip(`${who} · ${pushType(finalSaveType)} leave · ${pushDates(leaveForPush)}${timesForPush}${needsCover ? " · needs a substitute arranged" : ""}`),
+                        link: needsCover ? "teacher-leave.html?tab=incharge" : "admin-staff-leaves.html", incharges: safeCenter, except: me }));
+                    await Promise.all(pushJobs);
+                } catch (pe) { console.warn("[push]", pe && pe.message); }
             const scriptURL = "https://script.google.com/macros/s/AKfycbyWUqGV1jd73NK_3zOU2Sy6wXCwcrjCG0ErqyRHM41f7qzcsNwxwjXfUlk2ZjFVeUmcdQ/exec";
                 
    let myDept = getStaffDept(activeStaff.email);
@@ -1758,19 +1804,38 @@ async function loadDatabases() {
             const docRef = db.collection(prefix + "leave_requests").doc(docId);
             
             try {
+                let pushLeave = null, pushAdj = null;
                 await db.runTransaction(async (transaction) => {
                     const docSnap = await transaction.get(docRef);
                     if (!docSnap.exists) throw new Error("Request no longer exists.");
                     
                     let data = docSnap.data();
                     let adjIndex = data.adjustments.findIndex(a => a.id === clashId);
+                    pushLeave = null; pushAdj = null;
                     
                     if(adjIndex > -1) {
                         data.adjustments[adjIndex].substituteResponse = responseStatus;
                         data.adjustments[adjIndex].substituteMessage = reasonMsg;
                         transaction.update(docRef, { adjustments: data.adjustments });
+                        pushLeave = data; pushAdj = data.adjustments[adjIndex];
                     }
                 });
+                if (pushLeave && pushAdj) {
+                    const who = activeStaff.name || activeStaff.email;
+                    const what = `${pushSlot(pushAdj)} on ${pushWhen(pushAdj)}`;
+                    const jobs = [];
+                    if (responseStatus === 'ACCEPTED') {
+                        jobs.push(pushSend({ kind: "SUB_ACCEPTED", title: "✅ Substitute accepted", body: pushClip(`${who} will take ${what}.`),
+                            link: "teacher-leave.html", emails: [pushLeave.teacherEmail], except: activeStaff.email }));
+                    } else if (responseStatus === 'DECLINED') {
+                        jobs.push(pushSend({ kind: "SUB_DECLINED", title: "❌ Substitute declined", body: pushClip(`${who} declined ${what}. Reason: ${reasonMsg}`),
+                            link: "teacher-leave.html", emails: [pushLeave.teacherEmail], except: activeStaff.email }));
+                        jobs.push(pushSend({ kind: "SUB_DECLINED", title: "⚠️ Substitute declined — arrange cover",
+                            body: pushClip(`${who} declined ${what} (leave of ${pushLeave.teacherName || pushLeave.teacherEmail}).`),
+                            link: "admin-staff-leaves.html", incharges: activeStaff.center || "GHUMARWIN", except: activeStaff.email }));
+                    }
+                    await Promise.all(jobs);
+                }
                 alert(`Response logged as ${responseStatus}.`);
             } catch(e) { alert("Error saving response: " + e.message); }
         }
@@ -1789,13 +1854,16 @@ async function loadDatabases() {
                 const prefix = MinervaStaffCtx.prefix(activeStaff.center);
                 const docRef = db.collection(prefix + "leave_requests").doc(docId);
                 
+                let pushLeave = null, pushAdj = null;
                 await db.runTransaction(async (transaction) => {
                     const docSnap = await transaction.get(docRef);
                     if (!docSnap.exists) throw new Error("Request missing.");
                     
                     let data = docSnap.data();
                     let adjIndex = data.adjustments.findIndex(a => a.id === clashId);
+                    pushLeave = null; pushAdj = null;
                     if(adjIndex > -1) {
+                        pushLeave = data; pushAdj = data.adjustments[adjIndex];
                         data.adjustments[adjIndex].adjustedTo = selectedName;
                         data.adjustments[adjIndex].adjustedEmail = selectedEmail;
                         data.adjustments[adjIndex].substituteResponse = 'ACCEPTED';
@@ -1806,6 +1874,11 @@ async function loadDatabases() {
                     }
                 });
 
+                if (pushLeave && pushAdj) {
+                    await pushSend({ kind: "SUB_ASSIGNED", title: "📌 Substitution assigned",
+                        body: pushClip(`You have been assigned ${pushSlot(pushAdj)} on ${pushWhen(pushAdj)} (cover for ${pushLeave.teacherName || pushLeave.teacherEmail}).`),
+                        link: "teacher-leave.html", emails: [selectedEmail], except: activeStaff.email });
+                }
              alert(`✅ ${selectedName} assigned!`);
             } catch(e) { alert("Error: " + e.message); btn.innerText = orig; btn.disabled = false; }
         }

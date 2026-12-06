@@ -8,6 +8,7 @@
  <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="exam-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
@@ -1271,6 +1272,29 @@
         
         function checkGlobalStagingIndeterminate() {}
 
+        // phone alert (push-send.js): students of the saved sections get the date and their subjects.
+        // Sections with the same subjects share one alert; at most 40 class groups per alert.
+        function axPushSchedule(date, list) {
+            if (!window.MinervaPush || !date || !(list || []).length) return;
+            const fd = MinervaPush.fmtDate(date), groups = {};
+            list.forEach(x => {
+                const subs = [...new Set((x.subjects || []).map(axUp).filter(Boolean))];
+                const t = MinervaPush.classTopic(activeCenter, x.cls, x.sec);
+                if (!subs.length || !t) return;
+                const k = (x.type || '') + '|' + (x.moved || '') + '|' + subs.join(',');
+                (groups[k] = groups[k] || { type: x.type || '', moved: x.moved || '', subs, topics: [] }).topics.push(t);
+            });
+            const me = (activeStaff && activeStaff.email) || '';
+            Object.values(groups).forEach(g => {
+                const body = g.moved
+                    ? `Exam moved from ${MinervaPush.fmtDate(g.moved)} to ${fd}: ${g.subs.join(', ')}`
+                    : `${g.type ? g.type + ' · ' : ''}${g.subs.join(', ')} on ${fd}`;
+                for (let i = 0; i < g.topics.length; i += 40)
+                    MinervaPush.send({ kind: 'EXAM_SCHEDULE', title: ('📅 Exam schedule · ' + fd).slice(0, 60), body: body.slice(0, 160),
+                        link: 'student-portal.html', topics: g.topics.slice(i, i + 40), except: me });
+            });
+        }
+
         async function saveStagingToDB() {
             const date = document.getElementById('exam-date').value;
             if (!date) return alert("Please select an Exam Date.");
@@ -1282,6 +1306,7 @@
             
             try {
                 const batch = db.batch();
+                const pushList = [];      // sections whose subjects are new or changed → phone alert after the save
                 let sName2 = "Admin", sDept = "Management";
                 if (activeStaff&&activeStaff.name) { sName2=activeStaff.name; sDept=activeStaff.dept?(Array.isArray(activeStaff.dept)?activeStaff.dept[0]:activeStaff.dept.split(',')[0]):"Management"; }
                 
@@ -1311,6 +1336,8 @@
                     const simple = oldDocs.length === 1 && (window.stagedDocData[oldDocs[0]] || {}).className && !((window.stagedDocData[oldDocs[0]] || {}).targets || []).length;
                     if (!merged.length) { oldDocs.forEach(docId => batch.delete(getCollection("exam_schedules").doc(docId))); return; }
                     const rec = { date, type, mode, className:cName, section:sName, subjects:merged, mainSubjects:normalSubs, optionalPapers, optionalStaged:[], syllabi, timestamp:Date.now(), savedBy:sName2, savedByDept:sDept };
+                    const before = [...new Set(oldDocs.flatMap(id => (window.stagedDocData[id] || {}).subjects || []))].map(axUp).sort().join('|');
+                    if (before !== merged.map(axUp).sort().join('|')) pushList.push({ cls: cName, sec: sName, subjects: merged, type });
                     if (window._stageOpt && simple) {
                         // optional paper only: the section's main paper stays the same record
                         batch.update(getCollection("exam_schedules").doc(oldDocs[0]), { subjects: merged, mainSubjects: normalSubs, optionalPapers, optionalStaged: [], timestamp: Date.now() });
@@ -1326,6 +1353,7 @@
                 });
                 
                 await batch.commit();
+                axPushSchedule(date, pushList);
                 alert("✅ Saved!");
                 await fetchExistingExamsForDate(); 
             } catch(e) { alert("Error: "+e.message); }
@@ -1694,6 +1722,7 @@
                 });
 
                 await batch.commit();
+                axPushSchedule(dateStr, [{ cls: cName, sec: sName, subjects: [...new Set([...checkedSubs, ...keepOpt.flatMap(p => p.subjects)])], type: currentType }]);
                 alert("✅ Section subjects updated successfully!");
             } catch (e) {
                 console.error(e);
@@ -2945,7 +2974,11 @@ async function rescheduleExamDate(oldDate) {
 
                 // 1. Move exam_schedules
                 const schedSnap = await getCollection("exam_schedules").where("date", "==", oldDate).get();
+                const movedSecs = {};     // class|section -> subjects (phone alert after the move)
                 schedSnap.forEach(doc => {
+                    const x = doc.data() || {};
+                    const pairs = (x.targets && x.targets.length) ? x.targets.flatMap(t => (t.sections || []).map(sc => [t.className, typeof sc === 'object' ? sc.section : sc])) : [[x.className, x.section]];
+                    pairs.forEach(([c, sc]) => { if (!c) return; const k = c + '|' + (sc || ''); movedSecs[k] = [...new Set([...(movedSecs[k] || []), ...(x.subjects || [])])]; });
                     const newRef = getCollection("exam_schedules").doc();
                     batch.set(newRef, { ...doc.data(), date: newDate });
                     batch.delete(doc.ref);
@@ -3014,6 +3047,7 @@ async function rescheduleExamDate(oldDate) {
 
                 await batch.commit();
                 ExamIndex.sync([oldDate, newDate]);
+                axPushSchedule(newDate, Object.entries(movedSecs).map(([k, subs]) => ({ cls: k.split('|')[0], sec: k.split('|')[1], subjects: subs, moved: oldDate })));
                 alert(`✅ Successfully moved exams from ${oldDate} to ${newDate}! (${count} records updated).`);
                 listenForExamsTabular();
             } catch (e) {

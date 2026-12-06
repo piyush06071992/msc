@@ -7,6 +7,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="exam-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
@@ -1683,6 +1684,7 @@ window.onload = async () => {
                     });
                     await batch.commit();
                 }
+                tePushSyllabus(psState.paper.subject, psState.paper.date, psState.paper.sections.filter((x, i) => psState.rows[i] && psState.rows[i].found && psState.rows[i].existing !== text));
                 alert(`✅ Syllabus saved to ${psState.rows.filter(r => r.found).length} section(s).`);
                 closePaperSyllabus();
             } catch (e) {
@@ -1701,6 +1703,18 @@ window.onload = async () => {
             if (hint) hint.classList.toggle('hidden', now === saved);
         }
         document.addEventListener('input', (e) => { if (e.target && e.target.matches && e.target.matches('textarea[data-syll-key]')) teSyllState(e.target); });
+
+        // phone alert (push-send.js) after a syllabus save: students of the sections (topics, no reads).
+        // secs: [{ branch, className, section }]; at most 40 class groups per alert.
+        function tePushSyllabus(subject, date, secs) {
+            if (!window.MinervaPush || !subject) return;
+            const topics = [...new Set((secs || []).map(x => MinervaPush.classTopic(x.branch || activeCenter, x.className, x.section)).filter(Boolean))];
+            const me = (activeStaff && activeStaff.email) || '';
+            const body = `The syllabus for your ${subject} exam${date ? ' on ' + MinervaPush.fmtDate(date) : ''} is ready. Open the app to see it.`;
+            for (let i = 0; i < topics.length; i += 40)
+                MinervaPush.send({ kind: 'EXAM_SYLLABUS', title: ('📚 Syllabus for ' + subject + ' exam').slice(0, 60), body: body.slice(0, 160),
+                    link: 'student-portal.html', topics: topics.slice(i, i + 40), except: me });
+        }
 
         // one section's syllabus of one subject → its exam record (exam_schedules). The HOD / admin views,
         // the syllabus gate and the paper's syllabus viewer all read this same field.
@@ -1734,6 +1748,7 @@ window.onload = async () => {
                 keys.forEach(k => args.push(new FP('syllabi', k), syllabusText));
                 args.push(new FP('syllabiMeta', subject), { by: who, at: new Date().toISOString() });
                 await ref.update(...args);
+                if (syllabusText && syllabusText !== String(ta.dataset.saved || '').trim()) tePushSyllabus(subject, data.date, [{ className: data.className || ta.dataset.cls, section: data.section || ta.dataset.sec }]);
 
                 // every box of this section + subject on the page (next-exam box and list) now shows the saved text
                 document.querySelectorAll('textarea[data-syll-key]').forEach(x => {
@@ -1775,7 +1790,7 @@ window.onload = async () => {
                     if (teSyllOf(data.syllabusLocked, subject) === true) { html += `<div class="p-3 bg-slate-50 border border-slate-200 rounded-xl mb-2 text-sm font-black text-slate-400 uppercase">Section ${data.section} · 🔒 locked (mapped)</div>`; return; }
                     html += `
                         <label class="flex items-center gap-3 p-3 bg-white border border-slate-200 rounded-xl mb-2 cursor-pointer hover:bg-sky-50 transition-colors">
-                            <input type="checkbox" class="syll-sec-cb w-5 h-5 accent-sky-600" value="${doc.id}" checked>
+                            <input type="checkbox" class="syll-sec-cb w-5 h-5 accent-sky-600" value="${doc.id}" data-cls="${data.className || ''}" data-sec="${data.section || ''}" checked>
                             <span class="font-black text-slate-700 text-sm uppercase">Section ${data.section}</span>
                         </label>
                     `;
@@ -1795,6 +1810,7 @@ window.onload = async () => {
             const syllabusText = document.getElementById(sourceId).value.trim();
             
             const selectedDocIds = Array.from(document.querySelectorAll('.syll-sec-cb:checked')).map(cb => cb.value);
+            const selectedSecs = Array.from(document.querySelectorAll('.syll-sec-cb:checked')).map(cb => ({ className: cb.dataset.cls, section: cb.dataset.sec }));
             if(selectedDocIds.length === 0) return alert("Please select at least one section.");
             
             const btn = document.getElementById('syll-apply-btn');
@@ -1812,6 +1828,7 @@ window.onload = async () => {
                 });
                 
                 await batch.commit();
+                if (syllabusText) tePushSyllabus(subject, document.getElementById('syll-apply-date').value, selectedSecs);
                 
                 selectedDocIds.forEach(id => {
                     document.querySelectorAll('textarea[data-syll-key]').forEach(ta => {
@@ -3575,6 +3592,16 @@ async function loadExamMappingData() {
                 }));
                 // -----------------------------------------------
 
+                // phone alert for paper makers: only sections + subjects newly given to them by this save
+                const U2 = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+                const hadDuty = new Set();
+                allCodes.forEach((c, i) => oldSnaps[i].forEach(d => {
+                    const m = d.data(), em = String(m.assignedTeacherEmail || '').toLowerCase();
+                    if (!em) return;
+                    const secs = (m.sections && m.sections.length) ? m.sections : [{ className: m.className, section: m.section || m.sectionName }];
+                    secs.forEach(sec => hadDuty.add(`${em}|${c}|${U2(m.subject)}|${U2((sec && sec.className) || m.className)}|${U2(sec && typeof sec === 'object' ? sec.section : sec)}`));
+                }));
+                const newDuty = {};   // email -> { subject -> Set("9-A") }
                 const lockRefs = {};   // syllabus of mapped sections locks (teachers ask the HOD to unlock)
                 let skippedPending = 0;
                 rows.forEach(row => {
@@ -3598,6 +3625,11 @@ async function loadExamMappingData() {
                         return name === cPerson;
                     });
                     const teacherEmail = selectedTeacher ? selectedTeacher.email : "";
+                    if (teacherEmail) packets.forEach(p => {
+                        const em = teacherEmail.toLowerCase();
+                        if (hadDuty.has(`${em}|${String(p.branch || '').toUpperCase()}|${U2(subject)}|${U2(p.className)}|${U2(p.section)}`)) return;
+                        ((newDuty[teacherEmail] = newDuty[teacherEmail] || {})[subject] = newDuty[teacherEmail][subject] || new Set()).add(`${p.className}-${p.section}`);
+                    });
 
                     let branchMap = {};
                     packets.forEach(p => {
@@ -3640,6 +3672,12 @@ async function loadExamMappingData() {
                 if (savedAnything) {
                     Object.values(lockRefs).forEach(([b, id, sub]) => batch.update(db.collection(ExamCtx.prefixOf(b) + "exam_schedules").doc(id), new firebase.firestore.FieldPath('syllabusLocked', sub), true));
                     await batch.commit();
+                    if (window.MinervaPush) Object.entries(newDuty).forEach(([em, subs]) => {
+                        const list = Object.entries(subs).map(([sub, secs]) => `${sub} (${[...secs].join(', ')})`).join('; ');
+                        MinervaPush.send({ kind: 'EXAM_DUTY', title: ('🗂️ Exam duty · paper for ' + MinervaPush.fmtDate(date)).slice(0, 60),
+                            body: `You are to make the question paper: ${list}. Exam on ${MinervaPush.fmtDate(date)}.`.slice(0, 160),
+                            link: 'teacher-exam.html', emails: [em], except: (activeStaff && activeStaff.email) || '' });
+                    });
                     // paper groups (admin view, coordinators, evaluator, seating) follow this save straight away
                     let syncNote = '';
                     try { await PGEngine.sync(db, date, teBranchCodes(), ExamCtx.prefixOf); }

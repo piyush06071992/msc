@@ -198,9 +198,24 @@
         try { localStorage.setItem("minervaPushSaved:" + docRef.path, r.token); } catch (e) { }
     }
 
+    // groups (class / section / branch): the phone joins them so a whole class can be reached without reading any records.
+    // Asked again only when the address or the groups change, or once a week.
+    const TOPICS_URL = "https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/pushTopics";
+    async function topics(list, r) {
+        const t = (r && r.token) || token || (() => { try { return localStorage.getItem("minervaPushToken"); } catch (e) { return null; } })();
+        list = [...new Set((list || []).filter(Boolean))].sort();
+        if (!t || !list.length) return;
+        let prev = {}; try { prev = JSON.parse(localStorage.getItem("minervaPushTopics") || "{}"); } catch (e) { }
+        if (prev.token === t && (prev.topics || []).join(",") === list.join(",") && Date.now() - (prev.at || 0) < 7 * 86400000) return;
+        const res = await fetch(TOPICS_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: t, topics: list, old: prev.token === t ? (prev.topics || []) : [] }) });
+        if (res.ok) try { localStorage.setItem("minervaPushTopics", JSON.stringify({ token: t, topics: list, at: Date.now() })); } catch (e) { }
+    }
+
     // portals: check on every open; save only when the token is new for this person
+    //   opts.topics: the groups this phone should be in (see push-send.js)
     async function guard(docRef, opts) {
         const r = await gate(opts);
+        if (r.ok && opts && opts.topics) topics(opts.topics, r).catch((e) => console.warn("[notify] topics", e));
         if (r.ok && docRef) {
             let last = null; try { last = localStorage.getItem("minervaPushSaved:" + docRef.path); } catch (e) { }
             const key = "minervaPushSavedAt:" + docRef.path; let at = 0; try { at = +localStorage.getItem(key) || 0; } catch (e) { }
@@ -209,5 +224,5 @@
         return r;
     }
 
-    window.MinervaNotify = { gate, save, guard, kind, state };
+    window.MinervaNotify = { gate, save, guard, topics, kind, state };
 })();

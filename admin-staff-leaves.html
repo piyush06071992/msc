@@ -8,6 +8,7 @@
     <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="teacher-match.js?v=1"></script>
@@ -570,6 +571,21 @@
         const firebaseConfig = { apiKey: "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ", authDomain: "shop-portal-bbbbb.firebaseapp.com", projectId: "shop-portal-bbbbb", storageBucket: "shop-portal-bbbbb.firebasestorage.app", messagingSenderId: "701377739976", appId: "1:701377739976:web:99998220272090e56e79fd" };
         if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
         const db = firebase.firestore();
+
+        // --- Phone alerts (push-send.js). Never blocks the page: errors are only logged. ---
+        const pushSend = (p) => (window.MinervaPush ? MinervaPush.send(p) : Promise.resolve(false));
+        const pushDate = (iso) => (window.MinervaPush ? MinervaPush.fmtDate(iso) : String(iso || ""));
+        const pushClip = (s, n = 160) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+        const pushType = (t) => String(t || "").replace(/_/g, " ").toLowerCase();
+        function pushDates(l) { const s = pushDate(l.startDate), e = pushDate(l.endDate || l.startDate); return s === e ? s : `${s} – ${e}`; }
+        function pushSlot(a) {
+            const sub = String(a.sub || "").replace(/\s*\|\s*/g, " ").replace(/\s+/g, " ").trim();
+            return pushClip(a.type === 'OTHER' ? `${a.title || "Extra duty"}: ${sub}` : [sub, a.title].filter(Boolean).join(" "), 60) || "a class";
+        }
+        function pushWhen(a) {
+            const t = a.assignedTimeWindow || (typeof a.start === 'number' && typeof a.end === 'number' ? `${minsTo12H(a.start)} - ${minsTo12H(a.end)}` : "");
+            return `${pushDate(a.date)} ${t}`.trim();
+        }
 
         let activeCenter = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
         const collPrefix = activeCenter === "GHUMARWIN" ? "" : activeCenter.toLowerCase() + "_";
@@ -1316,6 +1332,9 @@
 
            try {
                 await getCollection("leave_requests").doc(id).update({ status: "APPROVED" });
+                await pushSend({ kind: "LEAVE_APPROVED", title: "✅ Leave approved",
+                    body: pushClip(`Your ${pushType(req.type)} leave for ${pushDates(req)} has been approved.`),
+                    link: "teacher-leave.html", emails: [req.teacherEmail], except: pushMe() });
                 
                 let logMsg = `Approved ${req.type} Leave (${req.startDate})`;
                 if (method === "COMPENSATORY") logMsg = `Pardoned/Compensated ${req.type} Leave (${req.startDate})`;
@@ -1335,6 +1354,10 @@
         async function rejectLeave(id) {
             if(!confirm("Reject this leave request?")) return;
             await getCollection("leave_requests").doc(id).update({ status: "REJECTED" });
+            const rejReq = allLeaves.find(l => l.id === id);
+            if (rejReq) await pushSend({ kind: "LEAVE_REJECTED", title: "❌ Leave rejected",
+                body: pushClip(`Your ${pushType(rejReq.type)} leave for ${pushDates(rejReq)} was not approved.`),
+                link: "teacher-leave.html", emails: [rejReq.teacherEmail], except: pushMe() });
         }
 
         async function forceAssign(reqId, adjIdx) {
@@ -1348,6 +1371,7 @@
             upd[adjIdx].substituteResponse = "ACCEPTED";
             Object.assign(upd[adjIdx], currentAssigner());
             await getCollection("leave_requests").doc(reqId).update({ adjustments: upd });
+            await pushAssigned(req, upd[adjIdx], email);
             alert("Substitute force-assigned!");
         }
 
@@ -1404,6 +1428,10 @@ async function approveMod(id, newType, finalRefund, newEndDate) {
                 }
                 
                 await getCollection("leave_requests").doc(id).update(dbUpdatePayload);
+                const modWhat = newType === 'CANCEL' ? "cancel" : newType === 'EARLY_RETURN' ? `return early (on ${pushDate(newEndDate)})` : newType === 'CHANGE_SUB' ? "change the substitute" : `change to ${pushType(newType)} leave`;
+                await pushSend({ kind: "LEAVE_MOD_APPROVED", title: "✅ Leave change approved",
+                    body: pushClip(`Your request to ${modWhat} (${pushType(req.type)} leave, ${pushDates(req)}) was approved.`),
+                    link: "teacher-leave.html", emails: [req.teacherEmail], except: pushMe() });
                 
                 // EXECUTE LEDGER MATH
                 if (isCurrentlyApproved && finalRefund > 0) {
@@ -1435,6 +1463,10 @@ async function approveMod(id, newType, finalRefund, newEndDate) {
                 "modificationRequest.status": "REJECTED",
                 "modificationRequest.adminRemarks": reason 
             });
+            const modReq = allLeaves.find(l => l.id === id);
+            if (modReq) await pushSend({ kind: "LEAVE_MOD_REJECTED", title: "❌ Leave change rejected",
+                body: pushClip(`Your change request for ${pushType(modReq.type)} leave ${pushDates(modReq)} was not approved. Reason: ${reason}`),
+                link: "teacher-leave.html", emails: [modReq.teacherEmail], except: pushMe() });
             alert("Modification rejected and returned to normal status.");
         }
 
@@ -2243,6 +2275,17 @@ let accordionHtml = `
             feed.innerHTML = outdatedHtml + analysisHtml;
         }
 
+        // Email of whoever is using this page (admin or Leave Incharge), so they don't alert their own phone
+        function pushMe() {
+            if (sessionStorage.getItem('minervaAdminAuth') === 'true') return sessionStorage.getItem('minervaAdminEmail') || "";
+            try { return (JSON.parse(localStorage.getItem('minervaActiveStaff')) || {}).email || ""; } catch (e) { return ""; }
+        }
+        function pushAssigned(req, adj, email) {
+            return pushSend({ kind: "SUB_ASSIGNED", title: "📌 Substitution assigned",
+                body: pushClip(`You have been assigned ${pushSlot(adj)} on ${pushWhen(adj)} (cover for ${(req && (req.teacherName || req.teacherEmail)) || "a colleague"}).`),
+                link: "teacher-leave.html", emails: [email], except: pushMe() });
+        }
+
         // Who is using this page: an admin, or a teacher who is the Leave Incharge
         function currentAssigner() {
             const isAdmin = sessionStorage.getItem('minervaAdminAuth') === 'true';
@@ -2368,6 +2411,7 @@ let accordionHtml = `
                 
                 req.adjustments = finalAdjs; 
                 runAdminAnalysis();
+                await pushAssigned(req, newAdj, subEmail);
                 
             } catch(e) { alert("Error: " + e.message); btn.innerText = orig; btn.disabled = false; }
         }
@@ -2416,6 +2460,7 @@ let accordionHtml = `
                 
                 await getCollection("leave_requests").doc(reqId).update({ adjustments: currentAdj });
                 req.adjustments = currentAdj; 
+                await pushAssigned(req, newAdj, subEmail);
                 
                 document.getElementById('admin-custom-duty-title').value = "";
                 document.getElementById('admin-custom-duty-time').value = "";
