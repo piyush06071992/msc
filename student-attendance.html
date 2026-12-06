@@ -564,6 +564,7 @@
                             <input type="time" id="spl-end" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold bg-white outline-none">
                         </div>
                     </div>
+                    <div id="spl-time-hint" class="col-span-1 sm:col-span-2 lg:col-span-6 text-[10px] font-black uppercase tracking-widest text-sky-700 hidden"></div>
                     <div class="sm:col-span-2 lg:col-span-6">
                         <label class="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-1">Reason / Remarks</label>
                         <input type="text" id="spl-reason" placeholder="e.g. Medical emergency, inter-school competition..." class="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold bg-white outline-none">
@@ -8606,6 +8607,36 @@ async function printLedgerPDF() {
             select.innerHTML = opts;
         }
 
+        // The school day of one section on one date, from its timetable: { start, end } as "HH:MM", or null when
+        // that section has no class that day. A partial leave must start (and end) inside this window.
+        function sectionDayWindow(className, section, dateIso) {
+            const d = new Date(dateIso + "T00:00:00");
+            const dayName = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][d.getDay()];
+            const snap = getScheduleSnapshotForDate(dateIso);
+            const slots = (snap.schedule || []).filter(t => (snap.isOverride ? true : t.day === dayName) &&
+                normMatch(t.className) === normMatch(className) && normMatch(t.section || t.sectionName) === normMatch(section) &&
+                /^\d{2}:\d{2}$/.test(t.start24 || "") && /^\d{2}:\d{2}$/.test(t.end24 || ""));
+            if (!slots.length) return null;
+            return { start: slots.map(t => t.start24).sort()[0], end: slots.map(t => t.end24).sort().pop() };
+        }
+        const to12h = (t) => { if (!t) return ""; let [h, m] = t.split(':').map(Number); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${String(m).padStart(2, '0')} ${ap}`; };
+
+        // Show the allowed times for the chosen student and date under the time boxes.
+        function updateLeaveTimeHint() {
+            const hint = document.getElementById('spl-time-hint');
+            if (!hint) return;
+            const stu = studentsData.find(x => x.id === document.getElementById('spl-student-select').value);
+            const dateIso = document.getElementById('spl-date').value;
+            if (document.getElementById('spl-type').value !== 'PARTIAL' || !stu || !dateIso) { hint.classList.add('hidden'); return; }
+            const w = sectionDayWindow(stu.className, stu.section, dateIso);
+            hint.textContent = w ? `🕘 ${stu.className}-${stu.section} classes on this day: ${to12h(w.start)} to ${to12h(w.end)} — the leave time must be inside this`
+                                 : `⚠️ ${stu.className}-${stu.section} has no classes in the timetable on this day`;
+            hint.className = 'col-span-1 sm:col-span-2 lg:col-span-6 text-[10px] font-black uppercase tracking-widest ' + (w ? 'text-sky-700' : 'text-rose-600');
+        }
+        document.addEventListener('change', (e) => {
+            if (e.target && ['spl-student-select', 'spl-date', 'spl-type'].includes(e.target.id)) updateLeaveTimeHint();
+        });
+
  async function submitSpecialLeave(btnContext) {
             const stuId = document.getElementById('spl-student-select').value;
             const startDateStr = document.getElementById('spl-date').value;
@@ -8622,6 +8653,25 @@ async function printLedgerPDF() {
 
             const stu = studentsData.find(s => s.id === stuId);
             if (!stu) return;
+
+            // A partial leave must lie inside that section's timetable on EVERY day it covers
+            // (stops e.g. 1:10 AM being saved when 1:10 PM was meant, which put the student on leave all day).
+            if (type === 'PARTIAL') {
+                if (end && end <= start) return alert("End Time must be after Start Time.");
+                const problems = [];
+                const dC = new Date(startDateStr + "T00:00:00"), dE = new Date(endDateStr + "T00:00:00");
+                const off = dC.getTimezoneOffset() * 60000;
+                for (; dC <= dE; dC.setDate(dC.getDate() + 1)) {
+                    if (dC.getDay() === 0) continue;
+                    const iso = new Date(dC.getTime() - off).toISOString().split('T')[0];
+                    const pretty = new Date(iso + "T00:00:00").toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+                    const w = sectionDayWindow(stu.className, stu.section, iso);
+                    if (!w) { problems.push(`${pretty}: no classes for ${stu.className}-${stu.section} in the timetable`); continue; }
+                    if (start < w.start || start >= w.end) problems.push(`${pretty}: Start Time ${to12h(start)} is outside class hours (${to12h(w.start)} to ${to12h(w.end)})`);
+                    if (end && (end <= w.start || end > w.end)) problems.push(`${pretty}: End Time ${to12h(end)} is outside class hours (${to12h(w.start)} to ${to12h(w.end)})`);
+                }
+                if (problems.length) return alert("❌ Not saved. The leave time must be within the section's class hours.\n\n" + problems.slice(0, 8).join("\n") + "\n\nCheck AM / PM, or use Full Day.");
+            }
 
             let deptName = "Admin Office";
             let authName = activeStaff ? (activeStaff.name || activeStaff.email) : "Admin";
@@ -8720,7 +8770,7 @@ async function printLedgerPDF() {
             filtered.forEach(leave => {
                const stu = studentsData.find(s => s.id === leave.studentId) || { name: 'Unknown', rollNo: 'N/A' };
                 const dPretty = new Date(leave.date).toLocaleDateString('en-GB', {day:'numeric', month:'short'});
-                const timeStr = (leave.type === 'FULL' ? 'Full Day' : `${leave.startTime} to${leave.endTime || 'End of Day'}`) +
+                const timeStr = (leave.type === 'FULL' ? 'Full Day' : `${to12h(leave.startTime)} to ${leave.endTime ? to12h(leave.endTime) : 'End of Day'}`) +
                     (leave.returnedAt ? ` · ↩ Returned at ${leave.returnedAt}${leave.returnedMarkedByName ? ' (marked by ' + leave.returnedMarkedByName + ')' : ''}` : '');
                 const isDuty = leave.category === 'DUTY';
                 const badgeColor = isDuty ? 'bg-purple-100 text-purple-700 border border-purple-200' : 'bg-sky-100 text-sky-700 border border-sky-200';
@@ -8734,7 +8784,7 @@ async function printLedgerPDF() {
                             <div class="text-[10px] text-slate-500 uppercase font-bold">#${stu.rollNo} • ${leave.className}-${leave.section}</div>
                         </td>
                         <td class="p-4">
-                            <span class="${badgeColor} px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest">${typeIcon} \vert{}${timeStr}</span>
+                            <span class="${badgeColor} px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest">${typeIcon} · ${timeStr}</span>
                             <div class="text-[10px] italic text-slate-500 mt-1">${leave.reason}</div>
                         </td>
                         <td class="p-4">
