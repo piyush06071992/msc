@@ -11,6 +11,7 @@
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="offer-letters.js?v=3"></script>
+    <script src="applicant-record.js?v=1"></script>
     <style>
         .mo-chip { display: inline-block; background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; border-radius: 6px; padding: 0 6px; margin: 0 1px; font-family: 'Plus Jakarta Sans', Arial, sans-serif; font-size: 12px; font-weight: 800; line-height: 1.5; white-space: nowrap; user-select: all; cursor: default; }
         .mo-chip[data-field^="form:"] { background: #e0e7ff; color: #3730a3; border-color: #a5b4fc; }
@@ -79,6 +80,7 @@
                     <option value="MY_DELEGATED">Delegated to Me Only</option>
                     <option value="UNASSIGNED">New / Unassigned Only</option>
                     <option value="ON_HOLD">On Hold</option>
+                    <option value="SENT_TO_ME" id="scope-opt-sent-to-me" hidden>📨 Sent to me (admin)</option>
                 </select>
             </div>
 
@@ -107,7 +109,10 @@
 
         <!-- COUNTING BAR ON MAIN SCREEN -->
         <div class="glass rounded-2xl px-5 py-3.5 border border-slate-200 shadow-xs flex items-center justify-between">
-            <span class="text-xs font-black text-slate-500 uppercase tracking-widest">Pending Applications</span>
+            <span class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-black text-slate-500 uppercase tracking-widest">Pending Applications</span>
+                <button type="button" id="btn-sent-to-me" onclick="toggleSentToMeFilter()" class="hidden px-3 py-1 rounded-lg border text-[10px] font-black uppercase tracking-widest bg-violet-50 text-violet-800 border-violet-200 hover:bg-violet-100">📨 Sent to me</button>
+            </span>
             <span class="text-xs font-black text-slate-700 uppercase tracking-widest bg-slate-100 px-3 py-1 rounded-lg">
                 Total Shown: <span id="visible-count" class="text-blue-600">0</span>
             </span>
@@ -263,7 +268,10 @@
                     </div>
                     <p id="m-cand-sub" class="text-[11px] font-bold text-indigo-300 uppercase tracking-widest mt-1">Stage: New • Status: Pending</p>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center justify-end gap-2">
+                    <button id="m-pdf-btn" type="button" onclick="downloadApplicantRecord()" class="hidden px-3.5 py-2 rounded-xl bg-white text-indigo-900 hover:bg-indigo-100 font-black text-[10px] uppercase tracking-widest transition-colors">
+                        📄 Download full record (PDF)
+                    </button>
                     <button id="m-delete-btn" type="button" onclick="deleteSingleApplication()" class="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-[10px] uppercase tracking-widest transition-colors">
                         🗑️ Delete Permanently
                     </button>
@@ -488,6 +496,11 @@
                                 </label>
                             </div>
 
+                            <div id="demo-admin-target-box" class="hidden">
+                                <label for="demo-admin-target" class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Send to</label>
+                                <select id="demo-admin-target" class="w-full p-2.5 bg-white border border-emerald-300 rounded-xl text-xs font-bold text-slate-800"></select>
+                            </div>
+
                             <div id="demo-next-staff-filters" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                                 <div>
                                     <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">1. Branch</label>
@@ -541,11 +554,15 @@
                     </div>
                     <div id="hr-skip-note" class="hidden bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-3 text-[11px] font-bold">⚠️ This applicant has not been interviewed yet (no scores). You can still send an offer or approve, but you will be asked for a reason and it is recorded in the history.</div>
 
-                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        <div>
-                            <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Post / Designation</label>
-                            <input type="text" id="hr-post" placeholder="e.g. PGT Physics" class="w-full p-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold">
+                    <div>
+                        <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                            <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest">Department(s) — tick one or more <span class="text-rose-600">*</span></label>
+                            <span class="text-[10px] font-bold text-slate-400">Saved as the staff member's department in the Faculty Hub</span>
                         </div>
+                        <div id="hr-dept-ticks" class="flex flex-wrap gap-2 bg-slate-50 border border-slate-300 rounded-xl p-2.5 max-h-48 overflow-y-auto custom-scroll"></div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
                             <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Allotted Branch</label>
                             <select id="hr-allotted-branch" class="w-full p-3 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold"></select>
@@ -783,9 +800,15 @@
             window.location.replace('admin-login.html');
         }
 
-        const currentActor = activeStaffSession
-            ? { name: activeStaffSession.name || activeStaffSession.email, email: (activeStaffSession.email || '').toLowerCase(), role: isAdminSession ? 'Admin' : 'Staff' }
-            : { name: 'Administrator', email: 'admin@minerva.com', role: 'Admin' };
+        // Who is working: an admin session uses the owner / sub admin who logged in (admin-login.html
+        // saves their name & email), so scores, remarks and history show the real person, not "Admin".
+        const adminSessionName = String(sessionStorage.getItem('minervaAdminName') || '').trim();
+        const adminSessionEmail = String(sessionStorage.getItem('minervaAdminEmail') || '').trim().toLowerCase();
+        const staffSessionName = activeStaffSession ? String(activeStaffSession.name || activeStaffSession.email || '').trim() : '';
+        const staffSessionEmail = activeStaffSession ? String(activeStaffSession.email || '').trim().toLowerCase() : '';
+        const currentActor = isAdminSession
+            ? { name: adminSessionName || staffSessionName || adminSessionEmail || 'Administrator', email: adminSessionEmail || staffSessionEmail || 'admin@minerva.com', role: 'Admin', uid: '' }
+            : { name: staffSessionName, email: staffSessionEmail, role: 'Staff', uid: '' };
 
         let staffAccessFlags = {
             activeRole: isAdminSession ? 'ADMIN' : 'NONE',
@@ -846,14 +869,48 @@
             return Array.isArray(det[dKey]) ? det[dKey].join(', ') : String(det[dKey]);
         }
 
+        // ---------- departments (shared by "Set department" and the final approval tick list) ----------
+        const isDeptLikeKey = (k) => /department|subject/i.test(String(k));
+        // branch / centre keys of the form — never a department or subject key ("Percentage" is not a centre)
+        const isCentreKey = (k) => /cent/i.test(k) && !/percent/i.test(k) && !isDeptLikeKey(k);
+        const isBranchKey = (k) => /branch/i.test(k) && !isDeptLikeKey(k);
+        function deptFormField() {
+            return formSchemaFields.find(f => f && f.label && f.label.toLowerCase().includes('department'))
+                || formSchemaFields.find(f => f && f.label && f.label.toLowerCase().includes('subject')) || null;
+        }
+        // The detail key the Faculty Hub reads the department from: a key with "department",
+        // else the form's department field, else a key with "subject", else a new "Department".
+        function resolveDeptKey(details) {
+            const keys = Object.keys(details || {});
+            const field = deptFormField();
+            return keys.find(k => k.toLowerCase().includes('department'))
+                || (field && field.label.toLowerCase().includes('department') ? field.label : '')
+                || keys.find(k => k.toLowerCase().includes('subject'))
+                || (field ? field.label : '')
+                || 'Department';
+        }
+        const splitDepts = (v) => (Array.isArray(v) ? v : String(v ?? '').split(',')).map(d => String(d).trim()).filter(Boolean);
+        function applicantDeptList(app) {
+            const d = getApplicantDept(app || {});
+            return d === 'General' ? [] : splitDepts(d);
+        }
+        // All departments: every option of the form's department field + departments of registered staff (+ extra)
+        function buildDepartmentOptionList(extra) {
+            const set = new Set();
+            const field = deptFormField();
+            if (field && field.options) splitDepts(field.options).forEach(d => set.add(d));
+            registeredStaffList.forEach(st => splitDepts(st.dept).forEach(d => set.add(d)));
+            (extra || []).forEach(d => set.add(d));
+            set.delete('General');
+            return Array.from(set).sort((a, b) => a.localeCompare(b));
+        }
+
         // SET DEPARTMENT (admin): for an application saved without one (the form did not check the tick boxes before)
         function openSetDeptModal(appId) {
             const app = (pendingApplications || []).find(a => a.id === appId);
             if (!app) return;
-            const field = formSchemaFields.find(f => f.label.toLowerCase().includes('department'));
-            const key = (field && field.label) || Object.keys(app.details || {}).find(k => k.toLowerCase().includes('department')) || 'Department';
-            const opts = new Set(((field && field.options) || '').split(',').map(d => d.trim()).filter(Boolean));
-            registeredStaffList.forEach(st => String(st.dept || '').split(',').map(d => d.trim()).filter(Boolean).forEach(d => opts.add(d)));
+            const key = resolveDeptKey(app.details);
+            const opts = buildDepartmentOptionList();
             let m = document.getElementById('set-dept-modal');
             if (!m) { m = document.createElement('div'); m.id = 'set-dept-modal'; m.className = 'fixed inset-0 z-[500] bg-slate-900/70 flex items-center justify-center p-4'; document.body.appendChild(m); }
             m.innerHTML = `<div class="bg-white rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
@@ -894,6 +951,84 @@
                 remarks: remarksText,
                 ...extraMeta
             };
+        }
+
+        // ---------- Admin directory: owner(s) + active sub admins, by name (read once per page visit) ----------
+        // owners/{uid} and sub_admins/{uid} (active: true) are the admin logins (functions/admin-access.js).
+        // Owner documents are typed by hand, so "name" / "Name " etc. all count.
+        let adminDirectory = null, adminDirectoryPromise = null;
+        function docField(d, key) {
+            const k = Object.keys(d || {}).find(x => x.trim().toLowerCase() === key);
+            return k ? String(d[k] ?? '').trim() : '';
+        }
+        function loadAdminDirectory() {
+            if (adminDirectoryPromise) return adminDirectoryPromise;
+            adminDirectoryPromise = (async () => {
+                const list = [];
+                const add = (doc, role) => {
+                    const d = doc.data() || {};
+                    const email = docField(d, 'email').toLowerCase();
+                    const name = docField(d, 'name') || email;
+                    if (!name || list.some(a => a.uid === doc.id)) return;
+                    list.push({ uid: doc.id, name, email, role });
+                };
+                const [ow, sa] = await Promise.all([
+                    db.collection('owners').get().catch(e => { console.warn('Owners list not readable:', e && e.message); return null; }),
+                    db.collection('sub_admins').where('active', '==', true).get().catch(e => { console.warn('Sub admins list not readable:', e && e.message); return null; })
+                ]);
+                if (ow) ow.forEach(doc => add(doc, 'Owner'));
+                if (sa) sa.forEach(doc => add(doc, 'Sub admin'));
+                list.sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name) : (a.role === 'Owner' ? -1 : 1)));
+                adminDirectory = list;
+                // this admin's own uid (for "Sent to me"); the name too if the login did not save one
+                if (isAdminSession) {
+                    try { const u = firebase.auth && firebase.auth().currentUser; if (u && u.uid) currentActor.uid = u.uid; } catch (e) { }
+                    const me = list.find(a => (currentActor.uid && a.uid === currentActor.uid) || (a.email && a.email === currentActor.email));
+                    if (me) { currentActor.uid = currentActor.uid || me.uid; if (!adminSessionName) currentActor.name = me.name; }
+                }
+                return list;
+            })();
+            return adminDirectoryPromise;
+        }
+        // Was this application sent to the logged-in admin? (by uid or email; old "sent to Admin" without a name: every admin)
+        function isSentToMe(app) {
+            if (!isAdminSession || !app) return false;
+            if (app.assignedAdminUid && currentActor.uid && app.assignedAdminUid === currentActor.uid) return true;
+            if (app.assignedAdminEmail && String(app.assignedAdminEmail).toLowerCase() === currentActor.email) return true;
+            return !app.assignedAdminUid && !app.assignedAdminEmail && String(app.status || '').toLowerCase() === 'sent_to_admin';
+        }
+        function toggleSentToMeFilter() {
+            const sel = document.getElementById('view-scope-filter');
+            const on = sel.value !== 'SENT_TO_ME';
+            sel.value = on ? 'SENT_TO_ME' : 'ALL_ACTIVE';
+            updateSentToMeChip();
+            // applications sent to an admin wait in the "Scorecard ready" tab
+            if (on && isAdminSession && activeStageTab === 'NEW') switchStageTab('SCORED');
+            else renderSerialTable();
+        }
+        function updateSentToMeChip() {
+            const btn = document.getElementById('btn-sent-to-me');
+            if (!btn) return;
+            const on = document.getElementById('view-scope-filter').value === 'SENT_TO_ME';
+            btn.classList.toggle('bg-violet-600', on); btn.classList.toggle('text-white', on); btn.classList.toggle('border-violet-600', on);
+            btn.classList.toggle('bg-violet-50', !on); btn.classList.toggle('text-violet-800', !on);
+            const n = (pendingApplications || []).filter(a => !a._offTab && isSentToMe(a) && (activeStageTab === 'ALL' || appSection(a) === activeStageTab)).length;
+            btn.textContent = `📨 Sent to me${n ? ' (' + n + ')' : ''}`;
+        }
+
+        // ---------- interviewer names ----------
+        // Name of the person who scored a round; old records without a name show the email, else "—".
+        function interviewerNameOf(entry) {
+            if (!entry) return '—';
+            return String(entry.evaluator || entry.interviewerName || '').trim() || String(entry.evaluatorEmail || '').trim() || '—';
+        }
+        function shortDate(v) {
+            const d = v ? new Date(v) : null;
+            return d && !isNaN(d) ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
+        }
+        function interviewedByText(entry) {
+            const dt = shortDate(entry && entry.at);
+            return `Interviewed by ${interviewerNameOf(entry)}${dt ? ' on ' + dt : ''}`;
         }
 
         // 2. Load Branches Dynamically (Ghumarwin & Dharamshala preserved + any new active branches from admin-branches)
@@ -1252,6 +1387,7 @@
                 if (scope === 'MY_DELEGATED' && String(app.assignedToEmail || '').toLowerCase() !== currentActor.email) return false;
                 if (scope === 'UNASSIGNED' && app.assignedToEmail) return false;
                 if (scope === 'ON_HOLD' && statusLower !== 'on_hold' && statusLower !== 'on hold') return false;
+                if (scope === 'SENT_TO_ME' && !isSentToMe(app)) return false;
 
                 for (const f of formSchemaFields.filter(item => item.filterable)) {
                     const filterEl = document.getElementById(`dyn-filter-${f.label}`);
@@ -1356,6 +1492,7 @@
             const filtered = getFilteredApplications();
             document.getElementById('visible-count').textContent = filtered.length;
             updateSelectedPill();
+            if (isAdminSession) updateSentToMeChip();
 
             if (filtered.length === 0) {
                 tbody.innerHTML = `<tr><td colspan="6" class="p-12 text-center text-slate-400 font-black uppercase text-xs tracking-widest">No matching pending applications found.</td></tr>`;
@@ -1378,7 +1515,7 @@
                             <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleSingleCheckbox('${escapeHtml(app.id)}', this.checked)" class="w-4 h-4 accent-blue-600 rounded cursor-pointer">
                         </td>
                         <td class="p-4 font-black text-slate-500 text-xs sm:text-sm">${serialNo}</td>
-                        <td class="p-4 font-extrabold text-slate-900 text-sm sm:text-base">${escapeHtml(name)}${offerRowBadge(app)}</td>
+                        <td class="p-4 font-extrabold text-slate-900 text-sm sm:text-base">${escapeHtml(name)}${offerRowBadge(app)}${workflowRowBadges(app)}</td>
                         <td class="p-4">${(() => { const d = getApplicantDept(app); return d && d !== 'General' ? d.split(',').map(x => x.trim()).filter(Boolean).map(x => `<span class="inline-block px-2.5 py-1 mr-1 mb-1 rounded-lg text-[11px] font-black bg-slate-100 text-slate-700 border border-slate-200 uppercase tracking-wide">${escapeHtml(x)}</span>`).join('') : (staffAccessFlags.isAdmin ? `<button type="button" onclick="event.stopPropagation(); openSetDeptModal('${escapeHtml(app.id)}')" class="px-2.5 py-1 rounded-lg text-[11px] font-black bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-600 hover:text-white uppercase tracking-wide" title="This applicant did not pick a department">⚠️ Not chosen · Set</button>` : '<span class="text-slate-300 font-bold">—</span>'); })()}</td>
                         <td class="p-4">
                             <span class="px-3 py-1 rounded-full text-xs font-black bg-indigo-50 text-indigo-700 border border-indigo-200 tracking-wider">
@@ -1393,6 +1530,22 @@
                     </tr>
                 `;
             }).join('');
+        }
+
+        // "Sent to <admin>" and "Interviewed by <name> on <date>" under the applicant's name
+        function workflowRowBadges(app) {
+            const out = [];
+            if (app.assignedAdminName || app.assignedAdminEmail) {
+                const mine = isSentToMe(app);
+                out.push(`<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black ${mine ? 'bg-violet-600 text-white' : 'bg-violet-100 text-violet-800'}">📨 Sent to ${escapeHtml(app.assignedAdminName || app.assignedAdminEmail)}${mine ? ' (me)' : ''}</span>`);
+            } else if (isSentToMe(app)) {
+                out.push('<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black bg-violet-100 text-violet-800">📨 Sent to Admin</span>');
+            }
+            if (staffAccessFlags.activeRole !== 'PAGE_DELEGATED') {
+                const entries = getStructuredScoreEntries(app);
+                if (entries.length) out.push(`<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-100">🎤 ${escapeHtml(interviewedByText(entries[entries.length - 1]))}</span>`);
+            }
+            return out.length ? `<div class="mt-1 flex flex-wrap gap-1">${out.join('')}</div>` : '';
         }
 
         function toggleSingleCheckbox(appId, checked) {
@@ -1535,6 +1688,8 @@
                 : 'Unassigned';
 
             document.getElementById('m-delete-btn').classList.toggle('hidden', !isAdminUser);
+            // full record (all scores, salary, offer): admin and Offer & Joining staff only
+            document.getElementById('m-pdf-btn').classList.toggle('hidden', !canOffers);
 
             const hideContact = applyInterviewerPerms && !perms.includes('contact');
             const hideAddr = applyInterviewerPerms && !perms.includes('address');
@@ -1615,10 +1770,8 @@
             const directAdminWrap = document.getElementById('demo-direct-admin-wrap');
             const directAdminChk = document.getElementById('demo-direct-admin');
             if (directAdminWrap) directAdminWrap.classList.toggle('hidden', isAdminUser);
-            if (directAdminChk && isAdminUser) {
-                directAdminChk.checked = false;
-                toggleDemoNextTargetMode();
-            }
+            if (directAdminChk && isAdminUser) directAdminChk.checked = false;
+            toggleDemoNextTargetMode();
 
             const defaultStep = isDelegationOnlyStaff
                 ? 'A'
@@ -1663,9 +1816,12 @@
                     : (Array.isArray(app.history) ? app.history.filter(h => String(h.action || '').toLowerCase().includes('delegat') || String(h.action || '').toLowerCase().includes('sent')) : []))
                 : (Array.isArray(app.history) ? app.history : []);
 
-            const scoreTableSection = (!isDelegationOnlyStaff && getStructuredScoreEntries(app).length > 0)
-                ? `<div class="mb-5">${buildScoreTableHtml(app)}</div>`
-                : '';
+            const scoreEntriesForHist = isDelegationOnlyStaff ? [] : getStructuredScoreEntries(app);
+            const scoreTableSection = (scoreEntriesForHist.length > 0
+                ? `<div class="mb-5 space-y-2"><div class="flex flex-wrap gap-1.5">${scoreEntriesForHist.map(e => `<span class="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-black">🎤 ${escapeHtml(interviewedByText(e))}</span>`).join('')}</div>${buildScoreTableHtml(app)}</div>`
+                : '') + ((app.assignedAdminName || app.assignedAdminEmail)
+                ? `<div class="mb-4 px-3 py-2 rounded-xl bg-violet-50 border border-violet-200 text-violet-900 text-xs font-black">📨 Sent to ${escapeHtml(app.assignedAdminName || app.assignedAdminEmail)}</div>`
+                : '');
 
             const hist = [...rawHistory].reverse();
             document.getElementById('m-history-list').innerHTML = scoreTableSection + (hist.length === 0
@@ -1978,7 +2134,7 @@
                     `<td class="p-2.5 text-center font-bold">${escapeHtml(sc[i] ?? 0)}</td>`
                 ).join('');
                 const elig = getScoreEditEligibility(item);
-                const evalMeta = `${escapeHtml(item.evaluator || 'Staff')}${item.at ? `<div class="text-[10px] text-slate-400 font-semibold">${escapeHtml(new Date(item.at).toLocaleString('en-IN'))}</div>` : ''}`;
+                const evalMeta = `${escapeHtml(interviewerNameOf(item))}<div class="text-[10px] text-blue-700 font-bold">${escapeHtml(interviewedByText(item))}</div>${item.at ? `<div class="text-[10px] text-slate-400 font-semibold">${escapeHtml(new Date(item.at).toLocaleString('en-IN'))}</div>` : ''}`;
 
                 let actionCell = '';
                 if (elig.canEdit) {
@@ -2076,7 +2232,7 @@
             recalcDemoScore();
 
             document.getElementById('editing-score-label').textContent =
-                `Editing ${entry.evaluator}'s Score • ${elig.remainingEdits} of ${MAX_SCORE_EDITS} edit attempt(s) remaining (${elig.daysLeft} day(s) left)`;
+                `Editing ${interviewerNameOf(entry)}'s Score • ${elig.remainingEdits} of ${MAX_SCORE_EDITS} edit attempt(s) remaining (${elig.daysLeft} day(s) left)`;
             document.getElementById('editing-score-banner').classList.remove('hidden');
         }
 
@@ -2170,6 +2326,25 @@
             if (filtersBox) {
                 filtersBox.classList.toggle('hidden', isDirectAdmin);
             }
+            const targetBox = document.getElementById('demo-admin-target-box');
+            if (targetBox) targetBox.classList.toggle('hidden', !isDirectAdmin);
+            if (isDirectAdmin) populateAdminTargetSelect();
+        }
+        // "Send to": owner(s) and active sub admins by name
+        async function populateAdminTargetSelect() {
+            const sel = document.getElementById('demo-admin-target');
+            if (!sel) return;
+            const keep = sel.value;
+            if (!adminDirectory) sel.innerHTML = '<option value="">Loading admins…</option>';
+            const list = await loadAdminDirectory();
+            if (!list.length) {
+                sel.innerHTML = '<option value="__any__">Admin (any admin)</option>';
+                return;
+            }
+            sel.innerHTML = `<option value="">-- Choose admin (${list.length}) --</option>` +
+                list.map(a => `<option value="${escapeHtml(a.uid)}">${escapeHtml(a.name)}${a.role === 'Owner' ? ' (Owner)' : ''}</option>`).join('');
+            if (keep && list.some(a => a.uid === keep)) sel.value = keep;
+            else if (list.length === 1) sel.value = list[0].uid;
         }
 
         function populateDemoNextStaffSelect() {
@@ -2223,7 +2398,10 @@
                 scores,
                 total,
                 remarks,
-                editCount: 0
+                editCount: 0,
+                evaluatorRole: currentActor.role,
+                ...(currentActor.uid ? { evaluatorUid: currentActor.uid } : {}),
+                recommendation: `Reassigned to ${nextStaff ? nextStaff.name : nextEmail}`
             };
             const updatedEntries = [...existingEntries, entryWithMeta];
 
@@ -2296,6 +2474,17 @@
             if (outcome === 'RECOMMEND_HR' && !sendDirectToAdmin && !nextHrEmail) {
                 return alert('Please select Branch, Department, and Staff Member—or tick "Send Directly to Admin".');
             }
+            let adminTarget = null;
+            if (outcome === 'RECOMMEND_HR' && sendDirectToAdmin) {
+                const list = await loadAdminDirectory();
+                const pickedUid = document.getElementById('demo-admin-target')?.value || '';
+                if (list.length) {
+                    adminTarget = list.find(a => a.uid === pickedUid);
+                    if (!adminTarget) return alert('Please choose the admin to send to ("Send to").');
+                } else {
+                    adminTarget = { uid: '', name: 'Admin', email: '' };   // admin list could not be read: any admin
+                }
+            }
             if ((outcome === 'REJECT' || outcome === 'HOLD') && !remarks) {
                 return alert('Please enter remarks before putting on hold or rejecting.');
             }
@@ -2312,9 +2501,14 @@
                 scores,
                 total,
                 remarks,
-                editCount: 0
+                editCount: 0,
+                evaluatorRole: currentActor.role,
+                ...(currentActor.uid ? { evaluatorUid: currentActor.uid } : {}),
+                recommendation: outcome === 'RECOMMEND_HR'
+                    ? (sendDirectToAdmin ? `Recommended — sent to ${adminTarget.name}` : `Recommended — sent to ${hrStaff ? hrStaff.name : nextHrEmail}`)
+                    : (outcome === 'HOLD' ? 'On hold' : 'Rejected')
             };
-            const scoreSummary = `Total: ${total}/70 | Mode: ${mode}${remarks ? ' | Remarks: ' + remarks : ''}`;
+            const scoreSummary = `Interviewed by ${currentActor.name} | Total: ${total}/70 | Mode: ${mode}${remarks ? ' | Remarks: ' + remarks : ''}`;
 
             const updatePayload = {
                 demoScores: scores,
@@ -2331,14 +2525,18 @@
             if (outcome === 'RECOMMEND_HR') {
                 if (sendDirectToAdmin) {
                     const adminAudit = buildDelegationAuditEntry(
-                        'Interview Completed → Sent Directly to Admin',
-                        `${scoreSummary}\nSent directly to Admin by ${currentActor.name}${nextBranch ? ' (' + nextBranch + ')' : ''}`,
-                        { delegatedToEmail: 'admin@minerva.com', delegatedToName: 'Admin', round: 'Admin', branch: nextBranch }
+                        `Interview Completed → Sent to ${adminTarget.name}`,
+                        `${scoreSummary}\nSent directly to ${adminTarget.name} by ${currentActor.name}${nextBranch ? ' (' + nextBranch + ')' : ''}`,
+                        { delegatedToEmail: adminTarget.email || 'admin@minerva.com', delegatedToName: adminTarget.name, delegatedToUid: adminTarget.uid || '', round: 'Admin', branch: nextBranch }
                     );
                     updatePayload.stage = 'Admin_Review';
                     updatePayload.status = 'sent_to_admin';
-                    updatePayload.assignedToEmail = 'admin@minerva.com';
-                    updatePayload.assignedToName = 'Admin';
+                    updatePayload.assignedToEmail = adminTarget.email || 'admin@minerva.com';
+                    updatePayload.assignedToName = adminTarget.name;
+                    updatePayload.assignedAdminUid = adminTarget.uid || '';
+                    updatePayload.assignedAdminName = adminTarget.uid ? adminTarget.name : '';
+                    updatePayload.assignedAdminEmail = adminTarget.email || '';
+                    updatePayload.assignedAdminAt = nowIso;
                     if (nextBranch) updatePayload.assignedBranch = nextBranch;
                     updatePayload.history = firebase.firestore.FieldValue.arrayUnion(adminAudit);
                     updatePayload.delegationHistory = firebase.firestore.FieldValue.arrayUnion(adminAudit);
@@ -2380,6 +2578,47 @@
             }
         }
 
+        // ---------- Step C department tick list (replaces the free-text "Post / Designation") ----------
+        // All options of the form's department field (+ staff departments); the applicant's own choice is pre-ticked.
+        function renderHrDeptTicks(app, savedPost) {
+            const box = document.getElementById('hr-dept-ticks');
+            if (!box) return;
+            const applied = applicantDeptList(app);
+            const opts = buildDepartmentOptionList(applied);
+            // a saved offer / post that names known departments wins; else the department(s) applied for
+            const fromSaved = splitDepts(savedPost).filter(d => opts.includes(d));
+            const pre = new Set(fromSaved.length ? fromSaved : applied);
+            box.innerHTML = opts.length
+                ? opts.map(d => `<label class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-800 cursor-pointer hover:border-emerald-400"><input type="checkbox" class="hr-dept-cb w-4 h-4 accent-emerald-600" value="${escapeHtml(d)}" ${pre.has(d) ? 'checked' : ''}>${escapeHtml(d)}</label>`).join('')
+                : '<p class="text-[11px] font-bold text-rose-600">No departments found. Add the options to the department field in the Staff Form Builder.</p>';
+        }
+        function getTickedHrDepartments() {
+            return [...document.querySelectorAll('#hr-dept-ticks .hr-dept-cb:checked')].map(c => c.value.trim()).filter(Boolean);
+        }
+        function setHrDeptTicks(list) {
+            const want = new Set(list || []);
+            const boxes = [...document.querySelectorAll('#hr-dept-ticks .hr-dept-cb')];
+            if (!boxes.some(c => want.has(c.value))) return;   // nothing known: keep the current ticks
+            boxes.forEach(c => { c.checked = want.has(c.value); });
+        }
+
+        // ---------- 📄 Download full record (PDF) ----------
+        function downloadApplicantRecord() {
+            const app = pendingApplications.find(a => a.id === activeModalAppId);
+            if (!app) return;
+            if (!staffAccessFlags.isAdmin && !staffAccessFlags.canHandleOffers) return alert('Only admin or Offer & Joining staff can download the full record.');
+            const auth = (offerSettingsCache && offerSettingsCache.authority) || {};
+            MinervaApplicantRecord.open(app, {
+                instituteName: 'Minerva Study Circle',
+                logo: auth.logoImage || '',
+                formFields: formSchemaFields,
+                applicantName: getApplicantName(app),
+                generatedBy: currentActor.name,
+                criteria: SCORE_CRITERIA
+            });
+        }
+        const SCORE_CRITERIA = ['Intro to Topic', 'Explanation Ability', 'Subject Knowledge', 'Voice Modulation', 'Attitude', 'Confidence', 'Speed of Teaching'];
+
         // 10. HR / Final Approval (Moves Applicant to Approved Staff List in Firestore — Admin Only)
         async function finalHrDecision(decision) {
             if (!activeModalAppId) return;
@@ -2394,17 +2633,26 @@
             const hrRemarks = document.getElementById('hr-final-remarks').value.trim();
 
             if (decision === 'APPROVED') {
+                const pickedDepts = getTickedHrDepartments();
+                if (!pickedDepts.length) {
+                    return alert('Please tick at least one department before adding to the staff list.');
+                }
                 if (!pkg || !joiningDate) {
                     return alert('Please enter the Monthly Salary and Date of Joining before adding to the staff list.');
                 }
                 const skipReason = askSkipRoundsReason(app, 'add them to the staff list');
                 if (skipReason === null) return;
                 const skip = skipRoundsFields(skipReason);
-                if (!confirm(`Approve ${getApplicantName(app)} and add to Faculty Hub (${allottedBranch})?`)) return;
+                if (!confirm(`Approve ${getApplicantName(app)} and add to Faculty Hub?\n\nDepartment(s): ${pickedDepts.join(", ")}\nBranch: ${allottedBranch}`)) return;
 
                 const updatedDetails = { ...(app.details || {}) };
-                const centreKey = Object.keys(updatedDetails).find(k => k.toLowerCase().includes('cent'));
-                const branchKey = Object.keys(updatedDetails).find(k => k.toLowerCase().includes('branch'));
+                // department(s): one comma-separated text in the key the Faculty Hub reads
+                const deptKey = resolveDeptKey(updatedDetails);
+                const deptText = pickedDepts.join(', ');
+                updatedDetails[deptKey] = deptText;
+                // branch: only into centre / branch keys, never into a department or subject key
+                const centreKey = Object.keys(updatedDetails).find(isCentreKey);
+                const branchKey = Object.keys(updatedDetails).find(isBranchKey);
                 if (centreKey) updatedDetails[centreKey] = allottedBranch;
                 else updatedDetails['Centre'] = allottedBranch;
                 if (branchKey) updatedDetails[branchKey] = allottedBranch;
@@ -2424,15 +2672,17 @@
                     ...(monthly ? { monthlySalary: monthly, annualPackage: MinervaOffer.annualFromMonthly(monthly) } : {}),
                     ...(app.offer ? { 'offer.status': 'JOINED', 'offer.joinedOn': joiningDate } : {}),
                     offerOutcome: 'JOINED',
-                    post: document.getElementById('hr-post').value.trim() || (app.offer && app.offer.post) || '',
+                    post: deptText,
+                    departments: pickedDepts,
                     approvedOn: firebase.firestore.FieldValue.serverTimestamp(),
                     approvedBy: currentActor.email,
+                    approvedByName: currentActor.name,
                     ...(skip.roundsSkipped ? { roundsSkipped: skip.roundsSkipped } : {}),
                     history: firebase.firestore.FieldValue.arrayUnion(
                         ...(skip.skipHistory ? [skip.skipHistory] : []),
                         buildDelegationAuditEntry(
                             'Final Approved → Added to Staff List',
-                            `Branch: ${allottedBranch} | Package: ${pkg} | Joining: ${joiningDate}${hrRemarks ? ' | ' + hrRemarks : ''}`
+                            `Departments: ${deptText} | Branch: ${allottedBranch} | Package: ${pkg} | Joining: ${joiningDate}${hrRemarks ? ' | ' + hrRemarks : ''}`
                         )
                     )
                 });
@@ -2565,7 +2815,7 @@
             document.getElementById('hr-skip-note').classList.toggle('hidden', !roundsNotDone(app));
             const set = await loadOfferSettings();
             const o = app.offer || {};
-            document.getElementById('hr-post').value = o.post || app.post || '';
+            renderHrDeptTicks(app, o.post || app.post || '');
             if (o.branch) document.getElementById('hr-allotted-branch').value = o.branch;
             document.getElementById('hr-monthly').value = o.monthlySalary || app.monthlySalary || '';
             document.getElementById('hr-show-breakup').checked = o.showBreakup !== false;
@@ -2622,7 +2872,7 @@
             const tpl = set.templates.find(t => t.id === tId) || set.templates[0] || MinervaOffer.DEFAULT_TEMPLATE;
             return {
                 name: getApplicantName(app), cvId: app.cvId || app.id,
-                post: document.getElementById('hr-post').value.trim(),
+                post: getTickedHrDepartments().join(', '),
                 branch: document.getElementById('hr-allotted-branch').value,
                 monthlySalary: monthly, annualPackage: MinervaOffer.annualFromMonthly(monthly),
                 breakup: MinervaOffer.calcBreakup(monthly, set.breakup),
@@ -2794,7 +3044,7 @@
             if (!/^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return alert('Please write the date like 2026-12-01.');
             document.getElementById('hr-joining-date').value = val.trim();
             if (o.monthlySalary) { document.getElementById('hr-monthly').value = o.monthlySalary; updateOfferSalaryPreview(); }
-            if (o.post) document.getElementById('hr-post').value = o.post;
+            if (o.post) setHrDeptTicks(splitDepts(o.post));
             if (o.branch && [...document.getElementById('hr-allotted-branch').options].some(op => op.value === o.branch)) document.getElementById('hr-allotted-branch').value = o.branch;
             await finalHrDecision('APPROVED');
         }
@@ -2883,7 +3133,7 @@
             const app = pendingApplications.find(a => a.id === activeModalAppId); if (!app) return;
             await loadOfferSettings();
             const o = offerFromForm(app);
-            if (!o.post) return alert('Please enter the Post / Designation.');
+            if (!o.post) return alert('Please tick at least one department.');
             if (!o.monthlySalary) return alert('Please enter the Monthly Salary.');
             if (!o.joiningDate) return alert('Please choose the Date of Joining.');
             if (!app.email) return alert('This applicant has no email address, so the offer cannot be emailed.');
@@ -3365,6 +3615,11 @@
 
         // Boot
         (async function initPage() {
+            if (isAdminSession) {
+                document.getElementById('btn-sent-to-me').classList.remove('hidden');
+                document.getElementById('scope-opt-sent-to-me').hidden = false;
+                loadAdminDirectory().then(() => { if (pendingApplications.length) renderSerialTable(); });
+            }
             await loadDynamicBranches();
             await loadFormConfig();
             await loadApplicationsAndStaff();
