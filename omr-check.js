@@ -471,7 +471,8 @@
     function rollLengths(room) {
         const n = {}; room.students.forEach(s => { const l = digits(s.rollNo).length; if (l) n[l] = (n[l] || 0) + 1; });
         const out = Object.keys(n).map(Number).sort((a, b) => n[b] - n[a] || b - a);
-        return out.length ? out : [10];
+        if (!out.includes(10)) out.push(10);           // reusable sheets are usually printed with the 10-digit grid
+        return out;
     }
     // every paper of the date × every roll length × sheet version
     function candTry(cands, rds) { return cands.flatMap(k => rds.flatMap(rd => [{ keyId: k, rollDigits: rd, version: 3 }, { keyId: k, rollDigits: rd, version: 2 }])); }
@@ -745,7 +746,11 @@
 
     // save one certain sheet at once; false = keep it for review (with the reason in its notes)
     async function autoSave(room, R, sh, who, pics) {
-        if (OC.mode !== 'admin' || !sh.stuId || !sh.keyId || !sh.qr || sh.matchedByRoll || sh.error) return false;
+        if (OC.mode !== 'admin' || !sh.stuId || !sh.keyId || sh.error) return false;
+        // a sheet without QR (reusable sheet, or a QR that could not be read) is saved by itself only when its roll
+        // bubbles were read cleanly: the roll found the student and the sheet's layout is that student's paper
+        if (!sh.qr && !sh.matchedByRoll) return false;
+        if (sh.matchedByRoll && (sh.rollStatus !== 'ok' || (sh.warnings || []).some(w => /lightly/i.test(w)))) { sh.notes.push('Roll number bubbles filled lightly — check the student'); return false; }
         if ((sh.notes || []).length || sh.doubts.length) return false;
         const stu = room.students.find(x => x.id === sh.stuId); if (!stu) return false;
         if (attOf(stu) !== 'P') { sh.notes.push(attOf(stu) === 'A' ? 'Marked absent in the exam room, but a sheet was found' : 'No exam room attendance marked'); return false; }
@@ -1258,6 +1263,7 @@
             autoWrong: (it.sh.autoWrong || []).filter(a => it.sh.answers[a.q] === '?'),
             ...(Object.keys(ovr).length ? { marksOverride: ovr, marksOverrideBy: who.name } : {}),
             ...(it.auto ? { autoSaved: true } : {}),
+            ...(it.sh.matchedByRoll ? { matchedBy: 'roll' } : {}),     // no QR: student found from the bubbled roll number
             checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now() } };
     }
 

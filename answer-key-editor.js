@@ -123,6 +123,7 @@
                     <div class="flex flex-wrap gap-2 pt-1">
                         <button type="button" onclick="akPreviewOmr(true)" class="px-4 py-2.5 rounded-xl bg-slate-900 text-white font-black text-[10px] uppercase tracking-widest">👁 Answer-key OMR (filled)</button>
                         <button type="button" onclick="akPreviewOmr(false)" class="px-4 py-2.5 rounded-xl bg-white border-2 border-slate-300 text-slate-800 font-black text-[10px] uppercase tracking-widest">👁 Blank student OMR</button>
+                        <button type="button" onclick="akBlankOmrOpen()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] uppercase tracking-widest">⬇️ Reusable OMR (no name, no QR)</button>
                     </div>
                 </div>
             </div>
@@ -847,6 +848,60 @@ async function akPreviewOmr(filled) {
     document.getElementById('omr-preview-body').innerHTML = akPreviewSvg.replace('width="210mm" height="297mm"', 'width="100%" style="display:block"');
     document.getElementById('omr-preview-modal').classList.replace('hidden', 'flex');
     if (!L.fits) alert(L.reason);
+}
+// REUSABLE OMR: same layout as this paper's answer key, but no QR, no paper code, no student details — only the
+// branch. Print or photocopy as many as needed. OMR Checking reads the bubbled roll, finds the student in the
+// branch the sheets are uploaded under, and takes the paper of that student's section on the chosen date.
+async function akBlankOmrOpen() {
+    const c = akCompute();
+    if (!c.questions.length) return alert('No questions in the answer key yet.');
+    const info = await akStudentsInfo();
+    const g = window._currentAkGroup || {};
+    const brs = [...new Set((g.targets || []).map(t => String(t.branch || '').toUpperCase()).filter(Boolean))];
+    if (!brs.length) brs.push(String(activeCenter || 'GHUMARWIN').toUpperCase());
+    const old = document.getElementById('ak-blank-modal'); if (old) old.remove();
+    const m = document.createElement('div'); m.id = 'ak-blank-modal';
+    m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[480] flex items-center justify-center p-4';
+    m.innerHTML = `<div class="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden">
+        <div class="bg-emerald-600 text-white px-5 py-4 flex items-start justify-between gap-2">
+            <div><div class="font-black uppercase tracking-tight">⬇️ Reusable OMR sheet</div>
+            <div class="text-[10px] font-bold text-emerald-100 uppercase tracking-widest mt-0.5">No name · no QR · no paper code · only the branch</div></div>
+            <button type="button" onclick="document.getElementById('ak-blank-modal').remove()" class="w-8 h-8 rounded-full bg-white/20 hover:bg-rose-500 font-black">✕</button></div>
+        <div class="p-5 space-y-3 text-xs font-bold text-slate-700">
+            <label class="block"><span class="block text-[10px] font-black uppercase text-slate-500 mb-1">Branch printed on the sheet</span>
+                <select id="akb-br" class="w-full p-2.5 border border-slate-300 rounded-xl font-black">${brs.map(b => `<option value="${akEsc(b)}">${akEsc(b)}</option>`).join('')}</select></label>
+            <label class="block"><span class="block text-[10px] font-black uppercase text-slate-500 mb-1">Roll number digits</span>
+                <input id="akb-rd" type="number" min="1" max="14" value="${info.digits}" class="w-full p-2.5 border border-slate-300 rounded-xl font-black">
+                <span class="text-[10px] font-bold text-slate-500">${info.fromDb ? `Students of this paper have rolls of up to ${info.digits} digits.` : 'No students found — 10 digits by default.'} Use the same number of digits as the roll numbers.</span></label>
+            <label class="block"><span class="block text-[10px] font-black uppercase text-slate-500 mb-1">Pages in the PDF</span>
+                <input id="akb-n" type="number" min="1" max="300" value="1" class="w-full p-2.5 border border-slate-300 rounded-xl font-black">
+                <span class="text-[10px] font-bold text-slate-500">1 page is enough to photocopy; or make as many as you will print.</span></label>
+            <div class="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3">How it is read: upload the filled sheets in <b>OMR Checking → Bulk direct upload</b> of the <b>same branch</b> and the <b>exam date</b>. The bubbled roll number finds the student, the student's section finds the paper of that date. A roll that does not fit goes to Review.</div>
+            <div class="text-[10px] font-bold text-amber-700">The layout is this answer key as it is now — save the key before printing if you changed it.</div>
+            <button type="button" id="akb-go" onclick="akBlankOmrPdf()" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-[11px]">Make PDF</button>
+        </div></div>`;
+    document.body.appendChild(m);
+}
+async function akBlankOmrPdf() {
+    const c = akCompute(), btn = document.getElementById('akb-go');
+    const br = document.getElementById('akb-br').value, rd = Math.max(1, Math.min(14, parseInt(document.getElementById('akb-rd').value, 10) || 10));
+    const n = Math.max(1, Math.min(300, parseInt(document.getElementById('akb-n').value, 10) || 1));
+    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: rd, mcqLabels: c.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
+    if (!L.fits) return alert(L.reason);
+    let brName = br;
+    try { const b = (window.ExamCtx && ExamCtx.branches || []).find(x => String(MinervaContext.branchCode(x)).toUpperCase() === br); if (b && b.name) brName = b.name; } catch (e) { }
+    const data = { blank: true, name: '', rollNo: '', className: '', section: '', room: '', seat: '', date: '', dateISO: '', paperCode: '', branchName: brName, qrText: '' };
+    btn.disabled = true; btn.textContent = 'Making PDF…';
+    try {
+        const bytes = await MinervaOMR.toPdf(Array.from({ length: n }, () => ({ layout: L, data })));
+        const g = window._currentAkGroup || {};
+        const name = `Reusable OMR ${brName} ${g.qpName || g.groupKey || ''} ${rd}-digit roll`.replace(/[^a-zA-Z0-9_\- ]+/g, '_').trim() + '.pdf';
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 600000);
+        if (window.MinervaPrintGuide) MinervaPrintGuide.show('omr');
+        document.getElementById('ak-blank-modal').remove();
+    } catch (e) { alert('Could not make the PDF: ' + e.message); btn.disabled = false; btn.textContent = 'Make PDF'; }
 }
 function akPrintPreview() {
     if (!akPreviewSvg) return;
