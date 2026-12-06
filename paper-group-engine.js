@@ -242,10 +242,12 @@
         });
         pgDocs.forEach(d => { if (!used.has(d.id) && !d.superseded) writes.push({ id: d.id, data: { superseded: true, supersededAt: Date.now() } }); });
 
-        // a fully mapped paper (every subject has its HOD code) gets its record and combined code by itself:
-        // no coordinator needed. Same record the old coordinator save made (id pg_<date>_<groupKey>).
+        // a paper gets its record and combined code by itself as soon as one subject is mapped (the code needs only
+        // the sections, exam type and date), so each teacher uploads his part without waiting for the other subjects;
+        // the whole paper is joined when every part has arrived. No coordinator needed. Same record the old
+        // coordinator save made (id pg_<date>_<groupKey>).
         groups.forEach(g => {
-            if (g.status !== 'ready') return;
+            if (g.status === 'pending') return;
             if (g.saved) {
                 if (!g.saved.combinedCode) { const cc = combinedCodeOf(g, date, secCodeMap); writes.push({ id: g.saved.id, data: { combinedCode: cc } }); g.saved.combinedCode = cc; }
                 return;
