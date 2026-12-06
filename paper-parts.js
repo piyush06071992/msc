@@ -187,11 +187,14 @@
         const r1 = (n) => Math.round(n * 10) / 10;
         const titleBoxes = {};
         if (titled) {
-            const labels = [['marks', /^Marks:?$/i], ['duration', /^Duration:?$/i], ['total', /^Ques:?$/i], ['subject', /^Subject:?$/i]];
+            const labels = [['marks', /^Marks:?$/i], ['duration', /^Duration:?$/i], ['total', /^Ques:?$/i], ['subject', /^Subject:?$/i], ['name', /^Name:?$/i]];
             first.forEach(r => r.words.forEach((w, i) => {
                 const hit = labels.find(([k, re]) => re.test(w.t) && !titleBoxes[k]); if (!hit) return;
-                const vals = []; for (let j = i + 1; j < r.words.length && !/:$/.test(r.words[j].t) && !/^(Duration|Total|Subject|Marks)/i.test(r.words[j].t); j++) vals.push(r.words[j]);
-                if (vals.length) titleBoxes[hit[0]] = { x0: r1(vals[0].x0), x1: r1(vals[vals.length - 1].x1), y: r1(r.y), size: r1(vals[0].size), text: vals.map(v => v.t).join(' ') };
+                const vals = []; for (let j = i + 1; j < r.words.length && !/:$/.test(r.words[j].t) && !/^(Duration|Total|Subject|Marks|Exam)/i.test(r.words[j].t); j++) vals.push(r.words[j]);
+                // the label too ("Total Ques:" starts at "Total"): the server may move it left to make room for a longer value
+                const lab0 = (hit[0] === 'total' || hit[0] === 'name') && i > 0 && /^(Total|Exam)$/i.test(r.words[i - 1].t) ? r.words[i - 1] : w;
+                if (vals.length) titleBoxes[hit[0]] = { x0: r1(vals[0].x0), x1: r1(vals[vals.length - 1].x1), y: r1(r.y), size: r1(vals[0].size), text: vals.map(v => v.t).join(' '),
+                    lab: { x0: r1(lab0.x0), x1: r1(w.x1), size: r1(w.size), text: (lab0 === w ? '' : lab0.t + ' ') + w.t } };
             }));
         }
         let footer = null;
@@ -206,9 +209,21 @@
                 qLabels.push({ p, n: q, x0: r1(w.x0), x1: r1(w.x1), y: r1(w.y), size: r1(w.size) });
             });
         }));
+        // section headings "Mathematics (Q1 to 25)": the range is written again with the numbers of the whole paper
+        const ranges = [];
+        rowsOf.slice(0, firstKey).forEach((rows, p) => rows.forEach(r => r.words.forEach((w, i) => {
+            const a = /^\(?Q(\d{1,3})$/.exec(w.t), t = r.words[i + 1], z = r.words[i + 2] && /^(\d{1,3})\)?$/.exec(r.words[i + 2].t);
+            if (!a || !t || !/^to$/i.test(t.t) || !z) return;
+            // brackets: in the same word, or a word of their own right next to it
+            const pw = r.words[i - 1], nw = r.words[i + 3];
+            const paren = w.t.startsWith('(') || !!(pw && /\($/.test(pw.t) && w.x0 - pw.x1 < 2), close = r.words[i + 2].t.endsWith(')') || !!(nw && /^\)/.test(nw.t) && nw.x0 - r.words[i + 2].x1 < 2);
+            const own = (x) => x && /^[()]$/.test(x.t);       // a bracket drawn as its own word: its place and size
+            ranges.push({ p, a: +a[1], b: +z[1], x0: r1(w.x0), x1: r1(r.words[i + 2].x1), y: r1(r.y), size: r1(w.size), paren, close,
+                px0: paren && own(pw) ? r1(pw.x0) : null, px1: close && own(nw) ? r1(nw.x1) : null, psize: r1((own(pw) ? pw.size : own(nw) ? nw.size : w.size * 1.08)) });
+        })));
         const durTxt = titleBoxes.duration ? String(titleBoxes.duration.text || '') : '';
         return {
-            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer, qLabels, labelCounts: seenQ,
+            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer, qLabels, ranges, labelCounts: seenQ,
             duration: parseInt(durTxt.replace(/[^0-9]/g, ''), 10) || 0,
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
         };
@@ -228,9 +243,7 @@
         else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ numbered again in the whole paper`);
         if (want.title) {
             if (!info.titled) add(false, 'Your part must have the title page (you are the first subject). Download "with title".');
-            else if (want.code && String(info.examName).replace(/\s+/g, '').toUpperCase() !== String(want.code).replace(/\s+/g, '').toUpperCase())
-                add(false, `Exam Name on the title page is "${info.examName}". It must be the combined code ${want.code}: change the exam name on the website and download again.`);
-            else add(true, 'Title page with the combined code ✓');
+            else add(true, 'Title page ✓ (the portal writes the paper code, all subjects, marks, questions and duration on it)');
             if (info.firstQ !== 1) add(false, `You are the first subject: your questions must start at Q1 (they start at Q${info.firstQ}). Download again with start number 1.`);
         } else if (info.titled) add(false, 'Your part must NOT have the title page (only the first subject has it). Download "without title".');
         else add(true, 'Without title ✓');
@@ -260,7 +273,7 @@
             start: info.firstQ, count: info.count, title: !!ctx.want.title, qLabels: info.qLabels || [],
             marking: cleanMarking(ctx.marking), duration: ctx.want.title ? (Number(ctx.duration) || info.duration || 0) : 0,
             pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName || '',
-            titleBoxes: info.titleBoxes || {}, footer: info.footer || null,
+            titleBoxes: info.titleBoxes || {}, footer: info.footer || null, ranges: info.ranges || [],
             answers: info.answers, url, storagePath: sref.fullPath, fileName: file.name, version,
             uploadedAt: at, uploadedBy: by + (opts.admin ? ' (admin)' : ''), uploadedByEmail: String((who && who.email) || '').toLowerCase(),
             unlockedUntil: 0,
