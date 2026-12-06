@@ -124,10 +124,16 @@
             <button class="btn go" data-a="rm">✅ Remove old app</button>
             <p class="small">The phone asks <b>"Do you want to uninstall this app?"</b> — tap <b>OK</b>.</p>
             <button class="btn later" data-a="nn">Not now</button>`);
-        el.querySelector("[data-a=rm]").onclick = () => K.removeOldApp();
+        el.querySelector("[data-a=rm]").onclick = () => {
+            K.removeOldApp();
+            // Android's "uninstall?" popup does not hide this page, so look every second until the old app is gone
+            let n = 0;
+            const t = setInterval(() => { n++; if (!K.hasOldApp()) { clearInterval(t); close(); } else if (n > 120) clearInterval(t); }, 1000);
+        };
         el.querySelector("[data-a=nn]").onclick = () => { try { sessionStorage.setItem("minervaOldAppNotNow", "1"); } catch (e) { } close(); };
-        const recheck = () => { if (document.visibilityState === "visible" && !K.hasOldApp()) { close(); document.removeEventListener("visibilitychange", recheck); } };
+        const recheck = () => { if (!K.hasOldApp()) { close(); document.removeEventListener("visibilitychange", recheck); window.removeEventListener("focus", recheck); } };
         document.addEventListener("visibilitychange", recheck);
+        window.addEventListener("focus", recheck);
     }
 
     async function updateCheck() {
