@@ -304,6 +304,20 @@
             history: g.firebase.firestore.FieldValue.arrayUnion({ at: Date.now(), by: by + (opts.admin ? ' (admin)' : ''), deleted: true, version: 0 }) }, { merge: true });
         return true;
     }
+    // opens an uploaded part without its answer key page(s): only the question pages (the key has its own button)
+    async function viewQuestions(url, questionPages) {
+        const w = window.open('', '_blank');               // opened at once (a popup opened later is blocked)
+        try {
+            if (!g.PDFLib || !questionPages) throw new Error('no reader');
+            const src = await g.PDFLib.PDFDocument.load(await (await fetch(url)).arrayBuffer(), { ignoreEncryption: true });
+            const n = Math.min(questionPages, src.getPageCount());
+            const out = await g.PDFLib.PDFDocument.create();
+            (await out.copyPages(src, [...Array(n).keys()])).forEach(pg => out.addPage(pg));
+            const blob = new Blob([await out.save()], { type: 'application/pdf' });
+            const u = URL.createObjectURL(blob);
+            if (w) w.location.href = u; else window.open(u, '_blank');
+        } catch (e) { if (w) w.location.href = url; else window.open(url, '_blank'); }
+    }
     // admin: let the teacher upload again after the lock (for some hours)
     async function unlockPart(ctx, hours, who) {
         const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject));
@@ -313,5 +327,5 @@
         return until;
     }
 
-    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, partId, pgIdOf };
+    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf };
 })(window);
