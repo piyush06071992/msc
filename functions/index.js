@@ -895,3 +895,21 @@ exports.noticeWritten = onDocumentWritten(noticeOpts("notices/{id}"), async (eve
 exports.noticeAckWritten = onDocumentWritten(noticeOpts("notices/{id}/acks/{who}"), async () => {
     try { await noticesSrv.cleanNotices(admin); } catch (e) { console.error("notices cleanup", e); }
 });
+
+// ============================================================================
+// PHONE ALERTS FOR ERP EVENTS (see push.js): a page saves one small doc in "push_outbox"
+// (leave, substitution, duty, exam, syllabus, holiday, results ...); it is sent and deleted.
+// pushTopics: a phone joins its groups (class / section / branch), so a whole class costs no reads.
+// ============================================================================
+const pushSrv = require("./push");
+exports.pushOutbox = onDocumentCreated({ document: "push_outbox/{id}", region: "asia-south1", memory: "256MiB", timeoutSeconds: 120, retry: false }, async (event) => {
+    const snap = event.data; if (!snap) return;
+    try { const r = await pushSrv.sendOutbox(admin, snap.data() || {}); console.log("[push]", snap.data().kind || "", JSON.stringify(r)); }
+    catch (e) { console.error("[push] outbox", e); }
+    await snap.ref.delete().catch(() => { });
+});
+exports.pushTopics = onRequest({ region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, maxInstances: 5, cors: true }, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false }); return; }
+    const r = await pushSrv.setTopics(admin, req.body || {});
+    res.status(r.status).send(r.json);
+});
