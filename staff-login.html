@@ -269,27 +269,31 @@ async function handleGoogleLogin() {
             document.getElementById('error-msg').classList.add('hidden');
 
             try {
+                // Google sign-in on the staff's own Firebase app (an admin login in another tab is never replaced);
+                // the server finds the staff record from the verified Google email.
                 const provider = new firebase.auth.GoogleAuthProvider();
-                const result = await auth.signInWithPopup(provider);
-                const userEmail = result.user.email.toLowerCase();
-
-                const snapshot = await db.collection('staff_applications').where('email', '==', userEmail).where('status', '==', 'approved').get();
-
-                if (snapshot.empty) {
-                    await auth.signOut();
-                    throw new Error("This Google account is not registered or approved.");
-                }
-                await processLoginSuccess(snapshot.docs[0]);
+                provider.setCustomParameters({ prompt: 'select_account' });
+                const result = await staffAuth.signInWithPopup(provider);
+                const idToken = await result.user.getIdToken();
+                const r = await callStaffAuth({ action: 'google' }, idToken);
+                if (!r.ok) { await staffAuth.signOut(); throw new Error(r.message || "This Google account is not registered or approved."); }
+                if (r.customToken) { try { await staffAuth.signInWithCustomToken(r.customToken); } catch (e) { console.warn('staff session', e && e.code); await staffAuth.signOut(); } }
+                else await staffAuth.signOut();
+                const doc = await db.collection('staff_applications').doc(r.staffId).get();
+                if (!doc.exists) throw new Error("Account not found. Please contact the office.");
+                await processLoginSuccess(doc);
             } catch (err) {
                 showError(err.message);
                 btn.innerHTML = originalText; btn.disabled = false;
             }
         }
         // ---------- server login (Cloud Function staffAuth) ----------
-        async function callStaffAuth(body) {
+        async function callStaffAuth(body, bearer) {
             let res;
             try {
-                res = await fetch(STAFF_AUTH_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                const headers = { 'Content-Type': 'application/json' };
+                if (bearer) headers.Authorization = 'Bearer ' + bearer;
+                res = await fetch(STAFF_AUTH_URL, { method: 'POST', headers, body: JSON.stringify(body) });
             } catch (e) { throw new Error("Cannot reach the server. Please check your internet and try again."); }
             let j = null; try { j = await res.json(); } catch (e) { }
             if (!j) throw new Error("Server error. Please try again in a minute.");
