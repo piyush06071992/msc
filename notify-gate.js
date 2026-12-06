@@ -110,6 +110,7 @@
             ol: isIOS ? ["Open iPhone <b>Settings</b> → <b>Notifications</b> → <b>Minerva</b>.", "Switch on <b>Allow Notifications</b>.", "Come back and tap <b>Check again</b>."]
                 : isAndroid ? ["Tap the <b>🔒</b> (or <b>⚙︎</b>) left of the web address at the top.", "Tap <b>Permissions</b> → <b>Notifications</b> → <b>Allow</b>.", "If you don't see it: Chrome <b>⋮</b> → Settings → Site settings → Notifications → Minerva → Allow.", "Tap <b>Check again</b>."]
                 : ["Click the <b>🔒</b> left of the web address.", "Set <b>Notifications</b> to <b>Allow</b>.", "Click <b>Check again</b>."] };
+        if (isComputer()) return { ic: "🔔", t: "Get alerts on this computer too?", p: "Optional. Your phone keeps getting all alerts either way. On a shared or lab computer, choose <b>Not now</b>.", ol: [] };
         return { ic: "🔔", t: "Turn on notifications", p: "Minerva sends exam, timetable and notice alerts to this device. Tap the button, then tap <b>Allow</b>.", ol: [] };
     }
 
@@ -124,7 +125,7 @@
             ${s.copy ? `<button class="btn alt" data-a="copy">📋 Copy link</button>` : ""}
             ${(k === "denied" || k === "denied-app") ? `<button class="btn go" data-a="check">🔄 Check again</button>` : ""}
             <div class="err"></div>
-            ${soft ? `<button class="btn skip" data-a="skip">Skip for now</button>` : ""}</div>`;
+            ${soft ? `<button class="btn skip" data-a="skip">${isComputer() ? "Not now" : "Skip for now"}</button>` : ""}</div>`;
         return el;
     }
     function close() { const el = document.getElementById("mn-gate"); if (el) el.remove(); }
@@ -141,9 +142,26 @@
     }
 
     // ---------- main ----------
+    // computers (Windows / Mac / Linux browsers): alerts are optional — "Not now" is offered and remembered for a week.
+    // Phones and tablets (app or browser): compulsory, as before.
+    const isComputer = () => !isNative() && !isIOS && !isAndroid && !/Mobi|Tablet|Silk|Kindle/i.test(ua);
+    const SKIP_KEY = "minervaPushComputerSkip";
     let running = null;
     function gate(opts) { return running || (running = run(opts || {}).finally(() => { running = null; })); }
-    async function run({ soft }) {
+    async function run(opts) {
+        let soft = !!opts.soft;
+        if (isComputer()) {
+            soft = true;
+            let at = 0; try { at = +localStorage.getItem(SKIP_KEY) || 0; } catch (e) { }
+            if (Date.now() - at < 7 * 86400000 && await state() !== "granted") return { ok: false, skipped: true };
+            if (await state() === "denied") return { ok: false, skipped: true };   // blocked on purpose on this computer: don't nag
+        }
+        const r = await ask(soft);
+        if (r.skipped && isComputer()) { try { localStorage.setItem(SKIP_KEY, String(Date.now())); } catch (e) { } }
+        if (r.ok && kind() === "app") await battery(soft);
+        return r;
+    }
+    async function ask(soft) {
         const k0 = kind();
         if (k0 === "unsupported") { await warnUnsupported(); return { ok: false, warning: "unsupported" }; }
         let st = await state();
@@ -184,6 +202,55 @@
                 });
             };
             draw(st);
+        });
+    }
+
+    // ---------- Android app: battery saver must not hold back alerts ----------
+    // App 2.1+ has AndroidKiosk.batteryFree() / askBatteryFree(). Older apps skip this (their update screen brings 2.1).
+    const AUTOSTART = /xiaomi|redmi|poco|oppo|realme|oneplus|vivo|iqoo|huawei|honor|tecno|infinix|itel|asus|lenovo|letv/i;
+    function battery(soft) {
+        const K = window.AndroidKiosk;
+        if (!K || typeof K.batteryFree !== "function") return Promise.resolve();
+        if (K.batteryFree()) return autostart(K);
+        return new Promise((resolve) => {
+            const el = open("prompt", soft);
+            const bx = el.querySelector(".bx");
+            bx.innerHTML = `<div class="ic">🔋</div><h2>Allow Minerva in the background</h2>
+                <p>Battery saver can delay or block your alerts. Tap the button, then tap <b>Allow</b>.</p>
+                <button class="btn go" data-a="bat">🔋 Allow</button>
+                <ol style="display:none" id="mn-bat-steps"><li>Open phone <b>Settings</b> → <b>Apps</b> → <b>Minerva</b> → <b>Battery</b>.</li><li>Choose <b>Unrestricted</b> / <b>No restrictions</b> / <b>Don't optimise</b>.</li><li>Come back and tap <b>Check again</b>.</li></ol>
+                <button class="btn alt" data-a="set" style="display:none">⚙️ Open app settings</button>
+                <button class="btn go" data-a="chk" style="display:none">🔄 Check again</button>
+                ${soft ? `<button class="btn skip" data-a="skip">Skip for now</button>` : ""}`;
+            let tries = 0;
+            const finish = () => { cleanup(); close(); autostart(K).then(resolve); };
+            const recheck = () => { try { if (K.batteryFree()) finish(); } catch (e) { } };
+            const onVis = () => { if (!document.hidden) setTimeout(recheck, 400); };
+            const cleanup = () => { document.removeEventListener("visibilitychange", onVis); window.removeEventListener("focus", onVis); };
+            document.addEventListener("visibilitychange", onVis); window.addEventListener("focus", onVis);
+            const steps = () => { ["#mn-bat-steps", "[data-a=set]", "[data-a=chk]"].forEach((q) => { const x = bx.querySelector(q); if (x) x.style.display = "block"; }); };
+            bx.querySelector("[data-a=bat]").onclick = () => { tries++; try { K.askBatteryFree(); } catch (e) { } if (tries > 1) steps(); };
+            bx.querySelector("[data-a=set]").onclick = () => { try { K.openAppSettings(); } catch (e) { } };
+            bx.querySelector("[data-a=chk]").onclick = () => { if (K.batteryFree()) finish(); else steps(); };
+            const sk = bx.querySelector("[data-a=skip]"); if (sk) sk.onclick = () => { cleanup(); close(); resolve(); };
+        });
+    }
+    // Xiaomi, Oppo, Vivo, Realme ... have one more switch ("Autostart" / "Background activity") that apps cannot check:
+    // shown once, with a button that opens that screen when the phone has it.
+    function autostart(K) {
+        let brand = ""; try { brand = K.brand ? K.brand() : ""; } catch (e) { }
+        if (!AUTOSTART.test(brand)) return Promise.resolve();
+        try { if (localStorage.getItem("minervaAutostartShown")) return Promise.resolve(); } catch (e) { }
+        return new Promise((resolve) => {
+            const el = open("prompt", false);
+            const b = brand.charAt(0).toUpperCase() + brand.slice(1).toLowerCase();
+            el.querySelector(".bx").innerHTML = `<div class="ic">📱</div><h2>One more switch for ${b} phones</h2>
+                <p>${b} phones can stop apps in the background. Switch <b>Minerva</b> on in the next screen.</p>
+                <ol><li>Tap <b>Open the setting</b>.</li><li>Find <b>Minerva</b> and switch it <b>On</b> (Autostart / Background activity / Allow background).</li><li>Come back and tap <b>Done</b>.</li></ol>
+                <button class="btn go" data-a="auto">⚙️ Open the setting</button>
+                <button class="btn alt" data-a="done">✅ Done</button>`;
+            el.querySelector("[data-a=auto]").onclick = () => { try { K.openAutostart(); } catch (e) { } };
+            el.querySelector("[data-a=done]").onclick = () => { try { localStorage.setItem("minervaAutostartShown", "1"); } catch (e) { } close(); resolve(); };
         });
     }
 
