@@ -157,5 +157,33 @@
         return { scheduleFor, exclusion, workingDay, findSlots };
     }
 
-    global.MinervaDateRules = { create, norm, localIso, holidayTargetsClass, MASTER_TYPES, OVERRIDE_TYPES, DAYS, VERSION: 1 };
+    // One period on one date: the holiday that suspends it, or null. The same rules as above, for pages that
+    // show single periods (teacher home, timetable, daily report):
+    //   cancelled → not a holiday · "regular classes" event → not a holiday · only the targeted class / section
+    //   full day → every period · partial (start–end time) → only periods that overlap those times
+    // slot: { className, section, start24, end24 }  (start24 / end24 "HH:MM"; without times a partial holiday never matches)
+    const mins = (t) => { const [h, m] = String(t || "").split(":").map(Number); return isFinite(h) ? h * 60 + (m || 0) : NaN; };
+    function holidayForSlot(holidays, dateIso, slot) {
+        for (const h of holidays || []) {
+            if (!h || !h.startDate || h.status === "CANCELLED" || h.suspendClasses === false) continue;
+            if (dateIso < h.startDate || dateIso > (h.endDate || h.startDate)) continue;
+            if (!holidayTargetsClass(h, slot.className, slot.section)) continue;
+            if (h.isFullDay) return h;
+            if (h.startTime && h.endTime) {
+                const s = mins(slot.start24), e = mins(slot.end24), hs = mins(h.startTime), he = mins(h.endTime);
+                if (isFinite(s) && isFinite(e) && s < he && e > hs) return h;
+            }
+        }
+        return null;
+    }
+    // holidays / events on a date (cancelled left out), for lists and the calendar
+    function itemsOn(holidays, dateIso) {
+        return (holidays || []).filter(h => h && h.startDate && h.status !== "CANCELLED" && dateIso >= h.startDate && dateIso <= (h.endDate || h.startDate));
+    }
+    // does a holiday / event concern one of these classes ("ALL", the class, or the exact section)?
+    function concerns(h, classes) {
+        return (classes || []).some(c => holidayTargetsClass(h, c.className, c.section));
+    }
+
+    global.MinervaDateRules = { create, norm, localIso, holidayTargetsClass, holidayForSlot, itemsOn, concerns, MASTER_TYPES, OVERRIDE_TYPES, DAYS, VERSION: 2 };
 })(typeof window !== "undefined" ? window : globalThis);
