@@ -91,5 +91,26 @@
         }
     } catch (e) { /* if this fails, the server marker still keeps the copy correct */ }
 
-    global.MinervaStaffCache = { getApproved, invalidate, KEY };
+    // Which key of a staff record's details holds the DEPARTMENT. Forms differ, so match by word:
+    // a key with "department"/"dept" wins, else one with "subject". A branch/centre key is never
+    // used (it used to be, and staff then showed their branch, e.g. GHUMARWIN, as department).
+    function deptKey(det) {
+        const keys = Object.keys(det || {}).filter(k => { const l = k.toLowerCase(); return !l.includes("branch") && !l.includes("cent"); });
+        return keys.find(k => { const l = k.toLowerCase(); return l.includes("department") || l.includes("dept"); })
+            || keys.find(k => k.toLowerCase().includes("subject")) || null;
+    }
+    function deptOf(det, fallback) {
+        const k = deptKey(det);
+        const v = k ? det[k] : null;
+        return (v === undefined || v === null || v === "") ? (fallback === undefined ? "General" : fallback) : String(v);
+    }
+
+    // The approved staff already kept in this tab (no Firestore read); [] when there is none.
+    function peek() {
+        const kept = readStore();
+        if (!kept || !Array.isArray(kept.rows)) return [];
+        try { return kept.rows.map(r => ({ id: r.id, ...dec(r.d) })); } catch (e) { return []; }
+    }
+
+    global.MinervaStaffCache = { getApproved, invalidate, KEY, deptKey, deptOf, peek };
 })(typeof window !== "undefined" ? window : globalThis);

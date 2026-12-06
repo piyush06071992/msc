@@ -301,7 +301,8 @@
 
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
-    <script src="staff-cache.js?v=1"></script>
+    <script src="minerva-context.js?v=1"></script>
+    <script src="staff-cache.js?v=2"></script>
     <script>
         const firebaseConfig = {
             apiKey: "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ",
@@ -325,17 +326,53 @@
             const roleTag = sessionStorage.getItem('minervaAdminRole') === 'owner' ? ' · Owner' : (sessionStorage.getItem('minervaAdminRole') === 'subadmin' ? ' · Sub Admin' : '');
             document.getElementById('admin-name-display').innerText = exactName + roleTag;
             
-            // --- MULTI-CENTER INITIALIZATION ---
-            let activeCenter = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
-            sessionStorage.setItem('minervaAdminCenter', activeCenter); // Ensure it's safely stored
-            const dropdown = document.getElementById('global-center-switch');
-            if(dropdown) dropdown.value = activeCenter;
         }
 
-        // --- MULTI-CENTER SWITCHER LOGIC ---
+        // --- BRANCH + SESSION (Manage Branches, via minerva-context.js) ---
+        // Branch list = active branches (owner: all; sub admin: only theirs, see admin-guard.js).
+        // Every branch/session collection below uses the data prefix of the selected branch's
+        // CURRENT session ("" / "dharamshala_" / "ghumarwin_2027_28_" ...).
+        let ctxBranches = [];
+        let adminCtx = { center: (sessionStorage.getItem('minervaAdminCenter') || 'GHUMARWIN').toUpperCase(), branch: null, session: null, prefix: null };
+        const legacyPrefix = (c) => c === 'GHUMARWIN' ? '' : c.toLowerCase() + '_';
+        const escHtml = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+        async function initAdminContext() {
+            const M = window.MinervaContext;
+            try { ctxBranches = M ? await M.loadBranches(db) : []; } catch (e) { console.warn("Branches not loaded; using today's data", e); ctxBranches = []; }
+            const access = window.MinervaAdminAccess;
+            const usable = M ? ctxBranches.filter(b => String(b.status || '').toUpperCase() !== 'INACTIVE')
+                                          .filter(b => !access || access.allowed(M.branchCode(b))) : [];
+            let center = adminCtx.center;
+            // the stored branch was removed / made inactive / not theirs: open the first one they may use
+            if (usable.length && !usable.some(b => M.branchCode(b) === center)) center = M.branchCode(usable[0]);
+            sessionStorage.setItem('minervaAdminCenter', center);
+            const branch = usable.find(b => M.branchCode(b) === center) || (M ? M.findBranch(ctxBranches, center) : null);
+            const session = branch ? M.currentSession(branch).session : null;
+            const prefix = (branch && session) ? M.sessionDataPrefix(branch, session) : legacyPrefix(center);
+            adminCtx = { center, branch, session, prefix };
+
+            const sel = document.getElementById('global-center-switch');
+            if (sel && usable.length) {
+                sel.innerHTML = usable.map(b => {
+                    const code = M.branchCode(b), cur = M.currentSession(b).session;
+                    return `<option value="${escHtml(code)}">📍 ${escHtml(b.name || code)}${cur && cur.name ? ' · ' + escHtml(cur.name) : ''}</option>`;
+                }).join('');
+                sel.disabled = usable.length < 2;
+            }
+            if (sel) sel.value = center;
+            return adminCtx;
+        }
+        const adminCtxReady = initAdminContext();
+        function adminCenter() { return adminCtx.center; }
+        function adminPrefix() { return adminCtx.prefix !== null ? adminCtx.prefix : legacyPrefix(adminCtx.center); }
+
+        // --- BRANCH SWITCHER: keep the choice for this tab and load that branch's data ---
         function switchAdminCenter(centerName) {
-            sessionStorage.setItem('minervaAdminCenter', centerName);
-            window.location.reload(); // Instantly reload to fetch the new center's data
+            if (!centerName) return;
+            sessionStorage.setItem('minervaAdminCenter', String(centerName).toUpperCase());
+            if (window.MinervaContext) MinervaContext.setAdminSelectedSession(null); // open it on its current session
+            window.location.reload(); // all listeners on this page start again for the new branch
         }
 
         // Menu groups: the groups you opened stay open next time; "Find a page" shows only matching links
@@ -392,8 +429,8 @@
 
     // --- NEW: LEAVE NOTICE BOARD FOR ADMIN ---
         async function loadLeaveNoticeBoard() {
-            const center = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
-            const prefix = center === "GHUMARWIN" ? "" : center.toLowerCase() + "_";
+            const center = adminCenter();
+            const prefix = adminPrefix();
             
             // --- CACHE STAFF DEPARTMENTS TO SAVE READS ---
             let staffDeptMap = JSON.parse(sessionStorage.getItem('minervaStaffDepts_' + center)) || {};
@@ -402,7 +439,7 @@
                     const staffSnap = await MinervaStaffCache.getApproved(db.collection("staff_applications"));
                     staffSnap.forEach(d => {
                         const data = d.data();
-                        const dept = data.details?.Department || data.details?.Subject || data.dept || "General";
+                        const dept = MinervaStaffCache.deptOf(data.details, data.dept || "General");
                         staffDeptMap[(data.email || "").toLowerCase()] = dept;
                     });
                     sessionStorage.setItem('minervaStaffDepts_' + center, JSON.stringify(staffDeptMap));
@@ -526,12 +563,12 @@ let html = "";
                 board.innerHTML = html;
               }, error => console.error("Notice board error:", error));
         }
-        loadLeaveNoticeBoard();
+        adminCtxReady.then(loadLeaveNoticeBoard);
 
         // --- NEW: THE EXAM WATCHTOWER ---
         function listenForUnconfiguredExams() {
-            const center = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
-            const prefix = center === "GHUMARWIN" ? "" : center.toLowerCase() + "_";
+            const center = adminCenter();
+            const prefix = adminPrefix();
 
             const offset = new Date().getTimezoneOffset() * 60000;
             const todayIso = new Date(Date.now() - offset).toISOString().split('T')[0];
@@ -635,9 +672,11 @@ let html = "";
                 }
             });
         }
-listenForUnconfiguredExams();
-      listenForCriticalAbsentees();
-      listenForGlobalClashes();
+      adminCtxReady.then(() => {
+          listenForUnconfiguredExams();
+          listenForCriticalAbsentees();
+          listenForGlobalClashes();
+      });
         // --------------------------------
 
         // The two warning banners on this page (7-days-absent students, timetable clashes) need many
@@ -656,8 +695,8 @@ listenForUnconfiguredExams();
         }
 
         async function listenForCriticalAbsentees() {
-            const center = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
-            const prefix = center === "GHUMARWIN" ? "" : center.toLowerCase() + "_";
+            const center = adminCenter();
+            const prefix = adminPrefix();
 
             const banner = document.getElementById('critical-absentees-banner');
             const listEl = document.getElementById('critical-absentees-list');
@@ -772,7 +811,7 @@ listenForUnconfiguredExams();
         }
 
         async function loadAttendanceEditRequests() {
-            const center = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
+            const center = adminCenter();
             try {
                 const snap = await db.collection("attendance_edit_requests").where("center", "==", center).where("status", "==", "PENDING").get();
                 // This fetches pending requests. You can map or render them into an admin UI container.
@@ -795,8 +834,8 @@ listenForUnconfiguredExams();
 
     async function listenForGlobalClashes() {
             if (authStatus !== 'true') return;
-            const center = sessionStorage.getItem('minervaAdminCenter') || "GHUMARWIN";
-            const prefix = center === "GHUMARWIN" ? "" : center.toLowerCase() + "_";
+            const center = adminCenter();
+            const prefix = adminPrefix();
             const todayIso = new Date().toISOString().split('T')[0];
             const clashCacheKey = 'minervaBannerClashes_' + center;
             const clashCached = bannerCacheGet(clashCacheKey);
