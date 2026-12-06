@@ -83,10 +83,12 @@
     }
 
     // ---------- Android browser: get the app ----------
+    // resolves when the screen is closed with Later (or at once when it is not shown), so a login page can
+    // show the notification check only after it
     async function installBanner() {
-        if (!isAndroid || isNative()) return;
-        if (snoozed("minervaAppBannerLater")) return;
-        const cfg = await config(); if (!cfg || !cfg.apkUrl) return;
+        if (!isAndroid || isNative()) return false;
+        if (snoozed("minervaAppBannerLater")) return false;
+        const cfg = await config(); if (!cfg || !cfg.apkUrl) return false;
         const have = await installedHere();
         const later = `<button class="btn later" data-a="later">Later</button>`;
         const el = have === true
@@ -97,7 +99,7 @@
                 <button class="btn go" data-a="open">⬇️ ${have === false ? "Install the app" : "Open / Install the app"}</button>${later}
                 <p class="small">After the download, tap the file and then <b>Install</b>. If the phone asks, allow <b>Install unknown apps</b> for Chrome.</p>`);
         el.querySelector("[data-a=open]").onclick = () => { have === false ? (location.href = cfg.apkUrl) : openOrInstall(cfg.apkUrl); };
-        el.querySelector("[data-a=later]").onclick = () => { snooze("minervaAppBannerLater"); close(); };
+        return new Promise((res) => { el.querySelector("[data-a=later]").onclick = () => { snooze("minervaAppBannerLater"); close(); res(true); }; });
     }
 
     // ---------- inside the app: update ----------
