@@ -38,13 +38,8 @@ exports.sendInstantPushAlerts = onDocumentCreated({
                 (t.email && staffData.email === t.email) ||
                 (t.name && staffFullName.toLowerCase() === t.name.toLowerCase())
             ) {
-                if (staffData.fcmTokens && Array.isArray(staffData.fcmTokens)) {
-                    staffData.fcmTokens.forEach(token => {
-                        if (!tokens.includes(token)) tokens.push(token);
-                    });
-                } else if (staffData.fcmToken && !tokens.includes(staffData.fcmToken)) {
-                    tokens.push(staffData.fcmToken);
-                }
+                (Array.isArray(staffData.fcmTokens) ? staffData.fcmTokens : []).concat(staffData.fcmToken ? [staffData.fcmToken] : [])
+                    .forEach(token => { if (token && !tokens.includes(token)) tokens.push(token); });
             }
         });
     }

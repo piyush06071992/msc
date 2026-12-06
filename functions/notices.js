@@ -67,12 +67,14 @@ async function pushUrgent(admin, id, n) {
     if (!keys.size) return { sent: 0 };
     const branches = ((n.audience || {}).branches || []).map(code);
     const staffTokens = new Set(), studentTokens = new Set();
+    const owner = new Map();   // token -> the record it is saved on (dead tokens are removed after sending)
+    const tokensOf = (s) => (Array.isArray(s.fcmTokens) ? s.fcmTokens : []).concat(s.fcmToken ? [s.fcmToken] : []).filter(Boolean);
     if ([...keys].some((k) => k.startsWith("ST|"))) {
         const staff = await fs.collection("staff_applications").where("status", "==", "approved").get();
         staff.forEach((d) => {
             const s = d.data();
             if (!staffKeysOf(s, branches).some((k) => keys.has(k))) return;
-            (Array.isArray(s.fcmTokens) ? s.fcmTokens : []).concat(s.fcmToken ? [s.fcmToken] : []).forEach((t) => t && staffTokens.add(t));
+            tokensOf(s).forEach((t) => { staffTokens.add(t); owner.set(t, { ref: d.ref, single: s.fcmToken === t }); });
         });
     }
     // students: the page saved each branch's students collection of this session (studentColls, same order as branches)
@@ -80,18 +82,27 @@ async function pushUrgent(admin, id, n) {
     for (let i = 0; i < colls.length; i++) {
         if (!/^[a-z0-9_]*students$/.test(colls[i])) continue;
         const branch = branches[i] || "";
-        const snap = await fs.collection(colls[i]).select("className", "section", "additionalSections", "fcmToken").get();
-        snap.forEach((d) => { const s = d.data(); if (s.fcmToken && studentKeysOf(s, branch).some((k) => keys.has(k))) studentTokens.add(s.fcmToken); });
+        const snap = await fs.collection(colls[i]).select("className", "section", "additionalSections", "fcmToken", "fcmTokens").get();
+        snap.forEach((d) => { const s = d.data(); if (studentKeysOf(s, branch).some((k) => keys.has(k))) tokensOf(s).forEach((t) => { studentTokens.add(t); owner.set(t, { ref: d.ref, single: s.fcmToken === t }); }); });
     }
     const when = n.kind === "MEETING" ? `Meeting ${n.date || ""} ${n.startTime || ""}`.trim() : "Notice";
     const send = async (tokens, link) => {
         const list = [...tokens];
         for (let i = 0; i < list.length; i += 500) {
-            await admin.messaging().sendEachForMulticast({
+            const part = list.slice(i, i + 500);
+            const res = await admin.messaging().sendEachForMulticast({
                 notification: { title: "🚨 " + String(n.title || "Urgent notice").slice(0, 80), body: (when + " · " + String(n.body || "").slice(0, 120)).trim() },
                 webpush: { headers: { Urgency: "high" }, notification: { requireInteraction: true }, fcmOptions: { link } },
-                tokens: list.slice(i, i + 500)
-            }).catch((e) => console.error("[notices] push", e.message));
+                tokens: part
+            }).catch((e) => { console.error("[notices] push", e.message); return null; });
+            // phones that uninstalled / cleared the browser: take their address off the record
+            if (res) res.responses.forEach((r, j) => {
+                const c = r.error && r.error.code;
+                if (c === "messaging/registration-token-not-registered" || c === "messaging/invalid-registration-token") {
+                    const o = owner.get(part[j]), F = admin.firestore.FieldValue;
+                    if (o) o.ref.update(Object.assign({ fcmTokens: F.arrayRemove(part[j]) }, o.single ? { fcmToken: F.delete() } : {})).catch(() => { });
+                }
+            });
         }
         return list.length;
     };

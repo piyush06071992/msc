@@ -15,9 +15,10 @@ const messaging = firebase.messaging();
 
 // 2. FIREBASE BACKGROUND NOTIFICATION LISTENER
 messaging.onBackgroundMessage(function(payload) {
-    console.log('[firebase-messaging-sw.js] Received background message ', payload);
+    // Messages with a "notification" part are already shown by Firebase itself (a second one here showed it twice).
+    if (payload.notification) return;
 
-    const notificationTitle = payload.notification.title || "Minerva Alert";
+    const notificationTitle = (payload.data && payload.data.title) || "Minerva Alert";
     
     // Dynamically capture URL from payload data or FCM options, with a safe fallback
     const targetUrl = (payload.data && payload.data.url) || 
@@ -25,7 +26,7 @@ messaging.onBackgroundMessage(function(payload) {
                       "https://minervaacademy.web.app/teacher-portal.html";
 
     const notificationOptions = {
-        body: payload.notification.body,
+        body: (payload.data && payload.data.body) || "",
         icon: '/logo.png',
         vibrate: [300, 100, 300, 100, 300, 100, 500],
         requireInteraction: true,
@@ -40,7 +41,7 @@ messaging.onBackgroundMessage(function(payload) {
 // 3. NOTIFICATION CLICK HANDLER
 self.addEventListener('notificationclick', function(event) {
     event.notification.close();
-    const destinationUrl = event.notification.data.url || "https://minervaacademy.web.app/teacher-portal.html";
+    const destinationUrl = (event.notification.data && (event.notification.data.url || (event.notification.data.FCM_MSG && event.notification.data.FCM_MSG.fcmOptions && event.notification.data.FCM_MSG.fcmOptions.link))) || "https://minervaacademy.web.app/teacher-portal.html";
     event.waitUntil(
         clients.openWindow(destinationUrl)
     );
