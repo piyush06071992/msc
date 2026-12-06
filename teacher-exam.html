@@ -2304,9 +2304,35 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 }));
             }));
             await Promise.all(jobs);
+            // ONE UPLOAD PER HOD CLUBBING: papers of this card with the same HOD code for my subject (another subject split
+            // the sections into two papers) share one upload; the portal copies it into the others (functions/parts-build.js)
+            rows.forEach(r => {
+                const ds = Object.values(r.dispatches || {}).filter(d => d.isAssigned && d.part && d.subCode);
+                const byCode = {};
+                ds.forEach(d => (byCode[d.subCode] = byCode[d.subCode] || []).push(d));
+                Object.values(byCode).forEach(list => {
+                    if (list.length < 2) return;
+                    const own = list.filter(d => d.part.saved && d.part.saved.storagePath && !d.part.saved.copiedFrom);
+                    if (own.length > 1) return;                       // uploaded separately before: each paper keeps its own
+                    const main = own[0] || list[0];
+                    list.forEach(d => { if (d !== main) d.part.sharedWith = main; else d.part.sharesTo = list.filter(x => x !== main); });
+                });
+            });
+            // paper numbers as shown on the card (for "same part as Paper 1")
+            rows.forEach(r => { let n = 1; Object.values(r.dispatches || {}).forEach(d => { d.no = n++; }); });
         }
         function tePartBox(r, d) {
             const p = d.part; if (!p) return '';
+            if (p.sharedWith) {                                       // the same HOD paper as another paper of this card
+                const m = p.sharedWith, has = p.saved && p.saved.storagePath;
+                return `<div class="mt-3 rounded-xl border-2 border-emerald-200 bg-emerald-50 p-3">
+                    <div class="text-[10px] font-black uppercase tracking-widest text-emerald-700 mb-1">📎 Same ${teEsc(teUp(r.subject))} part as Paper ${m.no}</div>
+                    <div class="text-[11px] font-bold text-slate-700">Your HOD kept one ${teEsc(teUp(r.subject))} paper for these sections too. Upload once in Paper ${m.no} — the portal puts the same part into this paper (and changes it here when you change it there).</div>
+                    <div class="mt-2">${has ? `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-1 rounded-lg text-[10px] font-black uppercase">✅ Copied from Paper ${m.no} · version ${p.saved.version || 1}</span>`
+                        : (m.part.saved && m.part.saved.storagePath ? `<span class="bg-amber-100 text-amber-800 border border-amber-300 px-2 py-1 rounded-lg text-[10px] font-black uppercase">⏳ Copying… refresh in a minute</span>`
+                        : `<span class="bg-slate-100 text-slate-600 border border-slate-300 px-2 py-1 rounded-lg text-[10px] font-black uppercase">Waiting for your upload in Paper ${m.no}</span>`)}</div>
+                    ${teBuildLine(p.build)}</div>`;
+            }
             const box = (cls, inner) => `<div class="mt-3 rounded-xl border-2 ${cls} p-3">${inner}</div>`;
             const head = `<div class="text-[10px] font-black uppercase tracking-widest text-violet-700 mb-1.5">📄 Your part of this paper</div>`;
             if (!p.want) return box('border-amber-300 bg-amber-50', head + `<div class="text-[11px] font-black text-amber-800">⏳ Waiting for the admin to set the subject order. Check again later.</div>`);
@@ -2329,7 +2355,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 ? `<button type="button" onclick="teDeletePart('${p.id}')" class="mt-2 w-full bg-white border-2 border-rose-300 text-rose-700 hover:bg-rose-50 py-2.5 rounded-xl font-black text-[11px] uppercase tracking-widest">🗑️ Delete my upload (paper + answer key)</button>
                    <div class="text-[10px] font-bold text-slate-500 mt-1 text-center">To change your paper or key: delete it, then upload the new PDF.</div>`
                 : `<button type="button" onclick="teUploadPart('${p.id}')" class="mt-2 w-full bg-violet-600 hover:bg-violet-700 text-white py-2.5 rounded-xl font-black text-[11px] uppercase tracking-widest">⬆️ Upload my part (PDF)</button>`;
-            return box('border-violet-200 bg-violet-50/60', head + `
+            const also = (p.sharesTo || []).length ? `<div class="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1.5 mb-1.5">📎 One upload for ${p.sharesTo.length + 1} papers: it also goes into Paper ${p.sharesTo.map(x => x.no).join(', ')} (same ${teEsc(teUp(r.subject))} clubbing by your HOD).</div>` : '';
+            return box('border-violet-200 bg-violet-50/60', head + also + `
                 <div class="bg-white rounded-lg p-2 border border-violet-100 text-[11px] font-bold text-slate-700"><div class="text-[9px] font-black text-slate-400 uppercase">Title page</div>${w.title
                     ? `<div class="text-sm font-black text-indigo-700">WITH title</div><div class="text-[10px]">Exam Name: anything — the portal writes the paper code</div>`
                     : `<div class="text-sm font-black text-slate-800">WITHOUT title</div><div class="text-[10px]">${w.order[0]} takes the title page</div>`}</div>
@@ -2435,7 +2462,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 const ctx = (x) => ({ date: x.d.date, groupKey: x.d.groupKey, combinedCode: x.d.combinedCode, className: x.d.className, subjects: x.d.subjects, subject: P.r.subject, shortCode: P.r.shortCode || '', want: x.want, marking, duration });
                 await MinervaParts.savePart(ctx(P), file, info, who);
                 // the same file fits the other paper groups of this paper without title (numbers are set when joining)
-                const twins = Object.values(window._teParts).filter(x => x.id !== id && x.r === P.r && x.want && !x.want.title && !P.want.title && teCanUpload(x) && MinervaParts.checkPart(info, x.want).every(c => c.ok));
+                const twins = Object.values(window._teParts).filter(x => x.id !== id && x.r === P.r && !(x.d.part && x.d.part.sharedWith) && x.want && !x.want.title && !P.want.title && teCanUpload(x) && MinervaParts.checkPart(info, x.want).every(c => c.ok));
                 if (twins.length && confirm(`The same file also fits ${twins.map(x => x.d.combinedCode).join(', ')} (same question numbers fit there).\n\nUse it there too?`)) {
                     for (const x of twins) await MinervaParts.savePart(ctx(x), file, info, who);
                 }
@@ -2649,6 +2676,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                     groupKey: matchingGroup.groupKey || '', className: matchingGroup.className || sp.className,
                                     subjects: matchingGroup.subjects || [], date: g.date,
                                     unmapped: Object.entries(matchingGroup.subExams || {}).filter(([, v]) => !(v && v.shortCode)).map(([k]) => k).sort(),
+                                    subCode: String(((matchingGroup.subExams || {})[String(g.subject || '').toUpperCase().trim()] || {}).shortCode || '').trim(),
                                     sections: [],
                                     totalStrength: 0,
                                     isAssigned: true

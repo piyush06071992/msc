@@ -853,11 +853,17 @@ const onlyHousekeeping = (a, b) => {
 };
 exports.paperPartsBuild = onDocumentWritten(partsOpts("paper_parts/{id}"), async (event) => {
     const before = event.data.before.exists ? event.data.before.data() : null, after = event.data.after.exists ? event.data.after.data() : null;
-    if (after && after.copiedFrom && !before) return;          // copied by the builder itself (a part used again)
+    if (after && after.copiedFrom && (!before || before.copiedAt !== after.copiedAt)) return;   // written by the builder itself (a shared / reused part)
     if (before && after && onlyHousekeeping(before, after)) return;
     if (after && after.filesDeletedAt) return;                 // an old exam whose files were cleaned up: never rebuilt
     if (after) await rebuildParts(after.date, after.groupKey);
     if (before && (!after || before.date !== after.date || before.groupKey !== after.groupKey)) await rebuildParts(before.date, before.groupKey);
+    // the same HOD paper in other live papers (sections split by another subject's clubbing): one upload serves all
+    const src = after || before;
+    if (src && src.date && src.groupKey && src.subject) {
+        try { for (const gk of await partsBuild.siblingGroups(admin, src.date, src.groupKey, src.subject)) await rebuildParts(src.date, gk); }
+        catch (e) { console.error("parts siblings", e); }
+    }
     // storage: keep the latest two versions of this part; once in a while remove files of exams over 30 days old
     try {
         if (after && after.version && (!before || before.version !== after.version)) await partsCleanup.prunePart(admin, event.params.id, after);
