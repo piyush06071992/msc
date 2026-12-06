@@ -108,14 +108,17 @@ async function joinParts(parts, header) {
     };
     const tf = await titleFonts(out);
     let pageNo = 0;
+    const partPages = [];                                // pages of each part in the joined paper (for its own file)
     for (let k = 0; k < parts.length; k++) {
         const { bytes, info } = parts[k];
+        partPages[k] = [];
         const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
         await renumber(src, info.qLabels, parts[k].offset || 0, info.ranges);
         const nq = Math.max(1, Math.min(info.questionPages || src.getPageCount() - 1, src.getPageCount()));
         const footer = info.footer || DEFAULT_FOOTER;
         for (let i = 0; i < nq; i++) {
             pageNo++;
+            partPages[k].push(pageNo - 1);
             let pg;
             if (k === 0 && i === 0 && !info.titled) {
                 // no title page: shrink the first page and put a header above it
@@ -152,7 +155,14 @@ async function joinParts(parts, header) {
             pg.drawText(ft, { x: fw / 2 - bold.widthOfTextAtSize(ft, fs) / 2, y: footer.y || 3, size: fs, font: bold, color: ink });
         }
     }
-    return { bytes: await out.save(), pages: pageNo };
+    // each subject's pages as they are in the paper (numbers of the whole paper): the teacher checks his own part
+    const partFiles = [];
+    for (let k = 0; k < parts.length; k++) {
+        const one = await PDFDocument.create();
+        (await one.copyPages(out, partPages[k])).forEach((p) => one.addPage(p));
+        partFiles.push(await one.save());
+    }
+    return { bytes: await out.save(), pages: pageNo, partFiles };
 }
 // the website's title box: every value covered and written again in the same font, size and line.
 // Left values (Exam Name, Marks, Duration) start where they started; right values (Subject, Total Ques) end where
@@ -375,6 +385,8 @@ async function buildGroup(admin, date, groupKey) {
         return { path, url: `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(path)}?alt=media&token=${token}` };
     };
     const plain = await save("joined", joined.bytes), print = await save("print_" + layout, printBytes);
+    const partSaved = [];
+    for (let i = 0; i < rows.length; i++) partSaved.push(joined.partFiles && joined.partFiles[i] ? await save("part_" + keyPart(rows[i].subject), joined.partFiles[i]) : null);
 
     // publish: one question paper record per section (room printing reads these)
     await unpublish();
@@ -412,7 +424,8 @@ async function buildGroup(admin, date, groupKey) {
     }
 
     // old built files are not needed any more
-    if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath]) if (p) await bucket.file(p).delete().catch(() => {});
+    if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath, ...(prev.data().order || []).map((o) => o.partPath)]) if (p) await bucket.file(p).delete().catch(() => {});
+    base.order = base.order.map((o, i) => (partSaved[i] ? { ...o, partUrl: partSaved[i].url, partPath: partSaved[i].path } : o));
     return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: total, keyState, builtAt: stamp });
 }
 
