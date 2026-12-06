@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="style.css">
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
-    <script src="push-send.js?v=1"></script>
+    <script src="push-send.js?v=2"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="staff-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
@@ -4553,7 +4553,7 @@ async function loadDailyAttendance() {
                     <span class="text-[8px] font-bold ${isDuty?'text-purple-600':'text-sky-600'} mt-0.5">By: ${specialLeave.authorizerName} (${specialLeave.authorizerDept})</span>
                     ${canMarkReturned ? `<button type="button" onclick="markReturnedFromLeave('${specialLeave.id}', '${stu.id}', '${classStartTimeStr || ''}')" class="mt-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[9px] font-black uppercase tracking-widest shadow-sm">↩ Returned</button>` : ''}
                 </div>
-                <input type="radio" name="att_${stu.id}" value="${effectiveVal}" class="att-radio hidden" checked>
+                <input type="radio" name="att_${stu.id}" value="${effectiveVal}" class="att-radio hidden" data-special-lock="${isDuty ? 'duty' : 'leave'}" checked>
             `;
         } else if (specialLeave && isProtectedIncharge && canModify) {
             // This now only applies to LEAVE (not DUTY), allowing Incharge to overwrite Leave if the kid showed up.
@@ -5695,10 +5695,14 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
     const myStudents = getActiveStudentsForDate(currentReg.c, currentReg.s, dateStr);
     let recordsBySection = {};
     absentWhatsAppList = [];
+    // for the "marked absent" phone alert: what was saved before this save, and who is locked by authorised leave / duty
+    const prevSavedDay = Object.assign({}, (currentMonthDoc && currentMonthDoc[dateStr]) || {});
+    const specialLockedIds = new Set();
 
     myStudents.forEach(stu => {
         const checked = document.querySelector(`input[name="att_${stu.id}"]:checked`);
         if(checked) {
+            if (checked.dataset && checked.dataset.specialLock) specialLockedIds.add(stu.id);
             const sec = stu.section;
             if (!recordsBySection[sec]) recordsBySection[sec] = {};
             recordsBySection[sec][stu.id] = checked.value === 'A' ? 'L' : checked.value;
@@ -5853,6 +5857,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
         return;                                        // no "saved" text and no WhatsApp popup
     }
     dropUnsaved(currentReg.c, currentReg.s, currentReg.sub, dateStr);
+    sendAbsentAlerts({ reg: currentReg, dateStr, saved: todaysData, prev: prevSavedDay, locked: specialLockedIds });
     try {
         // receipt: the server has the save
         saveReceiptIds.forEach(id => updateReceipt(id, { status: 'confirmed', serverAt: Date.now() }));
@@ -7656,6 +7661,35 @@ schedule.forEach(slot => {
             });
             alert(`✅ Applied ${ok} correction(s).` + (failed.length ? `\n\n⚠️ Not applied:\n${failed.join('\n')}` : ''));
             loadAttendanceEditRequests();
+        }
+
+        // Phone alert to each student NEWLY marked L in a subject register (push-send.js), sent after the
+        // server confirmed the save. Uses only data in memory: no extra reads. Not sent for:
+        //   CLASS INCHARGE / exam rooms, dates other than today or yesterday, students already L before this
+        //   save (re-saves), students locked by authorised leave / school duty, and P / corrected-to-P students.
+        // One alert text for the whole register, so one outbox doc per 40 student groups.
+        function absentAlertTargets(o) {
+            const reg = o.reg || {};
+            if (!reg.sub || reg.isExamRoom || normMatch(reg.sub) === normMatch('CLASS INCHARGE')) return [];
+            const t = new Date(todayISO + 'T00:00:00'); t.setDate(t.getDate() - 1);
+            const yISO = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+            if (o.dateStr !== todayISO && o.dateStr !== yISO) return [];
+            const isL = (v) => v === 'L' || v === 'A';
+            return Object.keys(o.saved || {}).filter(id => isL(o.saved[id]) && !isL((o.prev || {})[id]) && !(o.locked && o.locked.has(id)));
+        }
+        function sendAbsentAlerts(o) {
+            try {
+                if (!window.MinervaPush || isAdmin || activeStudent) return;
+                const ids = absentAlertTargets(o);
+                if (!ids.length) return;
+                const topics = [...new Set(ids.map(id => MinervaPush.studentTopic(activeCenter, id)).filter(Boolean))];
+                const reg = o.reg;
+                const title = `📋 Marked absent · ${reg.sub}`;
+                const body = `${MinervaPush.fmtDate(o.dateStr)} · ${reg.c}-${reg.s} · marked by ${getActiveTeacherName()}`;
+                for (let i = 0; i < topics.length; i += 40) {
+                    MinervaPush.send({ kind: "ATT_ABSENT", title, body, link: "student-portal.html", topics: topics.slice(i, i + 40) });
+                }
+            } catch (e) { console.warn("[push] absent", e && e.message); }
         }
 
         // Phone alert to the teacher who asked (push-send.js); request data is already in memory.
