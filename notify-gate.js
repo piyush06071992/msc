@@ -192,7 +192,9 @@
         r = r || { token, platform };
         if (!docRef || !r || !r.token) return;
         const F = firebase.firestore.FieldValue;
-        await docRef.update({ fcmTokens: F.arrayUnion(r.token), fcmToken: r.token, tokenUpdatedAt: Date.now(), pushPlatform: r.platform || "" });
+        const extra = {};
+        if (isNative() && window.MinervaApp) { try { const i = await window.MinervaApp.info(); extra.appVersion = i.version || "old"; extra.appCheckedAt = Date.now(); } catch (e) { } }
+        await docRef.update(Object.assign({ fcmTokens: F.arrayUnion(r.token), fcmToken: r.token, tokenUpdatedAt: Date.now(), pushPlatform: r.platform || "" }, extra));
         try { localStorage.setItem("minervaPushSaved:" + docRef.path, r.token); } catch (e) { }
     }
 
@@ -201,7 +203,8 @@
         const r = await gate(opts);
         if (r.ok && docRef) {
             let last = null; try { last = localStorage.getItem("minervaPushSaved:" + docRef.path); } catch (e) { }
-            if (last !== r.token) save(docRef, r).catch((e) => console.warn("[notify] save", e));
+            const key = "minervaPushSavedAt:" + docRef.path; let at = 0; try { at = +localStorage.getItem(key) || 0; } catch (e) { }
+            if (last !== r.token || Date.now() - at > 86400000) save(docRef, r).then(() => { try { localStorage.setItem(key, String(Date.now())); } catch (e) { } }).catch((e) => console.warn("[notify] save", e));
         }
         return r;
     }

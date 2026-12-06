@@ -1,0 +1,134 @@
+// app-shell.js — everything about the Android app, shared by the main page, the login pages and the portals.
+//
+//   MinervaApp.isNative()            true inside the Android app
+//   MinervaApp.info()                -> Promise<{ version, build }>  ("old" for app builds without the App plugin)
+//   MinervaApp.remember / recall / forget(kind, data)   login details kept ONLY inside the app (never in a browser)
+//   MinervaApp.updateCheck()         in the app: big "Update the app" screen when a newer APK is out (app-version.json)
+//   MinervaApp.installBanner()       Android browser: big "Get the app" screen (Later = 12 hours); opens the app if installed
+(function () {
+    const PKG = "com.minervastudycircle.app";
+    const ua = navigator.userAgent || "";
+    const isAndroid = /Android/i.test(ua);
+    const isNative = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+    const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }, del(k) { try { localStorage.removeItem(k); } catch (e) { } } };
+
+    // ---------- version ----------
+    let infoP = null;
+    function info() {
+        if (infoP) return infoP;
+        infoP = (async () => {
+            if (!isNative()) return { version: "", build: "" };
+            const P = window.Capacitor.Plugins || {};
+            if (!P.App || !P.App.getInfo) return { version: "old", build: "" };   // APKs built before Dec 2026
+            try { const i = await P.App.getInfo(); return { version: String(i.version || ""), build: String(i.build || "") }; }
+            catch (e) { return { version: "old", build: "" }; }
+        })();
+        return infoP;
+    }
+    const cmp = (a, b) => {   // "2.1.0" vs "2.0.3"; "old" is older than everything
+        if (a === b) return 0; if (a === "old") return -1; if (b === "old") return 1;
+        const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number);
+        for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0 ? 1 : -1; }
+        return 0;
+    };
+    let cfgP = null;
+    const config = () => cfgP || (cfgP = fetch("/app-version.json?t=" + Date.now(), { cache: "no-store" }).then(r => r.json()).catch(() => null));
+
+    // ---------- remembered login (app only) ----------
+    // kept in the app's own private storage on that phone; a browser (lab PC) never keeps a password here —
+    // Chrome's own "Save password?" handles browsers.
+    const KEY = (kind) => "minervaAppLogin:" + kind;
+    function remember(kind, data) { if (isNative()) store.set(KEY(kind), btoa(unescape(encodeURIComponent(JSON.stringify(data || {}))))); }
+    function recall(kind) {
+        if (!isNative()) return null;
+        const v = store.get(KEY(kind)); if (!v) return null;
+        try { return JSON.parse(decodeURIComponent(escape(atob(v)))); } catch (e) { return null; }
+    }
+    function forget(kind) { store.del(KEY(kind)); }
+
+    // ---------- big screens ----------
+    const CSS = `#mn-app{position:fixed;inset:0;z-index:2147482000;background:rgba(15,23,42,.9);display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+#mn-app .bx{background:#fff;color:#0f172a;border-radius:26px;max-width:430px;width:100%;padding:26px 22px;box-shadow:0 20px 60px rgba(0,0,0,.45);text-align:center;max-height:92vh;overflow:auto}
+#mn-app img{width:76px;height:76px;object-fit:contain;border-radius:18px;background:#fff;box-shadow:0 4px 14px rgba(0,0,0,.12);padding:6px}
+#mn-app h2{font-size:22px;font-weight:900;margin:14px 0 6px;line-height:1.2}
+#mn-app p{font-size:14px;color:#475569;margin:0 0 12px;line-height:1.5}
+#mn-app ul{text-align:left;font-size:14px;color:#1e293b;margin:0 0 16px;padding-left:4px;list-style:none;line-height:1.9}
+#mn-app .btn{display:block;width:100%;border:0;border-radius:16px;padding:16px;font-size:16px;font-weight:900;cursor:pointer;margin-top:10px;text-decoration:none}
+#mn-app .go{background:linear-gradient(135deg,#059669,#047857);color:#fff;box-shadow:0 8px 20px rgba(5,150,105,.35)}
+#mn-app .blue{background:#2563eb;color:#fff}
+#mn-app .later{background:#f1f5f9;color:#475569;font-size:14px}
+#mn-app .small{font-size:12px;color:#64748b;margin-top:12px}
+#mn-app .tag{display:inline-block;background:#fef3c7;color:#92400e;border-radius:999px;padding:3px 12px;font-size:12px;font-weight:800}`;
+    function sheet(html) {
+        if (!document.getElementById("mn-app-css")) { const s = document.createElement("style"); s.id = "mn-app-css"; s.textContent = CSS; document.head.appendChild(s); }
+        let el = document.getElementById("mn-app");
+        if (!el) { el = document.createElement("div"); el.id = "mn-app"; document.body.appendChild(el); }
+        el.innerHTML = `<div class="bx">${html}</div>`;
+        return el;
+    }
+    const close = () => { const el = document.getElementById("mn-app"); if (el) el.remove(); };
+    const LATER_MS = 12 * 3600 * 1000;
+    const snoozed = (k) => (+store.get(k) || 0) > Date.now();
+    const snooze = (k) => store.set(k, String(Date.now() + LATER_MS));
+
+    // Opens the app when it is installed (APKs from Dec 2026 answer the minervaapp:// link); otherwise Chrome
+    // goes to the download link by itself.
+    function openOrInstall(apkUrl) {
+        const path = location.pathname + location.search;
+        location.href = "intent://open" + path + "#Intent;scheme=minervaapp;package=" + PKG + ";S.browser_fallback_url=" + encodeURIComponent(apkUrl) + ";end";
+    }
+    async function installedHere() {
+        try { if (navigator.getInstalledRelatedApps) return (await navigator.getInstalledRelatedApps()).some(a => a.id === PKG); } catch (e) { }
+        return null;   // cannot tell
+    }
+
+    // ---------- Android browser: get the app ----------
+    async function installBanner() {
+        if (!isAndroid || isNative()) return;
+        if (snoozed("minervaAppBannerLater")) return;
+        const cfg = await config(); if (!cfg || !cfg.apkUrl) return;
+        const have = await installedHere();
+        const later = `<button class="btn later" data-a="later">Later</button>`;
+        const el = have === true
+            ? sheet(`<img src="/logo.png?v=2" alt=""><h2>Open the Minerva app</h2><p>The app is already on this phone. Use it for alerts and faster loading.</p>
+                <button class="btn go" data-a="open">📱 Open the app</button>${later}`)
+            : sheet(`<img src="/logo.png?v=2" alt=""><h2>Get the Minerva app</h2>
+                <ul><li>🔔 Exam, timetable and notice alerts</li><li>🔑 Remembers your login</li><li>⚡ Opens straight into your portal</li></ul>
+                <button class="btn go" data-a="open">⬇️ ${have === false ? "Install the app" : "Open / Install the app"}</button>${later}
+                <p class="small">After the download, tap the file and then <b>Install</b>. If the phone asks, allow <b>Install unknown apps</b> for Chrome.</p>`);
+        el.querySelector("[data-a=open]").onclick = () => { have === false ? (location.href = cfg.apkUrl) : openOrInstall(cfg.apkUrl); };
+        el.querySelector("[data-a=later]").onclick = () => { snooze("minervaAppBannerLater"); close(); };
+    }
+
+    // ---------- inside the app: update ----------
+    async function updateCheck() {
+        if (!isNative()) return;
+        const [cfg, me] = await Promise.all([config(), info()]);
+        if (!cfg || !cfg.latest || cmp(me.version, cfg.latest) >= 0) return;
+        const must = cfg.minimum && cmp(me.version, cfg.minimum) < 0;
+        if (!must && snoozed("minervaAppUpdateLater:" + cfg.latest)) return;
+        const el = sheet(`<img src="/logo.png?v=2" alt=""><h2>Update the Minerva app</h2>
+            <p><span class="tag">Your version: ${me.version === "old" ? "old" : me.version} → new: ${cfg.latest}</span></p>
+            <p>${cfg.notes || "The new version keeps your login and gets alerts more reliably."}</p>
+            <button class="btn go" data-a="get">⬇️ Download update</button>
+            ${must ? "" : `<button class="btn later" data-a="later">Later</button>`}
+            <p class="small">Open the downloaded file and tap <b>Update</b>. If it says <b>App not installed</b>, uninstall the old Minerva app once, then install the new one.</p>`);
+        // links outside the website open in the phone's browser, which downloads the file
+        el.querySelector("[data-a=get]").onclick = () => { location.href = cfg.apkUrl; };
+        const l = el.querySelector("[data-a=later]"); if (l) l.onclick = () => { snooze("minervaAppUpdateLater:" + cfg.latest); close(); };
+    }
+
+    window.MinervaApp = { isNative, info, remember, recall, forget, updateCheck, installBanner, config, cmp };
+    document.addEventListener("DOMContentLoaded", () => {
+        if (!isNative()) return;
+        setTimeout(() => updateCheck().catch(() => { }), 1500);
+        // "Open the app" from the browser arrives as minervaapp://open/<page>: show that page here
+        try {
+            const P = window.Capacitor.Plugins || {};
+            if (P.App && P.App.addListener) P.App.addListener("appUrlOpen", (e) => {
+                const m = String((e && e.url) || "").match(/^minervaapp:\/\/open(\/[^#]*)?/);
+                if (m) location.href = location.origin + (m[1] && m[1] !== "/" ? m[1] : "/");
+            });
+        } catch (e) { }
+    });
+})();
