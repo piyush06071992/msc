@@ -19,13 +19,14 @@
     <script src="omr-reader.js?v=12"></script>
     <script src="exam-score.js?v=2"></script>
     <script src="omr-qreport.js?v=4"></script>
-    <script src="paper-mapping-view.js?v=2"></script>
+    <script src="paper-mapping-view.js?v=3"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="answer-key-editor.js?v=7"></script>
+    <script src="answer-key-editor.js?v=8"></script>
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-parts.js?v=5"></script>
+    <script src="paper-group-engine.js?v=1"></script>
     <script>
         // optional-subject paper (IT / P.ED ...): only students with that optional subject write it
         function teTakesOptSub(pg, stu, branch) {
@@ -1523,12 +1524,12 @@ window.onload = async () => {
         let psState = null;
 
         function openPaperSyllabusFromRow(btn) {
-            const tr = btn.closest('tr');
+            const tr = btn.closest('.mapping-row-item');
             const rowCode = (el) => String(((el.querySelector('.code-input') || {}).value) || '').trim().toUpperCase();
             const code = (tr.querySelector('.code-input') || {}).value || '';
             const subj = tr.getAttribute('data-subject') || '';
             // every row of the table with the same paper code and subject is part of this paper
-            const sameRows = code.trim() ? [...document.querySelectorAll('tr.mapping-row-item')].filter(r => rowCode(r) === rowCode(tr) && (r.getAttribute('data-subject') || '') === subj) : [tr];
+            const sameRows = code.trim() ? [...document.querySelectorAll('.mapping-row-item')].filter(r => rowCode(r) === rowCode(tr) && (r.getAttribute('data-subject') || '') === subj) : [tr];
             let packets = [];
             sameRows.forEach(r => { try { packets = packets.concat(JSON.parse(r.getAttribute('data-packets') || '[]')); } catch (e) {} });
             const seen = new Set();
@@ -2068,7 +2069,7 @@ window.onload = async () => {
         }
 
         function copyShortCode(btn) {
-            const cell = btn.closest('td');
+            const cell = btn.closest('.code-cell') || btn.closest('td');
             const input = cell ? cell.querySelector('.code-input') : null;
             const code = input ? input.value.trim() : "";
             if (!code) return alert("No short code to copy.");
@@ -2478,6 +2479,21 @@ function renderAssignedPaperCard(r, index, totalCards) {
                     if (!d.sections || !Array.isArray(d.sections)) return false;
                     return d.sections.some(s => validKeys.has(`${d.date}_${s.className}_${s.section}_${d.subject}`.toUpperCase().trim()));
                 });
+                // a section's current record = the newest of its branch (paper-group-engine.js, same rule as the HOD and admin
+                // views): an older record left by a detach / re-club does not show up as a paper of mine
+                try {
+                    const mapAll = await Promise.all(schedCodes.map(c => db.collection(ExamCtx.prefixOf(c)+"exam_mappings").where("date", "in", myPaperDates).get()));
+                    const byDate = {};
+                    schedCodes.forEach((c, i) => mapAll[i].forEach(doc => { const dt = doc.data().date; (byDate[dt] = byDate[dt] || schedCodes.map(() => []))[i].push(doc); }));
+                    const res = {};
+                    Object.keys(byDate).forEach(dt => { res[dt] = PGEngine.resolveMappings(schedCodes, byDate[dt].map(a => ({ forEach: f => a.forEach(f) }))); });
+                    allDocs = allDocs.filter(d => {
+                        const r = res[d.date], id = d.path.split('/').pop();
+                        const br = schedCodes.find(c => d.path.startsWith(ExamCtx.prefixOf(c) + "exam_mappings/")) || d.branch;
+                        if (!r || !br) return true;
+                        return d.sections.some(sec => { const cur = r.get(br, sec.className || d.className, sec.section || sec, d.subject); return !cur || cur.docId === id; });
+                    });
+                } catch (e) { console.warn('mapping check skipped', e); }
                 // ---------------------------------------------------------------
 
                 if (allDocs.length === 0) { card.classList.add('hidden'); return; }
@@ -2487,7 +2503,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                     .where('date', 'in', myPaperDates)
                     .get();
                 let allPaperGroups = [];
-                paperGroupsSnap.forEach(doc => allPaperGroups.push(doc.data()));
+                paperGroupsSnap.forEach(doc => { if (!doc.data().superseded) allPaperGroups.push(doc.data()); });
                 
                 // Sort descending so .find() always grabs the MOST RECENT assignment for a section
                 allPaperGroups.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -2615,7 +2631,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 // upcoming exams on every visit).
                 const snap = await db.collection('admin_paper_groups').where('date', '>=', todayIso).get();
                 const isMine = (g) => { const c = String(g.coordinatorPerson || "").trim().toLowerCase(); return c && (c === myName || c === myEmail); };
-                const myGroups = snap.docs.map(d => d.data()).filter(isMine);
+                const myGroups = snap.docs.map(d => d.data()).filter(g => !g.superseded && isMine(g));
                 if (!myGroups.length) { card.classList.add('hidden'); return; }
                 const myDates = [...new Set(myGroups.map(g => g.date))].slice(0, 30);
                 const needSecs = new Map();      // "BRANCH|class|section" -> [branch, class, section]
@@ -2691,7 +2707,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
 
                 // Deduplicate admin paper groups to ignore old/stale assignments
                 let allGroups = [];
-                snap.forEach(doc => allGroups.push({ id: doc.id, ...doc.data() }));
+                snap.forEach(doc => { if (!doc.data().superseded) allGroups.push({ id: doc.id, ...doc.data() }); });
                 
                 // Sort descending by timestamp locally to process newest first
                 allGroups.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -2945,27 +2961,8 @@ async function loadExamMappingData() {
 
                 let allStaffMembers = staffSnap.docs.map(d => d.data());
 
-                let savedConfigs = {};
-                const processMappingSnap = (snap, branch) => {
-                    snap.forEach(doc => {
-                        const m = doc.data();
-                        const subject = (m.subject || "").trim().toUpperCase();
-                        if (m.sections && m.sections.length > 0) {
-                            m.sections.forEach(sec => {
-                                let cName = typeof sec === 'object' ? sec.className : m.className;
-                                let sName = typeof sec === 'object' ? sec.section : sec;
-                                const rowKey = `${branch}_${cName}_${sName}_${subject}`.replace(/[^a-zA-Z0-9_]/g, '_');
-                                savedConfigs[rowKey] = m;
-                            });
-                        } else {
-                            const cName = m.className;
-                            const sName = m.section || m.sectionName;
-                            const rowKey = `${branch}_${cName}_${sName}_${subject}`.replace(/[^a-zA-Z0-9_]/g, '_');
-                            savedConfigs[rowKey] = m;
-                        }
-                    });
-                };
-                codes.forEach((c, i) => processMappingSnap(perBranch[i][2], c));
+                // saved HOD records: the same rule as every other screen (paper-group-engine.js) — newest doc of the branch
+                const mapRes = PGEngine.resolveMappings(codes, codes.map((c, i) => perBranch[i][2]));
 
                 let unmappedPackets = [];
                 rawPackets.forEach(p => {
@@ -2984,7 +2981,7 @@ async function loadExamMappingData() {
                             }
 
                             const rowKey = `${p.branch}_${cName}_${secName}_${cleanSub}`.replace(/[^a-zA-Z0-9_]/g, '_');
-                            const saved = savedConfigs[rowKey] || {};
+                            const saved = mapRes.get(p.branch, cName, secName, cleanSub) || {};
                             const strength = studentsMap[p.branch].filter(s => s.className === cName && s.section === secName).length;
 
                            unmappedPackets.push({
@@ -3002,6 +2999,7 @@ async function loadExamMappingData() {
                                 savedCDept: saved.creatorDept || "",
                                 savedCPerson: saved.creatorPerson || "",
                                 schedId: p.id, schedBranch: p.branch,
+                                examType: String(p.type || '').toUpperCase(),
                                 syllabus: teSyllOf(p.syllabi, cleanSub),
                                 sylLocked: teSyllOf(p.syllabusLocked, cleanSub) === true
                             });
@@ -3167,117 +3165,110 @@ async function loadExamMappingData() {
 
                 window.globalStaffList = allStaffMembers;
 
-                let deptsSet = new Set();
-                allStaffMembers.forEach(st => {
-                    const det = st.details || {};
-                    const dKey = Object.keys(det).find(k => k.toLowerCase().includes('department') || k.toLowerCase().includes('subject'));
-                    if (dKey && det[dKey]) deptsSet.add(String(det[dKey]).trim());
-                });
-                const deptOptionsHtml = Array.from(deptsSet).sort().map(d => `<option value="${d}">${d}</option>`).join('');
-
-                let tableHtml = `
-                    <div class="bg-white border border-slate-200 rounded-[2rem] shadow-sm overflow-hidden">
-                        <div class="overflow-x-auto custom-scroll">
-                            <table class="w-full text-left min-w-[1200px] border-collapse" id="mapping-export-table">
-                                <thead class="bg-slate-100 text-slate-600 text-[10px] uppercase tracking-widest font-black border-b border-slate-200">
-                                    <tr>
-                                        <th class="p-4 w-12 text-center">Select</th>
-                                        <th class="p-4 w-28">S.No.</th>
-                                        <th class="p-4 w-32">Branch(es)</th>
-                                        <th class="p-4 w-24">Class(es)</th>
-                                        <th class="p-4">Section(s) [Comma-Separated]</th>
-                                        <th class="p-4 w-40">Subjects</th>
-                                        <th class="p-4 w-56">Exam Name / Short Code</th>
-                                        <th class="p-4 w-32">Mode</th>
-                                        <th class="p-4">Assigner (Branch ➔ Dept ➔ Person)</th>
-                                        <th class="p-4 w-28 text-center">Strength</th>
-                                    </tr>
-                                </thead>
-                                <tbody class="divide-y divide-slate-100 text-xs font-bold text-slate-700">
-                `;
-
-                finalRows.forEach((r) => {
-                    const branchesJoined = r.branches.join(', ');
-                    const classesJoined = r.classes.join(', ');
-                    const sectionsJoined = r.sections.join(', ');
-                    const packetsJson = JSON.stringify(r.packets).replace(/'/g, "&apos;").replace(/"/g, "&quot;");
-
-                    const filteredStaff = allStaffMembers.filter(st => {
-                        const det = st.details || {};
-                        const dKey = Object.keys(det).find(k => k.toLowerCase().includes('department') || k.toLowerCase().includes('subject'));
-                        const sDept = dKey ? det[dKey] : '';
-                        const sCenter = Object.values(det).join(' ').toUpperCase();
-                        return (!r.creatorDept || String(sDept).includes(r.creatorDept)) && sCenter.includes(r.creatorBranch);
-                    });
-
-                    const personOptions = filteredStaff.map(st => {
-                        const nKey = Object.keys(st.details || {}).find(k => k.toLowerCase().includes('name'));
-                        const name = nKey ? st.details[nKey] : st.email;
-                        const selected = r.creatorPerson === name ? 'selected' : '';
-                        return `<option value="${name}" ${selected}>${name}</option>`;
-                    }).join('');
-
-                    tableHtml += `
-                        <tr class="hover:bg-slate-50/80 transition-colors mapping-row-item" data-subject="${r.subject}" data-has-staged-mode="${r.hasStagedMode ? 'true' : 'false'}" data-packets="${packetsJson}">
-                            <td class="p-4 text-center"><input type="checkbox" class="row-select-cb w-4 h-4 accent-indigo-600"></td>
-                            <td class="p-4">
-                                <input type="text" class="sno-input w-24 p-2 bg-white border border-slate-300 rounded-lg text-xs font-black uppercase text-indigo-700 text-center shadow-sm" value="${r.sNo}" placeholder="S.No.">
-                                ${r.wasSNo ? `<div class="text-[9px] font-black text-amber-600 mt-1 leading-tight" title="Another branch saved a different paper with the same number">was ${r.wasSNo} — save to keep apart</div>` : ''}
-                                ${r.suggested && r.packets.length > 1 ? `<div class="text-[9px] font-black text-emerald-700 mt-1 leading-tight" title="Not saved yet: these sections have the same class, subject and syllabus. Detach a row if it needs its own paper.">🔗 Suggested: same syllabus</div>` : ''}
-                            </td>
-                            <td class="p-4"><span class="bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-indigo-100">${branchesJoined}</span></td>
-                            <td class="p-4 font-black uppercase">${classesJoined}</td>
-                            <td class="p-4 font-black uppercase text-indigo-600">${sectionsJoined}</td>
-                            <td class="p-4 font-black text-slate-800 uppercase">${r.subject}</td>
-                                                       <td class="p-4">
-                                <div class="flex items-center gap-1.5">
-                                    <input type="text" maxlength="99" class="w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold uppercase tracking-wider text-teal-800 code-input" value="${r.shortCode}">
-                                    <button type="button" onclick="copyShortCode(this)" title="Copy Short Code" class="shrink-0 bg-teal-600 hover:bg-teal-500 text-white w-9 h-9 rounded-lg font-black text-sm shadow-sm transition-colors flex items-center justify-center active:scale-90">📋</button>
-                                    <button type="button" onclick="openPaperSyllabusFromRow(this)" title="Paper syllabus (all sections of this paper)" class="shrink-0 bg-white hover:bg-teal-50 text-teal-700 border border-teal-300 w-9 h-9 rounded-lg font-black text-sm shadow-sm transition-colors flex items-center justify-center active:scale-90">📝</button>
-                                </div>
-                            </td>
-                            <td class="p-4">
-                                <span data-mode="${r.mode}" class="mode-select inline-block px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest border shadow-2xs ${r.mode === 'Online' ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-slate-100 text-slate-700 border-slate-200'}">${r.mode}</span>
-                            </td>
-                                                       <td class="p-4">
-                                ${r.creatorPerson ? `
-                                <div class="flex flex-wrap gap-1.5 mb-2">
-                                    ${r.creatorBranch ? `<span class="bg-indigo-100 text-indigo-700 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-indigo-200">📍 ${r.creatorBranch}</span>` : ''}
-                                    ${r.creatorDept ? `<span class="bg-teal-100 text-teal-700 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-teal-200">🏷️ ${r.creatorDept}</span>` : ''}
-                                    <span class="bg-emerald-100 text-emerald-800 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-emerald-300">👤 ${r.creatorPerson}</span>
-                                </div>` : ''}
-                                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                    <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-branch cursor-pointer">
-                                        ${teBranchCodes().map(c => `<option value="${c}" ${r.creatorBranch === c ? 'selected' : ''}>${teBranchName(c)}</option>`).join('')}
-                                    </select>
-                                    <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-dept cursor-pointer">
-                                        <option value="">-- Dept --</option>
-                                        ${deptOptionsHtml.replace(`value="${r.creatorDept}"`, `value="${r.creatorDept}" selected`)}
-                                    </select>
-                                    <select class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-person cursor-pointer">
-                                        <option value="">-- Person --</option>
-                                        ${personOptions}
-                                    </select>
-                                </div>
-                            </td>
-                            <td class="p-4 text-center">
-                                <span class="bg-emerald-50 text-emerald-700 px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-widest border border-emerald-200 shadow-sm inline-block">🎓 ${r.totalStrength}</span>
-                            </td>
-                        </tr>
-                    `;
-                });
-
-                tableHtml += `</tbody></table></div></div>`;
-                container.innerHTML = tableHtml;
-                teSyllGate();
+                teRenderMappingRows(finalRows);
             } catch(e) {
                 console.error(e);
                 container.innerHTML = `<div class="text-center py-12 text-rose-500 font-bold uppercase text-xs">Error loading mapping configuration.</div>`;
             }
         }
 
+        // ---------- HOD mapping: one paper = one card, grouped by class in an accordion ----------
+        const teEsc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        function teMapToggleAll(open) { document.querySelectorAll('#exam-mapping-table-container details.te-map-grp').forEach(d => { d.open = open; }); }
+        function teRenderMappingRows(finalRows) {
+            const container = document.getElementById('exam-mapping-table-container');
+            const staff = window.globalStaffList || [];
+            const deptOf = (st) => { const det = st.details || {}; const k = Object.keys(det).find(k => k.toLowerCase().includes('department') || k.toLowerCase().includes('subject')); return k ? String(det[k]).trim() : ''; };
+            const nameOf = (st) => { const k = Object.keys(st.details || {}).find(k => k.toLowerCase().includes('name')); return k ? st.details[k] : st.email; };
+            const depts = [...new Set(staff.map(deptOf).filter(Boolean))].sort();
+            const wasOpen = new Set([...container.querySelectorAll('details.te-map-grp[open]')].map(d => d.getAttribute('data-grp')));
+            const firstRender = !container.querySelector('details.te-map-grp');
+
+            const groups = new Map();
+            finalRows.forEach(r => {
+                const label = (r.classes || []).join(' / ') || '—';
+                if (!groups.has(label)) groups.set(label, []);
+                groups.get(label).push(r);
+            });
+            const labels = [...groups.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+            const card = (r) => {
+                const packetsJson = JSON.stringify(r.packets).replace(/'/g, "&apos;").replace(/"/g, "&quot;");
+                const multiBranch = (r.branches || []).length > 1;
+                const types = [...new Set(r.packets.map(p => String(p.examType || '').toUpperCase()).filter(Boolean))];
+                const secChips = r.packets.slice().sort((a, b) => (a.branch + a.className + a.section).localeCompare(b.branch + b.className + b.section, undefined, { numeric: true }))
+                    .map(p => `<span class="bg-indigo-50 text-indigo-700 border border-indigo-100 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">${teEsc(p.className)} · ${teEsc(p.section)}${multiBranch ? ` <span class="text-indigo-400">(${teEsc(teBranchName(p.branch))})</span>` : ''} <span class="text-slate-400">🎓${p.strength}</span></span>`).join('');
+                const personOptions = staff.filter(st => (!r.creatorDept || deptOf(st).includes(r.creatorDept)) && Object.values(st.details || {}).join(' ').toUpperCase().includes(r.creatorBranch))
+                    .map(st => { const n = nameOf(st); return `<option value="${teEsc(n)}" ${r.creatorPerson === n ? 'selected' : ''}>${teEsc(n)}</option>`; }).join('');
+                return `
+                <div class="mapping-row-item bg-white border border-slate-200 rounded-2xl p-3 shadow-sm" data-subject="${teEsc(r.subject)}" data-has-staged-mode="${r.hasStagedMode ? 'true' : 'false'}" data-packets="${packetsJson}"
+                     data-branches="${teEsc((r.branches || []).join(', '))}" data-classes="${teEsc((r.classes || []).join(', '))}" data-sections="${teEsc((r.sections || []).join(', '))}" data-strength="${r.totalStrength}" data-exam-type="${teEsc(types.join(', '))}">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <input type="checkbox" class="row-select-cb w-4 h-4 accent-indigo-600" title="Select to club / detach">
+                        <input type="text" class="sno-input w-24 p-1.5 bg-white border border-slate-300 rounded-lg text-xs font-black uppercase text-indigo-700 text-center" value="${teEsc(r.sNo)}" placeholder="S.No.">
+                        <span class="font-black text-slate-800 text-xs uppercase">${teEsc(r.subject)}</span>
+                        ${types.map(t => `<span class="bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase" title="Exam type set while staging">📝 ${teEsc(t)}</span>`).join('') || '<span class="text-[10px] font-black uppercase text-slate-400">📝 Type not set</span>'}
+                        <span data-mode="${teEsc(r.mode)}" class="mode-select px-2 py-0.5 rounded-lg text-[10px] font-black uppercase border ${r.mode === 'Online' ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-slate-100 text-slate-700 border-slate-200'}">${teEsc(r.mode)}</span>
+                        ${multiBranch ? `<span class="bg-violet-50 text-violet-700 border border-violet-200 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">🔗 ${teEsc(r.branches.map(teBranchName).join(' + '))}</span>` : `<span class="text-[10px] font-black uppercase text-slate-400">${teEsc(teBranchName((r.branches || [])[0] || ''))}</span>`}
+                        <span class="ml-auto bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-lg text-[11px] font-black">🎓 ${r.totalStrength}</span>
+                    </div>
+                    ${r.wasSNo ? `<div class="text-[10px] font-black text-amber-600 mt-1" title="Another branch saved a different paper with the same number">was ${teEsc(r.wasSNo)}: save to keep apart</div>` : ''}
+                    ${r.suggested && r.packets.length > 1 ? `<div class="text-[10px] font-black text-emerald-700 mt-1" title="Not saved yet: same class, subject and syllabus. Detach a section if it needs its own paper.">🔗 Suggested: same syllabus</div>` : ''}
+                    <div class="sec-cell mt-2 flex flex-wrap items-center gap-1">${secChips}</div>
+                    <div class="mt-2 grid grid-cols-1 lg:grid-cols-2 gap-2">
+                        <div class="code-cell flex items-center gap-1.5">
+                            <input type="text" maxlength="99" class="w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold uppercase tracking-wider text-teal-800 code-input" value="${teEsc(r.shortCode)}" title="Exam name / short code">
+                            <button type="button" onclick="copyShortCode(this)" title="Copy short code" class="shrink-0 bg-teal-600 hover:bg-teal-500 text-white w-9 h-9 rounded-lg font-black text-sm flex items-center justify-center">📋</button>
+                            <button type="button" onclick="openPaperSyllabusFromRow(this)" title="Paper syllabus (all sections of this paper)" class="shrink-0 bg-white hover:bg-teal-50 text-teal-700 border border-teal-300 w-9 h-9 rounded-lg font-black text-sm flex items-center justify-center">📝</button>
+                        </div>
+                        <div class="grid grid-cols-3 gap-1.5" title="Paper setter: branch → department → person">
+                            <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-branch">
+                                ${teBranchCodes().map(c => `<option value="${c}" ${r.creatorBranch === c ? 'selected' : ''}>${teEsc(teBranchName(c))}</option>`).join('')}
+                            </select>
+                            <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-dept">
+                                <option value="">-- Dept --</option>${depts.map(d => `<option value="${teEsc(d)}" ${r.creatorDept === d ? 'selected' : ''}>${teEsc(d)}</option>`).join('')}
+                            </select>
+                            <select class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-person">
+                                <option value="">-- Person --</option>${personOptions}
+                            </select>
+                        </div>
+                    </div>
+                </div>`;
+            };
+
+            const needsAction = (rows) => rows.some(r => r.packets.some(p => !p.savedSNo || !String(p.syllabus || '').trim()));
+            let html = `<div class="flex flex-wrap items-center gap-2 mb-3">
+                    <span class="text-[11px] font-black uppercase tracking-widest text-slate-500">${finalRows.length} paper(s) · ${labels.length} class group(s)</span>
+                    <button type="button" onclick="teMapToggleAll(true)" class="ml-auto text-[10px] font-black uppercase bg-white border border-slate-300 rounded-lg px-2.5 py-1 hover:bg-slate-50">▾ Expand all</button>
+                    <button type="button" onclick="teMapToggleAll(false)" class="text-[10px] font-black uppercase bg-white border border-slate-300 rounded-lg px-2.5 py-1 hover:bg-slate-50">▸ Collapse all</button>
+                </div><div class="space-y-3">`;
+            labels.forEach(label => {
+                const rows = groups.get(label);
+                const types = [...new Set(rows.flatMap(r => r.packets.map(p => String(p.examType || '').toUpperCase())).filter(Boolean))];
+                const secCount = rows.reduce((n, r) => n + r.packets.length, 0);
+                const strength = rows.reduce((n, r) => n + (r.totalStrength || 0), 0);
+                const pending = rows.reduce((n, r) => n + r.packets.filter(p => !String(p.syllabus || '').trim()).length, 0);
+                const unsaved = rows.reduce((n, r) => n + r.packets.filter(p => !p.savedSNo).length, 0);
+                const open = firstRender ? (labels.length === 1 || needsAction(rows)) : wasOpen.has(label);
+                html += `<details class="te-map-grp bg-slate-100/70 border border-slate-200 rounded-2xl" data-grp="${teEsc(label)}" ${open ? 'open' : ''}>
+                    <summary class="cursor-pointer select-none list-none flex flex-wrap items-center gap-2 px-4 py-3">
+                        <span class="text-slate-400 text-xs te-chev">▸</span>
+                        <span class="font-black text-sm uppercase text-slate-900">Class ${teEsc(label)}</span>
+                        ${types.map(t => `<span class="bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">📝 ${teEsc(t)}</span>`).join('')}
+                        <span class="text-[10px] font-black uppercase text-slate-500">${rows.length} paper(s) · ${secCount} section(s) · 🎓 ${strength}</span>
+                        ${pending ? `<span class="bg-rose-100 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">⏳ ${pending} syllabus pending</span>` : ''}
+                        ${unsaved ? `<span class="bg-indigo-100 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">● ${unsaved} not saved</span>` : `<span class="bg-emerald-100 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">✓ Saved</span>`}
+                    </summary>
+                    <div class="px-3 pb-3 space-y-2">${rows.map(card).join('')}</div>
+                </details>`;
+            });
+            html += `</div><style>details.te-map-grp[open] > summary .te-chev{transform:rotate(90deg);display:inline-block} details.te-map-grp > summary::-webkit-details-marker{display:none}</style>`;
+            container.innerHTML = html;
+            teSyllGate();
+        }
+
         function updateMappingStaffList(element) {
-            const row = element.closest('tr');
+            const row = element.closest('.mapping-row-item');
             const branch = row.querySelector('.creator-branch').value;
             const dept = row.querySelector('.creator-dept').value;
             const personSelect = row.querySelector('.creator-person');
@@ -3311,10 +3302,10 @@ async function loadExamMappingData() {
             container.querySelectorAll('.mapping-row-item').forEach(row => {
                 const packets = teRowPackets(row), subject = row.getAttribute('data-subject');
                 const pending = packets.filter(p => !String(p.syllabus || '').trim());
-                const secCell = row.children[4];
+                const secCell = row.querySelector('.sec-cell');
                 const lab = (p) => `${p.className}-${p.section}${packets.some(x => x.branch !== p.branch) ? ' (' + p.branch + ')' : ''}`;
                 if (pending.length && pending.some(p => !p.savedSNo)) {
-                    row.classList.add('syll-blocked', 'bg-rose-50');
+                    row.classList.remove('bg-white'); row.classList.add('syll-blocked', 'bg-rose-50', 'border-rose-300');
                     row.querySelectorAll('input, select, button').forEach(el => { el.disabled = true; });
                     row.title = 'Syllabus pending: the HOD can map this section after the teacher picks the syllabus';
                     secCell.insertAdjacentHTML('beforeend', `<div class="mt-1.5 text-[9px] font-black uppercase tracking-wide text-rose-700 bg-rose-100 border border-rose-300 rounded px-1.5 py-1 inline-block">⏳ Syllabus pending: ${pending.map(lab).join(', ')}</div>`);
@@ -3330,7 +3321,7 @@ async function loadExamMappingData() {
                 <div class="flex flex-wrap gap-1.5 mt-2">${pendingList.map(x => `<span class="bg-white border border-rose-200 text-rose-800 px-2 py-0.5 rounded text-[10px] font-black uppercase">${x}</span>`).join('')}</div></div>`);
         }
         async function teUnlockSyllabus(btn) {
-            const row = btn.closest('tr'), subject = row.getAttribute('data-subject');
+            const row = btn.closest('.mapping-row-item'), subject = row.getAttribute('data-subject');
             if (!confirm(`Unlock the ${subject} syllabus of these sections?\n\nTeachers can change it again. After they do, check the clubbing and press Save: saving locks it again.`)) return;
             const batch = db.batch(), seen = new Set();
             teRowPackets(row).forEach(p => {
@@ -3350,25 +3341,27 @@ async function loadExamMappingData() {
                 const batch = db.batch();
                 let savedAnything = false;
 
-                // --- CLEANUP ORPHANED MAPPINGS BEFORE SAVING ---
-                // When S.No changes due to clubbing/detaching, old documents remain and cause duplicate cards for teachers.
-                // This clears existing mappings for the visible subjects & branches before writing the fresh layout.
-                let subjectsToClean = new Set();
-                let branchesToClean = new Set();
+                // --- ONE RECORD PER SECTION + SUBJECT (all branches, not only the ones on screen) ---
+                // Every saved section is first taken out of any older mapping doc (any branch), so after a detach /
+                // re-club there is exactly one record for it. Docs left with no section are deleted.
+                const U = (x) => String(x || '').trim().toUpperCase();
+                const savingKeys = new Set();
                 rows.forEach(row => {
-                    subjectsToClean.add(row.getAttribute('data-subject'));
-                    const packetsJson = row.getAttribute('data-packets');
-                    const packets = JSON.parse(packetsJson.replace(/&quot;/g, '"').replace(/&apos;/g, "'"));
-                    packets.forEach(p => branchesToClean.add(p.branch));
+                    if (row.classList.contains('syll-blocked')) return;
+                    const sub = U(row.getAttribute('data-subject'));
+                    teRowPackets(row).forEach(p => savingKeys.add(`${p.branch}|${U(p.className)}|${U(p.section)}|${sub}`));
                 });
-
-             // only the branches whose rows are on screen are cleared (a branch filter must not wipe another branch's saved mappings)
-             for (let sub of subjectsToClean) {
-                    for (const c of branchesToClean) {
-                        const old = await db.collection(ExamCtx.prefixOf(c)+"exam_mappings").where("date", "==", date).where("subject", "==", sub).get();
-                        old.forEach(d => batch.delete(d.ref));
-                    }
-                }
+                const allCodes = teBranchCodes();
+                const oldSnaps = await Promise.all(allCodes.map(c => db.collection(ExamCtx.prefixOf(c)+"exam_mappings").where("date", "==", date).get()));
+                allCodes.forEach((c, i) => oldSnaps[i].forEach(d => {
+                    const m = d.data(), sub = U(m.subject);
+                    const secs = (m.sections && m.sections.length) ? m.sections : [{ className: m.className, section: m.section || m.sectionName }];
+                    const keyOf = (sec) => (sec && typeof sec === 'object') ? `${c}|${U(sec.className)}|${U(sec.section)}|${sub}` : `${c}|${U(m.className)}|${U(sec)}|${sub}`;
+                    const keep = secs.filter(sec => !savingKeys.has(keyOf(sec)));
+                    if (keep.length === secs.length) return;
+                    if (!keep.length) batch.delete(d.ref);
+                    else batch.update(d.ref, { sections: keep.map(sec => (sec && typeof sec === 'object') ? sec : { className: m.className, section: sec }), timestamp: Date.now() });
+                }));
                 // -----------------------------------------------
 
                 const lockRefs = {};   // syllabus of mapped sections locks (teachers ask the HOD to unlock)
@@ -3428,7 +3421,7 @@ async function loadExamMappingData() {
                             timestamp: Date.now()
                         };
 
-                        batch.set(mapRef, finalPayload, { merge: true });
+                        batch.set(mapRef, finalPayload);      // whole record: no stale fields from an older save
                         savedAnything = true;
                     });
                 });
@@ -3436,7 +3429,11 @@ async function loadExamMappingData() {
                 if (savedAnything) {
                     Object.values(lockRefs).forEach(([b, id, sub]) => batch.update(db.collection(ExamCtx.prefixOf(b) + "exam_schedules").doc(id), new firebase.firestore.FieldPath('syllabusLocked', sub), true));
                     await batch.commit();
-                    alert("✅ All Exam Mappings and Clubbed Assignments successfully saved!" + (skippedPending ? `\n\n⏳ ${skippedPending} row(s) not saved: syllabus pending.` : ''));
+                    // paper groups (admin view, coordinators, evaluator, seating) follow this save straight away
+                    let syncNote = '';
+                    try { await PGEngine.sync(db, date, teBranchCodes(), ExamCtx.prefixOf); }
+                    catch (e) { console.warn('paper group sync failed', e); syncNote = '\n\n⚠️ Paper groups will update when the admin opens this date.'; }
+                    alert("✅ All Exam Mappings and Clubbed Assignments successfully saved!" + (skippedPending ? `\n\n⏳ ${skippedPending} row(s) not saved: syllabus pending.` : '') + syncNote);
                     closeExamMappingModal();
                     if (typeof listenForExams === 'function') listenForExams();
                 } else {
@@ -3452,19 +3449,19 @@ async function loadExamMappingData() {
             const checkedBoxes = document.querySelectorAll('.row-select-cb:checked');
             if (checkedBoxes.length < 2) return alert("Please select at least two rows to club.");
 
-            const firstRow = checkedBoxes[0].closest('tr');
+            const firstRow = checkedBoxes[0].closest('.mapping-row-item');
             const targetSubject = firstRow.getAttribute('data-subject');
             
             let isCompatible = true;
             checkedBoxes.forEach(cb => {
-                if (cb.closest('tr').getAttribute('data-subject') !== targetSubject) {
+                if (cb.closest('.mapping-row-item').getAttribute('data-subject') !== targetSubject) {
                     isCompatible = false;
                 }
             });
 
             if (!isCompatible) return alert("You can only club exams of the same subject.");
             const sylTexts = new Set();
-            checkedBoxes.forEach(cb => teRowPackets(cb.closest('tr')).forEach(p => sylTexts.add(String(p.syllabus || '').trim())));
+            checkedBoxes.forEach(cb => teRowPackets(cb.closest('.mapping-row-item')).forEach(p => sylTexts.add(String(p.syllabus || '').trim())));
             if (sylTexts.size > 1 && !confirm("⚠️ These sections have DIFFERENT syllabi. One paper will be made for all of them.\n\nClub anyway?")) return;
 
             const allSNos = Array.from(document.querySelectorAll('.sno-input')).map(input => input.value.trim());
@@ -3479,7 +3476,7 @@ async function loadExamMappingData() {
             const targetSNo = `S.No. ${String(maxNum + 1).padStart(2, '0')}`;
 
             checkedBoxes.forEach(cb => {
-                cb.closest('tr').querySelector('.sno-input').value = targetSNo;
+                cb.closest('.mapping-row-item').querySelector('.sno-input').value = targetSNo;
                 cb.checked = false;
             });
 
@@ -3503,7 +3500,7 @@ async function loadExamMappingData() {
             let detachedAnything = false;
 
             checkedBoxes.forEach(cb => {
-                const row = cb.closest('tr');
+                const row = cb.closest('.mapping-row-item');
                 const subject = row.getAttribute('data-subject');
                 const shortCode = row.querySelector('.code-input').value.trim();
                 const modeEl = row.querySelector('.mode-select');
@@ -3536,7 +3533,7 @@ async function loadExamMappingData() {
                         const mappedSec = (window.secCodeMap && (window.secCodeMap[`${br}_${cl}_${scFull}`] || window.secCodeMap[`${br}_${cl}_${scClean}`])) || scClean;
                         const singleCode = `${subShort}/${mappedSec}${dSuffix}`.toUpperCase().substring(0, 50);
 
-                        const mockRow = document.createElement('tr');
+                        const mockRow = document.createElement('div');
                         mockRow.className = 'mapping-row-item';
                         mockRow.setAttribute('data-subject', subject);
                         mockRow.setAttribute('data-packets', JSON.stringify([p]).replace(/'/g, "&apos;").replace(/"/g, "&quot;"));
@@ -3684,113 +3681,12 @@ let secCodes = r.packets.map(p => {
                 return a.sNo.localeCompare(b.sNo, undefined, {numeric: true});
             });
 
-            const container = document.getElementById('exam-mapping-table-container');
-
-            let deptsSet = new Set();
-            (window.globalStaffList || []).forEach(st => {
-                const det = st.details || {};
-                const dKey = Object.keys(det).find(k => k.toLowerCase().includes('department') || k.toLowerCase().includes('subject'));
-                if (dKey && det[dKey]) deptsSet.add(String(det[dKey]).trim());
-            });
-            const deptOptionsHtml = Array.from(deptsSet).sort().map(d => `<option value="${d}">${d}</option>`).join('');
-
-            let tableHtml = `
-                <div class="bg-white border border-slate-200 rounded-[2rem] shadow-sm overflow-hidden">
-                    <div class="overflow-x-auto custom-scroll">
-                        <table class="w-full text-left min-w-[1200px] border-collapse" id="mapping-export-table">
-                            <thead class="bg-slate-100 text-slate-600 text-[10px] uppercase tracking-widest font-black border-b border-slate-200">
-                                <tr>
-                                    <th class="p-4 w-12 text-center">Select</th>
-                                    <th class="p-4 w-28">S.No.</th>
-                                    <th class="p-4 w-32">Branch(es)</th>
-                                    <th class="p-4 w-24">Class(es)</th>
-                                    <th class="p-4">Section(s) [Comma-Separated]</th>
-                                    <th class="p-4 w-40">Subjects</th>
-                                    <th class="p-4 w-56">Exam Name / Short Code</th>
-                                    <th class="p-4 w-32">Mode</th>
-                                    <th class="p-4">Assigner (Branch ➔ Dept ➔ Person)</th>
-                                    <th class="p-4 w-28 text-center">Strength</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-slate-100 text-xs font-bold text-slate-700">
-            `;
-
-            finalRows.forEach((r) => {
-                const branchesJoined = r.branches.join(', ');
-                const classesJoined = r.classes.join(', ');
-                const sectionsJoined = r.sections.join(', ');
-                const packetsJson = JSON.stringify(r.packets).replace(/'/g, "&apos;").replace(/"/g, "&quot;");
-
-                const filteredStaff = (window.globalStaffList || []).filter(st => {
-                    const det = st.details || {};
-                    const dKey = Object.keys(det).find(k => k.toLowerCase().includes('department') || k.toLowerCase().includes('subject'));
-                    const sDept = dKey ? det[dKey] : '';
-                    const sCenter = Object.values(det).join(' ').toUpperCase();
-                    return (!r.creatorDept || String(sDept).includes(r.creatorDept)) && sCenter.includes(r.creatorBranch);
-                });
-
-                const personOptions = filteredStaff.map(st => {
-                    const nKey = Object.keys(st.details || {}).find(k => k.toLowerCase().includes('name'));
-                    const name = nKey ? st.details[nKey] : st.email;
-                    const selected = r.creatorPerson === name ? 'selected' : '';
-                    return `<option value="${name}" ${selected}>${name}</option>`;
-                }).join('');
-
-                tableHtml += `
-                    <tr class="hover:bg-slate-50/80 transition-colors mapping-row-item" data-subject="${r.subject}" data-has-staged-mode="${r.hasStagedMode ? 'true' : 'false'}" data-packets="${packetsJson}">
-                        <td class="p-4 text-center"><input type="checkbox" class="row-select-cb w-4 h-4 accent-indigo-600"></td>
-                        <td class="p-4">
-                            <input type="text" class="sno-input w-24 p-2 bg-white border border-slate-300 rounded-lg text-xs font-black uppercase text-indigo-700 text-center shadow-sm" value="${r.sNo}" placeholder="S.No.">
-                        </td>
-                        <td class="p-4"><span class="bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-indigo-100">${branchesJoined}</span></td>
-                        <td class="p-4 font-black uppercase">${classesJoined}</td>
-                        <td class="p-4 font-black uppercase text-indigo-600">${sectionsJoined}</td>
-                                               <td class="p-4 font-black text-slate-800 uppercase">${r.subject}</td>
-                        <td class="p-4">
-                            <div class="flex items-center gap-1.5">
-                                <input type="text" maxlength="99" class="w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold uppercase tracking-wider text-teal-800 code-input" value="${r.shortCode}">
-                                <button type="button" onclick="copyShortCode(this)" title="Copy Short Code" class="shrink-0 bg-teal-600 hover:bg-teal-500 text-white w-9 h-9 rounded-lg font-black text-sm shadow-sm transition-colors flex items-center justify-center active:scale-90">📋</button>
-                            </div>
-                        </td>
-                        <td class="p-4">
-                            <span data-mode="${r.mode}" class="mode-select inline-block px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest border shadow-2xs ${r.mode === 'Online' ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-slate-100 text-slate-700 border-slate-200'}">${r.mode}</span>
-                        </td>
-                                             <td class="p-4">
-                            ${r.creatorPerson ? `
-                            <div class="flex flex-wrap gap-1.5 mb-2">
-                                ${r.creatorBranch ? `<span class="bg-indigo-100 text-indigo-700 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-indigo-200">📍 ${r.creatorBranch}</span>` : ''}
-                                ${r.creatorDept ? `<span class="bg-teal-100 text-teal-700 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-teal-200">🏷️ ${r.creatorDept}</span>` : ''}
-                                <span class="bg-emerald-100 text-emerald-800 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest border border-emerald-300">👤 ${r.creatorPerson}</span>
-                            </div>` : ''}
-                            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-branch cursor-pointer">
-                                    ${teBranchCodes().map(c => `<option value="${c}" ${r.creatorBranch === c ? 'selected' : ''}>${teBranchName(c)}</option>`).join('')}
-                                </select>
-                                <select onchange="updateMappingStaffList(this)" class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-dept cursor-pointer">
-                                    <option value="">-- Dept --</option>
-                                    ${deptOptionsHtml.replace(`value="${r.creatorDept}"`, `value="${r.creatorDept}" selected`)}
-                                </select>
-                                <select class="p-2 bg-white border border-slate-300 rounded-lg text-[11px] font-bold uppercase creator-person cursor-pointer">
-                                    <option value="">-- Person --</option>
-                                    ${personOptions}
-                                </select>
-                            </div>
-                        </td>
-                        <td class="p-4 text-center">
-                            <span class="bg-emerald-50 text-emerald-700 px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-widest border border-emerald-200 shadow-sm inline-block">🎓 ${r.totalStrength}</span>
-                        </td>
-                    </tr>
-                `;
-            });
-
-            tableHtml += `</tbody></table></div></div>`;
-            container.innerHTML = tableHtml;
-            teSyllGate();
+            teRenderMappingRows(finalRows);
         }
 
         function exportExamMappingExcel() {
-            const table = document.getElementById('mapping-export-table');
-            if (!table) return alert("No table data to export.");
+            const rows = document.querySelectorAll('#exam-mapping-table-container .mapping-row-item');
+            if (!rows.length) return alert("No table data to export.");
 
             let tableHtml = `<table border="1" style="border-collapse: collapse; font-family: sans-serif;">`;
             tableHtml += `
@@ -3800,6 +3696,7 @@ let secCodes = r.packets.map(p => {
                     <th style="padding: 10px;">Class(es)</th>
                     <th style="padding: 10px;">Section(s)</th>
                     <th style="padding: 10px;">Subjects</th>
+                    <th style="padding: 10px;">Exam Type</th>
                     <th style="padding: 10px;">Exam Name / Short Code</th>
                     <th style="padding: 10px;">Mode</th>
                     <th style="padding: 10px;">Creator</th>
@@ -3807,13 +3704,13 @@ let secCodes = r.packets.map(p => {
                 </tr>
             `;
 
-            const rows = table.querySelectorAll('tbody tr');
             rows.forEach(tr => {
                 const sNo = tr.querySelector('.sno-input').value.trim();
-                const branch = tr.children[2].innerText.trim();
-                const cls = tr.children[3].innerText.trim();
-                const sec = tr.children[4].innerText.trim();
-                const sub = tr.children[5].innerText.trim();
+                const branch = tr.getAttribute('data-branches') || '';
+                const cls = tr.getAttribute('data-classes') || '';
+                const sec = tr.getAttribute('data-sections') || '';
+                const sub = tr.getAttribute('data-subject') || '';
+                const examType = tr.getAttribute('data-exam-type') || '';
                 const code = tr.querySelector('.code-input').value.trim();
                 const modeEl = tr.querySelector('.mode-select');
                 const mode = (modeEl && (modeEl.value || modeEl.getAttribute('data-mode') || modeEl.textContent)).trim() || "Offline";
@@ -3821,7 +3718,7 @@ let secCodes = r.packets.map(p => {
                 const cDept = tr.querySelector('.creator-dept').value;
                 const cPerson = tr.querySelector('.creator-person').value;
                 const creatorStr = `${cBranch} / ${cDept || 'N/A'} / ${cPerson || 'N/A'}`;
-                const strength = tr.children[9].innerText.replace('🎓', '').trim();
+                const strength = tr.getAttribute('data-strength') || '';
 
                 tableHtml += `
                     <tr>
@@ -3830,6 +3727,7 @@ let secCodes = r.packets.map(p => {
                         <td style="padding: 8px; text-align: center; vertical-align: top;">${cls}</td>
                         <td style="padding: 8px; text-align: center; vertical-align: top; font-weight: bold; color: #4f46e5;">${sec}</td>
                         <td style="padding: 8px; vertical-align: top; font-weight: bold;">${sub}</td>
+                        <td style="padding: 8px; text-align: center; vertical-align: top;">${examType}</td>
                         <td style="padding: 8px; vertical-align: top; font-family: monospace; color: #0d9488;">${code}</td>
                         <td style="padding: 8px; text-align: center; vertical-align: top;">${mode}</td>
                         <td style="padding: 8px; vertical-align: top;">${creatorStr}</td>

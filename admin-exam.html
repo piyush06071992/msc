@@ -17,6 +17,7 @@
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-parts.js?v=5"></script>
+    <script src="paper-group-engine.js?v=1"></script>
     <!-- SHEETJS (XLSX) FOR EXCEL PARSING -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <style>
@@ -2087,25 +2088,10 @@
             const mode = document.getElementById('coord-mode').value;
             if (!person) return alert("Please select a coordinator.");
 
-      // Generate combined code: [Exam Type]/[Section Code]/.../[DDMM]
+      // Generate combined code: [Exam Type]/[Section Code]/.../[DDMM] (same rule as paper-group-engine.js)
             const date = document.getElementById('map-view-date').value||'';
             const examType = g.examType || 'EXAM';
-
-          let secCodes = g.sectionKeys.map(sk => {
-                const parts = sk.split('|');
-                const branch = parts[0], className = parts[1], section = parts[2];
-                const key = `${branch}_${String(className).trim()}_${String(section).trim()}`.toUpperCase();
-                return (window.secCodeMap && window.secCodeMap[key]) ? window.secCodeMap[key] : section;
-            });
-            let uniqueSecCodes = [...new Set(secCodes)];
-
-        let dSuffix = '';
-            const dParts = date.split('-');
-            if (dParts.length === 3) dSuffix = `/${dParts[2]}${dParts[1]}`;
-
-            // an optional-subject paper gets its subject in the code, so it never equals the common paper's code
-            const optTag = g.optionalSubject ? '/' + String(g.optionalSubject).replace(/[^A-Z0-9]/gi, '') : '';
-            const combinedCode = `${examType}/${uniqueSecCodes.join('/')}${optTag}${dSuffix}`.toUpperCase();
+            const combinedCode = PGEngine.combinedCodeOf(g, date, window.secCodeMap);
             let optFields = {};
             if (g.optionalSubject) {
                 const pt = document.getElementById('coord-paper-type').value || 'OBJECTIVE';
@@ -2129,7 +2115,8 @@
                         };
                     });
                 }
-                const docId = ('pg_'+date+'_'+gk).replace(/[^a-zA-Z0-9_]/g,'_').substring(0,80);
+                // the saved doc of this paper keeps its id (uploads, parts and results point to it)
+                const docId = g.savedDocId || ('pg_'+date+'_'+gk).replace(/[^a-zA-Z0-9_]/g,'_').substring(0,80);
              await db.collection('admin_paper_groups').doc(docId).set({
                     date, groupKey:gk, className:g.className,
                     branches:Array.from(g.branchSet),
@@ -2141,6 +2128,7 @@
                     subExams: subExamsData,
                     coordinatorBranch:branch, coordinatorDept:dept,
                     coordinatorPerson:person, timestamp:Date.now(),
+                    superseded:false,
                     ...optFields
                 }, {merge:true});
                 closeCoordinatorPanel();
@@ -2161,239 +2149,30 @@
                 const emptySnap = {forEach:()=>{}};
                 // every branch of admin-branches (the selected one in the selected session, others in their current session)
                 const codes = axBranchCodes(), want = (c) => branchFilter === "ALL" || branchFilter === c;
-                const perBranch = await Promise.all(codes.map(c => Promise.all([
-                    want(c) ? db.collection(axPrefix(c)+"exam_schedules").where("date","==",date).get() : Promise.resolve(emptySnap),
-                    want(c) ? db.collection(axPrefix(c)+"exam_mappings").where("date","==",date).get() : Promise.resolve(emptySnap),
-                    db.collection(axPrefix(c)+"institute_structure").get()
-                ])));
-                const pgSnap = await db.collection("admin_paper_groups").where("date","==",date).get();
+                // one engine for every screen (paper-group-engine.js): staged exams + HOD clubbing → paper groups
+                const allBranches = branchFilter === "ALL";
+                const input = allBranches ? await PGEngine.read(db, date, codes, axPrefix) : await (async () => {
+                    const per = await Promise.all(codes.map(c => Promise.all([
+                        want(c) ? db.collection(axPrefix(c)+"exam_schedules").where("date","==",date).get() : Promise.resolve(emptySnap),
+                        want(c) ? db.collection(axPrefix(c)+"exam_mappings").where("date","==",date).get() : Promise.resolve(emptySnap),
+                        db.collection(axPrefix(c)+"institute_structure").get()
+                    ])));
+                    const pg = await db.collection("admin_paper_groups").where("date","==",date).get();
+                    return { date, codes, sched: per.map(p => p[0]), maps: per.map(p => p[1]), struct: per.map(p => p[2]), pgDocs: pg.docs.map(d => ({ id: d.id, ...d.data() })) };
+                })();
+                const pgAll = input.pgDocs;
                 try { window._axPatterns = {}; (await db.collection('paper_patterns').get()).forEach(d => { window._axPatterns[d.id] = d.data(); }); } catch (e) { window._axPatterns = {}; }
                 try { window._axBuilds = {}; window._axParts = {}; const [bs, ps] = await Promise.all([db.collection('paper_builds').where('date', '==', date).get(), db.collection('paper_parts').where('date', '==', date).get()]); bs.forEach(d => { window._axBuilds[d.id] = d.data(); }); ps.forEach(d => { window._axParts[d.id] = d.data(); }); } catch (e) { window._axBuilds = {}; window._axParts = {}; }
-                if (window.pxStrip) pxStrip(date, pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isExtra));   // extra papers for selected students
+                if (window.pxStrip) pxStrip(date, pgAll.filter(g => g.isExtra));   // extra papers for selected students
 
-               window.secCodeMap = {};
-                codes.forEach((c, i) => perBranch[i][2].forEach(d => {
-                    const s = d.data();
-                    if(s.className && s.sectionName) {
-                        window.secCodeMap[`${c}_${String(s.className).trim().toUpperCase()}_${String(s.sectionName).trim().toUpperCase()}`] = s.shortCode || s.sectionName;
-                    }
-                }));
-
-// ── 1. BUILD SECTION→SUBJECT LIST FROM EXAM SCHEDULES ────
-                let sectionSubjects = {};
-                let examTypeBySection = {};
-                let examModeBySection = {};
-                let optPapersBySec = {};    // section → optional papers staged on the "Optional paper" screen
-
-                const processExSnap = (snap, branch) => {
-                    snap.forEach(doc => {
-                        const p = doc.data();
-                        const proc = (cName, secName, subs) => {
-                            const k = branch+'|'+cName+'|'+secName;
-                            if (!sectionSubjects[k]) sectionSubjects[k] = new Set();
-                            (Array.isArray(subs)?subs:[subs]).forEach(s=>{ if(s) sectionSubjects[k].add(s.trim().toUpperCase()); });
-                            examTypeBySection[k] = p.type||'EXAM';
-                            if (!(p.targets && p.targets.length)) axPapersOf(p).opt.forEach(op => { const l = (optPapersBySec[k] = optPapersBySec[k] || []); if (!l.some(q => q.optionalSubject === op.optionalSubject)) l.push(op); });
-                            examModeBySection[k] = p.mode||'Offline';
-                        };
-                        if (p.targets&&p.targets.length>0) {
-                            p.targets.forEach(t=>t.sections.forEach(s=>{
-                                const sn=typeof s==='object'?s.section:s;
-                                const sb=typeof s==='object'&&s.subjects?s.subjects:(t.subjects||[]);
-                                proc(t.className,sn,sb);
-                            }));
-                        } else { proc(p.className,p.section,axPapersOf(p).main); }
-                    });
-                };
-                codes.forEach((c, i) => processExSnap(perBranch[i][0], c));
-                // section → its exam_schedules records (admin merges optional papers there)
-                window._axSchedDocs = {};
-                codes.forEach((c, i) => perBranch[i][0].forEach(d => { const x = d.data(); if (x.className && x.section) (window._axSchedDocs[`${c}|${x.className}|${x.section}`] = window._axSchedDocs[`${c}|${x.className}|${x.section}`] || []).push({ branch: c, id: d.id, data: x }); }));
-
-     // ── 2. BUILD HOD MAPPING: section+subject → shortCode (Cross-Branch Universal Lookup) ────
-                let hodMap = {};
-                const processHodSnap = (snap, branch) => {
-                    snap.forEach(doc => {
-                        const m = doc.data();
-                        const code = (m.shortCode||'').trim();
-                        const subject = (m.subject||'').trim().toUpperCase();
-                        if (!subject) return;
-                        const teacherName = m.assignedTeacherName||m.creatorPerson||'';
-                        const teacherEmail = m.assignedTeacherEmail||'';
-                        const sNo = m.sNo||'';
-                        const mode = m.mode||'Offline';
-                        const timestamp = m.timestamp || 0; // Grab the exact millisecond the HOD saved this
-
-             const sections = m.sections||[];
-                    const record = { shortCode:code, teacherName, teacherEmail, sNo, mode, timestamp, docId: doc.id, branch: branch };
-
-                        // Helper function: Only overwrite if this record is NEWER than any existing Ghost Data
-                        const safeSet = (key, rec) => {
-                            if (!hodMap[key] || hodMap[key].timestamp <= rec.timestamp) {
-                                hodMap[key] = rec;
-                            }
-                        };
-
-                        if (sections.length > 0) {
-                            sections.forEach(sec => {
-                                let cName, sName;
-                                if (typeof sec === 'object' && sec !== null) {
-                                    cName = String(sec.className||'').trim();
-                                    sName = String(sec.section||'').trim();
-                                } else {
-                                    cName = String(m.className||'').trim();
-                                    sName = String(sec).trim();
-                                }
-                                if (!cName || !sName) return;
-                                
-                                codes.forEach(c => safeSet(`${c}|${cName}|${sName}|${subject}`, record));
-                                safeSet(`${branch}|${cName}|${sName}|${subject}`, record);
-                            });
-                        } else {
-                            const cName = String(m.className||'').trim();
-                            const sName = String(m.section||m.sectionName||'').trim();
-                            if (cName && sName) {
-                                codes.forEach(c => safeSet(`${c}|${cName}|${sName}|${subject}`, record));
-                                safeSet(`${branch}|${cName}|${sName}|${subject}`, record);
-                            }
-                        }
-                    });
-                };
-                codes.forEach((c, i) => processHodSnap(perBranch[i][1], c));
-
-               let savedPaperGroups = {};
-                pgSnap.forEach(doc => { 
-                    const d = doc.data(); 
-                    const docFp = d.fingerprint;
-                    // Only keep the MOST RECENTLY saved coordinator assignment for this fingerprint
-                    if (docFp && (!savedPaperGroups[docFp] || (savedPaperGroups[docFp].timestamp || 0) < (d.timestamp || 0))) {
-                        savedPaperGroups[docFp] = d; 
-                    }
-                });
-                // ── 3. UNIFIED SECTION GROUPING BASED ON STAGED EXAM SCHEDULES ──
-                // Every section in sectionSubjects must appear with all its staged subjects.
-                let paperGroups = [];
+                const eng = PGEngine.compute(input);
+                window.secCodeMap = eng.secCodeMap;
+                window._axSchedDocs = eng.schedDocs;
+                // all branches on screen → stale saved groups (detached / re-clubbed) are marked superseded, codes refreshed
+                if (allBranches) { try { const n = await PGEngine.apply(db, eng.writes, date); if (n) console.info('paper groups brought in step:', n); } catch (e) { console.warn('paper group sync failed', e); } }
+                let paperGroups = eng.groups;
                 window._paperGroupMap = {};
-
-                // Group sections by their exact set of staged subjects and their HOD short codes
-                let fingerprintGroups = {}; // fingerprint -> [secKeys]
-                let fpSubjects = {};        // fingerprint -> subjects of that paper
-                let fpOptional = {};        // fingerprint -> optional subject (its own paper)
-                let fpSkip = {};
-                let fpOptPaper = {};        // fingerprint -> merge key ('' = not merged) of a staged optional paper            // fingerprint -> optional subjects whose students do NOT write this (main) paper
-
-                // optional subjects of each section (admin-classes); from 3 Dec 2026 each one is its own paper
-                const optBySec = {};
-                const nnS = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-                codes.forEach((c, i) => perBranch[i][2].forEach(d => {
-                    const st = d.data();
-                    if (st.className && (st.sectionName || st.section)) optBySec[`${c}|${nnS(st.className)}|${nnS(st.sectionName || st.section)}`] = new Set((st.optionalSubjects || []).map(nnS).filter(Boolean));
-                }));
-                const splitOptional = date >= AX_OPTSUB_FROM;
-
-                Object.keys(sectionSubjects).forEach(secKey => {
-                    const all = Array.from(sectionSubjects[secKey]).sort();
-                    const [sb, sc, ss] = secKey.split('|');
-                    const explicit = optPapersBySec[secKey] || [];
-                    // optional papers staged for this section → the main paper stays one paper (IT inside it is fine);
-                    // otherwise (from 3 Dec) each optional subject of the section is split out as its own sheet
-                    const opts = explicit.length ? new Set() : (splitOptional ? (optBySec[`${sb}|${nnS(sc)}|${nnS(ss)}`] || new Set()) : new Set());
-                    const subjects = all.filter(sub => !opts.has(nnS(sub)));
-                    const skip = explicit.map(p => p.optionalSubject).sort();
-                    const code = (sub) => (hodMap[secKey+'|'+sub] || {}).shortCode || '';
-                    const add = (fp, subs, opt) => {
-                        if (!fingerprintGroups[fp]) fingerprintGroups[fp] = [];
-                        fingerprintGroups[fp].push(secKey);
-                        fpSubjects[fp] = fpSubjects[fp] || new Set();
-                        subs.forEach(x => fpSubjects[fp].add(x));
-                        if (opt) fpOptional[fp] = opt;
-                    };
-                    // Fingerprint combines subject name and its mapped shortCode (or empty if unassigned)
-                    // HOD codes alone decide the main paper (same codes = combined); who skips it is noted per section
-                    if (subjects.length) { const fp = subjects.map(sub => sub + ':' + code(sub)).join('||'); add(fp, subjects, ''); if (skip.length) (fpSkip[fp] = fpSkip[fp] || {})[secKey] = skip; }
-                    explicit.forEach(op => {
-                        const subs = op.subjects.slice().sort();
-                        const fp = 'OPTPAPER|' + op.optionalSubject + '|' + (op.mergeKey ? 'M:' + op.mergeKey : secKey);
-                        add(fp, subs, op.optionalSubject);
-                        fpOptPaper[fp] = op.mergeKey || '';
-                    });
-                    all.filter(sub => opts.has(nnS(sub))).forEach(sub => add('OPTSUB|' + sub + ':' + ((hodMap[secKey+'|'+sub] || {}).shortCode || ''), [sub], sub));
-                });
-
-              Object.keys(fingerprintGroups).forEach(fp => {
-                    const secKeys = fingerprintGroups[fp];
-                    const parts = secKeys.map(k => k.split('|'));
-                    const branches = new Set(parts.map(p => p[0]));
-                    const classes = new Set(parts.map(p => p[1]));
-                    const sections = parts.map(p => p[2]);
-                    const className = Array.from(classes).sort().join('/');
-                    const examType = examTypeBySection[secKeys[0]] || 'EXAM';
-
-                    // Build structured branch -> class -> sections mapping with proper sorting
-                    let branchClassSections = {};
-                    secKeys.forEach(sk => {
-                        const [branch, cName, sName] = sk.split('|');
-                        if (!branchClassSections[branch]) branchClassSections[branch] = {};
-                        if (!branchClassSections[branch][cName]) branchClassSections[branch][cName] = new Set();
-                        branchClassSections[branch][cName].add(sName);
-                    });
-                    const subjects = Array.from(fpSubjects[fp] || []).sort();
-
-                   let subjectDetails = {};
-                    let groupMode = examModeBySection[secKeys[0]] || 'Offline';
-                    const isOptPaper = fp in fpOptPaper;
-                    if (!isOptPaper) subjects.forEach(sub => {
-                        for (const sk of secKeys) {
-                            const hd = hodMap[sk+'|'+sub];
-                            if (hd) { 
-                                subjectDetails[sub] = hd; 
-                                break; 
-                            }
-                        }
-                    });
-
-                   // Determine if ready (all subjects have short codes) or partial/pending
-                    let allMapped = subjects.every(sub => (subjectDetails[sub] && subjectDetails[sub].shortCode));
-                    let someMapped = subjects.some(sub => (subjectDetails[sub] && subjectDetails[sub].shortCode));
-                    let status = isOptPaper ? 'ready' : (allMapped ? 'ready' : (someMapped ? 'partial' : 'pending'));   // optional paper: coordinator straight away
-
-                    const isCombined = secKeys.length > 1 || branches.size > 1;
-                    
-                    // Generate a collision-proof mathematical hash of the full fingerprint
-                    let fpHash = 0;
-                    for (let i = 0; i < fp.length; i++) {
-                        fpHash = ((fpHash << 5) - fpHash) + fp.charCodeAt(i);
-                        fpHash |= 0;
-                    }
-                    
-                // Create a unique key that strictly stays under the 50-character limit
-                    const groupKey = ('grp_' + Math.abs(fpHash) + '_' + Array.from(classes).sort().join('').replace(/[^a-zA-Z0-9]/g, '')).substring(0, 50);
-
-                    // Fetch the coordinator data directly from our timestamp-filtered memory
-                    const saved = savedPaperGroups[fp] || null;
-
-                  const g = {
-                        fingerprint: fp, groupKey, sectionKeys: secKeys, isCombined,
-                        branchSet: branches, classSet: classes, className,
-                        branchClassSections,
-                        sections: sections.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
-                        subjectSet: new Set(subjects), subjectDetails,
-                        examType, status, mode: groupMode,
-                        combinedCode: saved ? saved.combinedCode : '',
-                        coordinator: saved ? saved.coordinatorPerson : '',
-                        coordinatorBranch: saved ? saved.coordinatorBranch : '',
-                        coordinatorDept: saved ? saved.coordinatorDept : '',
-                        coordinatorPerson: saved ? saved.coordinatorPerson : '',
-                        optionalSubject: fpOptional[fp] || '',
-                        skipBySection: fpSkip[fp] || {},
-                        skipOptional: [...new Set(Object.values(fpSkip[fp] || {}).flat())].sort(),
-                        isOptPaper, mergeKey: fpOptPaper[fp] || '',
-                        paperType: saved ? (saved.paperType || '') : '',
-                        maxMarks: saved ? (saved.maxMarks || 0) : 0
-                    };
-                    paperGroups.push(g);
-                    window._paperGroupMap[groupKey] = g;
-                });
+                paperGroups.forEach(g => { window._paperGroupMap[g.groupKey] = g; });
 
                 // Sort: ready+combined first, then ready single, then partial, then pending
                 const statusOrder = {ready:0, partial:1, pending:2};
@@ -2962,12 +2741,41 @@ window._examMapView = 'class'; // Default view mode
                     });
                 });
 
-                return '<div class="bg-white border-2 '+statusColor+' rounded-2xl p-4 shadow-sm"><div class="flex items-center justify-between mb-2"><div class="flex flex-wrap gap-1.5 items-center"><span class="font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded text-[10px]">#'+(index+1)+'</span> '+statusIcon+' '+(g.isCombined?'<span class="bg-indigo-600 text-white px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">🔗 Combined</span>':'<span class="bg-slate-200 text-slate-600 px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">Single</span>')+axOptSubBadge(g)+(Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' '))+'</div></div><div class="space-y-1.5 mb-3 bg-slate-50 p-2.5 rounded-xl border border-slate-100">'+mobileSectionsBreakdown+'</div><div class="bg-slate-50 rounded-xl p-3 mb-3 border border-slate-100">'+subRows+'</div>'+(g.combinedCode?'<div class="bg-slate-900 rounded-xl p-3 flex items-center justify-between gap-2 mb-3"><span class="font-mono font-black text-white text-xs tracking-wider flex-1 break-all">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-500 text-white px-3 py-2 rounded-lg font-black text-[9px] uppercase">📋 Copy</button></div>':'')+axPatternChip(g, true)+axBuildChip(g, true)+axOptMergeBtns(g)+(g.status==='ready'?'<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all">'+(g.coordinator?'👤 '+g.coordinator+' — Change Coordinator':'+ Assign Coordinator & Generate Code')+'</button>':'<div class="text-center text-[10px] font-black text-slate-400 uppercase py-2">Awaiting HOD mappings...</div>')+'</div>';
+                return '<div class="bg-white border-2 '+statusColor+' rounded-2xl p-4 shadow-sm"><div class="flex items-center justify-between mb-2"><div class="flex flex-wrap gap-1.5 items-center"><span class="font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded text-[10px]">#'+(index+1)+'</span> '+statusIcon+' '+(g.isCombined?'<span class="bg-indigo-600 text-white px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">🔗 Combined</span>':'<span class="bg-slate-200 text-slate-600 px-2.5 py-1 rounded-xl text-[9px] font-black uppercase">Single</span>')+axOptSubBadge(g)+'<span class="bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">📝 '+(g.examType||'EXAM')+'</span>'+(Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' '))+'</div></div><div class="space-y-1.5 mb-3 bg-slate-50 p-2.5 rounded-xl border border-slate-100">'+mobileSectionsBreakdown+'</div><div class="bg-slate-50 rounded-xl p-3 mb-3 border border-slate-100">'+subRows+'</div>'+(g.combinedCode?'<div class="bg-slate-900 rounded-xl p-3 flex items-center justify-between gap-2 mb-3"><span class="font-mono font-black text-white text-xs tracking-wider flex-1 break-all">'+g.combinedCode+'</span><button onclick="adminCopyCode(\''+g.combinedCode+'\')" class="shrink-0 bg-teal-500 text-white px-3 py-2 rounded-lg font-black text-[9px] uppercase">📋 Copy</button></div>':'')+axPatternChip(g, true)+axBuildChip(g, true)+axOptMergeBtns(g)+(g.status==='ready'?'<button onclick="openCoordinatorPanel(\''+g.groupKey+'\')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2.5 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all">'+(g.coordinator?'👤 '+g.coordinator+' — Change Coordinator':'+ Assign Coordinator & Generate Code')+'</button>':'<div class="text-center text-[10px] font-black text-slate-400 uppercase py-2">Awaiting HOD mappings...</div>')+'</div>';
             });
 
-            container.innerHTML =
-                '<div class="mapping-desktop-view">'+desktopHtml+'</div>'+
-                '<div class="mapping-mobile-cards" style="display:none;"><div class="flex flex-col gap-4">'+mobileCards+'</div></div>';
+            // accordion: one section per class, a card per paper (same cards on phone and desktop)
+            const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+            const byClass = new Map();
+            filtered.forEach((g, i) => { const k = g.className || '—'; if (!byClass.has(k)) byClass.set(k, []); byClass.get(k).push(i); });
+            const labels = [...byClass.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            const wasOpen = new Set([...container.querySelectorAll('details.ax-map-grp[open]')].map(d => d.getAttribute('data-grp')));
+            const firstRender = !container.querySelector('details.ax-map-grp') || window._axMapDate !== document.getElementById('map-view-date').value;
+            window._axMapDate = document.getElementById('map-view-date').value;
+            const chip = (cls, txt) => '<span class="'+cls+' border px-2 py-0.5 rounded-lg text-[10px] font-black uppercase">'+txt+'</span>';
+            let acc = '<div class="flex flex-wrap items-center gap-2 mb-3"><span class="text-[11px] font-black uppercase tracking-widest text-slate-500">'+filtered.length+' paper(s) · '+labels.length+' class group(s)</span>'
+                + '<button type="button" onclick="document.querySelectorAll(\'details.ax-map-grp\').forEach(d=>d.open=true)" class="ml-auto text-[10px] font-black uppercase bg-white border border-slate-300 rounded-lg px-2.5 py-1">▾ Expand all</button>'
+                + '<button type="button" onclick="document.querySelectorAll(\'details.ax-map-grp\').forEach(d=>d.open=false)" class="text-[10px] font-black uppercase bg-white border border-slate-300 rounded-lg px-2.5 py-1">▸ Collapse all</button></div><div class="space-y-3">';
+            labels.forEach(label => {
+                const idx = byClass.get(label), gs = idx.map(i => filtered[i]);
+                const n = (st) => gs.filter(g => g.status === st).length;
+                const types = [...new Set(gs.map(g => g.examType).filter(Boolean))];
+                const coord = gs.filter(g => g.coordinator).length, readyN = n('ready');
+                const needs = n('pending') + n('partial') + gs.filter(g => g.status === 'ready' && !g.coordinator).length;
+                const open = firstRender ? (labels.length === 1 || needs > 0) : wasOpen.has(label);
+                acc += '<details class="ax-map-grp bg-slate-100/70 border border-slate-200 rounded-2xl" data-grp="'+esc(label)+'"'+(open?' open':'')+'>'
+                    + '<summary class="cursor-pointer select-none list-none flex flex-wrap items-center gap-2 px-4 py-3"><span class="ax-chev text-slate-400 text-xs">▸</span>'
+                    + '<span class="font-black text-sm uppercase text-slate-900">Class '+esc(label)+'</span>'
+                    + types.map(t => chip('bg-amber-50 text-amber-800 border-amber-200', '📝 '+esc(t))).join('')
+                    + '<span class="text-[10px] font-black uppercase text-slate-500">'+gs.length+' paper(s)</span>'
+                    + (readyN ? chip('bg-emerald-100 text-emerald-800 border-emerald-300', '🟢 '+readyN+' ready') : '')
+                    + (n('partial') ? chip('bg-amber-100 text-amber-800 border-amber-300', '🟡 '+n('partial')+' partial') : '')
+                    + (n('pending') ? chip('bg-rose-100 text-rose-800 border-rose-300', '🔴 '+n('pending')+' pending') : '')
+                    + chip(coord === gs.length ? 'bg-teal-50 text-teal-700 border-teal-200' : 'bg-white text-slate-600 border-slate-300', '👤 '+coord+'/'+gs.length+' coordinator')
+                    + '</summary><div class="px-3 pb-3 grid grid-cols-1 xl:grid-cols-2 gap-3">'+idx.map(i => mobileCards[i]).join('')+'</div></details>';
+            });
+            acc += '</div><style>details.ax-map-grp[open] > summary .ax-chev{transform:rotate(90deg);display:inline-block} details.ax-map-grp > summary::-webkit-details-marker{display:none}</style>';
+            container.innerHTML = acc;
         }
 // Function toggleSubjectMode removed - Admin determines Exam Mode exclusively during staging phase.
 
@@ -3209,7 +3017,7 @@ function mdRender() {
             return String(a.section || '').localeCompare(String(b.section || ''), undefined, { numeric: true });
         });
         window._mdItems = stagingItems;
-        window._mdOpt = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isOptionalPaper && mdOptSecs(g).length);
+        window._mdOpt = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.isOptionalPaper && mdOptSecs(g).length);
         mdSetMode(window._mdMode === 'optional' && window._mdOpt.length ? 'optional' : 'normal');
     } catch (e) {
         console.error(e);
@@ -3398,14 +3206,14 @@ async function fetchMasterUploadsForDate() {
         ]);
         // optional papers of this date (this branch): their uploads are listed apart from the normal papers
         const optByCode = {};
-        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isOptionalPaper && mdOptSecs(g).length).forEach(g => { optByCode[mdU(g.combinedCode)] = g; });
+        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.isOptionalPaper && mdOptSecs(g).length).forEach(g => { optByCode[mdU(g.combinedCode)] = g; });
         window._mdManageOpt = Object.values(optByCode);
         // optional-subject papers (IT / P.ED ...): only for students with that optional subject
         const osByCode = {};
-        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.optionalSubject && !g.isExtra && g.combinedCode).forEach(g => { osByCode[mdU(g.combinedCode)] = g; });
+        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.optionalSubject && !g.isExtra && g.combinedCode).forEach(g => { osByCode[mdU(g.combinedCode)] = g; });
         // every paper group by its code: a coordinator's FULL PAPER covers the subjects of its group
         const pgByCode = {};
-        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.combinedCode).forEach(g => { pgByCode[mdU(g.combinedCode)] = g; });
+        pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.combinedCode).forEach(g => { pgByCode[mdU(g.combinedCode)] = g; });
         const fullCover = {};          // "CLASS|SEC" -> Set of subjects covered by a full paper ('*' = all)
 
         window._loadedAnswerKeys = {};
@@ -3771,7 +3579,7 @@ function renderMasterUploadGroups() {
             </div>
         </div>
     </div>
-    <script src="answer-key-editor.js?v=7"></script>
+    <script src="answer-key-editor.js?v=8"></script>
     <script src="paper-extra.js?v=2"></script>
     <script src="omr-check.js?v=18"></script>
     <script src="exam-index.js?v=2"></script>
