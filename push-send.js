@@ -6,6 +6,7 @@
 //       MinervaPush.staffTopic(center)                 every staff phone of a branch
 //       MinervaPush.branchTopic(center)                every student phone of a branch
 //       MinervaPush.classTopic(center, cls, sec?)      students of a class (or one section of it)
+//       MinervaPush.studentTopic(center, studentId)    one student's own phones (e.g. "marked absent")
 //       MinervaPush.studentTopics(student)             the groups a student's phone joins
 (function () {
     const up = (x) => String(x == null ? "" : x).toUpperCase().trim();
@@ -20,10 +21,15 @@
         const c = nCls(cls); if (!c) return "";
         return clip("su_" + code(center) + "_c_" + c + (sec ? "_s_" + nSec(sec) : ""));
     }
+    // one student's own group. The id keeps its letter case (database ids are case-sensitive).
+    function studentTopic(center, id) {
+        const v = String(id == null ? "" : id).trim().replace(/[^A-Za-z0-9_]/g, "_");
+        return v ? clip("su_" + code(center) + "_id_" + v) : "";
+    }
     function studentTopics(s) {
         s = s || {};
         const center = s.center || s.branch || "";
-        const out = [branchTopic(center)];
+        const out = [branchTopic(center), studentTopic(center, s.id || s.uid || s.docId)];
         const add = (cl, se) => { if (!cl) return; out.push(classTopic(center, cl)); if (se) out.push(classTopic(center, cl, se)); };
         add(s.className, s.section || s.sectionName);
         (s.additionalSections || []).forEach((x) => { if (typeof x === "string") { const p = x.split("|"); add(p.length > 1 ? p[0] : s.className, p.length > 1 ? p[1] : x); } });
@@ -50,5 +56,5 @@
         } catch (e) { console.warn("[push]", e && e.message); return false; }
     }
 
-    window.MinervaPush = { send, staffTopic, branchTopic, classTopic, studentTopics, code, nCls, nSec, fmtDate };
+    window.MinervaPush = { send, staffTopic, branchTopic, classTopic, studentTopic, studentTopics, code, nCls, nSec, fmtDate };
 })();
