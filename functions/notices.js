@@ -47,11 +47,18 @@ function staffKeysOf(s, branches) {
     brs.forEach((b) => { k.push("ST|ALL|" + b); depts.forEach((d) => k.push("ST|D|" + b + "|" + d)); });
     return k;
 }
+// same tolerant class / section form as notices.js
+const nCls = (x) => { const v = up(x).replace(/[^A-Z0-9]/g, "").replace(/^CLASS/, ""); const m = v.match(/^(\d+)(TH|ST|ND|RD)?$/); return m ? m[1] : v; };
+const nSec = (x) => up(x).replace(/[^A-Z0-9]/g, "");
 function studentKeysOf(s, branch) {
     const k = ["SU|ALL|" + branch];
-    const add = (cl, se) => { if (!cl) return; k.push("SU|C|" + branch + "|" + up(cl)); if (se) k.push("SU|S|" + branch + "|" + up(cl) + "|" + up(se)); };
+    const add = (cl, se) => {
+        if (!cl) return;
+        k.push("SU|C|" + branch + "|" + up(cl), "SU|c|" + branch + "|" + nCls(cl));
+        if (se) k.push("SU|S|" + branch + "|" + up(cl) + "|" + up(se), "SU|s|" + branch + "|" + nCls(cl) + "|" + nSec(se));
+    };
     add(s.className, s.section);
-    (s.additionalSections || []).forEach((x) => { if (typeof x === "string") { const p = x.split(/[|-]/); add(p.length > 1 ? p[0] : s.className, p.length > 1 ? p[1] : x); } });
+    (s.additionalSections || []).forEach((x) => { if (typeof x === "string") { const p = x.split("|"); add(p.length > 1 ? p[0] : s.className, p.length > 1 ? p[1] : x); } });
     return k;
 }
 
