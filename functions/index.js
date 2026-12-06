@@ -876,3 +876,21 @@ exports.paperPartsGroupChanged = onDocumentWritten(partsOpts("admin_paper_groups
     const has = await admin.firestore().collection("paper_parts").where("date", "==", g.date).limit(1).get();
     if (!has.empty) await rebuildParts(g.date, g.groupKey);
 });
+
+// ============================================================================
+// NOTICE BOARD (admin-meetings.html, see notices.js): urgent notices → phone alert;
+// a week after expiry the notice and its files are deleted (meeting minutes are kept as text).
+// The cleanup runs on notice / "seen" saves, at most every 6 hours.
+// ============================================================================
+const noticesSrv = require("./notices");
+const noticeOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "512MiB", timeoutSeconds: 300, retry: false });
+exports.noticeWritten = onDocumentWritten(noticeOpts("notices/{id}"), async (event) => {
+    const before = event.data.before.exists ? event.data.before.data() : null, after = event.data.after.exists ? event.data.after.data() : null;
+    try {
+        if (after && after.priority === "URGENT" && !after.archived && (!before || before.priority !== "URGENT")) await noticesSrv.pushUrgent(admin, event.params.id, after);
+    } catch (e) { console.error("notice push", e); }
+    try { await noticesSrv.cleanNotices(admin); } catch (e) { console.error("notices cleanup", e); }
+});
+exports.noticeAckWritten = onDocumentWritten(noticeOpts("notices/{id}/acks/{who}"), async () => {
+    try { await noticesSrv.cleanNotices(admin); } catch (e) { console.error("notices cleanup", e); }
+});
