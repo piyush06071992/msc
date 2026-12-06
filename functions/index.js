@@ -144,7 +144,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
     // optional papers of this date: who writes them, and their own uploads (never mixed with the normal paper)
     const digitsOnly = (x) => String(x || "").replace(/[^0-9]/g, "");
-    const optGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.isOptionalPaper);
+    const optGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.isOptionalPaper);
     const optByCode = {};
     optGroups.forEach(g => { optByCode[norm(g.combinedCode)] = g; g._papers = {}; g._layout = null; });
     const optionalFor = (stu) => optGroups.find(g =>
@@ -154,7 +154,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const missingOptional = new Set();
 
     // optional-subject papers (IT / P.ED ...): only students with that optional subject write them, on top of the common paper
-    const osGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => g.optionalSubject && !g.isExtra);
+    const osGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.optionalSubject && !g.isExtra);
     const osByCode = {}, osById = {};
     osGroups.forEach(g => { if (g.combinedCode) osByCode[norm(g.combinedCode)] = g; osById[g.id] = g; g._papers = {}; g._layout = null; });
     const optSubMatch = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
@@ -164,7 +164,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     let optSubTasks = [];
     // a full optional paper (e.g. PCM + P.ED for P.ED students): the main paper of its sections skips these students,
     // so they get ONLY their optional paper (one paper per student)
-    const mainGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.optionalSubject && !g.isExtra && (g.skipOptional || []).length);
+    const mainGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => !g.optionalSubject && !g.isExtra && (g.skipOptional || []).length);
     // skips per section (skipBySection); old records: skipOptional for all their sections
     const skipsAt = (m, k) => (m.skipBySection && Object.keys(m.skipBySection).length) ? (m.skipBySection[k] || []) : (m.skipOptional || []);
     osGroups.forEach(g => { g._replaces = mainGroups.some(m => (m.sectionKeys || []).some(k => (g.sectionKeys || []).includes(k) && skipsAt(m, k).some(o => optSubMatch(o, g.optionalSubject)))); });
@@ -856,7 +856,7 @@ exports.paperPartsPatternChanged = onDocumentWritten(partsOpts("paper_patterns/{
 });
 exports.paperPartsGroupChanged = onDocumentWritten(partsOpts("admin_paper_groups/{id}"), async (event) => {
     const g = event.data.after.exists ? event.data.after.data() : null;
-    if (!g || !g.date || !g.groupKey) return;
+    if (!g || !g.date || !g.groupKey || g.superseded) return;
     const has = await admin.firestore().collection("paper_parts").where("date", "==", g.date).where("groupKey", "==", g.groupKey).limit(1).get();
     if (!has.empty) await rebuildParts(g.date, g.groupKey);
 });

@@ -80,13 +80,15 @@
     async function readDate(date) {
         if (PM.cache[date]) return PM.cache[date];
         const codes = teBranchCodes();
-        const optP = db.collection('admin_paper_groups').where('date', '==', date).get().then(sn => sn.docs.map(d => d.data()).filter(g => g.isOptionalPaper)).catch(() => []);
+        const optP = db.collection('admin_paper_groups').where('date', '==', date).get().then(sn => sn.docs.map(d => d.data()).filter(g => g.isOptionalPaper && !g.superseded)).catch(() => []);
         const per = await Promise.all(codes.map(c => Promise.all([
             db.collection(ExamCtx.prefixOf(c) + 'exam_mappings').where('date', '==', date).get().catch(() => ({ forEach() {} })),
             db.collection(ExamCtx.prefixOf(c) + 'exam_schedules').where('date', '==', date).get().catch(() => ({ forEach() {} }))
         ])));
         // one row per paper: same subject + S.No. on this date (a clubbed paper is saved once per branch)
         const papers = new Map(), covered = new Set(), sched = [];
+        // the same rule as every screen (paper-group-engine.js): a section's current record is the newest of its branch
+        const res = window.PGEngine ? PGEngine.resolveMappings(codes, per.map(x => x[0])) : null;
         codes.forEach((c, i) => {
             per[i][0].forEach(doc => {
                 const m = doc.data(); if (m.isDeleted || m.status === 'DELETED') return;
@@ -95,12 +97,14 @@
                 const secs = Array.isArray(m.sections) && m.sections.length ? m.sections.map(s => typeof s === 'object' ? { cls: s.className || m.className, sec: s.section } : { cls: m.className, sec: s }) : [{ cls: m.className, sec: m.section || m.sectionName }];
                 secs.forEach(s => {
                     if (!s.sec) return;
+                    const cur = res && res.get(c, s.cls, s.sec, sub);
+                    if (cur && cur.docId !== doc.id) return;       // an older record of this section: not shown
                     const k = `${c}|${U(s.cls)}|${U(s.sec)}`;
                     if (!p.sections.some(x => x.k === k)) p.sections.push({ k, branch: c, cls: U(s.cls), sec: U(s.sec) });
                     covered.add(`${k}|${sub}`);
                 });
                 if (!p.code && m.shortCode) p.code = m.shortCode;
-                papers.set(key, p);
+                if (p.sections.length) papers.set(key, p);
             });
             per[i][1].forEach(doc => schedulePieces(doc.data()).forEach(x => sched.push({ branch: c, ...x })));
         });
