@@ -6,7 +6,7 @@
 //   MinervaApp.updateCheck()         in the app: big "Update the app" screen when a newer APK is out (app-version.json)
 //   MinervaApp.installBanner()       Android browser: big "Get the app" screen (Later = 12 hours); opens the app if installed
 (function () {
-    const PKG = "com.minervastudycircle.app";
+    const PKG = "com.minervastudycircle.academy";   // the app (the first app, com.minervastudycircle.app, is replaced by it)
     const ua = navigator.userAgent || "";
     const isAndroid = /Android/i.test(ua);
     const isNative = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
@@ -101,10 +101,42 @@
     }
 
     // ---------- inside the app: update ----------
+    // first app (old name, cannot be updated): move to the new app. Download, Install, then "Open the new app";
+    // the new app then removes this one with one OK.
+    function moveToNewApp(cfg) {
+        const el = sheet(`<img src="/logo.png?v=2" alt=""><h2>New Minerva app</h2>
+            <p>Minerva has a new app with your password saved, faster loading and reliable alerts.</p>
+            <ul><li>1️⃣ Tap <b>Get the new app</b>, then tap <b>Install</b></li><li>2️⃣ Come back here and tap <b>Open the new app</b></li><li>3️⃣ The new app removes this old one: just tap <b>OK</b></li></ul>
+            <button class="btn go" data-a="get">⬇️ Get the new app</button>
+            <button class="btn blue" data-a="open">📱 Open the new app</button>
+            <p class="small">If the phone asks, allow <b>Install unknown apps</b>.</p>`);
+        el.querySelector("[data-a=get]").onclick = () => { location.href = cfg.apkUrl; };
+        el.querySelector("[data-a=open]").onclick = () => { location.href = "minervaapp://open" + location.pathname; };
+    }
+
+    // new app: the old app is still on the phone -> ask Android to remove it (one OK)
+    function removeOld() {
+        const K = window.AndroidKiosk;
+        if (!K || typeof K.hasOldApp !== "function" || !K.hasOldApp()) return;
+        if (sessionStorage.getItem("minervaOldAppNotNow")) return;
+        const el = sheet(`<img src="/logo.png?v=2" alt=""><h2>Finishing setup</h2>
+            <p>The old Minerva app is still on this phone. Remove it so you have only this one.</p>
+            <button class="btn go" data-a="rm">✅ Remove old app</button>
+            <p class="small">The phone asks <b>"Do you want to uninstall this app?"</b> — tap <b>OK</b>.</p>
+            <button class="btn later" data-a="nn">Not now</button>`);
+        el.querySelector("[data-a=rm]").onclick = () => K.removeOldApp();
+        el.querySelector("[data-a=nn]").onclick = () => { try { sessionStorage.setItem("minervaOldAppNotNow", "1"); } catch (e) { } close(); };
+        const recheck = () => { if (document.visibilityState === "visible" && !K.hasOldApp()) { close(); document.removeEventListener("visibilitychange", recheck); } };
+        document.addEventListener("visibilitychange", recheck);
+    }
+
     async function updateCheck() {
         if (!isNative()) return;
         const [cfg, me] = await Promise.all([config(), info()]);
-        if (!cfg || !cfg.latest || cmp(me.version, cfg.latest) >= 0) return;
+        if (me.version !== "old") removeOld();
+        if (!cfg || !cfg.latest || !cfg.apkUrl) return;
+        if (me.version === "old") return moveToNewApp(cfg);
+        if (cmp(me.version, cfg.latest) >= 0) return;
         const must = cfg.minimum && cmp(me.version, cfg.minimum) < 0;
         if (!must && snoozed("minervaAppUpdateLater:" + cfg.latest)) return;
         const el = sheet(`<img src="/logo.png?v=2" alt=""><h2>Update the Minerva app</h2>
