@@ -312,15 +312,24 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         let t;
         try { t = await auth.verifyIdToken(String(idToken || "")); } catch (e) { return fail("BAD_TOKEN", "Google sign-in expired. Please try again.", 401); }
         if ((t.firebase || {}).sign_in_provider !== "google.com" || !t.email || t.email_verified === false) return fail("BAD_TOKEN", "Please sign in with Google again.", 401);
-        const e = normEmail(t.email);
-        let docs = (await apps().where("email", "==", e).where("status", "==", "approved").get()).docs;
+        // compare emails loosely: capitals, spaces, invisible characters, and dots in Gmail names don't matter
+        const loose = (x) => {
+            let v = String(x == null ? "" : x).replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, "").toLowerCase();
+            const m = v.match(/^([^@]+)@(gmail\.com|googlemail\.com)$/);
+            if (m) v = m[1].split("+")[0].replace(/\./g, "") + "@gmail.com";
+            return v;
+        };
+        const e = loose(t.email);
+        const approved = (d) => String(d.status || "").trim().toLowerCase() === "approved";
+        let docs = (await apps().where("email", "==", normEmail(t.email)).where("status", "==", "approved").get()).docs;
         if (!docs.length) {
-            docs = (await apps().where("status", "==", "approved").get()).docs.filter(x => {
+            const all = (await apps().get()).docs.filter(x => {
                 const d = x.data();
-                return normEmail(d.email) === e || Object.values(d.details || {}).some(v => typeof v === "string" && normEmail(v) === e);
+                return loose(d.email) === e || Object.values(d.details || {}).some(v => typeof v === "string" && v.includes("@") && loose(v) === e);
             });
-        }
-        if (!docs.length) return fail("NOT_STAFF", "This Google account is not on any approved staff record. Ask the office to save this email on your record.", 404);
+            docs = all.filter(x => approved(x.data()));
+            if (!docs.length && all.length) return fail("NOT_APPROVED", `Your staff record was found but its status is "${clean(all[0].data().status, 30) || "empty"}", not approved. Please ask the office.`, 403);
+        }        if (!docs.length) return fail("NOT_STAFF", "This Google account is not on any staff record. Ask the office to save this email on your record.", 404);
         const doc = docs[0], d = doc.data();
         if ((d.staffLockUntil || 0) > clock()) return fail("LOCKED", `Too many wrong attempts. Please try again after ${LOCK_MIN} minutes.`, 429);
         if (d.authUid) {
@@ -332,8 +341,8 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
     }
 
     return async function handle(body, idToken, deadline) {
+        const b = body || {};
         try {
-            const b = body || {};
             switch (b.action) {
                 case "login": return await login(b);
                 case "setup": return await setup(b);
