@@ -17,7 +17,7 @@
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-publish.js?v=1"></script>
-    <script src="paper-parts.js?v=9"></script>
+    <script src="paper-parts.js?v=10"></script>
     <script src="paper-group-engine.js?v=5"></script>
     <script src="syllabus-view.js?v=1"></script>
     <!-- SHEETJS (XLSX) FOR EXCEL PARSING -->
@@ -103,6 +103,7 @@
         </div>
 <div class="flex items-center gap-2 w-full sm:w-auto justify-end">
             <button onclick="openTopicRequests()" id="ax-topic-req-btn" class="ax-top-btn bg-amber-500 hover:bg-amber-400 border-amber-400 hidden" title="Teachers asked to add these topics to the master syllabus sheet">📚 <span>Topic requests</span> <b id="ax-topic-req-n" class="bg-white text-amber-700 rounded-full px-1.5 text-[10px]">0</b></button>
+            <button onclick="openExamMappingModal()" class="ax-top-btn bg-indigo-600 hover:bg-indigo-500 border-indigo-400" title="Paper groups, codes, subject order, teacher parts and answer keys">🗺️ <span>Exam Mapping</span></button>
             <button onclick="openStaging()" class="ax-top-btn bg-orange-500 hover:bg-orange-400 border-orange-400">➕ <span>Stage new</span></button>
         </div>
     </header>
@@ -576,7 +577,8 @@
                 + (!g.combinedCode ? '<div class="text-center text-[10px] font-black text-amber-600 uppercase py-1">⏳ Code is made by itself</div>' : '');
         }
         // read-only answer key window: one subject's part, or the whole paper's key
-        function axShowKey(title, sub, answers, marking, note, pdfUrl) {
+        // xl: { file, sheets } for the "⬇️ Excel" button (MinervaParts.keyExcel)
+        function axShowKey(title, sub, answers, marking, note, pdfUrl, xl) {
             const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
             const qs = Object.keys(answers || {}).sort((a, b) => Number(a) - Number(b));
             const old = document.getElementById('ax-key-modal'); if (old) old.remove();
@@ -594,9 +596,12 @@
                 ${mk}${note ? `<div class="text-[10px] font-black text-indigo-700 mb-2">${note}</div>` : ''}
                 ${qs.length ? `<div class="grid grid-cols-4 sm:grid-cols-6 gap-1.5">${qs.map(q => `<div class="border border-slate-200 rounded-lg px-1 py-1.5 text-center"><div class="text-[9px] font-black text-slate-400">Q${q}</div><div class="font-black text-slate-800 text-sm">${esc(answers[q])}</div></div>`).join('')}</div>`
                     : '<div class="text-sm font-black text-slate-400 text-center py-6">No answer key saved yet.</div>'}
+                ${qs.length ? `<button type="button" id="ax-key-xl" class="mt-3 block text-center w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-[11px]">⬇️ Download answer key (Excel)</button>` : ''}
                 ${pdfUrl ? `<a href="${pdfUrl}" target="_blank" class="mt-3 block text-center w-full py-2.5 rounded-xl bg-slate-800 text-white font-black uppercase tracking-widest text-[11px]">📄 Open PDF</a>` : ''}
             </div>`;
             document.body.appendChild(m);
+            const xb = m.querySelector('#ax-key-xl');
+            if (xb) xb.onclick = () => MinervaParts.keyExcel((xl && xl.file) || ('answer_key ' + title), (xl && xl.sheets) || [{ name: sub || 'Key', answers, marking }]);
         }
         // the whole paper's key (the one key used for OMR checking and results)
         async function axShowGroupKey(groupKey) {
@@ -604,20 +609,21 @@
             const pgId = g.savedDocId || MinervaParts.pgIdOf(axMapDate(), groupKey);
             let k = null; try { const d = await db.collection('exam_answer_keys').doc(pgId).get(); k = d.exists ? d.data() : null; } catch (e) { }
             const src = !k ? '' : k.source === 'parts' ? '📦 Joined from the subject parts' : '✏️ Saved / edited by the exam office';
-            axShowKey(g.combinedCode || g.className, 'Whole paper · ' + [...g.subjectSet].join(' + '), k && k.answers, null, src, null);
+            let b = (window._axBuilds || {})[pgId];
+            if (b === undefined) try { const d = await db.collection('paper_builds').doc(pgId).get(); b = d.exists ? d.data() : null; } catch (e) { b = null; }
+            const ranges = (k && Array.isArray(k.subjectRanges) && k.subjectRanges.length) ? k.subjectRanges
+                : ((b && b.order) || []).filter(o => o.end >= o.start && o.start > 0).map(o => ({ subject: o.subject, start: o.start, end: o.end }));
+            axShowKey(g.combinedCode || g.className, 'Whole paper · ' + [...g.subjectSet].join(' + '), k && MinervaParts.flatAnswers(k.answers), null, src, null,
+                { file: 'Answer key ' + (g.combinedCode || g.className), sheets: [{ name: 'Whole paper', answers: k && k.answers, ranges }] });
         }
         function axBuildChip(g, block) {
             if (!g || g.isOptPaper || !window.MinervaParts || !g.combinedCode || String(g.mode || '').toUpperCase() === 'ONLINE') return '';
             const b = (window._axBuilds || {})[MinervaParts.pgIdOf(axMapDate(), g.groupKey)];
             const parts = Object.values(window._axParts || {}).filter(p => p.groupKey === g.groupKey && p.storagePath);
-            let cls = 'bg-slate-50 text-slate-600 border-slate-200', txt = '📦 Parts: none uploaded yet';
-            if (b && b.status === 'ready') { cls = 'bg-emerald-50 text-emerald-800 border-emerald-300'; txt = `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}`; }
-            else if (b && b.status === 'manual') { cls = 'bg-sky-50 text-sky-800 border-sky-200'; txt = '✋ Full paper uploaded by hand (parts not used)'; }
-            else if (b && b.status === 'error') { cls = 'bg-rose-50 text-rose-700 border-rose-300'; txt = '⚠️ Joining failed: open'; }
-            else if (b && b.status === 'waiting') { cls = 'bg-amber-50 text-amber-800 border-amber-300'; txt = `⏳ ${parts.length}/${(b.order || []).length || '?'} parts${(b.missing || []).length ? ' · missing ' + b.missing.join(', ') : ''}${(b.outdated || []).length ? ' · re-upload ' + b.outdated.join(', ') : ''}`; }
-            else if (parts.length) { cls = 'bg-amber-50 text-amber-800 border-amber-300'; txt = `⏳ ${parts.length} part(s) uploaded`; }
+            const st = MinervaParts.buildStatus(b, parts.length), cls = AX_TONE[st.tone], txt = st.text;
             return '<button type="button" onclick="openPartsPanel(\'' + g.groupKey + '\')" class="' + (block ? 'w-full mb-3 ' : 'block mt-1.5 ') + 'text-left border ' + cls + ' px-2 py-1 rounded text-[9px] font-black uppercase tracking-wide hover:brightness-95" title="Subject parts uploaded by the teachers and the joined paper">' + txt + '</button>';
         }
+        const AX_TONE = { ready: 'bg-emerald-50 text-emerald-800 border-emerald-300', manual: 'bg-sky-50 text-sky-800 border-sky-200', error: 'bg-rose-50 text-rose-700 border-rose-300', waiting: 'bg-amber-50 text-amber-800 border-amber-300', none: 'bg-slate-50 text-slate-600 border-slate-200' };
         let axPartsUnsub = null;
         async function openPartsPanel(groupKey) {
             const g = (window.adminPaperGroups || []).find(x => x.groupKey === groupKey); if (!g) return;
@@ -678,7 +684,9 @@
                 m.querySelectorAll('[data-qview]').forEach(btn => btn.onclick = () => { const p = parts[btn.dataset.qview] || {}; if (p.url) MinervaParts.viewQuestions(p.url, p.questionPages); });
                 m.querySelectorAll('[data-key]').forEach(btn => btn.onclick = () => {
                     const p = parts[btn.dataset.key] || {}, r = rows.find(x => x.subject === btn.dataset.key);
-                    axShowKey(btn.dataset.key + ' · ' + g.combinedCode, `Version ${p.version || 1} · ${p.uploadedBy || ''}`, p.answers, p.marking, r && r.known ? `In the whole paper: Q${r.start}–Q${r.end} (numbers below are the part's own)` : '', p.url);
+                    const shift = r && r.known ? r.start - (Number(p.start) || 1) : null;
+                    axShowKey(btn.dataset.key + ' · ' + g.combinedCode, `Version ${p.version || 1} · ${p.uploadedBy || ''}`, p.answers, p.marking, r && r.known ? `In the whole paper: Q${r.start}–Q${r.end} (numbers below are the part's own)` : '', p.url,
+                        { file: `Answer key ${btn.dataset.key} ${g.combinedCode}`, sheets: [{ name: btn.dataset.key, subject: btn.dataset.key, answers: p.answers, marking: p.marking, shift }] });
                 });
                 const rb = m.querySelector('#axpp-rebuild');
                 if (rb) rb.onclick = async () => { const any = Object.values(parts)[0]; rb.disabled = true; rb.textContent = '⏳ Joining…'; await db.collection('paper_parts').doc(MinervaParts.partId(date, groupKey, any.subject)).set({ rebuildRequestedAt: Date.now() }, { merge: true }); };
@@ -3350,12 +3358,23 @@ async function fetchMasterUploadsForDate() {
     container.innerHTML = '<div class="text-center py-20"><span class="loader border-t-teal-600"></span><p class="text-[10px] font-bold text-slate-400 mt-2 uppercase tracking-widest">Cross-referencing staging board...</p></div>';
 
     try {
-        const [schedSnap, paperSnap, akSnap, pgSnap] = await Promise.all([
+        const [schedSnap, paperSnap, akSnap, pgSnap, buildSnap, partSnap] = await Promise.all([
             getCollection("exam_schedules").where("date", "==", date).get(),
             getCollection("question_papers").where("date", "==", date).get(),
             getCollection("answer_keys").where("date", "==", date).get(),
-            db.collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] }))
+            db.collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] })),
+            // teachers' subject parts and the paper the server joins from them (the same records as Exam Mapping)
+            db.collection("paper_builds").where("date", "==", date).get().catch(() => ({ docs: [] })),
+            db.collection("paper_parts").where("date", "==", date).get().catch(() => ({ docs: [] }))
         ]);
+        const builds = {}; buildSnap.docs.forEach(d => { builds[d.id] = d.data(); });
+        const partsByPg = {}; partSnap.docs.forEach(d => { const x = d.data(); if (!x.storagePath) return; const k = x.paperGroupId || MinervaParts.pgIdOf(date, x.groupKey); (partsByPg[k] = partsByPg[k] || []).push(x); });
+        // paper groups of this branch with teacher parts / a join status (not by hand, not optional)
+        const myBranch = String(activeCenter || '').toUpperCase();
+        const partsGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded && g.combinedCode && !g.isOptionalPaper)
+            .map(g => ({ g, b: builds[g.id] || null, parts: partsByPg[g.id] || [], secs: (g.sectionKeys || []).map(k => String(k).split('|')).filter(p => String(p[0]).toUpperCase() === myBranch).map(p => ({ cls: p[1], sec: p[2] })) }))
+            .filter(x => x.secs.length && (x.b || x.parts.length));
+        window._mdPartsGroups = partsGroups;
         // optional papers of this date (this branch): their uploads are listed apart from the normal papers
         const optByCode = {};
         pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.isOptionalPaper && mdOptSecs(g).length).forEach(g => { optByCode[mdU(g.combinedCode)] = g; });
@@ -3401,6 +3420,7 @@ async function fetchMasterUploadsForDate() {
                     omrUrl: data.omrUrl, omrPath: data.omrStoragePath, omrName: data.omrFileName,
                     uploadedBy: data.uploadedBy || 'Unknown',
                     sharedGroupCode: data.sharedGroupCode || '',      // a coordinator's upload: its paper group's code
+                    parts: data.source === 'parts' ? (partsGroups.find(x => x.g.id === data.paperGroupId) || { b: builds[data.paperGroupId] || null, parts: partsByPg[data.paperGroupId] || [], g: pgByCode[mdU(data.sharedGroupCode)] || null }) : null,   // joined from teacher parts
                     optional: optByCode[mdU(data.sharedGroupCode)] || null,   // an optional paper's upload
                     optSub: osByCode[mdU(data.sharedGroupCode)] || null,       // an optional subject's paper
                     targets: []
@@ -3455,7 +3475,7 @@ async function fetchMasterUploadsForDate() {
 
         expectedExams.sort((a,b) => String(a.cls).localeCompare(String(b.cls), undefined, {numeric: true}) || String(a.sec).localeCompare(String(b.sec), undefined, {numeric: true}) || String(a.sub).localeCompare(String(b.sub)));
 
-        window._tabularMasterUploadsData = { expectedExams, uploadedPapers, fullCover };
+        window._tabularMasterUploadsData = { expectedExams, uploadedPapers, fullCover, partsGroups };
         renderMasterUploadGroups();
 
     } catch (e) {
@@ -3480,8 +3500,12 @@ function renderMasterUploadGroups() {
         if (data.uploadedPapers[key]) return false;
         // inside a coordinator's merged FULL PAPER of this section
         const cover = (data.fullCover || {})[`${norm(exam.cls)}|${norm(exam.sec)}`];
-        return !(cover && (cover.has('*') || cover.has(norm(exam.sub))));
+        if (cover && (cover.has('*') || cover.has(norm(exam.sub)))) return false;
+        // a paper made from teacher parts: its own row below says which parts are missing
+        return !(data.partsGroups || []).some(x => x.secs.some(s => norm(s.cls) === norm(exam.cls) && norm(s.sec) === norm(exam.sec)) && (x.g.subjects || []).some(su => norm(su) === norm(exam.sub)));
     });
+    // teacher-parts papers not joined yet (or joining failed): pending, with the same status as Exam Mapping
+    const pendingParts = (data.partsGroups || []).filter(x => !(x.b && (x.b.status === 'ready' || x.b.status === 'manual')));
 
     // Check missing answer keys for groups
     const groupsList = Object.values(window._masterUploadGroups || {});
@@ -3509,7 +3533,7 @@ function renderMasterUploadGroups() {
                         <span class="font-black text-slate-800 text-xs uppercase">Class ${t.cls} • Sec ${t.sec}</span>
                         <span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase ml-2">${t.sub}</span>
                     </div>
-                    <button onclick="removeSingleTargetFromMaster('${g.groupKey}', '${t.docId}')" class="text-rose-500 hover:text-rose-700 hover:bg-rose-50 px-2 py-1 rounded text-[9px] font-black uppercase transition-colors" title="Unlink this subject from this batch">✕ Unlink</button>
+                    ${g.parts ? '' : `<button onclick="removeSingleTargetFromMaster('${g.groupKey}', '${t.docId}')" class="text-rose-500 hover:text-rose-700 hover:bg-rose-50 px-2 py-1 rounded text-[9px] font-black uppercase transition-colors" title="Unlink this subject from this batch">✕ Unlink</button>`}
                 </div>
             `).join('');
 
@@ -3530,19 +3554,24 @@ function renderMasterUploadGroups() {
                                     ? `<span class="bg-violet-600 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">📝 Optional paper · ${mdEsc((g.optional.subjects || [])[0] || '')} · ${mdOptCount(g.optional)} student(s)${g.optional.paperType === 'SUBJECTIVE' ? ' · ✍️ Subjective' : ''}</span>`
                                     : g.optSub
                                     ? `<span class="bg-amber-500 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">🎯 Optional subject · ${mdEsc(g.optSub.optionalSubject)}${g.optSub.paperType === 'SUBJECTIVE' ? ' · ✍️ Subjective' : ''}</span>`
+                                    : g.parts
+                                    ? `<span class="bg-violet-600 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">📦 Joined from teacher parts · ${mdEsc(g.sharedGroupCode)}</span>`
                                     : `<span class="bg-blue-50 text-blue-700 px-2.5 py-1 rounded-lg text-xs font-black uppercase border border-blue-200">📄 Normal paper</span>`}
                                 <span class="bg-slate-100 text-slate-800 px-2.5 py-1 rounded-lg text-xs font-black uppercase border border-slate-200">SERIES ${g.series || 'A'}</span>
                                 <span class="bg-slate-100 text-slate-600 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border border-slate-200">${(g.layout || 'A4_STANDARD').replace(/_/g, ' ')}</span>
                             </div>
                             <p class="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1.5">Uploaded by ${g.uploadedBy} • Shared across ${g.targets.length} target(s)</p>
+                            ${g.parts ? (() => { const st = MinervaParts.buildStatus(g.parts.b, (g.parts.parts || []).length); const ord = (g.parts.b && g.parts.b.order) || [];
+                                return `<div class="mt-1.5 flex flex-wrap items-center gap-1"><span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase">${mdEsc(st.text)}</span>${ord.map(o => `<span class="bg-slate-50 border border-slate-200 text-slate-700 px-1.5 py-0.5 rounded text-[9px] font-black uppercase">${mdEsc(o.subject)} Q${o.start}–${o.end}${o.by ? ' · ' + mdEsc(o.by) : ''}</span>`).join('')}</div>
+                                <p class="text-[10px] font-bold text-violet-700 mt-1">To change this paper, the teacher deletes and uploads their part again (Exam Mapping → 📄 Papers &amp; answer keys). The answer key can be edited here.</p>`; })() : ''}
                         </div>
                         <div class="flex items-center gap-2 flex-wrap">
                             ${links.join('')}
                             ${akLinkHtml}
-                            ${g.qpPath ? `<span class="inline-flex items-center gap-1 bg-indigo-50 border border-indigo-200 rounded-lg px-1.5 py-1"><select id="rep-layout-${g.groupKey}" class="bg-transparent text-[10px] font-black text-indigo-700 outline-none" title="Print format for the new PDF">
+                            ${g.qpPath && !g.parts ? `<span class="inline-flex items-center gap-1 bg-indigo-50 border border-indigo-200 rounded-lg px-1.5 py-1"><select id="rep-layout-${g.groupKey}" class="bg-transparent text-[10px] font-black text-indigo-700 outline-none" title="Print format for the new PDF">
                                 ${[['A4_STANDARD','A4'],['A3_BOOKLET','A3 booklet'],['A5_BOOKLET','A5 booklet'],['A4_HALF_SPLIT','A4 half split']].map(([v,l]) => `<option value="${v}" ${(g.layout || 'A4_STANDARD') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
                                 <button onclick="replaceMasterUploadPdf('${g.groupKey}')" class="text-indigo-700 hover:text-indigo-900 text-[10px] font-black uppercase" title="Put a new PDF in place of this one. The answer key stays.">🔁 Replace PDF</button></span>` : ''}
-                            <button onclick="deleteMasterUploadBatch('${g.groupKey}')" class="bg-rose-50 border border-rose-200 text-rose-600 hover:bg-rose-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm font-black">🗑️ Destroy Full Batch</button>
+                            ${g.parts ? '' : `<button onclick="deleteMasterUploadBatch('${g.groupKey}')" class="bg-rose-50 border border-rose-200 text-rose-600 hover:bg-rose-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm font-black">🗑️ Destroy Full Batch</button>`}
                         </div>
                     </div>
                     <div>
@@ -3568,6 +3597,23 @@ function renderMasterUploadGroups() {
                 <td class="p-3"><span class="bg-rose-100 text-rose-700 border border-rose-300 px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest animate-pulse">❌ Missing Paper PDF</span></td>
             </tr>
         `).join('');
+    }
+
+    if (pendingParts.length > 0) {
+        missingRowsHtml += pendingParts.map(x => {
+            const st = MinervaParts.buildStatus(x.b, x.parts.length);
+            const subs = ((x.b && x.b.order && x.b.order.length) ? x.b.order.map(o => o.subject) : (x.g.subjects || []).map(norm));
+            const got = new Set(x.parts.map(p => norm(p.subject)));
+            return `
+            <tr class="border-b border-slate-100 hover:bg-slate-50">
+                <td class="p-3 font-black text-slate-800 text-xs">${mdEsc([...new Set(x.secs.map(s => s.cls))].join(', '))}</td>
+                <td class="p-3 font-black text-slate-600 text-xs">Sec ${mdEsc(x.secs.map(s => s.sec).join(', '))}</td>
+                <td class="p-3 text-xs"><div class="font-black text-violet-700 uppercase">📦 ${mdEsc(x.g.combinedCode)}</div>
+                    <div class="flex flex-wrap gap-1 mt-1">${subs.map(su => `<span class="px-1.5 py-0.5 rounded text-[9px] font-black uppercase border ${got.has(norm(su)) ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'}">${got.has(norm(su)) ? '✅' : '❌'} ${mdEsc(su)}</span>`).join('')}</div></td>
+                <td class="p-3"><span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest">${mdEsc(st.text)}</span>
+                    <div class="text-[9px] font-bold text-slate-400 mt-1">Teachers upload their subject · the portal joins it</div></td>
+            </tr>`;
+        }).join('');
     }
 
     if (missingOptional.length > 0) {
@@ -3731,7 +3777,7 @@ function renderMasterUploadGroups() {
             </div>
         </div>
     </div>
-    <script src="answer-key-editor.js?v=9"></script>
+    <script src="answer-key-editor.js?v=10"></script>
     <script src="paper-extra.js?v=2"></script>
     <script src="omr-check.js?v=19"></script>
     <script src="exam-index.js?v=2"></script>

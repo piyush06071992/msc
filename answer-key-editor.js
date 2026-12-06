@@ -127,6 +127,7 @@
                 </div>
             </div>
             <div class="p-4 bg-white border-t border-slate-200 shrink-0">
+                <button type="button" onclick="akDownloadExcel()" id="btn-ak-excel" class="w-full mb-2 py-3 bg-white border-2 border-emerald-500 text-emerald-700 hover:bg-emerald-50 rounded-xl font-black uppercase text-xs tracking-widest hidden">⬇️ Download answer key (Excel)</button>
                 <button onclick="saveAnswerKey()" id="btn-save-ak" class="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black uppercase text-xs tracking-widest shadow-md transition-all active:scale-95 hidden">💾 Save Answer Key to Database</button>
             </div>
         </div>
@@ -156,8 +157,10 @@ function akBranches(group) {
     return list.length ? list : [String(activeCenter || 'GHUMARWIN').toUpperCase()];
 }
 
-function viewAnswerKeyModal(groupKey) {
-    const akData = window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null;
+async function viewAnswerKeyModal(groupKey) {
+    let akData = window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null;
+    // one key per paper group: what the evaluator uses (exam_answer_keys) is laid over this upload's copy
+    if (akData && window.PaperPublish) try { akData = await PaperPublish.withMaster(db, akData); } catch (e) { }
     if (!akData || !akData.answers) return alert("No answer key found for this batch.");
 
     let uniqueMap = new Map();
@@ -207,7 +210,8 @@ function viewAnswerKeyModal(groupKey) {
         <div class="bg-white rounded-[2rem] w-full max-w-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
             <div class="p-4 bg-amber-500 text-white font-black uppercase text-sm flex justify-between items-center shrink-0">
                 <span>View Saved Answer Key (Question Number-Wise)</span>
-                <button onclick="document.getElementById('ak-viewer-modal').remove(); openAnswerKeyModal('${groupKey}'); setTimeout(() => { const w = document.getElementById('ak-edit-wrap'); if (w) { w.open = true; w.scrollIntoView({ block: 'start' }); } }, 300);" class="ml-auto mr-2 bg-white text-amber-700 hover:bg-amber-50 px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">✏️ Edit</button>
+                <button onclick="akViewExcel('${groupKey}')" class="ml-auto bg-white text-emerald-700 hover:bg-emerald-50 px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">⬇️ Excel</button>
+                <button onclick="document.getElementById('ak-viewer-modal').remove(); openAnswerKeyModal('${groupKey}'); setTimeout(() => { const w = document.getElementById('ak-edit-wrap'); if (w) { w.open = true; w.scrollIntoView({ block: 'start' }); } }, 300);" class="ml-2 mr-2 bg-white text-amber-700 hover:bg-amber-50 px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">✏️ Edit</button>
                 <button onclick="document.getElementById('ak-viewer-modal').remove()" class="bg-amber-600 hover:bg-rose-500 w-8 h-8 rounded-full text-white font-black flex items-center justify-center">✕</button>
             </div>
             <div class="p-6 overflow-y-auto custom-scroll bg-slate-50 flex-1">
@@ -215,6 +219,17 @@ function viewAnswerKeyModal(groupKey) {
             </div>
         </div>
     `;
+}
+
+async function akViewExcel(groupKey) {
+    let k = window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null;
+    if (!k || !window.MinervaParts) return alert('No answer key found for this batch.');
+    if (window.PaperPublish) try { k = await PaperPublish.withMaster(db, k); } catch (e) { }
+    const g = (window._masterUploadGroups || {})[groupKey] || {};
+    const ranges = (k.subjectRanges || []).map(r => ({ subject: r.subject, start: r.from ?? r.start, end: r.to ?? r.end }));
+    if (!ranges.length && g.parts && g.parts.b && g.parts.b.order) g.parts.b.order.forEach(o => ranges.push({ subject: o.subject, start: o.start, end: o.end }));
+    const name = [g.sharedGroupCode || [...new Set((g.targets || []).map(t => t.sub))].join(' '), 'Series ' + (g.series || 'A'), akDate()].filter(Boolean).join(' ');
+    MinervaParts.keyExcel('Answer key ' + name, [{ name: 'Answer key', answers: k.answers, ranges }]);
 }
 
 async function deleteAnswerKey(groupKey) {
@@ -322,6 +337,7 @@ async function akOpen(group, saved, opts) {
     document.getElementById('ak-excel-config').classList.add('hidden');
     document.getElementById('ak-preview-box').classList.add('hidden');
     document.getElementById('btn-save-ak').classList.add('hidden');
+    document.getElementById('btn-ak-excel').classList.add('hidden');
     window._loadedWorkbook = null;
     window._tempGlobalAnswers = null;
     document.getElementById('ak-omr-box').classList.add('hidden');
@@ -341,8 +357,21 @@ async function akOpen(group, saved, opts) {
         else Object.keys(saved.answers).forEach(q => { flat[parseInt(q)] = String(saved.answers[q]).trim().toUpperCase(); });
         window._tempGlobalAnswers = flat;
         akAfterParse(flat, saved);
+        document.getElementById('btn-ak-excel').classList.remove('hidden');
         if (!ro) document.getElementById('btn-save-ak').classList.remove('hidden');
     }
+}
+
+// the key as it stands in the window (saved key, or the Excel / edits not saved yet) as an Excel file
+function akDownloadExcel() {
+    const ans = window._tempGlobalAnswers || {};
+    if (!Object.keys(ans).length || !window.MinervaParts) return alert('No answer key to download.');
+    const notes = {};
+    const mark = (id, txt) => { const el = document.getElementById(id); if (el && el.value.trim()) akParseRanges(el.value).forEach(q => { notes[q] = notes[q] ? notes[q] + ', ' + txt : txt; }); };
+    try { mark('ak-bonus-all', 'Bonus to everyone'); mark('ak-bonus-att', 'Bonus if attempted'); mark('ak-drop', 'Dropped'); } catch (e) { }
+    const g = window._currentAkGroup || {};
+    const name = [g.sharedGroupCode || (g.subjects || []).join(' ') || ((g.targets || [])[0] || {}).sub || '', akDate()].filter(Boolean).join(' ');
+    MinervaParts.keyExcel('Answer key ' + name, [{ name: 'Answer key', answers: ans, ranges: akSubjRows.map(r => ({ subject: r.subject, start: r.from, end: r.to })), notes: Object.keys(notes).length ? notes : null }]);
 }
 
 function closeAnswerKeyModal() {

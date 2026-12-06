@@ -22,11 +22,11 @@
     <script src="paper-mapping-view.js?v=3"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="answer-key-editor.js?v=9"></script>
+    <script src="answer-key-editor.js?v=10"></script>
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-publish.js?v=1"></script>
-    <script src="paper-parts.js?v=9"></script>
+    <script src="paper-parts.js?v=10"></script>
     <script src="paper-group-engine.js?v=5"></script>
     <script src="syllabus-view.js?v=1"></script>
     <script>
@@ -2332,9 +2332,10 @@ function renderAssignedPaperCard(r, index, totalCards) {
         }
         function teBuildLine(b) {
             if (!b) return '';
-            if (b.status === 'ready') return `<div class="text-[10px] font-black text-emerald-700 mt-1.5">📦 Whole paper ready: all subjects joined (${b.pages} pages)</div>`;
-            if (b.status === 'waiting' && (b.missing || []).length) return `<div class="text-[10px] font-black text-amber-700 mt-1.5">📦 Whole paper waits for: ${b.missing.join(', ')}</div>`;
-            return '';
+            // the same words as Exam Mapping and Manage Uploads (MinervaParts.buildStatus)
+            const st = MinervaParts.buildStatus(b, (b.order || []).filter(o => o.uploaded).length);
+            const col = { ready: 'text-emerald-700', manual: 'text-sky-700', error: 'text-rose-700', waiting: 'text-amber-700', none: 'text-slate-500' }[st.tone];
+            return `<div class="text-[10px] font-black ${col} mt-1.5">📦 Whole paper: ${teEsc(st.text)}</div>`;
         }
         function teNiceDate(iso) { return iso ? new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' }) : ''; }
         // the teacher's own uploaded answer key (read-only): answers, marks, and the number in the whole paper once joined
@@ -2371,9 +2372,12 @@ function renderAssignedPaperCard(r, index, totalCards) {
                     <div class="font-black text-slate-800 text-sm">${teEsc(s.answers[q])}</div></div>`).join('')}</div>
                 ${master ? `<div class="mt-3 text-[10px] font-black text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">ℹ️ The exam office has edited this paper's key (e.g. bonus or corrected question). Results use their key.</div>` : ''}
                 <div class="mt-3 text-[10px] font-bold text-slate-500">Wrong answer? Upload a corrected PDF before the deadline, or ask the exam office after it.</div>
+                <button type="button" id="te-key-xl" class="mt-3 block text-center w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-[11px]">⬇️ Download answer key (Excel)</button>
                 ${s.url ? `<a href="${s.url}" target="_blank" class="mt-3 block text-center w-full py-2.5 rounded-xl bg-slate-800 text-white font-black uppercase tracking-widest text-[11px]">📄 Open my PDF</a>` : ''}
             </div>`;
             document.body.appendChild(m);
+            m.querySelector('#te-key-xl').onclick = () => MinervaParts.keyExcel(`Answer key ${P.r.subject} ${P.d.combinedCode || ''}`,
+                [{ name: P.r.subject, subject: teUp(P.r.subject), answers: s.answers, marking: mk, shift }]);
         }
         function teUploadPart(id) {
             const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'application/pdf';
@@ -3254,6 +3258,33 @@ async function loadExamMappingData() {
                 items: packets.map(p => ({ subject: p.subject, text: p.syllabus, label: `${p.className} · ${p.section}${multi ? ' (' + teBranchName(p.branch) + ')' : ''}` }))
             });
         }
+        // HOD: the answer key of this subject, one sheet per paper it is in (with the number in the whole paper once joined)
+        async function teHodKeyExcel(btn) {
+            const row = btn.closest('.mapping-row-item'), packets = teRowPackets(row);
+            const sub = teUp(row.getAttribute('data-subject') || ''), mv = document.getElementById('map-view-date'), dates = [...new Set(packets.map(p => p.date).concat(mv ? [mv.value] : []).filter(Boolean))];
+            const secs = new Set(packets.map(p => `${String(p.branch || '').toUpperCase()}|${teUp(p.className)}|${teUp(p.section)}`));
+            if (!sub || !dates.length) return alert('No exam date on this row.');
+            const old = btn.textContent; btn.disabled = true; btn.textContent = '⏳';
+            try {
+                const sheets = [];
+                for (const date of dates) {
+                    const [ps, gs] = await Promise.all([db.collection('paper_parts').where('date', '==', date).get(), db.collection('admin_paper_groups').where('date', '==', date).get()]);
+                    const groups = {}; gs.forEach(d => { groups[d.id] = d.data(); });
+                    for (const d of ps.docs) {
+                        const x = d.data();
+                        if (teUp(x.subject) !== sub || !x.answers || !Object.keys(x.answers).length) continue;
+                        const pgId = x.paperGroupId || MinervaParts.pgIdOf(date, x.groupKey), g = groups[pgId];
+                        if (g && !(g.sectionKeys || []).some(k => secs.has(String(k).split('|').map((v, i) => i ? teUp(v) : String(v).toUpperCase()).join('|')))) continue;
+                        let b = null; try { const bd = await db.collection('paper_builds').doc(pgId).get(); b = bd.exists ? bd.data() : null; } catch (e) { }
+                        const o = b && b.status === 'ready' ? (b.order || []).find(r => r.subject === sub) : null;
+                        sheets.push({ name: (x.combinedCode || date).slice(-31), subject: sub, answers: x.answers, marking: x.marking, shift: o ? o.start - (Number(x.start) || 1) : null });
+                    }
+                }
+                if (!sheets.length) alert('No answer key uploaded yet for ' + sub + ' in this paper.');
+                else MinervaParts.keyExcel(`Answer key ${sub} ${dates.join(' ')}`, sheets);
+            } catch (e) { alert('Could not read the answer key: ' + e.message); }
+            btn.disabled = false; btn.textContent = old;
+        }
         function teMapToggleAll(open) { document.querySelectorAll('#exam-mapping-table-container details.te-map-grp').forEach(d => { d.open = open; }); }
         function teRenderMappingRows(finalRows) {
             const container = document.getElementById('exam-mapping-table-container');
@@ -3303,6 +3334,7 @@ async function loadExamMappingData() {
                         <div class="code-cell flex items-center gap-1.5">
                             <input type="text" maxlength="99" class="w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold uppercase tracking-wider text-teal-800 code-input" value="${teEsc(r.shortCode)}" title="Exam name / short code">
                             <button type="button" onclick="copyShortCode(this)" title="Copy short code" class="shrink-0 bg-teal-600 hover:bg-teal-500 text-white w-9 h-9 rounded-lg font-black text-sm flex items-center justify-center">📋</button>
+                            <button type="button" onclick="teHodKeyExcel(this)" title="Answer key of this subject (uploaded by the teacher) as Excel" class="shrink-0 bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-300 h-9 px-2.5 rounded-lg font-black text-[10px] uppercase whitespace-nowrap">⬇️ Key</button>
                             <button type="button" onclick="teViewSyllabus(this)" title="View the syllabus of every section in this paper" class="shrink-0 bg-white hover:bg-teal-50 text-teal-700 border border-teal-300 h-9 px-2.5 rounded-lg font-black text-[10px] uppercase flex items-center gap-1 whitespace-nowrap">👁 Syllabus</button>
                         </div>
                         <div class="grid grid-cols-3 gap-1.5" title="Paper setter: branch → department → person">

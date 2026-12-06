@@ -327,5 +327,63 @@
         return until;
     }
 
-    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf };
+    // the joined paper's state in words: the same text on Exam Mapping, Manage Uploads and the teacher card
+    // b = paper_builds doc (or null), uploaded = number of parts uploaded
+    function buildStatus(b, uploaded) {
+        uploaded = uploaded || 0;
+        if (b && b.status === 'ready') return { tone: 'ready', text: `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}` };
+        if (b && b.status === 'manual') return { tone: 'manual', text: '✋ Full paper uploaded by hand (parts not used)' };
+        if (b && b.status === 'error') return { tone: 'error', text: '⚠️ Joining failed' + (b.reason ? ': ' + b.reason : '') };
+        if (b && b.status === 'waiting') {
+            const n = (b.order || []).length;
+            return { tone: 'waiting', text: `⏳ ${uploaded}/${n || '?'} parts${(b.missing || []).length ? ' · missing ' + b.missing.join(', ') : ''}${(b.outdated || []).length ? ' · re-upload ' + b.outdated.join(', ') : ''}${!n && b.reason ? ' · ' + b.reason : ''}` };
+        }
+        if (uploaded) return { tone: 'waiting', text: `⏳ ${uploaded} part(s) uploaded` };
+        return { tone: 'none', text: '📦 Parts: none uploaded yet' };
+    }
+    // answers can be flat {"1":"A"} or (old keys) by subject {"PHYSICS":{"1":"A"}}
+    function flatAnswers(a) {
+        const out = {}; a = a || {};
+        const first = Object.keys(a)[0];
+        if (first !== undefined && isNaN(parseInt(first, 10))) Object.values(a).forEach(m => Object.keys(m || {}).forEach(q => { out[parseInt(q, 10)] = m[q]; }));
+        else Object.keys(a).forEach(q => { out[parseInt(q, 10)] = a[q]; });
+        return out;
+    }
+    // answer key as an Excel file. Column A = question, B = answer (the answer-key upload reads the same layout).
+    // sheets: [{ name, answers, ranges: [{subject, start, end}], shift (part → whole paper), marking, bonus, drop }]
+    function keyExcel(fileName, sheets) {
+        if (!g.XLSX) { alert('Excel library not loaded. Refresh the page and try again.'); return false; }
+        const wb = g.XLSX.utils.book_new(), used = new Set();
+        (sheets || []).forEach((s, i) => {
+            const ans = flatAnswers(s.answers);
+            const qs = Object.keys(ans).map(Number).filter(n => n > 0).sort((a, b) => a - b);
+            const subOf = (q) => { const r = (s.ranges || []).find(r => q >= Number(r.start || r.from) && q <= Number(r.end || r.to)); return r ? r.subject : (s.subject || ''); };
+            const hasShift = s.shift !== undefined && s.shift !== null;
+            const head = ['Q No', 'Answer', 'Subject', 'Type'];
+            if (hasShift) head.push('Q No in whole paper');
+            if (s.marking) head.push('Marks if correct', 'Minus if wrong');
+            if (s.notes) head.push('Note');
+            const rows = [head];
+            qs.forEach(q => {
+                let a = String(ans[q] == null ? '' : ans[q]).trim(); if (/^[a-d]$/.test(a)) a = a.toUpperCase();
+                const isNum = !/^[A-Da-d]$/.test(a) && a !== '';
+                const row = [q, isNum && /^-?\d+(\.\d+)?$/.test(a) ? Number(a) : a, subOf(q), isNum ? 'Numeric' : 'MCQ'];
+                if (hasShift) row.push(q + Number(s.shift));
+                if (s.marking) row.push(Number(s.marking.correct ?? 4), Number(isNum ? (s.marking.wrongNum ?? s.marking.wrong ?? 0) : (s.marking.wrong ?? 1)));
+                if (s.notes) row.push(s.notes[q] || '');
+                rows.push(row);
+            });
+            const ws = g.XLSX.utils.aoa_to_sheet(rows);
+            ws['!cols'] = head.map((h, k) => ({ wch: k === 2 ? 14 : Math.max(8, h.length + 2) }));
+            let name = String(s.name || ('Key ' + (i + 1))).replace(/[\\\/\?\*\[\]:]/g, '-').slice(0, 31) || 'Key';
+            while (used.has(name)) name = name.slice(0, 28) + '_' + (i + 1);
+            used.add(name);
+            g.XLSX.utils.book_append_sheet(wb, ws, name);
+        });
+        if (!wb.SheetNames.length) { alert('No answer key to download.'); return false; }
+        g.XLSX.writeFile(wb, String(fileName || 'answer_key').replace(/[\\\/\?\*\[\]:"<>|]/g, '-') + '.xlsx');
+        return true;
+    }
+
+    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, buildStatus, flatAnswers, keyExcel };
 })(window);
