@@ -312,6 +312,34 @@ async function donorPart(fs, date, groupKey, subject, pg) {
     return best;
 }
 
+// ONE UPLOAD PER HOD CLUBBING: the HOD's code of a subject (subExams[subject].shortCode) can be in several live
+// papers (another subject clubbed a section differently, so the sections end up in two papers). The teacher uploads
+// once; every other live paper with the same code uses that upload (a copy that follows it: new version, delete).
+const codeOf = (pg, subject) => String((((pg && pg.subExams) || {})[up(subject)] || {}).shortCode || "").trim();
+async function sharedDonor(fs, date, groupKey, subject, pg) {
+    const code = codeOf(pg, subject);
+    if (!code) return null;
+    const snap = await fs.collection("paper_parts").where("date", "==", date).where("subject", "==", up(subject)).get();
+    let best = null;
+    for (const d of snap.docs) {
+        const x = d.data();
+        if (!x.storagePath || x.copiedFrom || x.groupKey === groupKey) continue;      // only a teacher's own upload is a source
+        const og = await fs.collection("admin_paper_groups").doc(pgIdOf(date, x.groupKey)).get();
+        if (!og.exists || og.data().superseded || codeOf(og.data(), subject) !== code) continue;
+        if (!best || (x.uploadedAt || 0) > (best.uploadedAt || 0)) best = { id: d.id, ...x };
+    }
+    return best;
+}
+// the other live papers of this date that use the same HOD code for this subject (they share the upload)
+async function siblingGroups(admin, date, groupKey, subject) {
+    const fs = admin.firestore();
+    const me = await fs.collection("admin_paper_groups").doc(pgIdOf(date, groupKey)).get();
+    const code = me.exists ? codeOf(me.data(), subject) : "";
+    if (!code) return [];
+    const snap = await fs.collection("admin_paper_groups").where("date", "==", date).get();
+    return snap.docs.map((d) => d.data()).filter((g) => !g.superseded && g.groupKey && g.groupKey !== groupKey && codeOf(g, subject) === code).map((g) => g.groupKey);
+}
+
 // ---------- one paper group ----------
 async function buildGroup(admin, date, groupKey) {
     const fs = admin.firestore(), bucket = admin.storage().bucket();
@@ -334,16 +362,25 @@ async function buildGroup(admin, date, groupKey) {
         pattern = same.docs.map((d) => d.data()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     }
     if (!pattern) return status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) });
-    // a subject without a part here: the part uploaded for an older clubbing of these sections is used again
+    // a subject without the teacher's own upload here uses: the same HOD paper's upload in another live paper,
+    // else the part uploaded for an older clubbing of these sections. A copy follows its source (new version / delete).
     const order = (pattern.order || []).map(up);
     for (const sub of order) {
-        if (parts[sub]) continue;
-        const d = await donorPart(fs, date, groupKey, sub, pg);
-        if (!d) continue;
+        const own = parts[sub];
+        if (own && !own.copiedFrom) continue;                       // the teacher uploaded for this paper itself
+        const d = (await sharedDonor(fs, date, groupKey, sub, pg)) || (await donorPart(fs, date, groupKey, sub, pg));
+        const cid = partIdOf(date, groupKey, sub);
+        if (!d) {
+            if (own) {                                              // its source was deleted: this paper waits again
+                await fs.collection("paper_parts").doc(cid).set({ storagePath: "", url: "", answers: {}, count: 0, copiedAt: Date.now(), deletedAt: Date.now() }, { merge: true });
+                delete parts[sub];
+            }
+            continue;
+        }
+        if (own && own.copiedFrom === d.id && own.storagePath === d.storagePath && (own.version || 0) === (d.version || 0)) continue;   // up to date
         const { id: did, history, ...rest } = d;
         const copy = { ...rest, groupKey, paperGroupId: pgId, combinedCode: pg.combinedCode, className: pg.className || rest.className || "", subjects: pg.subjects || rest.subjects || [],
-            copiedFrom: did, copiedAt: Date.now(), unlockedUntil: 0 };
-        const cid = partIdOf(date, groupKey, sub);
+            copiedFrom: did, copiedAt: Date.now(), unlockedUntil: 0, deletedAt: 0 };
         await fs.collection("paper_parts").doc(cid).set(copy);
         parts[sub] = { id: cid, ...copy };
     }
@@ -452,4 +489,4 @@ async function buildGroup(admin, date, groupKey) {
     return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp });
 }
 
-module.exports = { buildGroup, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
