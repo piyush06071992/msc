@@ -13,6 +13,7 @@
 //   setup   { staffId, setupToken, newPassword } -> { ok, authEmail, staffId }
 //   forgot  { identifier }                    -> emails a 6-digit code to the staff member's real email { sentTo (masked) }
 //   resetWithCode { identifier, code, newPassword } -> { ok, authEmail, staffId }
+//   google  {} + header Authorization: Bearer <ID token of a Google sign-in> -> { ok, staffId, customToken|null }
 // Admin only (header Authorization: Bearer <Firebase ID token of an admin login>):
 //   status  {}                     -> counts
 //   migrate {}                     -> creates accounts with the CURRENT passwords (silent move)
@@ -304,6 +305,32 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         return ok({ tempPassword: temp, name: nameOf(d), login: d.email || String(d.mobile || "") });
     }
 
+    // ---------- Google sign-in: the page signs in with Google, the server finds the staff record ----------
+    // Matched on the verified Google email, ignoring capitals / spaces in the saved email (or an email
+    // kept inside the application details). Returns a sign-in token for the staff member's own account.
+    async function google(idToken) {
+        let t;
+        try { t = await auth.verifyIdToken(String(idToken || "")); } catch (e) { return fail("BAD_TOKEN", "Google sign-in expired. Please try again.", 401); }
+        if ((t.firebase || {}).sign_in_provider !== "google.com" || !t.email || t.email_verified === false) return fail("BAD_TOKEN", "Please sign in with Google again.", 401);
+        const e = normEmail(t.email);
+        let docs = (await apps().where("email", "==", e).where("status", "==", "approved").get()).docs;
+        if (!docs.length) {
+            docs = (await apps().where("status", "==", "approved").get()).docs.filter(x => {
+                const d = x.data();
+                return normEmail(d.email) === e || Object.values(d.details || {}).some(v => typeof v === "string" && normEmail(v) === e);
+            });
+        }
+        if (!docs.length) return fail("NOT_STAFF", "This Google account is not on any approved staff record. Ask the office to save this email on your record.", 404);
+        const doc = docs[0], d = doc.data();
+        if ((d.staffLockUntil || 0) > clock()) return fail("LOCKED", `Too many wrong attempts. Please try again after ${LOCK_MIN} minutes.`, 429);
+        if (d.authUid) {
+            try { const u = await auth.getUser(d.authUid); if (u.disabled) return fail("DISABLED", "This login is switched off. Please contact the office.", 403); } catch (er) { }
+        }
+        let customToken = null;
+        if (d.authUid) try { customToken = await auth.createCustomToken(d.authUid, { staff: true, staffId: doc.id }); } catch (er) { console.warn("staffAuth google: custom token", er.message); }
+        return ok({ staffId: doc.id, customToken });
+    }
+
     return async function handle(body, idToken, deadline) {
         try {
             const b = body || {};
@@ -312,6 +339,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 case "setup": return await setup(b);
                 case "forgot": return await forgot(b);
                 case "resetWithCode": return await resetWithCode(b);
+                case "google": return await google(idToken);
                 case "status": case "migrate": case "cleanup": case "reset": {
                     if (!(await adminCaller(idToken))) return fail("NOT_ADMIN", "Please log in again as admin in this browser (Admin login page), then try again.", 403);
                     if (b.action === "status") return await status();
