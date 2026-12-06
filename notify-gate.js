@@ -8,6 +8,7 @@
 //   MinervaNotify.guard(docRef, opts) -> portals: runs gate() on every open and saves the token if it changed
 (function () {
     const VAPID_KEY = "BNRj05AzoopGwYm3ruRhIu7x3xn0SrSPGKELJ7ruSZwyvx33WqQPAav0HUPi8GmbI4LbRemlxgzoWgX9EcadgW4";
+    const PUSH_CFG = { apiKey: "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ", authDomain: "shop-portal-bbbbb.firebaseapp.com", projectId: "shop-portal-bbbbb", storageBucket: "shop-portal-bbbbb.firebasestorage.app", messagingSenderId: "701377739976", appId: "1:701377739976:web:99998220272090e56e79fd" };
     const MSG_SDK = "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js";
     const ua = navigator.userAgent || "";
     const isNative = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
@@ -42,7 +43,9 @@
         await loadSdk();
         const reg = await navigator.serviceWorker.register("/firebase-messaging-sw.js");
         await navigator.serviceWorker.ready;
-        const t = await firebase.messaging().getToken({ vapidKey: VAPID_KEY, serviceWorkerRegistration: reg });
+        // own Firebase app with the full settings (some pages start Firebase without appId / sender id)
+        const app = firebase.apps.find((x) => x.name === "minerva-push") || firebase.initializeApp(PUSH_CFG, "minerva-push");
+        const t = await firebase.messaging(app).getToken({ vapidKey: VAPID_KEY, serviceWorkerRegistration: reg });
         if (!t) throw new Error("This browser did not give a notification address. Try again.");
         return t;
     }
