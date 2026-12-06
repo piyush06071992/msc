@@ -3,9 +3,11 @@
 //   Each subject teacher uploads his own part (website PDF + answer key page); the portal joins the parts
 //   of a paper group in the admin's subject order. This file holds the settings the pages share:
 //
-//   • pattern of a subject combination (class + subjects): subject order, questions per subject
-//     → start number of each subject, marks per question, duration.  Saved once in `paper_patterns`
-//     and used again for every later exam with the same class + subjects.
+//   • pattern of a subject combination (class + subjects): only the subject order (the first subject takes the
+//     title page). Saved once in `paper_patterns` and used again for every later exam with the same class + subjects.
+//     Question counts come from the uploaded parts; every teacher may number from Q1, the server renumbers when
+//     joining. Marks per question (default +4 / −1) are chosen by each teacher while uploading; the duration by the
+//     teacher of the first subject.
 //   • lock period: uploads close N working days before the exam (Sundays and staff-off holidays of
 //     the main branch's `school_holidays` are not working days). Saved in `exam_settings/paper_parts`.
 (function (g) {
@@ -45,18 +47,18 @@
         const data = {
             className: norm(className), subjects: [...new Set(subjects.map(norm))].sort(),
             subjectsKey: id.split('__')[1],
-            order: p.order.map(norm), counts: p.counts || {},
-            marksPerQ: Number(p.marksPerQ) || 0, negPerQ: Number(p.negPerQ) || 0, negNumPerQ: Number(p.negNumPerQ) || 0, duration: Number(p.duration) || 0,
+            order: p.order.map(norm),
             updatedAt: Date.now(), updatedBy: p.by || ''
         };
         await DB().collection('paper_patterns').doc(id).set(data);
         return { id, ...data };
     }
-    // a short text: "PHYSICS 1–45 · CHEMISTRY 46–90"
+    // a short text: "PHYSICS → CHEMISTRY → MATHEMATICS"
     function patternText(p) {
         if (!p || !p.order) return '';
-        return withStarts(p.order, p.counts).map(r => `${r.subject} ${r.count ? r.start + '–' + r.end : '?'}`).join(' · ');
+        return p.order.join(' → ');
     }
+    const DEFAULT_MARKING = { correct: 4, wrong: 1, wrongNum: 1 };
 
     // ---------- lock period ----------
     let settingsCache = null;
@@ -189,35 +191,47 @@
             first.forEach(r => r.words.forEach((w, i) => {
                 const hit = labels.find(([k, re]) => re.test(w.t) && !titleBoxes[k]); if (!hit) return;
                 const vals = []; for (let j = i + 1; j < r.words.length && !/:$/.test(r.words[j].t) && !/^(Duration|Total|Subject|Marks)/i.test(r.words[j].t); j++) vals.push(r.words[j]);
-                if (vals.length) titleBoxes[hit[0]] = { x0: r1(vals[0].x0), x1: r1(vals[vals.length - 1].x1), y: r1(r.y), size: r1(vals[0].size) };
+                if (vals.length) titleBoxes[hit[0]] = { x0: r1(vals[0].x0), x1: r1(vals[vals.length - 1].x1), y: r1(r.y), size: r1(vals[0].size), text: vals.map(v => v.t).join(' ') };
             }));
         }
         let footer = null;
         (rowsOf[0] || []).forEach(r => { if (!footer && r.y < 40 && /^Page\s*No/i.test(r.text)) footer = { x0: r1(r.words[0].x0), x1: r1(r.words[r.words.length - 1].x1), y: r1(r.y), size: r1(r.words[0].size) }; });
-        // question numbers printed in the paper ("Q51.")
-        const paperQs = new Set();
-        rowsOf.slice(0, firstKey).forEach(rows => rows.forEach(r => (r.text.match(/\bQ\s?(\d{1,3})\s?\./g) || []).forEach(m => paperQs.add(+m.replace(/\D/g, '')))));
+        // question numbers printed in the paper ("Q51."): their places, so the server can renumber them
+        const paperQs = new Set(), qLabels = [], seenQ = {};
+        rowsOf.slice(0, firstKey).forEach((rows, p) => rows.forEach(r => {
+            (r.text.match(/\bQ\s?(\d{1,3})\s?\./g) || []).forEach(m => paperQs.add(+m.replace(/\D/g, '')));
+            r.words.forEach(w => {
+                const m = /^Q(\d{1,3})\.$/.exec(w.t); if (!m) return;
+                const q = +m[1]; seenQ[q] = (seenQ[q] || 0) + 1;
+                qLabels.push({ p, n: q, x0: r1(w.x0), x1: r1(w.x1), y: r1(w.y), size: r1(w.size) });
+            });
+        }));
+        const durTxt = titleBoxes.duration ? String(titleBoxes.duration.text || '') : '';
         return {
-            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer,
+            pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer, qLabels, labelCounts: seenQ,
+            duration: parseInt(durTxt.replace(/[^0-9]/g, ''), 10) || 0,
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
         };
     }
-    // checks of a read part against what the admin set: [{ ok, msg }]
+    // checks of a read part: [{ ok, msg }]. want: { title, code }. Any start number is fine (the server renumbers).
     function checkPart(info, want) {
         const out = [], add = (ok, msg) => out.push({ ok, msg });
         if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again as "Assignment + Answer Key".'); return out; }
         if (!info.questionPages) add(false, 'The PDF has only the answer key page, no questions.');
         const gaps = []; for (let q = info.firstQ; q <= info.lastQ; q++) if (!(q in info.answers)) gaps.push(q);
         if (gaps.length) add(false, `Answer key has no answer for Q${gaps.slice(0, 5).join(', Q')}${gaps.length > 5 ? '…' : ''}.`);
-        if (want.start && info.firstQ !== want.start) add(false, `Your questions start at Q${info.firstQ} but must start at Q${want.start}. Download again with start number ${want.start}.`);
-        else if (want.start) add(true, `Starts at Q${want.start} ✓`);
-        if (want.count && info.count !== want.count) add(false, `Your part has ${info.count} questions; the admin set ${want.count} for this subject (Q${want.start}–Q${want.start + want.count - 1}).`);
-        else if (want.count) add(true, `${want.count} questions ✓`);
+        // every question number must be printed once in the paper, so it can be renumbered in the whole paper
+        const lc = info.labelCounts || {}, noLab = [], twice = [];
+        for (let q = info.firstQ; q <= info.lastQ; q++) { if (!lc[q]) noLab.push(q); else if (lc[q] > 1) twice.push(q); }
+        if (noLab.length) add(false, `Question number${noLab.length > 1 ? 's' : ''} Q${noLab.slice(0, 5).join(', Q')}${noLab.length > 5 ? '…' : ''} not found in the paper. Download again with "Numbered" questions.`);
+        else if (twice.length) add(false, `Q${twice.slice(0, 5).join(', Q')} appear${twice.length > 1 ? '' : 's'} twice in the paper. Check the paper on the website and download again.`);
+        else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ numbered again in the whole paper`);
         if (want.title) {
             if (!info.titled) add(false, 'Your part must have the title page (you are the first subject). Download "with title".');
             else if (want.code && String(info.examName).replace(/\s+/g, '').toUpperCase() !== String(want.code).replace(/\s+/g, '').toUpperCase())
                 add(false, `Exam Name on the title page is "${info.examName}". It must be the combined code ${want.code}: change the exam name on the website and download again.`);
             else add(true, 'Title page with the combined code ✓');
+            if (info.firstQ !== 1) add(false, `You are the first subject: your questions must start at Q1 (they start at Q${info.firstQ}). Download again with start number 1.`);
         } else if (info.titled) add(false, 'Your part must NOT have the title page (only the first subject has it). Download "without title".');
         else add(true, 'Without title ✓');
         return out;
@@ -226,7 +240,7 @@
     // ---------- saving a part (teacher, or admin for a teacher) ----------
     const partId = (date, groupKey, subject) => ('pp_' + date + '_' + groupKey + '_' + norm(subject)).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140);
     const pgIdOf = (date, groupKey) => ('pg_' + date + '_' + groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
-    // ctx: { date, groupKey, combinedCode, className, subjects, subject, shortCode, want:{start,count,title} }
+    // ctx: { date, groupKey, combinedCode, className, subjects, subject, shortCode, want:{title,code}, marking:{correct,wrong,wrongNum}, duration }
     async function savePart(ctx, file, info, who, opts) {
         opts = opts || {};
         const id = partId(ctx.date, ctx.groupKey, ctx.subject), ref = DB().collection('paper_parts').doc(id);
@@ -243,7 +257,8 @@
         const doc = {
             date: ctx.date, groupKey: ctx.groupKey, paperGroupId: pgIdOf(ctx.date, ctx.groupKey),
             combinedCode: ctx.combinedCode || '', className: ctx.className || '', subjects: ctx.subjects || [], subject: subj, shortCode: ctx.shortCode || p.shortCode || '',
-            start: ctx.want.start, count: ctx.want.count, title: !!ctx.want.title,
+            start: info.firstQ, count: info.count, title: !!ctx.want.title, qLabels: info.qLabels || [],
+            marking: cleanMarking(ctx.marking), duration: ctx.want.title ? (Number(ctx.duration) || info.duration || 0) : 0,
             pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName || '',
             titleBoxes: info.titleBoxes || {}, footer: info.footer || null,
             answers: info.answers, url, storagePath: sref.fullPath, fileName: file.name, version,
@@ -254,6 +269,11 @@
         await ref.set(doc, { merge: true });
         return { id, doc };
     }
+    function cleanMarking(m) {
+        const n = (v, d) => { const x = Math.abs(Number(v)); return isFinite(x) && String(v).trim() !== '' ? x : d; };
+        m = m || {};
+        return { correct: n(m.correct, DEFAULT_MARKING.correct) || DEFAULT_MARKING.correct, wrong: n(m.wrong, DEFAULT_MARKING.wrong), wrongNum: n(m.wrongNum, DEFAULT_MARKING.wrongNum) };
+    }
     // admin: let the teacher upload again after the lock (for some hours)
     async function unlockPart(ctx, hours, who) {
         const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject));
@@ -263,5 +283,5 @@
         return until;
     }
 
-    g.MinervaParts = { patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, unlockPart, partId, pgIdOf };
+    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, unlockPart, partId, pgIdOf };
 })(window);

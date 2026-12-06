@@ -2,7 +2,9 @@
 //
 //   trigger: any write to paper_parts/{id}  →  rebuild that paper group (date + groupKey)
 //   needs:   admin_paper_groups/{pg_date_groupKey} (combinedCode, sections) and the admin's pattern
-//            (paper_patterns: subject order, questions per subject, marks, duration)
+//            (paper_patterns: subject order only). Question counts come from the parts; every part may be numbered
+//            from Q1: its printed numbers ("Q1.") are replaced by the numbers in the whole paper. Marks per question
+//            come from each part (teacher's choice, default +4 / −1), the duration from the first subject's part.
 //   writes:  paper_builds/{pgId}            status for the admin (ready / waiting: which subjects are missing)
 //            question_papers (+ branch prefix), one doc per section, source 'parts'  → room printing uses it
 //            exam_answer_keys/{pgId}         the joined key (only while it was made by this builder)
@@ -28,9 +30,32 @@ const DEFAULT_BOXES = {
 };
 const DEFAULT_FOOTER = { x0: 280.1, x1: 315.2, y: 3.4, size: 6.7 };
 
+// marks per question of a part: the teacher's choice, else the old pattern values, else +4 / −1
+function markingOf(part, pattern) {
+    const m = part.marking || {}, n = (v, d) => (v === undefined || v === null || v === "" || !isFinite(Number(v)) ? d : Math.abs(Number(v)));
+    return { correct: n(m.correct, n(pattern.marksPerQ, 4)) || 4, wrong: n(m.wrong, n(pattern.negPerQ, 1)), wrongNum: n(m.wrongNum, n(pattern.negNumPerQ, 1)) };
+}
 function withStarts(order, counts) {
     let n = 1;
     return (order || []).map((s) => { const count = Math.max(0, parseInt((counts || {})[s], 10) || 0); const r = { subject: s, count, start: n, end: n + count - 1 }; n += count; return r; });
+}
+
+// ---------- question numbers: "Q1." of a part becomes "Q46." in the whole paper ----------
+// labels: [{ p, n, x0, x1, y, size }] read by the page (pdf.js) when the part was uploaded
+async function renumber(src, labels, offset) {
+    if (!offset || !(labels || []).length) return;
+    const font = await src.embedFont(StandardFonts.HelveticaBold), pages = src.getPages();
+    for (const l of labels) {
+        const pg = pages[l.p]; if (!pg) continue;
+        const size = l.size || 10.5, ow = Math.max(4, l.x1 - l.x0);
+        let s = Math.min(size * 1.05, size * ow / font.widthOfTextAtSize("Q" + l.n + ".", size));   // same width as the printed label
+        const txt = "Q" + (l.n + offset) + ".";
+        let w = font.widthOfTextAtSize(txt, s), x = l.x0;
+        const room = ow + 1.2, left = Math.min(5, Math.max(0, l.x0 - 14));
+        if (w > room) { const ext = Math.min(w - room, left); x = l.x0 - ext; if (w > room + ext) { s *= (room + ext) / w; w = room + ext; } }
+        pg.drawRectangle({ x: l.x0 - 0.6, y: l.y - size * 0.28, width: ow + 1.2, height: size * 1.12, color: rgb(1, 1, 1) });
+        pg.drawText(txt, { x, y: l.y, size: s, font, color: rgb(0, 0, 0) });
+    }
 }
 
 // ---------- the joined PDF ----------
@@ -49,6 +74,7 @@ async function joinParts(parts, header) {
     for (let k = 0; k < parts.length; k++) {
         const { bytes, info } = parts[k];
         const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        await renumber(src, info.qLabels, parts[k].offset || 0);
         const nq = Math.max(1, Math.min(info.questionPages || src.getPageCount() - 1, src.getPageCount()));
         const footer = info.footer || DEFAULT_FOOTER;
         for (let i = 0; i < nq; i++) {
@@ -68,7 +94,7 @@ async function joinParts(parts, header) {
                 if (k === 0 && i === 0) {                       // the title page: totals of the whole paper
                     const b = { ...DEFAULT_BOXES, ...(info.titleBoxes || {}) };
                     put(pg, header.marks, { ...b.marks, maxW: 120 }, reg);
-                    put(pg, header.duration + " mins", { ...b.duration, maxW: 110 }, reg);
+                    if (header.duration) put(pg, header.duration + " mins", { ...b.duration, maxW: 110 }, reg);
                     put(pg, header.total, { ...b.total, maxW: pg.getWidth() - b.total.x0 - 20 }, reg);
                     if (header.subjects) put(pg, header.subjects, { ...b.subject, maxW: pg.getWidth() - b.subject.x0 - 20 }, reg);
                 }
@@ -92,7 +118,7 @@ function drawHeader(pg, g, h, bold, reg, ink, fit) {
     pair("Exam Name:", h.code, left + 8, rowY(1.2), 330);
     pair("Subject:", h.subjects || "", left + 345, rowY(1.2), right - left - 353);
     pair("Marks:", h.marks, left + 8, rowY(2.2), 150);
-    pair("Duration:", h.duration + " mins", W / 2 - 60, rowY(2.2), 150);
+    pair("Duration:", h.duration ? h.duration + " mins" : "", W / 2 - 60, rowY(2.2), 150);
     pair("Total Ques:", h.total, right - 110, rowY(2.2), 102);
 }
 
@@ -120,24 +146,24 @@ async function impose(bytes, layout) {
 // ---------- the joined answer key (evaluator format, like answer-key-editor.js) ----------
 function joinedKey(rows, parts, pattern) {
     const answers = {}, structure = [];
-    const c = Number(pattern.marksPerQ) || 4, w = -Math.abs(Number(pattern.negPerQ) || 0), wn = -Math.abs(Number(pattern.negNumPerQ) || 0);
     rows.forEach((r, i) => {
-        const a = parts[i].info.answers || {};
+        const a = parts[i].info.answers || {}, off = r.start - (Number(parts[i].info.start) || r.start);
         const vals = Object.values(a).map(up);
         const digitsOnly = vals.length && vals.every((v) => /^[1-4]$/.test(v));          // key downloaded as 1 2 3 4
         for (let q = r.start; q <= r.end; q++) {
-            let v = up(a[q]);
+            let v = up(a[q - off]);
             if (digitsOnly) v = "ABCD"[+v - 1];
             answers[q] = /^\d+$/.test(v) ? String(parseInt(v, 10)) : v;
         }
     });
     const numLen = Math.max(4, ...Object.values(answers).filter((v) => !/^[A-D]$/.test(v)).map((v) => v.replace(/[^0-9]/g, "").length));
-    rows.forEach((r) => {
+    rows.forEach((r, i) => {
+        const mk0 = markingOf(parts[i].info, pattern);
         for (let q = r.start; q <= r.end; q++) {
             const t = /^[A-D]$/.test(answers[q]) ? "MCQ" : "Numeric";
-            const mk = t === "MCQ" ? { correctMarks: c, wrongMarks: w, unattemptedMarks: 0 } : { correctMarks: c, wrongMarks: wn, unattemptedMarks: 0 };
+            const mk = { correctMarks: mk0.correct, wrongMarks: -(t === "MCQ" ? mk0.wrong : mk0.wrongNum), unattemptedMarks: 0 };
             const last = structure[structure.length - 1];
-            if (last && last.end === q - 1 && last.type === t && last.subject === r.subject) last.end = q;
+            if (last && last.end === q - 1 && last.type === t && last.subject === r.subject && last.correctMarks === mk.correctMarks && last.wrongMarks === mk.wrongMarks) last.end = q;
             else structure.push({ subject: r.subject, start: q, end: q, type: t, ...mk, ...(t === "Numeric" ? { digits: numLen } : { options: 4, labels: "A,B,C,D" }) });
         }
     });
@@ -157,15 +183,23 @@ async function buildGroup(admin, date, groupKey) {
     const parts = {}; partsSnap.forEach((d) => { if (d.data().storagePath) parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });   // an "unlock only" record has no file yet
     if (!pg || !pg.combinedCode) return status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) });
 
-    const pd = await fs.collection("paper_patterns").doc(patternKey(pg.className, pg.subjects)).get();
-    if (!pd.exists) return status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) });
-    const pattern = pd.data();
-    const rows = withStarts(pattern.order, pattern.counts);
+    const pk = patternKey(pg.className, pg.subjects);
+    const pd = await fs.collection("paper_patterns").doc(pk).get();
+    let pattern = pd.exists ? pd.data() : null;
+    if (!pattern) {                                     // no order for this class: the same subjects of another class
+        const same = await fs.collection("paper_patterns").where("subjectsKey", "==", pk.split("__")[1]).get();
+        pattern = same.docs.map((d) => d.data()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+    }
+    if (!pattern) return status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) });
+    // question numbers in the whole paper: the subjects one after another, counts from the uploaded parts
+    const order = (pattern.order || []).map(up);
+    const rows = withStarts(order, Object.fromEntries(order.map((s) => [s, parts[s] ? parts[s].count : 0])));
     const missing = [], outdated = [];
     rows.forEach((r, i) => {
         const p = parts[r.subject];
         if (!p) missing.push(r.subject);
-        else if (p.start !== r.start || p.count !== r.count || !!p.title !== (i === 0)) outdated.push(r.subject);
+        else if (!!p.title !== (i === 0)) outdated.push(r.subject);                        // title page on the wrong subject
+        else if ((Number(p.start) || 0) !== r.start && !(p.qLabels || []).length) outdated.push(r.subject);   // old upload: numbers cannot be changed
     });
     const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}`;
     const unpublish = async () => {
@@ -200,9 +234,10 @@ async function buildGroup(admin, date, groupKey) {
 
     const ordered = rows.map((r) => parts[r.subject]);
     const loaded = [];
-    for (const p of ordered) { const [bytes] = await bucket.file(p.storagePath).download(); loaded.push({ bytes, info: p }); }
+    for (let i = 0; i < ordered.length; i++) { const p = ordered[i]; const [bytes] = await bucket.file(p.storagePath).download(); loaded.push({ bytes, info: p, offset: rows[i].start - (Number(p.start) || rows[i].start) }); }
     const total = rows.reduce((a, r) => a + r.count, 0);
-    const header = { code: pg.combinedCode, subjects: rows.map((r) => r.subject.charAt(0) + r.subject.slice(1).toLowerCase()).join(", "), marks: total * (Number(pattern.marksPerQ) || 4), duration: pattern.duration || "", total };
+    const marks = rows.reduce((a, r, i) => a + r.count * markingOf(ordered[i], pattern).correct, 0);
+    const header = { code: pg.combinedCode, subjects: rows.map((r) => r.subject.charAt(0) + r.subject.slice(1).toLowerCase()).join(", "), marks, duration: (ordered[0] && ordered[0].duration) || pattern.duration || "", total };
     const joined = await joinParts(loaded, header);
     const layout = joined.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";
     const printBytes = await impose(joined.bytes, layout);
@@ -253,4 +288,4 @@ async function buildGroup(admin, date, groupKey) {
     return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: total, keyState, builtAt: stamp });
 }
 
-module.exports = { buildGroup, joinParts, impose, joinedKey, withStarts, patternKey, pgIdOf };
+module.exports = { buildGroup, joinParts, impose, joinedKey, withStarts, patternKey, pgIdOf, renumber, markingOf };
