@@ -844,11 +844,25 @@ const rebuildParts = async (date, groupKey) => {
         await admin.firestore().collection("paper_builds").doc(partsBuild.pgIdOf(date, groupKey)).set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now() }, { merge: true });
     }
 };
+const partsCleanup = require("./parts-cleanup");
+// only the history / cleanup marks changed (written by the cleanup itself): nothing to build
+const onlyHousekeeping = (a, b) => {
+    const skip = new Set(["history", "prunedAt", "filesDeletedAt", "url"]);
+    const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+    return [...keys].every((k) => skip.has(k) || JSON.stringify((a || {})[k]) === JSON.stringify((b || {})[k]));
+};
 exports.paperPartsBuild = onDocumentWritten(partsOpts("paper_parts/{id}"), async (event) => {
     const before = event.data.before.exists ? event.data.before.data() : null, after = event.data.after.exists ? event.data.after.data() : null;
     if (after && after.copiedFrom && !before) return;          // copied by the builder itself (a part used again)
+    if (before && after && onlyHousekeeping(before, after)) return;
+    if (after && after.filesDeletedAt) return;                 // an old exam whose files were cleaned up: never rebuilt
     if (after) await rebuildParts(after.date, after.groupKey);
     if (before && (!after || before.date !== after.date || before.groupKey !== after.groupKey)) await rebuildParts(before.date, before.groupKey);
+    // storage: keep the latest two versions of this part; once in a while remove files of exams over 30 days old
+    try {
+        if (after && after.version && (!before || before.version !== after.version)) await partsCleanup.prunePart(admin, event.params.id, after);
+        await partsCleanup.cleanOldParts(admin);
+    } catch (e) { console.error("parts cleanup", e); }
 });
 exports.paperPartsPatternChanged = onDocumentWritten(partsOpts("paper_patterns/{id}"), async (event) => {
     const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
