@@ -238,6 +238,27 @@
         });
         pgDocs.forEach(d => { if (!used.has(d.id) && !d.superseded) writes.push({ id: d.id, data: { superseded: true, supersededAt: Date.now() } }); });
 
+        // a fully mapped paper (every subject has its HOD code) gets its record and combined code by itself:
+        // no coordinator needed. Same record the old coordinator save made (id pg_<date>_<groupKey>).
+        groups.forEach(g => {
+            if (g.status !== 'ready') return;
+            if (g.saved) {
+                if (!g.saved.combinedCode) { const cc = combinedCodeOf(g, date, secCodeMap); writes.push({ id: g.saved.id, data: { combinedCode: cc } }); g.saved.combinedCode = cc; }
+                return;
+            }
+            const id = ('pg_' + date + '_' + g.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
+            const doc = {
+                date, groupKey: g.groupKey, className: g.className, branches: Array.from(g.branchSet), sectionKeys: g.sectionKeys,
+                subjects: Array.from(g.subjectSet), fingerprint: g.fingerprint, combinedCode: combinedCodeOf(g, date, secCodeMap),
+                examType: g.examType || 'EXAM', mode: g.mode || 'Offline', subExams: g.isOptPaper ? {} : subExamsOf(g),
+                skipOptional: g.skipOptional || [], skipBySection: g.skipBySection || {},
+                ...(g.optionalSubject ? { optionalSubject: g.optionalSubject, paperType: 'OBJECTIVE', maxMarks: 0 } : {}),
+                timestamp: Date.now(), superseded: false, autoCreated: true
+            };
+            writes.push({ id, data: doc });
+            g.saved = { id, ...doc }; g.savedDocId = id;
+        });
+
         groups.forEach(g => {
             const s = g.saved || {};
             Object.assign(g, {
