@@ -172,13 +172,22 @@ function writeTitle(pg, b, h, f, ink, white) {
         txt = latin(txt);
         const lab = box.lab || { x0: box.x0 - 50, x1: box.x0 - 4.6, size: box.size, text: "" };
         const R = box.x1, gap = Math.max(3, box.x0 - lab.x1), ls = lab.size || box.size, lw = lab.text ? f.bold.widthOfTextAtSize(latin(lab.text), ls) : 0;
+        // room on the right: up to the page margin when the value ended there, else only a little (e.g. "Series: A" follows)
+        const W = pg.getWidth(), limit = R >= W - 45 ? Math.max(R, W - 36) : R + 8;
+        const v0 = f.reg.widthOfTextAtSize(txt, box.size || 12);
+        if (box.x0 + v0 <= limit) {                    // fits where the old value started: the label stays as it is
+            cover(box.x0, R, box);
+            pg.drawText(txt, { x: box.x0, y: box.y, size: box.size || 12, font: f.reg, color: ink });
+            return;
+        }
         let s = box.size || 12;
-        while (s > 7 && R - f.reg.widthOfTextAtSize(txt, s) - gap - lw < minX) s -= 0.25;
+        while (s > 7 && limit - f.reg.widthOfTextAtSize(txt, s) - gap - lw < minX) s -= 0.25;
         const vw = f.reg.widthOfTextAtSize(txt, s);
-        if (R - vw >= box.x0 - 0.5 || !lab.text) { cover(Math.min(box.x0, R - vw), R, box); pg.drawText(txt, { x: R - vw, y: box.y, size: s, font: f.reg, color: ink }); return; }
-        cover(Math.min(lab.x0, R - vw - gap - lw), R, box);
-        pg.drawText(txt, { x: R - vw, y: box.y, size: s, font: f.reg, color: ink });
-        pg.drawText(latin(lab.text), { x: R - vw - gap - lw, y: box.y, size: ls, font: f.bold, color: ink });
+        if (!lab.text) { cover(Math.min(box.x0, limit - vw), R, box); pg.drawText(txt, { x: limit - vw, y: box.y, size: s, font: f.reg, color: ink }); return; }
+        // longer value: it ends at the limit and the label moves left next to it
+        cover(Math.min(lab.x0, limit - vw - gap - lw), Math.max(R, limit), box);
+        pg.drawText(txt, { x: limit - vw, y: box.y, size: s, font: f.reg, color: ink });
+        pg.drawText(latin(lab.text), { x: limit - vw - gap - lw, y: box.y, size: ls, font: f.bold, color: ink });
     };
     const subjLab = (b.subject && b.subject.lab ? b.subject.lab.x0 : (b.subject ? b.subject.x0 - 50 : pg.getWidth() - 160));
     const codeEnd = left(b.name, h.code, subjLab - 16);
