@@ -1,0 +1,207 @@
+// notify-gate.js — "notifications must be ON" check for the login pages and the portals.
+// Works the same in the Android app (Capacitor) and in any browser (Chrome on Android, Safari home-screen app on iPhone/iPad, computers).
+//
+//   MinervaNotify.gate({ soft })      -> Promise<{ ok, token, platform, warning? }>
+//       shows a full-screen card until notifications are on for this device (soft: a "Skip for now" link too).
+//       Devices that cannot do notifications at all (old iPhone, Firefox on iPhone, ...) get a red warning and go through.
+//   MinervaNotify.save(docRef)        -> stores this device's token on the person's record (keeps every device)
+//   MinervaNotify.guard(docRef, opts) -> portals: runs gate() on every open and saves the token if it changed
+(function () {
+    const VAPID_KEY = "BNRj05AzoopGwYm3ruRhIu7x3xn0SrSPGKELJ7ruSZwyvx33WqQPAav0HUPi8GmbI4LbRemlxgzoWgX9EcadgW4";
+    const MSG_SDK = "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js";
+    const ua = navigator.userAgent || "";
+    const isNative = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+    const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isAndroid = /Android/i.test(ua);
+    const standalone = () => window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+    const inApp = /FBAN|FBAV|Instagram|WhatsApp|Line\/|Snapchat|; wv\)|GSA\//i.test(ua);
+    const iosVer = (() => { const m = ua.match(/OS (\d+)_(\d+)/); return m ? +m[1] + (+m[2]) / 100 : 0; })();
+    let token = null, platform = "";
+
+    // ---------- what kind of device is this ----------
+    function kind() {
+        if (isNative()) return "app";
+        if (isIOS) {
+            if (inApp) return "inapp";
+            if (iosVer && iosVer < 16.04) return "unsupported";          // Apple added web notifications in iOS 16.4
+            if (!/Safari/i.test(ua) || /CriOS|FxiOS|EdgiOS/i.test(ua)) return standalone() ? "web" : "ios-browser";
+            return standalone() ? "web" : "ios-safari";
+        }
+        if (inApp) return "inapp";
+        if (!("Notification" in window) || !("serviceWorker" in navigator) || !window.isSecureContext) return "unsupported";
+        return "web";
+    }
+
+    function loadSdk() {
+        if (firebase.messaging) return Promise.resolve();
+        return new Promise((res, rej) => { const s = document.createElement("script"); s.src = MSG_SDK; s.onload = res; s.onerror = () => rej(new Error("Could not load the notification service. Check the internet.")); document.head.appendChild(s); });
+    }
+
+    // ---------- browser ----------
+    async function webToken() {
+        await loadSdk();
+        const reg = await navigator.serviceWorker.register("/firebase-messaging-sw.js");
+        await navigator.serviceWorker.ready;
+        const t = await firebase.messaging().getToken({ vapidKey: VAPID_KEY, serviceWorkerRegistration: reg });
+        if (!t) throw new Error("This browser did not give a notification address. Try again.");
+        return t;
+    }
+
+    // ---------- Android app ----------
+    function nativePush() { return window.Capacitor.Plugins.PushNotifications; }
+    function nativeToken() {
+        const P = nativePush();
+        return new Promise(async (res, rej) => {
+            const t = setTimeout(() => rej(new Error("The app did not register for notifications. Check the internet and try again.")), 15000);
+            try {
+                await P.addListener("registration", (x) => { clearTimeout(t); res(x.value); });
+                await P.addListener("registrationError", (e) => { clearTimeout(t); rej(new Error((e && e.error) || "Registration failed")); });
+                await P.register();
+            } catch (e) { clearTimeout(t); rej(e); }
+        });
+    }
+    async function nativeState() { try { return (await nativePush().checkPermissions()).receive; } catch (e) { return "denied"; } }
+
+    // state: 'granted' | 'prompt' | 'denied'
+    async function state() {
+        const k = kind();
+        if (k === "app") { const s = await nativeState(); return s === "granted" ? "granted" : (s === "denied" ? "denied" : "prompt"); }
+        if (k !== "web") return k;
+        return Notification.permission === "granted" ? "granted" : (Notification.permission === "denied" ? "denied" : "prompt");
+    }
+
+    async function getToken() {
+        if (token) return token;
+        if (kind() === "app") { token = await nativeToken(); platform = "Android App"; }
+        else { token = await webToken(); platform = (isIOS ? "iPhone/iPad" : isAndroid ? "Android" : "Computer") + " browser" + (standalone() ? " (home screen)" : ""); }
+        try { localStorage.setItem("minervaPushToken", token); } catch (e) { }
+        return token;
+    }
+
+    // ---------- the full-screen card ----------
+    const CSS = `#mn-gate{position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.92);display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+#mn-gate .bx{background:#fff;color:#0f172a;border-radius:22px;max-width:420px;width:100%;padding:24px 22px;box-shadow:0 20px 60px rgba(0,0,0,.4);max-height:92vh;overflow:auto}
+#mn-gate .ic{font-size:44px;text-align:center;line-height:1}
+#mn-gate h2{font-size:19px;font-weight:900;text-align:center;margin:10px 0 6px}
+#mn-gate p{font-size:14px;color:#475569;text-align:center;margin:0 0 14px;line-height:1.45}
+#mn-gate ol{font-size:14px;color:#1e293b;margin:0 0 16px;padding-left:22px;line-height:1.6}
+#mn-gate ol li{margin-bottom:6px}#mn-gate b{color:#0f172a}
+#mn-gate .btn{display:block;width:100%;border:0;border-radius:14px;padding:14px;font-size:15px;font-weight:900;cursor:pointer;margin-top:8px}
+#mn-gate .go{background:#2563eb;color:#fff}#mn-gate .go:disabled{opacity:.6}
+#mn-gate .alt{background:#f1f5f9;color:#334155}
+#mn-gate .skip{background:none;color:#64748b;font-size:12px;font-weight:700;text-decoration:underline;padding:8px}
+#mn-gate .err{background:#fef2f2;color:#b91c1c;border-radius:12px;padding:10px 12px;font-size:13px;font-weight:700;margin-top:10px;display:none}
+#mn-gate .warn{background:#fef2f2;border:2px solid #fecaca}
+#mn-gate .k{display:inline-block;background:#e2e8f0;border-radius:6px;padding:0 6px;font-weight:800}`;
+
+    function steps(k) {
+        if (k === "ios-safari") return { ic: "📲", t: "Add Minerva to your Home Screen", p: "On iPhone and iPad, notifications work only from the Home Screen icon.",
+            ol: ["Tap the <b>Share</b> button <span class='k'>⬆︎</span> (bottom of Safari, or top on iPad).", "Scroll and tap <b>Add to Home Screen</b>, then <b>Add</b>.", "Close Safari and open <b>Minerva</b> from the new icon on your Home Screen.", "Sign in there and tap <b>Allow</b> when asked."] };
+        if (k === "ios-browser") return { ic: "🧭", t: "Open this page in Safari", p: "On iPhone and iPad only Safari can add Minerva to the Home Screen.",
+            ol: ["Tap <b>Copy link</b> below.", "Open <b>Safari</b>, paste the link and open it.", "Then tap Share <span class='k'>⬆︎</span> → <b>Add to Home Screen</b>."], copy: true };
+        if (k === "inapp") return { ic: "🌐", t: "Open in " + (isIOS ? "Safari" : "Chrome"), p: "This page was opened inside another app (WhatsApp, Instagram…). Notifications do not work there.",
+            ol: isIOS ? ["Tap <b>Copy link</b> below.", "Open <b>Safari</b> and paste the link."] : ["Tap <b>Open in Chrome</b> below.", "If nothing happens: tap the <b>⋮</b> menu → <b>Open in Chrome</b>."], copy: true, chrome: !isIOS };
+        if (k === "denied-app") return { ic: "🔕", t: "Notifications are blocked", p: "Turn them on in the phone settings, then come back.",
+            ol: ["Open phone <b>Settings</b> → <b>Apps</b> → <b>Minerva</b>.", "Tap <b>Notifications</b> and switch it <b>On</b>.", "Come back here and tap <b>Check again</b>."] };
+        if (k === "denied") return { ic: "🔕", t: "Notifications are blocked", p: "This browser was told to block Minerva. It cannot ask again, so please switch it on yourself.",
+            ol: isIOS ? ["Open iPhone <b>Settings</b> → <b>Notifications</b> → <b>Minerva</b>.", "Switch on <b>Allow Notifications</b>.", "Come back and tap <b>Check again</b>."]
+                : isAndroid ? ["Tap the <b>🔒</b> (or <b>⚙︎</b>) left of the web address at the top.", "Tap <b>Permissions</b> → <b>Notifications</b> → <b>Allow</b>.", "If you don't see it: Chrome <b>⋮</b> → Settings → Site settings → Notifications → Minerva → Allow.", "Tap <b>Check again</b>."]
+                : ["Click the <b>🔒</b> left of the web address.", "Set <b>Notifications</b> to <b>Allow</b>.", "Click <b>Check again</b>."] };
+        return { ic: "🔔", t: "Turn on notifications", p: "Minerva sends exam, timetable and notice alerts to this device. Tap the button, then tap <b>Allow</b>.", ol: [] };
+    }
+
+    function open(k, soft) {
+        let el = document.getElementById("mn-gate");
+        if (!document.getElementById("mn-gate-css")) { const s = document.createElement("style"); s.id = "mn-gate-css"; s.textContent = CSS; document.head.appendChild(s); }
+        if (!el) { el = document.createElement("div"); el.id = "mn-gate"; document.body.appendChild(el); }
+        const s = steps(k), ask = k === "prompt";
+        el.innerHTML = `<div class="bx"><div class="ic">${s.ic}</div><h2>${s.t}</h2><p>${s.p}</p>${s.ol.length ? `<ol>${s.ol.map(x => `<li>${x}</li>`).join("")}</ol>` : ""}
+            ${ask ? `<button class="btn go" data-a="allow">🔔 Turn on notifications</button>` : ""}
+            ${s.chrome ? `<button class="btn go" data-a="chrome">Open in Chrome</button>` : ""}
+            ${s.copy ? `<button class="btn alt" data-a="copy">📋 Copy link</button>` : ""}
+            ${(k === "denied" || k === "denied-app") ? `<button class="btn go" data-a="check">🔄 Check again</button>` : ""}
+            <div class="err"></div>
+            ${soft ? `<button class="btn skip" data-a="skip">Skip for now</button>` : ""}</div>`;
+        return el;
+    }
+    function close() { const el = document.getElementById("mn-gate"); if (el) el.remove(); }
+
+    function warnUnsupported() {
+        return new Promise((res) => {
+            const el = open("prompt", false);
+            el.querySelector(".bx").classList.add("warn");
+            el.querySelector(".bx").innerHTML = `<div class="ic">⚠️</div><h2>This device cannot get notifications</h2>
+                <p>${isIOS ? "Please update the iPhone/iPad to iOS 16.4 or newer and open Minerva in Safari." : "Please use <b>Chrome</b> (Android / computer) for alerts."}<br><br>You can still sign in, but <b>you will miss exam, timetable and notice alerts</b> on this device.</p>
+                <button class="btn alt" data-a="ok">I understand — continue</button>`;
+            el.querySelector("[data-a=ok]").onclick = () => { close(); res(); };
+        });
+    }
+
+    // ---------- main ----------
+    let running = null;
+    function gate(opts) { return running || (running = run(opts || {}).finally(() => { running = null; })); }
+    async function run({ soft }) {
+        const k0 = kind();
+        if (k0 === "unsupported") { await warnUnsupported(); return { ok: false, warning: "unsupported" }; }
+        let st = await state();
+        if (st === "granted") {
+            try { return { ok: true, token: await getToken(), platform }; }
+            catch (e) { console.warn("[notify] token", e); st = "prompt"; }
+        }
+        return new Promise((resolve) => {
+            const draw = (k) => {
+                const el = open(k === "denied" && k0 === "app" ? "denied-app" : k, soft);
+                const err = el.querySelector(".err");
+                const say = (m) => { err.textContent = m; err.style.display = "block"; };
+                const done = async () => {
+                    try { const t = await getToken(); close(); resolve({ ok: true, token: t, platform }); }
+                    catch (e) { say(e.message || String(e)); }
+                };
+                el.querySelectorAll("[data-a]").forEach((b) => b.onclick = async () => {
+                    const a = b.dataset.a;
+                    if (a === "skip") { close(); return resolve({ ok: false, skipped: true }); }
+                    if (a === "copy") { try { await navigator.clipboard.writeText(location.href); b.textContent = "✅ Link copied"; } catch (e) { prompt("Copy this link:", location.href); } return; }
+                    if (a === "chrome") { location.href = "intent://" + location.host + location.pathname + location.search + "#Intent;scheme=https;package=com.android.chrome;end"; return; }
+                    b.disabled = true;
+                    if (a === "allow") {
+                        let r;
+                        if (k0 === "app") { try { r = (await nativePush().requestPermissions()).receive; } catch (e) { r = "denied"; } }
+                        else { try { r = await Notification.requestPermission(); } catch (e) { r = Notification.permission; } }
+                        if (r === "granted") { b.textContent = "Saving…"; return done(); }
+                        b.disabled = false;
+                        return draw(r === "denied" ? "denied" : "prompt");
+                    }
+                    if (a === "check") {
+                        const s = await state();
+                        if (s === "granted") { b.textContent = "Saving…"; return done(); }
+                        b.disabled = false;
+                        if (k0 === "web" && s === "denied") return say("Still blocked. If you have switched it on, the page will reload now.") || setTimeout(() => location.reload(), 1500);
+                        return draw(s);
+                    }
+                });
+            };
+            draw(st);
+        });
+    }
+
+    // keep every device: fcmTokens (list) + fcmToken (latest one, for older code)
+    async function save(docRef, r) {
+        r = r || { token, platform };
+        if (!docRef || !r || !r.token) return;
+        const F = firebase.firestore.FieldValue;
+        await docRef.update({ fcmTokens: F.arrayUnion(r.token), fcmToken: r.token, tokenUpdatedAt: Date.now(), pushPlatform: r.platform || "" });
+        try { localStorage.setItem("minervaPushSaved:" + docRef.path, r.token); } catch (e) { }
+    }
+
+    // portals: check on every open; save only when the token is new for this person
+    async function guard(docRef, opts) {
+        const r = await gate(opts);
+        if (r.ok && docRef) {
+            let last = null; try { last = localStorage.getItem("minervaPushSaved:" + docRef.path); } catch (e) { }
+            if (last !== r.token) save(docRef, r).catch((e) => console.warn("[notify] save", e));
+        }
+        return r;
+    }
+
+    window.MinervaNotify = { gate, save, guard, kind, state };
+})();
