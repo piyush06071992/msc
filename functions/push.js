@@ -15,6 +15,8 @@
 //   Called by notify-gate.js when the groups or the phone address change. No database use.
 const SITE = "https://minervaacademy.web.app/";
 const TOPIC_RE = /^(st|su)_[A-Za-z0-9_]{1,100}$/;
+// alerts of these kinds go to the quieter "General updates" type; everything else is "Important alerts"
+const GENERAL_RE = /^(HOLIDAY|EVENT|SYLLABUS|NOTICE_GENERAL)/;
 const up = (x) => String(x == null ? "" : x).toUpperCase().trim();
 const low = (x) => String(x == null ? "" : x).toLowerCase().trim();
 const code = (x) => up(x).replace(/[^A-Z0-9_]/g, "_");
@@ -69,10 +71,13 @@ async function sendOutbox(admin, d) {
         });
     }
 
+    // Look: Minerva figure (white, tinted indigo) and an alert type — "Important" pops up on screen, "General" is quieter.
+    // Phones on app 2.2 or older do not have these yet and simply show the plain alert.
+    const channelId = GENERAL_RE.test(String(d.kind || "")) ? "minerva_general" : "minerva_important";
     const msg = (extra) => Object.assign({
         notification: { title, body },
-        webpush: { headers: { Urgency: "high" }, fcmOptions: { link } },
-        android: { priority: "high", notification: { sound: "default" } },
+        webpush: { headers: { Urgency: "high" }, fcmOptions: { link }, notification: { icon: SITE + "logo.png", badge: SITE + "notification-icon.png" } },
+        android: { priority: "high", notification: { sound: "default", icon: "ic_stat_minerva", color: "#4F46E5", channelId } },
         data: { link, kind: cut(d.kind, 40) }
     }, extra);
 
