@@ -8,6 +8,7 @@
    <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="push-send.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-storage-compat.js"></script>
@@ -2259,6 +2260,7 @@ let chStartStr = rows[0]?.chapterStartDate; let chStart = chStartStr ? new Date(
                 
                await getCollection("lesson_planners").doc(currentUploadId).update(updatePayload);
                 await bumpPlannerVersion();
+                if (unlockState) await plannerUnlockPush([currentUploadId]);
                 alert(`Planner successfully ${actionStr}ed!`);
                 await loadAllData();
                 // Refresh the modal to show the new button state
@@ -2270,6 +2272,29 @@ let chStartStr = rows[0]?.chapterStartDate; let chStart = chStartStr ? new Date(
             }
         }
 // --- GLOBAL UNLOCK ENGINE ---
+        // Phone alert to the teacher when the admin unlocks their planner (no extra reads: uses what the page has loaded)
+        function plannerTeacher(id) {
+            const p = planners.find(x => x.id === id) || globalUnlockRequests.find(x => x.id === id) || {};
+            const norm = (str) => (str || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+            let cls = "", sec = "", sub = "";
+            const st = structureData.find(x => id.startsWith(x.id + '_'));
+            if (st) { cls = st.className; sec = st.sectionName; const part = id.substring(st.id.length + 1); sub = (st.subjects || []).find(s => s.replace(/\s+/g, '_') === part) || part.replace(/_/g, ' '); }
+            let email = p.requestedByEmail || "";
+            const who = p.requestedBy || (p.lastSaveLog ? p.lastSaveLog.user : "");
+            if (!email && who) { const m = staffList.find(x => norm(x.name) === norm(who) || norm(x.email) === norm(who)); if (m) email = m.email; }
+            if (!email && st) { const t = timetableData.find(t => norm(t.className) === norm(cls) && norm(t.section) === norm(sec) && norm(t.subject) === norm(sub) && t.teacherEmail); if (t) email = t.teacherEmail; }
+            return { email, label: [cls && sec ? cls + "-" + sec : cls, sub].filter(Boolean).join(" ") };
+        }
+        async function plannerUnlockPush(ids) {
+            if (!window.MinervaPush) return;
+            const byEmail = new Map();
+            ids.forEach(id => { const t = plannerTeacher(id); if (t.email) { if (!byEmail.has(t.email)) byEmail.set(t.email, []); byEmail.get(t.email).push(t.label); } });
+            for (const [email, labels] of byEmail) {
+                await MinervaPush.send({ kind: "PLANNER_UNLOCK", title: "🔓 Lesson planner unlocked",
+                    body: (labels.filter(Boolean).join(", ") || "Your planner") + " — open it and update within 24 hours.",
+                    link: "teacher-lesson-planner.html", emails: [email] });
+            }
+        }
         let globalUnlockRequests = [];
 
 async function fetchGlobalUnlockRequests() {
@@ -2387,6 +2412,7 @@ async function fetchGlobalUnlockRequests() {
                     lockHistory: firebase.firestore.FieldValue.arrayUnion(`Unlocked by Admin on ${todayStr} (Valid 24h)`)
                 });
                 await bumpPlannerVersion();
+                await plannerUnlockPush([reqId]);
                 document.getElementById(`unlock-req-${reqId}`).remove();
                 
                 // Remove from local array
@@ -2430,6 +2456,7 @@ async function fetchGlobalUnlockRequests() {
                 
 await batch.commit(); 
                 await bumpPlannerVersion();
+                await plannerUnlockPush(globalUnlockRequests.map(r => r.id));
                 alert("All requests approved successfully!");
                 closeModal('global-unlock-modal');
                 fetchGlobalUnlockRequests(); 
