@@ -19,6 +19,10 @@
     const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const localIso = (d) => { const x = d || new Date(); return new Date(x.getTime() - x.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
     const depts = (s) => String(s || '').split(',').map(up).filter(Boolean);
+    // class / section in a tolerant form ("Class 12th" = "12", "S-27 (+2-JEE Adv)" = "S272JEEADV"), so a small spelling
+    // difference between Class & Section and the student's record still delivers the notice
+    const nCls = (x) => { const v = up(x).replace(/[^A-Z0-9]/g, '').replace(/^CLASS/, ''); const m = v.match(/^(\d+)(TH|ST|ND|RD)?$/); return m ? m[1] : v; };
+    const nSec = (x) => up(x).replace(/[^A-Z0-9]/g, '');
 
     // ---------- who receives it ----------
     // audience: { branches:[..], staff:{ mode:'NONE'|'ALL'|'CHOOSE', depts:[..], persons:[{email,name}] },
@@ -33,8 +37,8 @@
         }
         if (su.mode === 'ALL') br.forEach(b => k.add('SU|ALL|' + b));
         if (su.mode === 'CHOOSE') {
-            (su.classes || []).forEach(c => { const [b, cl] = String(c).split('|'); k.add('SU|C|' + code(b) + '|' + up(cl)); });
-            (su.sections || []).forEach(s => { const [b, cl, se] = String(s).split('|'); k.add('SU|S|' + code(b) + '|' + up(cl) + '|' + up(se)); });
+            (su.classes || []).forEach(c => { const [b, cl] = String(c).split('|'); k.add('SU|C|' + code(b) + '|' + up(cl)); k.add('SU|c|' + code(b) + '|' + nCls(cl)); });
+            (su.sections || []).forEach(s => { const [b, cl, se] = String(s).split('|'); k.add('SU|S|' + code(b) + '|' + up(cl) + '|' + up(se)); k.add('SU|s|' + code(b) + '|' + nCls(cl) + '|' + nSec(se)); });
         }
         (extraEmails || []).forEach(e => e && k.add('ST|P|' + low(e)));
         return [...k];
@@ -49,9 +53,11 @@
     // a student: { center, className, section, additionalSections:[..] }
     function studentKeys(s) {
         const b = code(s.center || 'GHUMARWIN'), k = new Set(['SU|ALL|' + b]);
-        const add = (cl, se) => { if (!cl) return; k.add('SU|C|' + b + '|' + up(cl)); if (se) k.add('SU|S|' + b + '|' + up(cl) + '|' + up(se)); };
+        const add = (cl, se) => { if (!cl) return; k.add('SU|c|' + b + '|' + nCls(cl)); if (se) k.add('SU|s|' + b + '|' + nCls(cl) + '|' + nSec(se));
+            k.add('SU|C|' + b + '|' + up(cl)); if (se) k.add('SU|S|' + b + '|' + up(cl) + '|' + up(se)); };
         add(s.className, s.section);
-        (s.additionalSections || []).forEach(x => { if (typeof x === 'string') { const p = x.split(/[|\-]/); add(p.length > 1 ? p[0] : s.className, p.length > 1 ? p[1] : x); } else if (x) add(x.className || s.className, x.section || x.sectionName); });
+        // extra sections are section names of the student's own class ("CLASS|SECTION" also accepted)
+        (s.additionalSections || []).forEach(x => { if (typeof x === 'string') { const p = x.split('|'); add(p.length > 1 ? p[0] : s.className, p.length > 1 ? p[1] : x); } else if (x) add(x.className || s.className, x.section || x.sectionName); });
         return [...k].slice(0, 30);
     }
 
@@ -81,7 +87,7 @@
     // ---------- portal: my notices (one query, kept 5 minutes in this tab) ----------
     async function forMe(db, keys, opts) {
         const o = opts || {}, ck = 'minervaNotices|' + keys.join(',');
-        if (!o.force) { try { const c = JSON.parse(sessionStorage.getItem(ck) || 'null'); if (c && Date.now() - c.at < 5 * 60000) return c.list; } catch (e) { } }
+        if (!o.force) { try { const c = JSON.parse(sessionStorage.getItem(ck) || 'null'); if (c && Date.now() - c.at < 2 * 60000) return c.list; } catch (e) { } }
         const snap = await db.collection(COLL).where('keys', 'array-contains-any', keys.slice(0, 30)).get();
         const list = sort(snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(n => isLive(n)));
         try { sessionStorage.setItem(ck, JSON.stringify({ at: Date.now(), list })); } catch (e) { }
@@ -166,6 +172,14 @@
         return new File([blob], file.name.replace(/\.(png|webp|jpe?g)$/i, '') + '.jpg', { type: 'image/jpeg' });
     }
 
-    g.MinervaNotices = { COLL, WEEK, keysFor, staffKeys, studentKeys, endOfDay, isExpired, isLive, defaultExpiry, sort, forMe, forget,
+    // meeting points: 'ALL' = everyone sees them before the meeting; 'LIVE' = the admin shows them one by one during
+    // the meeting (pointsShown = how many are shown so far). After the meeting day all are shown.
+    function visiblePoints(n) {
+        const pts = n.points || [];
+        if (n.pointsMode !== 'LIVE' || (n.date && n.date < localIso())) return { list: pts, hidden: 0, live: false };
+        const k = Math.max(0, Math.min(pts.length, Number(n.pointsShown) || 0));
+        return { list: pts.slice(0, k), hidden: pts.length - k, live: true };
+    }
+    g.MinervaNotices = { COLL, visiblePoints, WEEK, keysFor, staffKeys, studentKeys, endOfDay, isExpired, isLive, defaultExpiry, sort, forMe, forget,
         ack, myAck, localAck, setActionDone, myActions, PRI, KIND, t12, niceDate, whenText, placeText, isImage, shrinkImage, esc, up, code, low, localIso, depts };
 })(typeof window !== 'undefined' ? window : globalThis);

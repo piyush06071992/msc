@@ -23,7 +23,7 @@
         const isNew = !a && (Date.now() - (n.createdAt || 0)) < 3 * 86400000;
         const imgs = (n.attachments || []).filter(N.isImage), docs = (n.attachments || []).filter(x => !N.isImage(x));
         const myActs = o.isStaff ? (n.actions || []).filter(x => N.low(x.email) === N.low(o.email)) : [];
-        const pts = n.points || [];
+        const vp = N.visiblePoints(n), pts = vp.list, allPts = (n.points || []).length;
         let buttons = '';
         if (n.ackMode === 'SEEN' && !a) buttons = `<button data-ack="SEEN" data-id="${n.id}" class="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase shadow-sm">👍 Got it</button>`;
         if (n.ackMode === 'RSVP' && o.isStaff) buttons = `<button data-ack="ATTEND" data-id="${n.id}" class="${a && a.status === 'ATTEND' ? 'bg-emerald-600 text-white' : 'bg-white text-emerald-700 border border-emerald-300'} px-3 py-1.5 rounded-lg text-[10px] font-black uppercase shadow-sm">✅ I'll attend</button>
@@ -40,7 +40,11 @@
             <div class="font-black text-slate-900 text-sm uppercase leading-tight mt-1">${esc(n.title)}</div>
             <div class="text-[11px] font-bold text-slate-600 mt-0.5">${meet ? '🕒 ' : ''}${esc(N.whenText(n))}${N.placeText(n) ? ' · 📍 ' + esc(N.placeText(n)) : ''}${n.host && n.host.name ? ' · 🎤 ' + esc(n.host.name) : ''}</div>
             ${n.body ? `<p class="text-[12px] font-semibold text-slate-700 mt-1.5 whitespace-pre-line">${esc(n.body)}</p>` : ''}
-            ${pts.length ? `<details class="mt-1.5" ${pts.length <= 3 ? 'open' : ''}><summary class="text-[10px] font-black uppercase text-sky-700 cursor-pointer">📝 ${pts.length} point(s)</summary><ol class="list-decimal pl-5 mt-1 space-y-0.5 text-[12px] font-bold text-slate-800">${pts.map(p => `<li>${esc(p)}</li>`).join('')}</ol></details>` : ''}
+            ${allPts ? `<div class="mt-1.5 bg-sky-50 border border-sky-200 rounded-xl p-2">
+                <div class="flex items-center justify-between gap-2"><span class="text-[10px] font-black uppercase text-sky-700">📝 ${vp.live ? `${pts.length} of ${allPts} point(s) shown` : `${allPts} point(s)`}</span>
+                <button data-points="${n.id}" class="bg-sky-600 hover:bg-sky-500 text-white px-2.5 py-1 rounded-lg text-[10px] font-black uppercase">⛶ Open points</button></div>
+                ${pts.length ? `<ol class="list-decimal pl-5 mt-1 space-y-0.5 text-[12px] font-bold text-slate-800">${pts.slice(0, 3).map(p => `<li class="truncate">${esc(p)}</li>`).join('')}</ol>${pts.length > 3 ? `<div class="text-[10px] font-bold text-slate-500 pl-1">+ ${pts.length - 3} more…</div>` : ''}` : ''}
+                ${vp.hidden ? `<div class="text-[10px] font-black text-indigo-700 mt-1">🔒 ${vp.hidden} point(s) will be shown during the meeting</div>` : ''}</div>` : ''}
             ${imgs.length ? `<div class="grid grid-cols-3 gap-1.5 mt-2">${imgs.map(x => `<a href="${esc(x.url)}" target="_blank"><img src="${esc(x.url)}" loading="lazy" alt="" class="h-20 w-full object-cover rounded-lg border border-slate-200"></a>`).join('')}</div>` : ''}
             ${docs.length ? `<div class="flex flex-wrap gap-1.5 mt-2">${docs.map(x => `<a href="${esc(x.url)}" target="_blank" class="bg-rose-50 border border-rose-200 text-rose-700 px-2 py-1 rounded-lg text-[10px] font-black">📄 ${esc(x.name)}</a>`).join('')}</div>` : ''}
             ${n.minutes ? `<div class="mt-2 bg-amber-50 border border-amber-200 rounded-xl p-2"><div class="text-[9px] font-black uppercase text-amber-700">Minutes</div><p class="text-[12px] font-semibold text-slate-700 whitespace-pre-line">${esc(n.minutes)}</p></div>` : ''}
@@ -68,6 +72,7 @@
         el.querySelectorAll('[data-ack]').forEach(b => b.onclick = () => answer(b.dataset.id, b.dataset.ack));
         el.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actionDone(b.dataset.id, b.dataset.act, b.dataset.done === '1', b));
         el.querySelectorAll('[data-all]').forEach(b => b.onclick = () => { S.all = !S.all; render(); });
+        el.querySelectorAll('[data-points]').forEach(b => b.onclick = () => { const n = S.list.find(x => x.id === b.dataset.points); if (n) openPoints(S.opts.db, n); });
         el.querySelectorAll('[data-refresh]').forEach(b => b.onclick = () => S.opts.reload && S.opts.reload());
     }
     async function answer(id, status) {
@@ -102,8 +107,38 @@
         render();
         return S;
     }
+    // the meeting points in a full window (large text). A meeting shown "one by one" updates live while it is open.
+    function openPoints(db, n0) {
+        const old = document.getElementById('nb-points-win'); if (old) old.remove();
+        const w = document.createElement('div'); w.id = 'nb-points-win';
+        w.className = 'fixed inset-0 z-[900] bg-white flex flex-col';
+        let n = n0, unsub = null;
+        const close = () => { if (unsub) unsub(); w.remove(); document.body.style.overflow = ''; };
+        const draw = () => {
+            const vp = N.visiblePoints(n);
+            w.innerHTML = `<div class="bg-sky-700 text-white px-4 sm:px-8 py-4 flex items-start justify-between gap-3 shrink-0">
+                <div class="min-w-0"><div class="text-[10px] font-black uppercase tracking-widest text-sky-200">📝 Meeting points${vp.live ? ' · shown one by one' : ''}</div>
+                <div class="font-black text-lg sm:text-2xl uppercase leading-tight">${esc(n.title)}</div>
+                <div class="text-[11px] sm:text-xs font-bold text-sky-100 mt-0.5">${esc(N.whenText(n))}${N.placeText(n) ? ' · 📍 ' + esc(N.placeText(n)) : ''}${n.host && n.host.name ? ' · 🎤 ' + esc(n.host.name) : ''}</div></div>
+                <button data-x="1" class="bg-white/20 hover:bg-rose-500 w-10 h-10 rounded-full font-black text-lg shrink-0">✕</button></div>
+              <div class="flex-1 overflow-y-auto px-4 sm:px-8 py-5"><div class="max-w-3xl mx-auto space-y-3">
+                ${n.body ? `<p class="text-base font-semibold text-slate-600 whitespace-pre-line">${esc(n.body)}</p>` : ''}
+                ${vp.list.map((p, i) => `<div class="flex gap-3 items-start bg-sky-50 border-2 ${vp.live && i === vp.list.length - 1 ? 'border-sky-500 shadow-lg' : 'border-sky-100'} rounded-2xl p-4">
+                    <span class="bg-sky-600 text-white rounded-full w-9 h-9 flex items-center justify-center font-black shrink-0">${i + 1}</span>
+                    <div class="text-lg sm:text-2xl font-bold text-slate-900 leading-snug whitespace-pre-line">${esc(p)}</div></div>`).join('')}
+                ${vp.hidden ? `<div class="text-center text-sm font-black text-indigo-700 bg-indigo-50 border-2 border-dashed border-indigo-200 rounded-2xl p-4">⏳ ${vp.hidden} more point(s) — they appear here as the meeting goes on</div>` : ''}
+                ${!(n.points || []).length ? '<div class="text-center text-slate-400 font-black uppercase">No points</div>' : ''}
+              </div></div>`;
+            w.querySelector('[data-x]').onclick = close;
+        };
+        draw();
+        document.body.appendChild(w); document.body.style.overflow = 'hidden';
+        if (N.visiblePoints(n).live && db) {
+            try { unsub = db.collection(N.COLL).doc(n.id).onSnapshot(d => { if (d.exists) { n = { id: d.id, ...d.data() }; draw(); } }); } catch (e) { }
+        }
+    }
     function showAll() { if (!S) return; S.all = true; render(); S.opts.el && S.opts.el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
     const answers = () => (S ? S.answers : {});
 
-    g.MinervaNoticeUI = { mount, showAll, answers, needsAnswer };
+    g.MinervaNoticeUI = { mount, showAll, answers, needsAnswer, openPoints };
 })(typeof window !== 'undefined' ? window : globalThis);
