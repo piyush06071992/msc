@@ -4,6 +4,7 @@
 //     The page is NOT reloaded by itself, so nothing typed on it is lost.
 //  3. Android app: an alert that arrives while the app is open on screen is shown as a banner at the top
 //     (Android does not put it in the notification bar then); tapping an alert opens its page.
+//  4. Android app 2.2+: a bar while Do Not Disturb is on ("Minerva alerts are silenced"), with a button to its setting.
 (function () {
     if ("serviceWorker" in navigator && window.isSecureContext) {
         window.addEventListener("load", () => { navigator.serviceWorker.register("/firebase-messaging-sw.js").catch(() => { }); });
@@ -58,4 +59,30 @@
         } catch (e) { }
     }
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", nativeAlerts); else nativeAlerts();
+
+    // ---------- 4. Do Not Disturb warning (app 2.2+) ----------
+    function dnd() {
+        const K = window.AndroidKiosk;
+        if (!K || typeof K.dndOn !== "function" || !document.body) return;
+        let on = false; try { on = K.dndOn(); } catch (e) { }
+        let el = document.getElementById("mn-dnd");
+        let hid = false; try { hid = sessionStorage.getItem("minervaDndHidden") === "1"; } catch (e) { }
+        if (!on || hid) { if (el) el.remove(); if (!on) try { sessionStorage.removeItem("minervaDndHidden"); } catch (e) { } return; }
+        if (el) return;
+        el = document.createElement("div");
+        el.id = "mn-dnd";
+        el.setAttribute("role", "status");
+        el.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:12px;z-index:2147483599;width:calc(100% - 24px);max-width:440px;background:#fef3c7;color:#78350f;border:2px solid #f59e0b;border-radius:16px;padding:10px 12px;font:700 13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;display:flex;gap:10px;align-items:center;box-shadow:0 8px 24px rgba(0,0,0,.2)";
+        const t = document.createElement("div"); t.style.flex = "1"; t.textContent = "🔕 Do Not Disturb is on — Minerva alerts are silenced.";
+        const b = document.createElement("button"); b.textContent = "Turn off";
+        b.style.cssText = "background:#b45309;color:#fff;border:0;border-radius:10px;padding:8px 10px;font-weight:900;font-size:12px;cursor:pointer;white-space:nowrap";
+        b.onclick = () => { try { K.openDndSettings(); } catch (e) { } };
+        const x = document.createElement("button"); x.textContent = "✕"; x.setAttribute("aria-label", "Hide");
+        x.style.cssText = "background:none;border:0;color:#92400e;font-size:15px;font-weight:900;cursor:pointer;padding:0 2px";
+        x.onclick = () => { try { sessionStorage.setItem("minervaDndHidden", "1"); } catch (e) { } el.remove(); };
+        el.append(t, b, x); document.body.appendChild(el);
+    }
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", dnd); else dnd();
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(dnd, 400); });
+    window.addEventListener("focus", () => setTimeout(dnd, 400));
 })();
