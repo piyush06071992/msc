@@ -311,7 +311,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
     async function google(idToken) {
         let t;
         try { t = await auth.verifyIdToken(String(idToken || "")); } catch (e) { return fail("BAD_TOKEN", "Google sign-in expired. Please try again.", 401); }
-        if ((t.firebase || {}).sign_in_provider !== "google.com" || !t.email || t.email_verified === false) return fail("BAD_TOKEN", "Please sign in with Google again.", 401);
+        if ((t.firebase || {}).sign_in_provider !== "google.com") return fail("BAD_TOKEN", "Please sign in with Google again.", 401);
         // compare emails loosely: capitals, spaces, invisible characters, and dots in Gmail names don't matter
         const loose = (x) => {
             let v = String(x == null ? "" : x).replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, "").toLowerCase();
@@ -319,23 +319,30 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
             if (m) v = m[1].split("+")[0].replace(/\./g, "") + "@gmail.com";
             return v;
         };
-        const e = loose(t.email);
+                // only the email Google has verified counts (other emails linked to the account are not trusted)
+        if (!t.email || t.email_verified === false) {
+            const other = (((t.firebase || {}).identities || {}).email || []).map(x => maskEmail(normEmail(x))).join(", ");
+            return fail("BAD_TOKEN", `Google did not send a verified email for this sign-in${other ? " (linked: " + other + ")" : ""}. Please try again.`, 401);
+        }
+        const mails = [normEmail(t.email)];
+        const E = new Set(mails.map(loose));
         const approved = (d) => String(d.status || "").trim().toLowerCase() === "approved";
         let scanned = 0;
-        let docs = (await apps().where("email", "==", normEmail(t.email)).where("status", "==", "approved").get()).docs;
+        let docs = [];
+        for (const m of mails) if (!docs.length) docs = (await apps().where("email", "==", m).where("status", "==", "approved").get()).docs;
         if (!docs.length) {
             // any text field holding an email, also inside nested maps / lists (old forms saved it in different places)
-            const hasEmail = (v, depth) => typeof v === "string" ? (v.includes("@") && loose(v) === e)
+            const hasEmail = (v, depth) => typeof v === "string" ? (v.includes("@") && E.has(loose(v)))
                 : (v && typeof v === "object" && depth < 4 && Object.values(v).some(x => hasEmail(x, depth + 1)));
             const snapAll = await apps().get();
             scanned = snapAll.size;
-            const all = snapAll.docs.filter(x => { const d = x.data(); return loose(d.email) === e || hasEmail(d, 0); });
+            const all = snapAll.docs.filter(x => { const d = x.data(); return E.has(loose(d.email)) || hasEmail(d, 0); });
             docs = all.filter(x => approved(x.data()));
             if (!docs.length && all.length) return fail("NOT_APPROVED", `Your staff record was found but its status is "${clean(all[0].data().status, 30) || "empty"}", not approved. Please ask the office.`, 403);
         }
         if (!docs.length) {
-            console.warn("staffAuth google: no record", { googleEmail: maskEmail(normEmail(t.email)), scanned });
-            return fail("NOT_STAFF", `This Google account (${maskEmail(normEmail(t.email))}) is not on any of the ${scanned} staff records. Ask the office to save this email on your record.`, 404);
+            console.warn("staffAuth google: no record", { googleEmails: mails.map(maskEmail), scanned, uid: t.uid });
+            return fail("NOT_STAFF", `This Google account (${mails.map(maskEmail).join(", ") || "no email"}) is not on any of the ${scanned} staff records. Ask the office to save this email on your record.`, 404);
         }
         const doc = docs[0], d = doc.data();
         if ((d.staffLockUntil || 0) > clock()) return fail("LOCKED", `Too many wrong attempts. Please try again after ${LOCK_MIN} minutes.`, 429);
