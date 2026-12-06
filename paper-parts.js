@@ -287,6 +287,20 @@
         m = m || {};
         return { correct: n(m.correct, DEFAULT_MARKING.correct) || DEFAULT_MARKING.correct, wrong: n(m.wrong, DEFAULT_MARKING.wrong), wrongNum: n(m.wrongNum, DEFAULT_MARKING.wrongNum) };
     }
+    // removes an uploaded part (paper + answer key are one PDF): the whole paper waits for a new upload.
+    // Teacher: only before the lock (or while the admin has opened it). The file stays in the history.
+    async function deletePart(ctx, who, opts) {
+        opts = opts || {};
+        const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject));
+        const prev = await ref.get(); if (!prev.exists) return false;
+        const p = prev.data();
+        if (!opts.admin) {
+            const lock = await lockInfo(ctx.date);
+            if (lock.locked && !(p.unlockedUntil > Date.now())) throw new Error('Uploads for this exam are closed. Ask the admin.');
+        }
+        await ref.delete();
+        return true;
+    }
     // admin: let the teacher upload again after the lock (for some hours)
     async function unlockPart(ctx, hours, who) {
         const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject));
@@ -296,5 +310,5 @@
         return until;
     }
 
-    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, unlockPart, partId, pgIdOf };
+    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, partId, pgIdOf };
 })(window);
