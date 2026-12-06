@@ -156,6 +156,8 @@
             if (Date.now() - at < 7 * 86400000 && await state() !== "granted") return { ok: false, skipped: true };
             if (await state() === "denied") return { ok: false, skipped: true };   // blocked on purpose on this computer: don't nag
         }
+        // Android phone with the Minerva app installed: alerts go to the app only (no double alerts, no Chrome "Unsubscribe")
+        if (await appOnThisPhone()) { await dropBrowserAlerts(); await appNote(); return { ok: false, viaApp: true }; }
         const r = await ask(soft);
         if (r.skipped && isComputer()) { try { localStorage.setItem(SKIP_KEY, String(Date.now())); } catch (e) { } }
         if (r.ok && kind() === "app") await battery(soft);
@@ -251,6 +253,62 @@
                 <button class="btn alt" data-a="done">✅ Done</button>`;
             el.querySelector("[data-a=auto]").onclick = () => { try { K.openAutostart(); } catch (e) { } };
             el.querySelector("[data-a=done]").onclick = () => { try { localStorage.setItem("minervaAutostartShown", "1"); } catch (e) { } close(); resolve(); };
+        });
+    }
+
+    // ---------- Chrome on a phone that has the Minerva app ----------
+    const APP_ID = "com.minervastudycircle.academy";
+    async function appOnThisPhone() {
+        if (!isAndroid || isNative() || !navigator.getInstalledRelatedApps) return false;
+        try { return (await navigator.getInstalledRelatedApps()).some((a) => a.id === APP_ID); } catch (e) { return false; }
+    }
+    // this browser's alert address is taken off every record it was saved on, leaves its groups and is deleted
+    async function dropBrowserAlerts() {
+        let t = null; try { t = localStorage.getItem("minervaPushToken"); } catch (e) { }
+        const paths = [];
+        try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith("minervaPushSaved:")) paths.push(k.slice(17)); } } catch (e) { }
+        if (!t && !paths.length) return;
+        try {
+            const F = firebase.firestore.FieldValue;
+            for (const p of paths) {
+                let pt = t; try { pt = localStorage.getItem("minervaPushSaved:" + p) || t; } catch (e) { }
+                if (!pt) continue;
+                const ref = firebase.firestore().doc(p), upd = { fcmTokens: F.arrayRemove(pt) };
+                const d = await ref.get().catch(() => null);
+                if (d && d.exists && d.data().fcmToken === pt) upd.fcmToken = F.delete();
+                await ref.update(upd).catch(() => { });
+            }
+        } catch (e) { }
+        try {
+            const prev = JSON.parse(localStorage.getItem("minervaPushTopics") || "{}");
+            if (prev.token && (prev.topics || []).length) await fetch(TOPICS_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: prev.token, topics: [], old: prev.topics }) }).catch(() => { });
+        } catch (e) { }
+        try {
+            if (Notification.permission === "granted") {
+                await loadSdk();
+                const reg = await navigator.serviceWorker.getRegistration("/");
+                const app = firebase.apps.find((x) => x.name === "minerva-push") || firebase.initializeApp(PUSH_CFG, "minerva-push");
+                if (reg) await firebase.messaging(app).deleteToken().catch(() => { });
+            }
+        } catch (e) { }
+        try {
+            paths.forEach((p) => { localStorage.removeItem("minervaPushSaved:" + p); localStorage.removeItem("minervaPushSavedAt:" + p); });
+            ["minervaPushToken", "minervaPushTopics"].forEach((k) => localStorage.removeItem(k));
+        } catch (e) { }
+        token = null;
+    }
+    // once per phone: say where alerts come now
+    function appNote() {
+        try { if (localStorage.getItem("minervaAppAlertsNote")) return Promise.resolve(); } catch (e) { }
+        return new Promise((resolve) => {
+            const el = open("prompt", false);
+            el.querySelector(".bx").innerHTML = `<div class="ic">📱</div><h2>Alerts now come to the Minerva app</h2>
+                <p>This phone has the Minerva app, so alerts go there (not to Chrome). Open the app and log in once if you haven't.</p>
+                <button class="btn go" data-a="app">📱 Open the app</button>
+                <button class="btn alt" data-a="ok">OK, continue here</button>`;
+            const done = () => { try { localStorage.setItem("minervaAppAlertsNote", "1"); } catch (e) { } close(); resolve(); };
+            el.querySelector("[data-a=app]").onclick = () => { try { localStorage.setItem("minervaAppAlertsNote", "1"); } catch (e) { } location.href = "intent://open" + location.pathname + location.search + "#Intent;scheme=minervaapp;package=" + APP_ID + ";end"; };
+            el.querySelector("[data-a=ok]").onclick = done;
         });
     }
 
