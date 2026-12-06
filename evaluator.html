@@ -407,6 +407,9 @@
                         <button onclick="exportResultsToExcel()" class="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center gap-2">
                             <span>📊</span> Download Excel
                         </button>
+                        <button onclick="evExportWholeDate()" id="btn-whole-date" class="bg-teal-700 hover:bg-teal-600 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center gap-2" title="Every paper of the chosen date, every branch">
+                            <span>🗂️</span> Whole date Excel
+                        </button>
                     </div>
                 </div>
 
@@ -5477,11 +5480,11 @@ const promises = subSnap.docs.map(async (doc) => {
                 // answer-sheet results: per subject Attempted / Correct / Wrong / Marks, then the totals
                 const subjects = [];
                 currentExamResults.forEach(r => Object.keys(r.subjectScores || {}).forEach(k => { if (!subjects.includes(k)) subjects.push(k); }));
-                const head = ['Rank', 'Roll No', 'Name', 'Class', 'Section', 'Attendance'];
+                const head = ['Rank', 'Branch', 'Roll No', 'Name', 'Class', 'Section', 'Attendance'];
                 subjects.forEach(su => head.push(`${su} Attempted`, `${su} Correct`, `${su} Wrong`, `${su} Marks`));
                 head.push('Total Attempted', 'Total Correct', 'Total Wrong', 'Total Marks', 'Max Marks', 'Percentage');
                 const rows = currentExamResults.map((r, i) => {
-                    const row = [i + 1, r.rollNo, r.name, r.className, r.section, r.attendanceStatus];
+                    const row = [i + 1, activeCenter, r.rollNo, r.name, r.className, r.section, r.attendanceStatus];
                     subjects.forEach(su => {
                         const b = (r.subjectBreakdown || {})[su], sc = (r.subjectScores || {})[su];
                         if (r.isCancelled) row.push('', '', '', 'CANCELLED');
@@ -5500,6 +5503,81 @@ const promises = subSnap.docs.map(async (doc) => {
             }
             const code = currentGroupData ? currentGroupData.combinedCode : "Exam";
             XLSX.writeFile(wb, `Evaluation_Results_${code}_${new Date().toISOString().slice(0,10)}.xlsx`);
+        }
+
+        // WHOLE DATE EXCEL: every result of the chosen date — every paper, every branch in the Branch list.
+        // One row per student per paper: Branch, Paper code, Roll, Name, Class, Section, per subject Attempted /
+        // Correct / Wrong / Marks, totals, %, rank in the paper (equal marks = equal rank) and rank in the class.
+        // Marks are worked out again from the saved answers with the paper's current key (same rules as the results).
+        async function evExportWholeDate() {
+            const date = document.getElementById('res-date-select').value;
+            if (!date) return alert('Choose the exam date first.');
+            const btn = document.getElementById('btn-whole-date'), label = btn.innerHTML;
+            btn.disabled = true; btn.innerHTML = '<span>⏳</span> Reading…';
+            try {
+                const branches = [...document.getElementById('res-center-select').options].map(o => o.value).filter(Boolean);
+                const pgs = (await db.collection('admin_paper_groups').where('date', '==', date).get()).docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded);
+                const scheds = {};      // schedule id -> {branch, className, section}
+                await Promise.all(branches.map(async b => {
+                    try { (await db.collection(evPrefix(b) + 'exam_schedules').where('date', '==', date).get()).forEach(d => { scheds[d.id] = { branch: b, ...d.data() }; }); } catch (e) { }
+                }));
+                const ids = [...new Set([...pgs.map(g => g.id), ...Object.keys(scheds)])];
+                if (!ids.length) return alert('No papers on this date.');
+                const subs = [];
+                for (let i = 0; i < ids.length; i += 10) (await db.collection('omr_submissions').where('groupId', 'in', ids.slice(i, i + 10)).get()).forEach(d => subs.push({ __id: d.id, ...d.data() }));
+                if (!subs.length) return alert('No results saved for this date yet.');
+                const keyIds = [...new Set(subs.map(x => x.groupId))];
+                const keys = {};
+                await Promise.all(keyIds.map(async id => { try { const k = await db.collection('exam_answer_keys').doc(id).get(); if (k.exists) keys[id] = k.data(); } catch (e) { } }));
+                const pgById = Object.fromEntries(pgs.map(g => [g.id, g]));
+                // a result saved under a section's schedule belongs to the paper group of that section
+                const pgOfSched = (sc) => pgs.find(g => !g.isExtra && !g.optionalSubject && (g.sectionKeys || []).map(k => String(k).toUpperCase()).includes(`${sc.branch}|${sc.className}|${sc.section}`.toUpperCase()));
+                const allowed = new Set(branches.map(b => String(b).toUpperCase()));
+                const rows = [], subjects = [];
+                subs.forEach(x => {
+                    const sc = scheds[x.groupId], pg = pgById[x.groupId] || (sc ? pgOfSched(sc) : null);
+                    const branch = String(x.center || (sc && sc.branch) || ((pg && (pg.sectionKeys || [])[0]) || '').split('|')[0] || '').toUpperCase();
+                    if (branch && !allowed.has(branch)) return;
+                    let st = null;
+                    const k = keys[x.groupId] || (x.answerKeyId && keys[x.answerKeyId]);
+                    if (x.isDirectImport) {
+                        const dm = (k && k.directMaxMarks) || {}, sj = {};
+                        let tot = 0, max = 0;
+                        Object.entries(x.directScores || {}).forEach(([su, m]) => { const v = Number(m) || 0; sj[String(su).toUpperCase()] = { attempted: '', correct: '', wrong: '', marks: v, max: Number(dm[su]) || '' }; tot += v; max += Number(dm[su]) || 0; });
+                        st = { subjects: sj, total: { attempted: '', correct: '', wrong: '', marks: +tot.toFixed(2), max } };
+                    } else if (k && (k.structure || []).length && x.responses && window.MinervaQ) {
+                        st = MinervaQ.stats(MinervaQ.score({ structure: k.structure, answers: k.answers, bonusConfig: k.bonusConfig, choiceRules: k.choiceRules }, x.responses, x.marksOverride || {}));
+                    } else st = x.omrStats || null;
+                    if (!st) return;
+                    Object.keys(st.subjects || {}).forEach(su => { if (!subjects.includes(su)) subjects.push(su); });
+                    rows.push({ branch, code: (pg && pg.combinedCode) || x.groupId, roll: String(x.rollNo || ''), name: x.studentName || '', cls: x.className || (sc && sc.className) || '',
+                        sec: x.section || (sc && sc.section) || '', st, how: x.isDirectImport ? 'Excel import' : (x.source === 'omr-check' ? (x.matchedBy === 'roll' ? 'OMR (roll bubbles)' : 'OMR (QR)') : (x.source || 'Entered')) });
+                });
+                if (!rows.length) return alert('No results of your branches on this date.');
+                const rankBy = (keyFn, field) => {
+                    const by = {}; rows.forEach(r => (by[keyFn(r)] = by[keyFn(r)] || []).push(r));
+                    Object.values(by).forEach(list => { list.sort((a, b) => b.st.total.marks - a.st.total.marks); list.forEach((r, i) => { r[field] = i && list[i - 1].st.total.marks === r.st.total.marks ? list[i - 1][field] : i + 1; }); });
+                };
+                rankBy(r => r.code, 'rank');
+                rankBy(r => r.code + '|' + r.branch + '|' + r.cls + '|' + r.sec, 'secRank');
+                rows.sort((a, b) => a.code.localeCompare(b.code) || a.rank - b.rank || a.roll.localeCompare(b.roll));
+                const head = ['Branch', 'Paper code', 'Roll No', 'Name', 'Class', 'Section'];
+                subjects.forEach(su => head.push(`${su} Attempted`, `${su} Correct`, `${su} Wrong`, `${su} Marks`));
+                head.push('Total Attempted', 'Total Correct', 'Total Wrong', 'Total Marks', 'Max Marks', 'Percentage', 'Rank in paper', 'Rank in section', 'Read from');
+                const aoa = [head, ...rows.map(r => {
+                    const t = r.st.total || {}, row = [r.branch, r.code, r.roll, r.name, r.cls, r.sec];
+                    subjects.forEach(su => { const b = (r.st.subjects || {})[su]; row.push(b ? b.attempted : '', b ? b.correct : '', b ? b.wrong : '', b ? b.marks : ''); });
+                    row.push(t.attempted ?? '', t.correct ?? '', t.wrong ?? '', t.marks, t.max || '', t.max ? +(t.marks / t.max * 100).toFixed(2) : '', r.rank, r.secRank, r.how);
+                    return row;
+                })];
+                const wb = XLSX.utils.book_new();
+                const ws = XLSX.utils.aoa_to_sheet(aoa);
+                ws['!cols'] = head.map((h, i) => ({ wch: i < 6 ? (i === 3 ? 24 : i === 1 ? 26 : 12) : Math.max(8, Math.min(18, h.length)) }));
+                ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: aoa.length - 1, c: head.length - 1 } }) };
+                XLSX.utils.book_append_sheet(wb, ws, 'All results');
+                XLSX.writeFile(wb, `Results_${date}_all_papers.xlsx`);
+            } catch (e) { console.error(e); alert('Could not make the Excel: ' + e.message); }
+            finally { btn.disabled = false; btn.innerHTML = label; }
         }
 
         // --- EXAM DELEGATION LOGIC ---

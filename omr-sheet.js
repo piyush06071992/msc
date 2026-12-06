@@ -170,8 +170,18 @@
             fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
             fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
         });
-        own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
-        own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
+        if (d.blank) {
+            // REUSABLE sheet (no QR, no paper code, no name): only the branch. OMR Checking finds the student
+            // from the bubbled roll number (in the branch it is uploaded under), then the paper of their section.
+            const cx = lay.qr.x + lay.qr.size / 2;
+            fixed.push({ t: 'rect', x: lay.qr.x, y: lay.qr.y, w: lay.qr.size, h: lay.qr.size, stroke: '#111', sw: 0.3 });
+            fixed.push({ t: 'text', x: cx, y: lay.qr.y + lay.qr.size * 0.34, s: 'BRANCH', size: 2.0, bold: true, fill: '#555', anchor: 'middle' });
+            fixed.push({ t: 'text', x: cx, y: lay.qr.y + lay.qr.size * 0.58, s: String(d.branchName || '').toUpperCase(), size: 3.0, bold: true, fill: '#000', anchor: 'middle', maxW: lay.qr.size - 2 });
+            fixed.push({ t: 'text', x: cx, y: lay.qr.y + lay.qr.size * 0.84, s: 'FILL ROLL NO. CAREFULLY', size: 1.7, bold: true, fill: '#333', anchor: 'middle', maxW: lay.qr.size - 2 });
+        } else {
+            own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
+            own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
+        }
         (lay.choiceNotes || []).forEach((t, i) => {             // choice questions, same on every sheet of the paper
             if (!i) fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 8, s: 'CHOICE QUESTIONS', size: 2.1, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });
             fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 11.4 + i * 3.4, s: t, size: 2.2, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });   // right of the roll grid
