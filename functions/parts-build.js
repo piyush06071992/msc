@@ -10,10 +10,29 @@
 //            exam_answer_keys/{pgId}         the joined key (only while it was made by this builder)
 //
 //   The joined paper: parts in the admin's order, answer key pages removed, the first part's title page gets the
-//   whole paper's Marks / Duration / Total Ques (Exam Name is the combined code the teacher typed), pages numbered
-//   1..N. A first part without title gets a header on top (page shrunk to make room).
+//   whole paper's Exam Name (the combined code: the teacher may type anything), Subject (short names), Marks,
+//   Duration and Total Ques, written in the website's own fonts on the same lines. Pages numbered 1..N.
+//   A first part without title gets a header on top (page shrunk to make room); a later part with a title page
+//   (the admin changed the order after uploads) gets its title box whited out. Nobody uploads again for that.
+//   A part uploaded for an older clubbing of the same sections is used again by itself (copied to this group).
 //   Layout: 1–2 pages → A4 standard, 3 or more → A3 booklet (imposed here, like paper-layout.js).
 const { PDFDocument, StandardFonts, rgb, degrees } = require("pdf-lib");
+const path = require("path"), fsys = require("fs");
+let fontkit = null; try { fontkit = require("@pdf-lib/fontkit"); } catch (e) { }
+// the website's title fonts (Latin only, small): values in Noto Sans, labels in Open Sans Bold
+async function titleFonts(doc) {
+    if (!fontkit) return null;
+    try {
+        doc.registerFontkit(fontkit);
+        return { reg: await doc.embedFont(fsys.readFileSync(path.join(__dirname, "fonts", "NotoSans-Regular.ttf"))),
+                 bold: await doc.embedFont(fsys.readFileSync(path.join(__dirname, "fonts", "OpenSans-Bold.ttf"))) };
+    } catch (e) { console.warn("title fonts", e.message); return null; }
+}
+const latin = (t) => String(t == null ? "" : t).replace(/[^\x20-\x7E\u00A0-\u00FF]/g, "");
+// short subject names for the title page ("Phy, Chem, Maths")
+const SHORT = { PHYSICS: "Phy", CHEMISTRY: "Chem", MATHEMATICS: "Maths", MATHS: "Maths", MATH: "Maths", BIOLOGY: "Bio", BOTANY: "Bot", ZOOLOGY: "Zoo",
+    ENGLISH: "Eng", HINDI: "Hindi", SCIENCE: "Sci", "SOCIAL SCIENCE": "SSt", "SOCIAL STUDIES": "SSt", "MENTAL ABILITY": "MAT", "GENERAL KNOWLEDGE": "GK", "COMPUTER SCIENCE": "CS" };
+const shortName = (s) => SHORT[up(s)] || (up(s).charAt(0) + up(s).slice(1).toLowerCase());
 
 const up = (x) => String(x || "").trim().toUpperCase();
 const keyPart = (s) => up(s).replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
@@ -26,8 +45,10 @@ const DEFAULT_BOXES = {
     marks: { x0: 82.9, x1: 102.8, y: 717.4, size: 12 },
     duration: { x0: 293.1, x1: 343.6, y: 717.4, size: 12 },
     total: { x0: 544, x1: 557.2, y: 717.4, size: 12 },
-    subject: { x0: 484.2, x1: 557.2, y: 744.4, size: 12 }
+    subject: { x0: 484.2, x1: 557.2, y: 744.4, size: 12, lab: { x0: 432.7, x1: 479.6, size: 12, text: "Subject:" } },
+    name: { x0: 116.8, x1: 376.9, y: 744.4, size: 12, lab: { x0: 38.2, x1: 112.1, size: 12, text: "Exam Name:" } }
 };
+DEFAULT_BOXES.total.lab = { x0: 473.8, x1: 539.4, size: 12, text: "Total Ques:" };
 const DEFAULT_FOOTER = { x0: 280.1, x1: 315.2, y: 3.4, size: 6.7 };
 
 // marks per question of a part: the teacher's choice, else the old pattern values, else +4 / −1
@@ -42,9 +63,24 @@ function withStarts(order, counts) {
 
 // ---------- question numbers: "Q1." of a part becomes "Q46." in the whole paper ----------
 // labels: [{ p, n, x0, x1, y, size }] read by the page (pdf.js) when the part was uploaded
-async function renumber(src, labels, offset) {
-    if (!offset || !(labels || []).length) return;
-    const font = await src.embedFont(StandardFonts.HelveticaBold), pages = src.getPages();
+// ranges: section headings "(Q1 to 25)" → "(Q26 to 50)", same place and size
+async function renumber(src, labels, offset, ranges) {
+    if (!offset || (!(labels || []).length && !(ranges || []).length)) return;
+    const tf = await titleFonts(src);
+    const font = tf ? tf.bold : await src.embedFont(StandardFonts.HelveticaBold), pages = src.getPages();
+    for (const r of (ranges || [])) {
+        const pg = pages[r.p]; if (!pg) continue;
+        // the brackets around it are written again too (the new numbers are wider); the heading is centred: keep its centre
+        // it starts where the old one started and grows to the right (the space before the bracket stays)
+        const size = r.size || 9.7, ps = r.psize || size * 1.08, pw = font.widthOfTextAtSize("(", ps), txt = latin(`Q${r.a + offset} to ${r.b + offset}`);
+        const x0 = r.paren ? r.x0 - pw : r.x0, x1 = r.close ? r.x1 + pw : r.x1;     // the brackets sit right against the text
+        const w = font.widthOfTextAtSize(txt, size) + (r.paren ? pw : 0) + (r.close ? pw : 0);
+        pg.drawRectangle({ x: x0 - 0.5, y: r.y - ps * 0.3, width: Math.max(x1 - x0, w) + 1.2, height: ps * 1.25, color: rgb(1, 1, 1) });
+        let x = x0;
+        if (r.paren) { pg.drawText("(", { x, y: r.y, size: ps, font, color: rgb(0, 0, 0) }); x += pw; }
+        pg.drawText(txt, { x, y: r.y, size, font, color: rgb(0, 0, 0) }); x += font.widthOfTextAtSize(txt, size);
+        if (r.close) pg.drawText(")", { x, y: r.y, size: ps, font, color: rgb(0, 0, 0) });
+    }
     for (const l of labels) {
         const pg = pages[l.p]; if (!pg) continue;
         const size = l.size || 10.5, ow = Math.max(4, l.x1 - l.x0);
@@ -70,11 +106,12 @@ async function joinParts(parts, header) {
         const s = fit(String(t), f, size, box.maxW || w + 30);
         pg.drawText(String(t), { x: box.x0, y: box.y, size: s, font: f, color: ink });
     };
+    const tf = await titleFonts(out);
     let pageNo = 0;
     for (let k = 0; k < parts.length; k++) {
         const { bytes, info } = parts[k];
         const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
-        await renumber(src, info.qLabels, parts[k].offset || 0);
+        await renumber(src, info.qLabels, parts[k].offset || 0, info.ranges);
         const nq = Math.max(1, Math.min(info.questionPages || src.getPageCount() - 1, src.getPageCount()));
         const footer = info.footer || DEFAULT_FOOTER;
         for (let i = 0; i < nq; i++) {
@@ -91,12 +128,21 @@ async function joinParts(parts, header) {
             } else {
                 [pg] = await out.copyPages(src, [i]);
                 out.addPage(pg);
-                if (k === 0 && i === 0) {                       // the title page: totals of the whole paper
+                if (k === 0 && i === 0) {                       // the title page: code and totals of the whole paper
                     const b = { ...DEFAULT_BOXES, ...(info.titleBoxes || {}) };
-                    put(pg, header.marks, { ...b.marks, maxW: 120 }, reg);
-                    if (header.duration) put(pg, header.duration + " mins", { ...b.duration, maxW: 110 }, reg);
-                    put(pg, header.total, { ...b.total, maxW: pg.getWidth() - b.total.x0 - 20 }, reg);
-                    if (header.subjects) put(pg, header.subjects, { ...b.subject, maxW: pg.getWidth() - b.subject.x0 - 20 }, reg);
+                    if (tf) writeTitle(pg, b, header, tf, ink, white);
+                    else {
+                        put(pg, header.marks, { ...b.marks, maxW: 120 }, reg);
+                        if (header.duration) put(pg, header.duration + " mins", { ...b.duration, maxW: 110 }, reg);
+                        put(pg, header.total, { ...b.total, maxW: pg.getWidth() - b.total.x0 - 20 }, reg);
+                        if (header.subjects) put(pg, header.subjects, { ...b.subject, maxW: pg.getWidth() - b.subject.x0 - 20 }, reg);
+                    }
+                } else if (i === 0 && info.titled) {            // a title page that is not first any more: its box goes
+                    const b = { ...DEFAULT_BOXES, ...(info.titleBoxes || {}) };
+                    // the website's box (measured): border 22 pt under the Marks line, 74 pt over the Exam Name line,
+                    // 28 pt in from the page sides; the page frame outside it stays
+                    const w = pg.getWidth(), H = pg.getHeight(), bottom = b.marks.y - 23.5, top = Math.min(H - 13, (b.name || b.subject).y + 74);
+                    pg.drawRectangle({ x: 27.5, y: bottom, width: w - 55, height: top - bottom, color: white });
                 }
             }
             // footer: one page number series through the whole paper
@@ -107,6 +153,39 @@ async function joinParts(parts, header) {
         }
     }
     return { bytes: await out.save(), pages: pageNo };
+}
+// the website's title box: every value covered and written again in the same font, size and line.
+// Left values (Exam Name, Marks, Duration) start where they started; right values (Subject, Total Ques) end where
+// they ended, and their label moves left only when a longer value needs the room.
+function writeTitle(pg, b, h, f, ink, white) {
+    const cover = (x0, x1, box) => pg.drawRectangle({ x: x0 - 0.6, y: box.y - box.size * 0.3, width: x1 - x0 + 1.2, height: box.size * 1.2, color: white });
+    const left = (box, txt, maxX) => {
+        if (!box || !txt) return box ? box.x1 : 0;
+        txt = latin(txt); let s = box.size || 12;
+        while (s > 7 && box.x0 + f.reg.widthOfTextAtSize(txt, s) > maxX) s -= 0.25;
+        cover(box.x0, box.x1, box);
+        pg.drawText(txt, { x: box.x0, y: box.y, size: s, font: f.reg, color: ink });
+        return box.x0 + f.reg.widthOfTextAtSize(txt, s);
+    };
+    const right = (box, txt, minX) => {
+        if (!box || !txt) return;
+        txt = latin(txt);
+        const lab = box.lab || { x0: box.x0 - 50, x1: box.x0 - 4.6, size: box.size, text: "" };
+        const R = box.x1, gap = Math.max(3, box.x0 - lab.x1), ls = lab.size || box.size, lw = lab.text ? f.bold.widthOfTextAtSize(latin(lab.text), ls) : 0;
+        let s = box.size || 12;
+        while (s > 7 && R - f.reg.widthOfTextAtSize(txt, s) - gap - lw < minX) s -= 0.25;
+        const vw = f.reg.widthOfTextAtSize(txt, s);
+        if (R - vw >= box.x0 - 0.5 || !lab.text) { cover(Math.min(box.x0, R - vw), R, box); pg.drawText(txt, { x: R - vw, y: box.y, size: s, font: f.reg, color: ink }); return; }
+        cover(Math.min(lab.x0, R - vw - gap - lw), R, box);
+        pg.drawText(txt, { x: R - vw, y: box.y, size: s, font: f.reg, color: ink });
+        pg.drawText(latin(lab.text), { x: R - vw - gap - lw, y: box.y, size: ls, font: f.bold, color: ink });
+    };
+    const subjLab = (b.subject && b.subject.lab ? b.subject.lab.x0 : (b.subject ? b.subject.x0 - 50 : pg.getWidth() - 160));
+    const codeEnd = left(b.name, h.code, subjLab - 16);
+    const durEnd = left(b.duration, h.duration ? h.duration + " mins" : "", (b.total && b.total.lab ? b.total.lab.x0 : pg.getWidth()) - 16);
+    left(b.marks, String(h.marks), (b.duration && b.duration.lab ? b.duration.lab.x0 : b.duration ? b.duration.x0 - 60 : pg.getWidth()) - 16);
+    right(b.subject, h.subjects, Math.max(codeEnd, b.name ? b.name.x0 : 0) + 16);
+    right(b.total, String(h.total), (durEnd || 0) + 20);
 }
 function drawHeader(pg, g, h, bold, reg, ink, fit) {
     const { W, H } = g, left = 30, right = W - 30, top = H - 16, bot = g.bottomOfHeader;
@@ -170,6 +249,24 @@ function joinedKey(rows, parts, pattern) {
     return { answers, structure };
 }
 
+const partIdOf = (date, groupKey, subject) => ("pp_" + date + "_" + groupKey + "_" + up(subject)).replace(/[^a-zA-Z0-9_]/g, "_").substring(0, 140);
+// the newest part of this subject on this date whose old paper group (no longer live) shared a section with this one
+async function donorPart(fs, date, groupKey, subject, pg) {
+    const mine = new Set((pg.sectionKeys || []).map(up));
+    if (!mine.size) return null;
+    const snap = await fs.collection("paper_parts").where("date", "==", date).where("subject", "==", up(subject)).get();
+    let best = null;
+    for (const d of snap.docs) {
+        const x = d.data();
+        if (!x.storagePath || x.groupKey === groupKey) continue;
+        const og = await fs.collection("admin_paper_groups").doc(pgIdOf(date, x.groupKey)).get();
+        if (!og.exists || !og.data().superseded) continue;              // a live paper keeps its own part
+        if (!(og.data().sectionKeys || []).some((k) => mine.has(up(k)))) continue;
+        if (!best || (x.uploadedAt || 0) > (best.uploadedAt || 0)) best = { id: d.id, ...x };
+    }
+    return best;
+}
+
 // ---------- one paper group ----------
 async function buildGroup(admin, date, groupKey) {
     const fs = admin.firestore(), bucket = admin.storage().bucket();
@@ -191,17 +288,29 @@ async function buildGroup(admin, date, groupKey) {
         pattern = same.docs.map((d) => d.data()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     }
     if (!pattern) return status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) });
-    // question numbers in the whole paper: the subjects one after another, counts from the uploaded parts
+    // a subject without a part here: the part uploaded for an older clubbing of these sections is used again
     const order = (pattern.order || []).map(up);
+    for (const sub of order) {
+        if (parts[sub]) continue;
+        const d = await donorPart(fs, date, groupKey, sub, pg);
+        if (!d) continue;
+        const { id: did, history, ...rest } = d;
+        const copy = { ...rest, groupKey, paperGroupId: pgId, combinedCode: pg.combinedCode, className: pg.className || rest.className || "", subjects: pg.subjects || rest.subjects || [],
+            copiedFrom: did, copiedAt: Date.now(), unlockedUntil: 0 };
+        const cid = partIdOf(date, groupKey, sub);
+        await fs.collection("paper_parts").doc(cid).set(copy);
+        parts[sub] = { id: cid, ...copy };
+    }
+    // question numbers in the whole paper: the subjects one after another, counts from the uploaded parts
     const rows = withStarts(order, Object.fromEntries(order.map((s) => [s, parts[s] ? parts[s].count : 0])));
     const missing = [], outdated = [];
     rows.forEach((r, i) => {
         const p = parts[r.subject];
         if (!p) missing.push(r.subject);
-        else if (!!p.title !== (i === 0)) outdated.push(r.subject);                        // title page on the wrong subject
+        // a title page on a later subject is whited out, a first subject without title gets a header: no re-upload
         else if ((Number(p.start) || 0) !== r.start && !(p.qLabels || []).length) outdated.push(r.subject);   // old upload: numbers cannot be changed
     });
-    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}`;
+    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t2`;
     const unpublish = async () => {
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
             const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
@@ -244,7 +353,7 @@ async function buildGroup(admin, date, groupKey) {
     for (let i = 0; i < ordered.length; i++) { const p = ordered[i]; const [bytes] = await bucket.file(p.storagePath).download(); loaded.push({ bytes, info: p, offset: rows[i].start - (Number(p.start) || rows[i].start) }); }
     const total = rows.reduce((a, r) => a + r.count, 0);
     const marks = rows.reduce((a, r, i) => a + r.count * markingOf(ordered[i], pattern).correct, 0);
-    const header = { code: pg.combinedCode, subjects: rows.map((r) => r.subject.charAt(0) + r.subject.slice(1).toLowerCase()).join(", "), marks, duration: (ordered[0] && ordered[0].duration) || pattern.duration || "", total };
+    const header = { code: pg.combinedCode, subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total };
     const joined = await joinParts(loaded, header);
     const layout = joined.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";
     const printBytes = await impose(joined.bytes, layout);

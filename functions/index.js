@@ -846,6 +846,7 @@ const rebuildParts = async (date, groupKey) => {
 };
 exports.paperPartsBuild = onDocumentWritten(partsOpts("paper_parts/{id}"), async (event) => {
     const before = event.data.before.exists ? event.data.before.data() : null, after = event.data.after.exists ? event.data.after.data() : null;
+    if (after && after.copiedFrom && !before) return;          // copied by the builder itself (a part used again)
     if (after) await rebuildParts(after.date, after.groupKey);
     if (before && (!after || before.date !== after.date || before.groupKey !== after.groupKey)) await rebuildParts(before.date, before.groupKey);
 });
@@ -857,6 +858,7 @@ exports.paperPartsPatternChanged = onDocumentWritten(partsOpts("paper_patterns/{
 exports.paperPartsGroupChanged = onDocumentWritten(partsOpts("admin_paper_groups/{id}"), async (event) => {
     const g = event.data.after.exists ? event.data.after.data() : null;
     if (!g || !g.date || !g.groupKey || g.superseded) return;
-    const has = await admin.firestore().collection("paper_parts").where("date", "==", g.date).where("groupKey", "==", g.groupKey).limit(1).get();
+    // parts of this group, or of that day (an older clubbing of these sections whose parts are used again)
+    const has = await admin.firestore().collection("paper_parts").where("date", "==", g.date).limit(1).get();
     if (!has.empty) await rebuildParts(g.date, g.groupKey);
 });
