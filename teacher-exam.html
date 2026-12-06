@@ -27,7 +27,7 @@
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-publish.js?v=1"></script>
     <script src="paper-parts.js?v=5"></script>
-    <script src="paper-group-engine.js?v=3"></script>
+    <script src="paper-group-engine.js?v=4"></script>
     <script src="syllabus-view.js?v=1"></script>
     <script>
         // optional-subject paper (IT / P.ED ...): only students with that optional subject write it
@@ -2197,7 +2197,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                     <div class="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">⏳ Paper ${dCounter++} · waiting for code</div>
                                     <div class="text-[11px] font-bold text-slate-600 mb-1.5">For Sections: <span class="text-slate-800">${d.sections.join(', ')}</span> <span class="text-[9px] text-slate-400 font-bold tracking-widest uppercase ml-1">(${d.totalStrength} Students)</span></div>
 
-                                    <div class="text-[9px] text-rose-500 font-black uppercase tracking-widest bg-rose-50 inline-block px-2 py-1 rounded border border-rose-100 mt-1">Awaiting HOD mapping</div>
+                                    <div class="text-[9px] text-rose-500 font-black uppercase tracking-widest bg-rose-50 inline-block px-2 py-1 rounded border border-rose-100 mt-1">${d.waitFor && d.waitFor.size ? 'Waiting for ' + [...d.waitFor].sort().map(teEsc).join(', ') + ' HOD mapping' : 'Awaiting HOD mapping'}</div>
+                                    ${d.waitFor && d.waitFor.size ? `<div class="text-[10px] font-bold text-slate-500 mt-1.5">This paper has ${(d.allSubs || []).map(teEsc).join(' + ')}. The code is made by itself as soon as ${[...d.waitFor].sort().map(teEsc).join(', ')} is mapped too.</div>` : ''}
                                     ${d.mode === 'Online' ? '' : '<div class="text-[10px] font-bold text-slate-500 mt-1.5">📄 Your part upload (paper + answer key) opens here once every subject of this paper is mapped by the HODs (the code is made by itself).</div>'}
                                 </div>
                             </div>
@@ -2241,6 +2242,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                     ${r.mode || 'Offline'}
                                 </span>
                             </div>
+                            ${r.mixedMode ? '<div class="text-[9px] font-bold text-amber-700 mt-1 normal-case">⚠ Some sections are staged Online, others Offline — the paper is printed, so upload the PDF. Ask the exam office if every section should be Online.</div>' : ''}
                         </div>
                         <div class="bg-white/70 rounded-xl p-3 border border-teal-100">
                             <div class="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Branch(es)</div>
@@ -2549,23 +2551,44 @@ function renderAssignedPaperCard(r, index, totalCards) {
                             classSet: new Set(),
                             sectionPairs: []
                         };
-                    } else if (d.mode === 'Online') {
-                        groups[key].mode = 'Online'; // Prioritize Online if any assigned part is Online
                     }
+                    groups[key].modes = groups[key].modes || [];
                     if (d.branch) groups[key].branchSet.add(d.branch);
                     const secList = (d.sections && d.sections.length) ? d.sections : [{ className: d.className, section: "" }];
                     secList.forEach(sec => {
                         const cn = sec.className || d.className || "";
                         const sn = sec.section || "";
                         const stagedM = stagedModeLookup[`${d.date}_${d.branch}_${cn}_${sn}_${String(d.subject || "").toUpperCase().trim()}`.toUpperCase()];
-                        if (stagedM === 'Online') {
-                            groups[key].mode = 'Online';
-                        }
+                        groups[key].modes.push(stagedM || d.mode || 'Offline');
                         if (cn) groups[key].classSet.add(cn);
                         const exists = groups[key].sectionPairs.some(p => p.className === cn && p.section === sn && p.branch === d.branch);
                         if (!exists) groups[key].sectionPairs.push({ branch: d.branch, className: cn, section: sn, originalDoc: d });
                     });
                 });
+
+                // online only when every section is online (a paper printed for any section needs its PDF)
+                Object.values(groups).forEach(g => {
+                    const m = new Set(g.modes || []);
+                    g.mode = (m.size && [...m].every(x => x === 'Online')) ? 'Online' : 'Offline';
+                    g.mixedMode = m.size > 1;
+                });
+
+                // papers still without a code: work out which subjects are still unmapped, and make the
+                // paper's record + code at once when everything is mapped (no need to wait for the admin)
+                const engineGroups = {};
+                const hasCode = (dt, secKey, sub) => allPaperGroups.some(pg => pg.date === dt && pg.combinedCode && !pg.isExtra &&
+                    !String(pg.fingerprint || '').startsWith('OPTPAPER|') && (pg.subjects || []).includes(sub) && (pg.sectionKeys || []).includes(secKey));
+                const waitDates = [...new Set(Object.values(groups).filter(g => g.sectionPairs.some(sp =>
+                    !hasCode(g.date, `${sp.branch}|${sp.className}|${sp.section}`, g.subject))).map(g => g.date))];
+                for (const dt of waitDates) {
+                    try {
+                        const r = PGEngine.compute(await PGEngine.read(db, dt, schedCodes, ExamCtx.prefixOf));
+                        engineGroups[dt] = r.groups;
+                        const made = r.writes.filter(w => w.data && w.data.combinedCode && w.data.sectionKeys);
+                        if (r.writes.length) await PGEngine.apply(db, r.writes, dt);
+                        made.forEach(w => { if (dt >= todayIso) allPaperGroups.unshift({ id: w.id, ...w.data }); });
+                    } catch (e) { console.warn('paper check skipped', dt, e); }
+                }
 
                 // 4. Calculate Dispatches for each unified paper
                 let rows = Object.values(groups).map(g => {
@@ -2604,9 +2627,13 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                 dispatches[dispKey] = {
                                     sections: [],
                                     totalStrength: 0,
-                                    isAssigned: false
+                                    isAssigned: false,
+                                    waitFor: new Set()
                                 };
                             }
+                            const eg = (engineGroups[g.date] || []).find(x => x.sectionKeys.includes(secKey) && x.subjectSet.has(String(g.subject || '').toUpperCase().trim()));
+                            if (eg) dispatches[dispKey].allSubs = [...eg.subjectSet].sort();
+                            if (eg) eg.subjectSet.forEach(sub => { if (!(eg.subjectDetails[sub] || {}).shortCode) dispatches[dispKey].waitFor.add(sub); });
                             dispatches[dispKey].sections.push(`Sec ${sp.section}`);
                             dispatches[dispKey].totalStrength += strength;
                         }

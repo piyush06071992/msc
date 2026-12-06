@@ -187,7 +187,10 @@
                 branchClassSections,
                 sections: sections.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
                 subjectSet: new Set(subjects), subjectDetails,
-                examType: examTypeBySection[secKeys[0]] || 'EXAM', status, mode: examModeBySection[secKeys[0]] || 'Offline',
+                examType: examTypeBySection[secKeys[0]] || 'EXAM', status,
+                // online only when every section is online: a paper printed for any section needs its PDF
+                mode: secKeys.every(k => examModeBySection[k] === 'Online') ? 'Online' : 'Offline',
+                mixedMode: new Set(secKeys.map(k => examModeBySection[k] || 'Offline')).size > 1,
                 optionalSubject: fpOptional[fp] || '',
                 skipBySection: fpSkip[fp] || {},
                 skipOptional: [...new Set(Object.values(fpSkip[fp] || {}).flat())].sort(),
@@ -232,6 +235,7 @@
                 if (d.combinedCode) upd.combinedCode = combinedCodeOf({ ...g, examType: d.examType || g.examType }, date, secCodeMap);
             }
             if (!same([...(d.subjects || [])].sort(), Array.from(g.subjectSet).sort())) upd.subjects = Array.from(g.subjectSet);
+            if (d.autoCreated && (d.mode || 'Offline') !== g.mode) upd.mode = g.mode;   // staging changed online/offline (a mode the admin set by hand stays)
             if (!g.isOptPaper) { const se = subExamsOf(g); if (!same(d.subExams || {}, se)) upd.subExams = se; }
             if (Object.keys(upd).length) writes.push({ id: d.id, data: upd });
             Object.assign(d, upd);
