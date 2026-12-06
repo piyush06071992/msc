@@ -296,7 +296,8 @@ async function buildGroup(admin, date, groupKey) {
     const pgDoc = await fs.collection("admin_paper_groups").doc(pgId).get();
     const pg = pgDoc.exists ? pgDoc.data() : null;
     const partsSnap = await fs.collection("paper_parts").where("date", "==", date).where("groupKey", "==", groupKey).get();
-    const parts = {}; partsSnap.forEach((d) => { if (d.data().storagePath) parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });   // an "unlock only" record has no file yet
+    if (partsSnap.docs.some((d) => d.data().filesDeletedAt)) return null;     // an old exam cleaned up after 30 days: the built paper stays as it is
+    const parts = {}; partsSnap.forEach((d) => { if (d.data().storagePath) parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });   // an "unlock only" / deleted record has no file
     if (!pg || !pg.combinedCode) return status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) });
 
     const pk = patternKey(pg.className, pg.subjects);

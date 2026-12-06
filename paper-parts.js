@@ -298,7 +298,10 @@
             const lock = await lockInfo(ctx.date);
             if (lock.locked && !(p.unlockedUntil > Date.now())) throw new Error('Uploads for this exam are closed. Ask the admin.');
         }
-        await ref.delete();
+        // the record stays (history + the old files for the cleanup); only the current file is taken off
+        const by = (who && (who.name || who.email)) || (opts.admin ? 'Admin' : 'Teacher');
+        await ref.set({ storagePath: '', url: '', answers: {}, count: 0, deletedAt: Date.now(),
+            history: g.firebase.firestore.FieldValue.arrayUnion({ at: Date.now(), by: by + (opts.admin ? ' (admin)' : ''), deleted: true, version: 0 }) }, { merge: true });
         return true;
     }
     // admin: let the teacher upload again after the lock (for some hours)
