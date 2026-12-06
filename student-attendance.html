@@ -11,7 +11,7 @@
     <script src="minerva-context.js?v=1"></script>
     <script src="staff-context.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
-    <script src="staff-cache.js?v=1"></script>
+    <script src="staff-cache.js?v=2"></script>
     <script src="teacher-match.js?v=1"></script>
     <script src="teacher-flow.js?v=2"></script>
     <style>
@@ -985,6 +985,99 @@
    const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         const isAdmin = sessionStorage.getItem('minervaAdminAuth') === 'true';
 
+       // ---- Attendance mismatch phone alert (push-send.js) -------------------------------------------
+        // Class Structure keeps incharge NAMES; the email is found in staff data this page already has
+        // (admin: staff list; anyone: the staff copy kept in this tab, timetable slots). No extra reads.
+        const inchargeNorm = (v) => String(v || "").toLowerCase()
+            .replace(/\b(mr|mrs|ms|miss|dr|sir|madam|maam|prof)\b\.?/g, " ")
+            .replace(/[^a-z]/g, " ").replace(/\s+/g, " ").trim();
+        function staffDisplayName(st) {
+            const det = (st && st.details) || {};
+            const keys = Object.keys(det);
+            const k = keys.find(x => x.toLowerCase() === "full name") ||
+                      keys.find(x => /name/i.test(x) && !/father|mother|husband|spouse|guardian|user/i.test(x));
+            return String((k && det[k]) || (st && st.name) || "").trim();
+        }
+        // name -> email using a tolerant match: same words ignoring titles, spaces and case; else the
+        // same first + last word; else one name contained in the other (only when that gives ONE person).
+        function resolveInchargeEmail(name, people) {
+            const want = inchargeNorm(name);
+            if (!want) return "";
+            const list = (people || []).filter(p => p && p.email && String(p.email).includes("@") && inchargeNorm(p.name));
+            const pick = (hits) => { const emails = [...new Set(hits.map(p => String(p.email).trim().toLowerCase()))]; return emails.length === 1 ? emails[0] : ""; };
+            let hits = list.filter(p => inchargeNorm(p.name) === want);
+            if (hits.length) return pick(hits);
+            const ends = (n) => { const w = n.split(" "); return w[0] + " " + w[w.length - 1]; };
+            hits = list.filter(p => ends(inchargeNorm(p.name)) === ends(want));
+            if (hits.length) return pick(hits);
+            hits = list.filter(p => { const n = inchargeNorm(p.name); return n.length > 3 && want.length > 3 && (n.includes(want) || want.includes(n)); });
+            return pick(hits);
+        }
+        function knownStaffPeople() {
+            const out = [];
+            const addSt = (st) => { if (st && st.email) out.push({ name: staffDisplayName(st), email: st.email }); };
+            (typeof staffList !== "undefined" && Array.isArray(staffList) ? staffList : []).forEach(addSt);
+            try { if (window.MinervaStaffCache && MinervaStaffCache.peek) MinervaStaffCache.peek().forEach(addSt); } catch (e) { }
+            (typeof timetableData !== "undefined" && Array.isArray(timetableData) ? timetableData : []).forEach(sl => {
+                if (sl && sl.teacherEmail && (sl.teacherName || sl.teacher)) out.push({ name: sl.teacherName || sl.teacher, email: sl.teacherEmail });
+            });
+            return out;
+        }
+        // ONE alert per section with a mismatch, to that section's incharge(s); counts only, no student names.
+        function sendDiscrepancyAlerts(discrepancies, reg, dateStr, deps) {
+            deps = deps || {};
+            const push = deps.push || window.MinervaPush;
+            const structures = deps.structures || window.instituteStructures || [];
+            const me = deps.me !== undefined ? deps.me : activeStaff;
+            const people = deps.people || knownStaffPeople();
+            const sent = [];
+            try {
+                if (!push || !reg || !Array.isArray(discrepancies) || !discrepancies.length) return sent;
+                const myEmail = me && me.email ? String(me.email).trim().toLowerCase() : "";
+                const myName = inchargeNorm(me && me.name && me.name !== "undefined" ? me.name : "");
+                const markerName = deps.markerName || (typeof getActiveTeacherName === "function" ? getActiveTeacherName() : "") || (me && (me.name || me.email)) || "Admin";
+                const bySec = new Map();
+                discrepancies.forEach(d => {
+                    const key = normMatch(d.section);
+                    if (!bySec.has(key)) bySec.set(key, { section: d.section, students: new Set(), others: new Set() });
+                    const g = bySec.get(key);
+                    g.students.add(d.stuId || d.rollNo);
+                    if (d.otherSubject) g.others.add(String(d.otherSubject));
+                });
+                bySec.forEach(g => {
+                    const st = structures.find(x => normMatch(x.className) === normMatch(reg.c) && normMatch(x.sectionName || x.section) === normMatch(g.section));
+                    if (!st) return;
+                    const emails = new Set();
+                    // an email saved on the structure is used as it is; otherwise the name is looked up
+                    [st.secInchargeEmail, st.sectionInchargeEmail, st.inchargeEmail].forEach(e => { if (e && String(e).includes("@")) emails.add(String(e).trim().toLowerCase()); });
+                    if (!emails.size) {
+                        const names = [st.secInchargeName, st.classInchargeName].filter(n => n && String(n).trim() && String(n).toUpperCase() !== "NONE");
+                        for (const n of names.slice(0, 1)) {   // section incharge, else class incharge
+                            if (myName && inchargeNorm(n) === myName) continue;   // the person saving is the incharge
+                            const e = resolveInchargeEmail(n, people);
+                            if (e) emails.add(e);
+                            else console.warn("[push] mismatch: no email found for the incharge of", reg.c + "-" + g.section);
+                        }
+                    }
+                    if (myEmail) emails.delete(myEmail);
+                    if (!emails.size) return;
+                    const n = g.students.size;
+                    const others = [...g.others].join(", ");
+                    const msg = {
+                        kind: "ATTENDANCE_MISMATCH",
+                        title: `⚠️ Attendance mismatch · ${reg.c}-${g.section}`,
+                        body: `${n} student(s) differ: ${reg.sub} vs ${others} on ${push.fmtDate ? push.fmtDate(dateStr) : dateStr} — marked by ${markerName}`,
+                        link: "student-attendance.html",
+                        emails: [...emails],
+                        except: myEmail || undefined
+                    };
+                    sent.push(msg);
+                    push.send(msg);
+                });
+            } catch (e) { console.warn("[push] attendance mismatch", e && e.message); }
+            return sent;
+        }
+
        function getRelevantIncharge(className, sectionName) {
             if (!window.instituteStructures) return "";
             const match = window.instituteStructures.find(st => normMatch(st.className) === normMatch(className) && normMatch(st.sectionName || st.section) === normMatch(sectionName));
@@ -1839,7 +1932,7 @@ function getActiveStudentsForDate(c, s, dateStr) {
         
         function getRawDept(s) {
             const det = s.details || {};
-            const deptKey = Object.keys(det).find(k => k.toLowerCase().includes('department') || k.toLowerCase().includes('subject') || k.toLowerCase().includes('branch'));
+            const deptKey = MinervaStaffCache.deptKey(det);
             let rawDept = deptKey ? det[deptKey] : 'General';
             if (rawDept === undefined || rawDept === null) rawDept = 'General';
             return rawDept.toString();
@@ -5715,6 +5808,7 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
                         });
                     });
                     batch2.commit().catch(e => console.log(e));
+                    sendDiscrepancyAlerts(discrepancies, currentReg, dateStr);
                 }
           } catch(e) { console.warn("Skipping discrepancy check due to network error", e); }
         }
