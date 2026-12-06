@@ -305,6 +305,17 @@ async function akOpen(group, saved, opts) {
     opts = opts || {};
     window._currentAkGroup = group;
     window._akOnSaved = opts.onSaved || null;
+    // one key per paper group: the group's saved key is THE key of every upload of that paper
+    let fromMaster = false;
+    if (window.PaperPublish) try {
+        const pgs = await akFindPaperGroups();
+        const ids = (saved && saved.paperGroupIds && saved.paperGroupIds.length) ? saved.paperGroupIds : pgs.map(p => p.id);
+        if (ids.length) {
+            const m = await PaperPublish.withMaster(db, { ...(saved || {}), paperGroupIds: ids });
+            if (m && m.answers) { fromMaster = !saved; saved = m; }
+        }
+    } catch (e) { console.warn('paper group key not read', e); }
+    if (fromMaster && opts.lockIfMaster) { opts = { ...opts, readOnly: true }; }
 
     // Reset UI state cleanly so a new file forces a fresh read
     document.getElementById('ak-excel-file').value = '';
@@ -857,10 +868,9 @@ async function saveAnswerKey() {
         const examDate = akDate();
         // the same key for the evaluator / report cards (exam_answer_keys of the matching paper group(s))
         const pgs = await akFindPaperGroups();
-        const existing = [];
-        for (const pg of pgs) { const k = await db.collection("exam_answer_keys").doc(pg.id).get(); pg._keyExists = k.exists; if (k.exists) existing.push(pg.combinedCode || pg.groupKey || pg.id); }
-        let mirror = true;
-        if (existing.length) mirror = confirm(`The evaluator already has a key for:\n• ${existing.join('\n• ')}\n\nReplace it with this key? (Results are worked out with the evaluator's key.)\n\nOK = replace, Cancel = save here only`);
+        // one key per paper group: saving here is saving THE key (evaluator, report cards, OMR checking, every upload of this paper)
+        for (const pg of pgs) { const k = await db.collection("exam_answer_keys").doc(pg.id).get(); pg._keyExists = k.exists; }
+        const mirror = true;
 
         const keyDoc = {
             groupKey: group.groupKey,
@@ -877,11 +887,13 @@ async function saveAnswerKey() {
             for (const pg of pgs) {
                 const ref = db.collection("exam_answer_keys").doc(pg.id);
                 const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
+                    omr: keyDoc.omr, marking: omr.marking || null, subjectRanges: omr.subjectRanges || null,
                     omrVersion: 2, source: 'manage-uploads', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
             }
         }
 
+        if (window.PaperPublish) PaperPublish.clearCache();
         const rescored = mirror && pgs.length ? await akRescoreSaved(pgs.map(p => p.id), omr, who) : 0;
         alert("✅ Answer Key Saved Successfully!" + (rescored ? `\n${rescored} saved result(s) worked out again with this key.` : '') + (pgs.length ? (mirror ? `\nAlso used by the evaluator for ${pgs.length} paper group(s).` : '\nThe evaluator keeps its old key.') : "\n(No matching paper group found in the Paper Group Engine, so the evaluator was not updated.)"));
         closeAnswerKeyModal();

@@ -224,9 +224,16 @@ async function buildGroup(admin, date, groupKey) {
 
     // a paper uploaded by hand (coordinator / admin) for this group wins: do not publish a second paper
     const branches = [...new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))];
+    // (also an admin upload that has no paper group on it: same date + section, FULL PAPER or one of the group's subjects)
+    const N = (x) => String(x || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const pgSubs = new Set((pg.subjects || []).map(N));
     for (const b of branches) {
-        const manual = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).get();
-        if (manual.docs.some((d) => d.data().source !== "parts")) {
+        const secs = new Set((pg.sectionKeys || []).filter((k) => String(k).split("|")[0] === b).map((k) => { const p = String(k).split("|"); return `${N(p[1])}|${N(p[2])}`; }));
+        const day = await fs.collection(prefixOf(b) + "question_papers").where("date", "==", date).get();
+        const byHand = day.docs.map((d) => d.data()).filter((x) => x.source !== "parts" && (x.storagePath || x.url) && !x.isOptionalPaper)
+            .filter((x) => x.paperGroupId === pgId || (x.sharedGroupCode && N(x.sharedGroupCode) === N(pg.combinedCode))
+                || (!x.paperGroupId && !x.sharedGroupCode && secs.has(`${N(x.className)}|${N(x.section)}`) && (N(x.subject) === "FULLPAPER" || pgSubs.has(N(x.subject)))));
+        if (byHand.length) {
             await unpublish();
             return status({ ...base, status: "manual", sig, reason: "A full paper was uploaded by hand for this group; the parts are not published" });
         }
@@ -269,6 +276,7 @@ async function buildGroup(admin, date, groupKey) {
     const key = joinedKey(rows, loaded, pattern);
     const keyRef = fs.collection("exam_answer_keys").doc(pgId), old = await keyRef.get();
     const keyState = !old.exists || old.data().source === "parts" ? "saved" : "kept (edited by hand)";
+    const handKey = keyState === "saved" ? null : old.data();     // one key per paper group: the paper's copy is the group's key
     if (keyState === "saved") await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, answers: key.answers, bonusConfig: {}, choiceRules: [], omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
 
     // the same key on the uploaded paper (answer_keys of each branch, id from the paper file like every upload):
@@ -279,8 +287,10 @@ async function buildGroup(admin, date, groupKey) {
     for (const b of branches) {
         const kc = fs.collection(prefixOf(b) + "answer_keys");
         if (prev.exists && prev.data().printPath) await kc.doc(fileKeyId(prev.data().printPath)).delete().catch(() => {});
-        await kc.doc(fileKeyId(print.path)).set({ groupKey: fileKeyId(print.path), date, answers: key.answers, structure: key.structure, bonusConfig: {}, choiceRules: [],
-            omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: nums }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+        const copy = { groupKey: fileKeyId(print.path), date, answers: key.answers, structure: key.structure, bonusConfig: {}, choiceRules: [],
+            omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: nums }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
+        if (handKey) ["answers", "structure", "bonusConfig", "choiceRules", "omr", "marking", "subjectRanges"].forEach((f) => { if (handKey[f] != null) copy[f] = handKey[f]; });
+        await kc.doc(fileKeyId(print.path)).set(copy);
     }
 
     // old built files are not needed any more

@@ -408,14 +408,19 @@
                 full = find();
             }
             if (!full) return null;
-            OC.keys[full].__id = full;
-            return OC.keys[full];
+            return withMaster(full);
         }
         if (OC.keys[id] === undefined) {
             try { const d = await getCollection('answer_keys').doc(id).get(); OC.keys[id] = d.exists ? d.data() : null; } catch (e) { OC.keys[id] = null; }
         }
-        if (OC.keys[id]) OC.keys[id].__id = id;
-        return OC.keys[id];
+        return withMaster(id);
+    }
+    // one key per paper group: the paper group's saved key (exam_answer_keys) is laid over the upload's copy
+    async function withMaster(id) {
+        let k = OC.keys[id];
+        if (k && !k.__m && window.PaperPublish) { try { k = OC.keys[id] = { ...(await PaperPublish.withMaster(db, k)), __m: true }; } catch (e) { } }
+        if (k) k.__id = id;
+        return k;
     }
     // answer keys of this date's papers (used only for sheets whose QR can't be read)
     function dateKeyIds() { return Object.keys(OC.keys).filter(k => OC.keys[k] && OC.keys[k].date === OC.date && OC.keys[k].omr && OC.keys[k].omr.version >= 2); }
