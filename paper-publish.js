@@ -1,0 +1,116 @@
+// paper-publish.js — one live paper and one answer key per paper group.
+//
+// Paper: a new upload (admin per section, admin bulk, coordinator) retires the older uploads of the same
+//        sections + series that it replaces, so room printing only ever finds one paper.
+// Key:   the master key is exam_answer_keys/{paperGroupId}. Every upload's answer_keys/{uploadKey} doc is a
+//        copy of it (OMR sheets keep pointing at the upload key). Readers lay the master over the copy,
+//        and a new upload gets the master copied in, so the key is never typed twice.
+(function () {
+    const N = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const U = (x) => String(x || '').toUpperCase().trim();
+    let prefixFn = null;          // a page can set its own (admin-exam: the selected session of its branch)
+    const prefixOf = (b) => prefixFn ? prefixFn(b) : ((window.ExamCtx && ExamCtx.prefixOf) ? ExamCtx.prefixOf(b) : '');
+    const uploadKey = (qpPath, omrPath) => btoa(encodeURIComponent((qpPath || 'NO_QP') + '|||' + (omrPath || 'NO_OMR'))).replace(/=/g, '');
+    const KEY_FIELDS = ['answers', 'structure', 'bonusConfig', 'choiceRules', 'omr', 'marking', 'subjectRanges'];
+
+    // normal paper groups (not superseded) of these sections on this date that cover these subjects.
+    // sections: [{branch, className, section}], subjects: [] = any subject, code = the coordinator's paper code
+    async function groupsFor(db, date, sections, subjects, code) {
+        let snap; try { snap = await db.collection('admin_paper_groups').where('date', '==', date).get(); } catch (e) { return []; }
+        const all = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded);
+        if (code) { const own = all.filter(g => N(g.combinedCode) === N(code)); if (own.length) return own; }
+        const want = new Set(sections.map(s => `${N(s.branch)}|${N(s.className)}|${N(s.section)}`));
+        const subs = (subjects || []).map(N).filter(s => s && s !== 'FULLPAPER');
+        return all.filter(g => !g.isExtra && !g.optionalSubject && !g.isOptionalPaper).filter(g => {
+            const keys = (g.sectionKeys || []).map(k => String(k).split('|').map(N).join('|'));
+            const gs = (g.subjects || []).map(N);
+            return keys.some(k => want.has(k)) && (!subs.length || !gs.length || subs.some(s => gs.includes(s)));
+        });
+    }
+
+    // removes older uploads that the new upload replaces (same date + section + series):
+    //   o.wholeSection (admin's per-section upload): every paper of the section, except optional papers
+    //   otherwise: uploads of the same subjects (o.subjects), FULL PAPERs and joined parts of paper groups
+    //   (o.pgs) whose subjects are all in the new upload
+    // keepIds: ids of the new upload's own docs. Returns the upload keys of the retired papers.
+    async function retire(db, o) {
+        const subs = new Set((o.subjects || []).map(U).filter(s => s && s !== 'FULL PAPER'));
+        const pgs = o.pgs || [];
+        const covered = new Set(pgs.filter(g => o.wholeSection || ((g.subjects || []).length && g.subjects.every(x => subs.has(U(x))))).map(g => g.id));
+        const coveredCodes = new Set(pgs.filter(g => covered.has(g.id) && g.combinedCode).map(g => N(g.combinedCode)));
+        const ownIds = new Set(pgs.map(g => g.id)), ownCodes = new Set(pgs.map(g => N(g.combinedCode)).filter(Boolean));
+        const keep = new Set(o.keepIds || []);
+        const series = N(o.series || 'DEFAULT');
+        const byBranch = {};
+        o.sections.forEach(s => { const b = U(s.branch); (byBranch[b] = byBranch[b] || new Set()).add(`${N(s.className)}|${N(s.section)}`); });
+        const retired = new Set();
+        for (const b of Object.keys(byBranch)) {
+            let snap; try { snap = await db.collection(prefixOf(b) + 'question_papers').where('date', '==', o.date).get(); } catch (e) { continue; }
+            const batch = db.batch(); let n = 0;
+            snap.forEach(d => {
+                const x = d.data();
+                if (keep.has(d.id) || !byBranch[b].has(`${N(x.className)}|${N(x.section)}`)) return;
+                const own = ownIds.has(x.paperGroupId) || (x.sharedGroupCode && ownCodes.has(N(x.sharedGroupCode)));
+                const cov = covered.has(x.paperGroupId) || (x.sharedGroupCode && coveredCodes.has(N(x.sharedGroupCode)));
+                if (x.isOptionalPaper && !own) return;                  // an optional paper is its own paper
+                if (x.source !== 'parts' && N(x.series || 'DEFAULT') !== series) return;  // Series A and Series B live side by side
+                const sub = U(x.subject);
+                const hit = o.wholeSection ? (x.source !== 'parts' || cov)
+                    : x.source === 'parts' || sub === 'FULL PAPER' ? cov
+                    : subs.has(sub);
+                if (!hit) return;
+                if (x.storagePath || x.url) retired.add(uploadKey(x.storagePath, x.omrStoragePath));
+                batch.delete(d.ref); n++;
+            });
+            if (n) await batch.commit();
+        }
+        return [...retired];
+    }
+
+    // the OMR layout of a key that has none (key saved in the evaluator / joined from parts)
+    function omrOf(k) {
+        if (k.omr && k.omr.total) return k.omr;
+        const qs = Object.keys(k.answers || {}).map(Number).filter(q => q > 0);
+        if (!qs.length) return null;
+        const nums = qs.filter(q => !/^[A-Z](\s*[,/]\s*[A-Z])*$/i.test(String(k.answers[q]).trim()));
+        const numDigits = ((k.structure || []).find(x => /num/i.test(x.type || '')) || {}).digits || 4;
+        return { version: 2, total: Math.max(...qs), mcqLabels: 'ABCD', numericDigits: numDigits, numericQuestions: nums };
+    }
+
+    // gives the new upload the paper group's key (master first, else the key of a paper it replaced)
+    async function copyKey(db, o) {
+        const pgIds = (o.pgIds || []).filter(Boolean);
+        let src = null;
+        for (const id of pgIds) { try { const d = await db.collection('exam_answer_keys').doc(id).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
+        if (!src) for (const k of (o.fromKeys || [])) {
+            for (const b of o.branches) { try { const d = await db.collection(prefixOf(b) + 'answer_keys').doc(k).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
+            if (src) break;
+        }
+        if (!src) return false;
+        const doc = { groupKey: o.uploadKey, date: o.date, paperGroupIds: pgIds, updatedAt: Date.now(), updatedBy: o.by || 'Upload', copiedFrom: pgIds[0] || 'previous upload' };
+        KEY_FIELDS.forEach(f => { if (src[f] != null) doc[f] = src[f]; });
+        doc.omr = omrOf(src);
+        if (!doc.omr) return false;
+        for (const b of o.branches) await db.collection(prefixOf(b) + 'answer_keys').doc(o.uploadKey).set(doc);
+        return true;
+    }
+
+    // the key a reader should use: the copy, with the paper group's master key laid over it
+    const masterCache = {};
+    async function withMaster(db, key) {
+        if (!key) return key;
+        const id = (key.paperGroupIds || [])[0];
+        if (!id) return key;
+        if (masterCache[id] === undefined) {
+            try { const d = await db.collection('exam_answer_keys').doc(id).get(); masterCache[id] = d.exists ? d.data() : null; } catch (e) { masterCache[id] = null; }
+        }
+        const m = masterCache[id];
+        if (!m || !m.answers) return key;
+        const out = { ...key };
+        KEY_FIELDS.forEach(f => { if (m[f] != null) out[f] = m[f]; });
+        out.omr = (m.omr && m.omr.total) ? m.omr : (key.omr || omrOf(m));
+        return out;
+    }
+
+    window.PaperPublish = { setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, copyKey, withMaster, omrOf, clearCache: () => Object.keys(masterCache).forEach(k => delete masterCache[k]) };
+})();

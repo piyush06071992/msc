@@ -16,6 +16,7 @@
    <!-- PDF-LIB FOR CLIENT-SIDE IMPOSITION -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
+    <script src="paper-publish.js?v=1"></script>
     <script src="paper-parts.js?v=5"></script>
     <script src="paper-group-engine.js?v=2"></script>
     <script src="syllabus-view.js?v=1"></script>
@@ -1258,10 +1259,13 @@
                         // optional paper only: the section's main paper stays the same record
                         batch.update(getCollection("exam_schedules").doc(oldDocs[0]), { subjects: merged, mainSubjects: normalSubs, optionalPapers, optionalStaged: [], timestamp: Date.now() });
                     } else {
-                        oldDocs.forEach(docId => {
-                            batch.delete(getCollection("exam_schedules").doc(docId));
-                        });
-                        batch.set(getCollection("exam_schedules").doc(), rec);
+                        // the section's record keeps its id: a teacher's open page still saves its syllabus to it,
+                        // and who saved the syllabus / the HOD's syllabus lock stay with the subjects that remain
+                        const keepId = oldDocs.find(id => (window.stagedDocData[id] || {}).className && !((window.stagedDocData[id] || {}).targets || []).length);
+                        const keepOf = (field) => { const o = {}; oldDocs.forEach(id => Object.entries((window.stagedDocData[id] || {})[field] || {}).forEach(([k, v]) => { if (merged.includes(String(k).toUpperCase()) || merged.includes(k)) o[k] = v; })); return o; };
+                        const full = { ...rec, syllabiMeta: keepOf('syllabiMeta'), syllabusLocked: keepOf('syllabusLocked') };
+                        oldDocs.forEach(docId => { if (docId !== keepId) batch.delete(getCollection("exam_schedules").doc(docId)); });
+                        batch.set(keepId ? getCollection("exam_schedules").doc(keepId) : getCollection("exam_schedules").doc(), full);
                     }
                 });
                 
@@ -1580,12 +1584,13 @@
                 let currentMode = 'Offline';
                 const existingSnap = await getCollection("exam_schedules").where("date", "==", dateStr).get();
                 
-                let docsToDelete = [], keepOpt = [], keepSyl = {};
+                let docsToDelete = [], keepOpt = [], keepSyl = {}, keepMeta = {}, keepLock = {}, keepId = null;
                 existingSnap.forEach(doc => {
                     const data = doc.data();
                     if (data.className === cName && data.section === sName) {
                         axPapersOf(data).opt.forEach(p => { if (!keepOpt.some(q => q.optionalSubject === p.optionalSubject)) keepOpt.push(p); });
-                        Object.assign(keepSyl, data.syllabi || {});
+                        Object.assign(keepSyl, data.syllabi || {}); Object.assign(keepMeta, data.syllabiMeta || {}); Object.assign(keepLock, data.syllabusLocked || {});
+                        if (!keepId && !(data.targets || []).length) keepId = doc.id;     // the section's record keeps its id
                     }
                     if (data.targets && data.targets.length > 0) {
                         data.targets.forEach(t => t.sections.forEach(sec => {
@@ -1606,14 +1611,17 @@
                 const batch = db.batch();
                 
                 docsToDelete.forEach(id => {
-                    batch.delete(getCollection("exam_schedules").doc(id));
+                    if (id !== keepId) batch.delete(getCollection("exam_schedules").doc(id));
                 });
 
                 let sName2 = "Admin", sDept = "Management";
                 if (activeStaff&&activeStaff.name) { sName2=activeStaff.name; sDept=activeStaff.dept?(Array.isArray(activeStaff.dept)?activeStaff.dept[0]:activeStaff.dept.split(',')[0]):"Management"; }
 
-                const newRef = getCollection("exam_schedules").doc();
+                const newRef = keepId ? getCollection("exam_schedules").doc(keepId) : getCollection("exam_schedules").doc();
+                const stays = (k) => checkedSubs.includes(k) || keepOpt.some(p => p.subjects.includes(k));
                 batch.set(newRef, { 
+                    syllabiMeta: Object.fromEntries(Object.entries(keepMeta).filter(([k]) => stays(k))),
+                    syllabusLocked: Object.fromEntries(Object.entries(keepLock).filter(([k]) => stays(k))),
                     date: dateStr, 
                     type: currentType, 
                     mode: currentMode,
@@ -2351,9 +2359,21 @@ async function uploadQuestionPaper() {
                     payload.omrStoragePath = omrStoragePath;
                 }
 
-                await getCollection("question_papers").doc(docId).set(payload, { merge: true });
-                
-                alert("✅ Uploaded successfully! Files will be auto-deleted after 30 days.");
+                const ref = getCollection("question_papers").doc(docId);
+                const before = await ref.get().then(d => d.exists ? d.data() : null).catch(() => null);
+                await ref.set(payload, { merge: true });
+
+                // one paper per section: this upload replaces the section's older papers of this series,
+                // and gets the paper group's saved answer key (no typing it again)
+                PaperPublish.setPrefix(axPrefix);
+                const secs = [{ branch: activeCenter, className: cls, section: sec }];
+                const pgs = await PaperPublish.groupsFor(db, date, secs, []);
+                const retired = await PaperPublish.retire(db, { date, series, sections: secs, wholeSection: true, pgs, keepIds: [docId] });
+                const now = { ...(before || {}), ...payload };
+                const fromKeys = before && (before.storagePath || before.url) ? [PaperPublish.uploadKey(before.storagePath, before.omrStoragePath), ...retired] : retired;
+                const keyCopied = (now.storagePath || now.url) ? await PaperPublish.copyKey(db, { date, uploadKey: PaperPublish.uploadKey(now.storagePath, now.omrStoragePath), pgIds: pgs.map(g => g.id), fromKeys, branches: [activeCenter], by: uploaderName }) : false;
+
+                alert("✅ Uploaded successfully! Files will be auto-deleted after 30 days." + (retired.length ? "\nIt replaces the paper uploaded before (only the newest paper is printed)." : "") + (keyCopied ? "\nThe saved answer key is linked to this paper — no need to enter it again." : ""));
                 document.getElementById('paper-upload-file').value = "";
                 document.getElementById('omr-upload-file').value = "";
                 document.getElementById('paper-upload-series').value = "Series A";
@@ -2689,7 +2709,7 @@ window._examMapView = 'class'; // Default view mode
                     ? '<span class="bg-indigo-600 text-white px-2 py-0.5 rounded text-[9px] font-black uppercase">🔗 Combined</span>'
                     : '<span class="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[9px] font-black uppercase">Single</span>') + axOptSubBadge(g);
 
-                const branchChips = Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+b+'</span>').join(' ');
+                const branchChips = Array.from(g.branchSet).sort().map(b=>'<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+axBranchName(String(b).toUpperCase())+'</span>').join(' ');
                 
                 // Build sorted, branch-aware class and section displays
                 let classColHtml = '';
@@ -2701,8 +2721,8 @@ window._examMapView = 'class'; // Default view mode
                         const secs = Array.from(g.branchClassSections[branch][cName] || []).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
                         const secChips = secs.map(s => '<span class="'+(g.isCombined?'bg-emerald-100 text-emerald-800 border-emerald-300':'bg-slate-100 text-slate-700 border-slate-200')+' border px-2 py-0.5 rounded text-[9px] font-black uppercase">'+s+'</span>').join(' ');
                         
-                        classColHtml += `<div class="mb-1.5 last:mb-0"><span class="bg-slate-100 text-slate-900 px-2 py-0.5 rounded text-[10px] font-black uppercase">${cName}</span> <span class="text-[9px] text-indigo-600 font-bold uppercase">(${branch})</span></div>`;
-                        sectionsColHtml += `<div class="mb-1.5 last:mb-0"><div class="text-[9px] font-bold text-slate-500 uppercase">${branch} (Class ${cName}):</div><div class="flex flex-wrap gap-1 mt-0.5">${secChips}</div></div>`;
+                        classColHtml += `<div class="mb-1.5 last:mb-0"><span class="bg-slate-100 text-slate-900 px-2 py-0.5 rounded text-[10px] font-black uppercase">${cName}</span> <span class="text-[9px] text-indigo-600 font-bold uppercase">(${axBranchName(String(branch).toUpperCase())})</span></div>`;
+                        sectionsColHtml += `<div class="mb-1.5 last:mb-0"><div class="text-[9px] font-bold text-slate-500 uppercase">${axBranchName(String(branch).toUpperCase())} (Class ${cName}):</div><div class="flex flex-wrap gap-1 mt-0.5">${secChips}</div></div>`;
                     });
                 });
 
@@ -2758,7 +2778,7 @@ window._examMapView = 'class'; // Default view mode
                     classNamesInBranch.forEach(cName => {
                         const secs = Array.from(g.branchClassSections[branch][cName] || []).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
                         const secChips = secs.map(s => '<span class="'+(g.isCombined?'bg-emerald-100 text-emerald-800':'bg-slate-200 text-slate-700')+' px-2 py-0.5 rounded text-[9px] font-black uppercase">'+s+'</span>').join(' ');
-                        mobileSectionsBreakdown += `<div class="mb-1 last:mb-0"><span class="text-[9px] font-black text-indigo-900 uppercase">${branch} (Class ${cName}):</span> <div class="flex flex-wrap gap-1 mt-0.5">${secChips}</div></div>`;
+                        mobileSectionsBreakdown += `<div class="mb-1 last:mb-0"><span class="text-[9px] font-black text-indigo-900 uppercase">${axBranchName(String(branch).toUpperCase())} (Class ${cName}):</span> <div class="flex flex-wrap gap-1 mt-0.5">${secChips}</div></div>`;
                     });
                 });
 
@@ -2768,7 +2788,9 @@ window._examMapView = 'class'; // Default view mode
             // accordion: one section per class, a card per paper (same cards on phone and desktop)
             const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
             const byClass = new Map();
-            filtered.forEach((g, i) => { const k = g.className || '—'; if (!byClass.has(k)) byClass.set(k, []); byClass.get(k).push(i); });
+            // one section per branch (branches of a cross-branch paper) + class: "Ghumarwin · Class 11"
+            const grpBr = {};
+            filtered.forEach((g, i) => { const br = [...(g.branchSet || [])].map(b => String(b).toUpperCase()).sort(); const k = br.join('+') + ' · ' + (g.className || '—'); if (!byClass.has(k)) { byClass.set(k, []); grpBr[k] = br; } byClass.get(k).push(i); });
             const labels = [...byClass.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
             const wasOpen = new Set([...container.querySelectorAll('details.ax-map-grp[open]')].map(d => d.getAttribute('data-grp')));
             const firstRender = !container.querySelector('details.ax-map-grp') || window._axMapDate !== document.getElementById('map-view-date').value;
@@ -2787,7 +2809,8 @@ window._examMapView = 'class'; // Default view mode
                 const th = AX_MAP_THEMES[labels.indexOf(label) % AX_MAP_THEMES.length];
                 acc += '<details class="ax-map-grp border rounded-2xl overflow-hidden" style="background:'+th.light+';border-color:'+th.border+';border-left:6px solid '+th.main+'" data-grp="'+esc(label)+'"'+(open?' open':'')+'>'
                     + '<summary class="cursor-pointer select-none list-none flex flex-wrap items-center gap-2 px-4 py-3"><span class="ax-chev text-xs" style="color:'+th.main+'">▸</span>'
-                    + '<span class="font-black text-sm uppercase px-2.5 py-0.5 rounded-lg text-white" style="background:'+th.main+'">Class '+esc(label)+'</span>'
+                    + '<span class="font-black text-[11px] uppercase px-2 py-0.5 rounded-lg bg-white border" style="color:'+th.main+';border-color:'+th.border+'">🏫 '+esc((grpBr[label] || []).map(axBranchName).join(' + ') || '—')+'</span>'
+                    + '<span class="font-black text-sm uppercase px-2.5 py-0.5 rounded-lg text-white" style="background:'+th.main+'">Class '+esc(label.split(' · ').slice(1).join(' · '))+'</span>'
                     + types.map(t => chip('bg-amber-50 text-amber-800 border-amber-200', '📝 '+esc(t))).join('')
                     + '<span class="text-[10px] font-black uppercase text-slate-500">'+gs.length+' paper(s)</span>'
                     + (readyN ? chip('bg-emerald-100 text-emerald-800 border-emerald-300', '🟢 '+readyN+' ready') : '')
@@ -3118,12 +3141,14 @@ async function saveMasterPdfUpload() {
         const norm = (str) => (str || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
         const batch = db.batch();
+        const newIds = [];
 
         batchPayloads.forEach(target => {
             target.subjects.forEach(sub => {
                 // an optional paper's upload has its own doc, so it never replaces the section's normal paper
                 const docId = `${date}_${norm(target.cls)}_${norm(target.sec)}_${norm(sub)}_${norm(series)}` + (optPaper ? `_OPT_${norm(optPaper.id)}` : '');
                 const ref = getCollection("question_papers").doc(docId);
+                newIds.push(docId);
 
                 let payload = {
                     center: activeCenter,
@@ -3155,7 +3180,20 @@ async function saveMasterPdfUpload() {
         });
 
         await batch.commit();
-        alert(optPaper ? "✅ Optional paper uploaded. Only its listed students get it in room printing." : "✅ Normal paper uploaded to all checked subjects and sections!");
+
+        // one paper per paper group: replace older uploads of the same subjects / series, link the saved key
+        let retiredN = 0, keyCopied = false;
+        if (qpUrl) {
+            PaperPublish.setPrefix(axPrefix);
+            const secs = batchPayloads.map(t => ({ branch: activeCenter, className: t.cls, section: t.sec }));
+            const subs = [...new Set(batchPayloads.flatMap(t => t.subjects))];
+            const pgs = optPaper ? [optPaper] : await PaperPublish.groupsFor(db, date, secs, subs);
+            const retired = optPaper ? [] : await PaperPublish.retire(db, { date, series, sections: secs, subjects: subs, pgs, keepIds: newIds });
+            retiredN = retired.length;
+            keyCopied = await PaperPublish.copyKey(db, { date, uploadKey: PaperPublish.uploadKey(qpStoragePath, omrStoragePath), pgIds: pgs.map(g => g.id), fromKeys: retired, branches: [activeCenter], by: uploaderName });
+        }
+        const extra = (retiredN ? "\nIt replaces the paper uploaded before for these subjects (only the newest paper is printed)." : "") + (keyCopied ? "\nThe saved answer key is linked to this paper — no need to enter it again." : "");
+        alert((optPaper ? "✅ Optional paper uploaded. Only its listed students get it in room printing." : "✅ Normal paper uploaded to all checked subjects and sections!") + extra);
         closeMasterUploadModal();
     } catch (e) {
         console.error(e);
@@ -3601,9 +3639,9 @@ function renderMasterUploadGroups() {
             </div>
         </div>
     </div>
-    <script src="answer-key-editor.js?v=8"></script>
+    <script src="answer-key-editor.js?v=9"></script>
     <script src="paper-extra.js?v=2"></script>
-    <script src="omr-check.js?v=18"></script>
+    <script src="omr-check.js?v=19"></script>
     <script src="exam-index.js?v=2"></script>
 
     <script>

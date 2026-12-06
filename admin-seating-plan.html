@@ -10,6 +10,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
     <script src="minerva-context.js?v=1"></script>
     <script src="exam-context.js?v=1"></script>
+    <script src="paper-publish.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-storage-compat.js"></script>
    <!-- SheetJS for Excel Processing -->
@@ -1207,10 +1208,15 @@ async function onExamDateChange() {
                         const omrPath = data.omrStoragePath || "NO_OMR";
                         const akGroupKey = btoa(encodeURIComponent(qpPath + "|||" + omrPath)).replace(/=/g, '');
 
-                        uploadedPapersMap[key][(data.subject || "").toUpperCase()] = {
+                        // two uploads for the same paper: the newest one is printed (never "whichever was read last")
+                        const subKey = (data.subject || "").toUpperCase();
+                        const prev = uploadedPapersMap[key][subKey];
+                        if (prev && (prev.uploadedAt || 0) > (Number(data.uploadedAt) || 0)) return;
+                        uploadedPapersMap[key][subKey] = {
                             hasQp: !!(data.storagePath || data.url),
                             hasOmr: !!(data.omrStoragePath || data.omrUrl),
-                            groupKey: akGroupKey
+                            groupKey: akGroupKey,
+                            uploadedAt: Number(data.uploadedAt) || 0
                         };
                     });
                 }
@@ -1237,7 +1243,8 @@ async function onExamDateChange() {
                                 code: 'UNMAPPED', 
                                 hasQp: upData ? upData.hasQp : false,
                                 hasOmr: (upData && upData.hasOmr) ? true : !!permanentOmrMap[key],
-                                groupKey: upData ? upData.groupKey : null
+                                groupKey: upData ? upData.groupKey : null,
+                                uploadedAt: upData ? upData.uploadedAt : 0
                             });
                         });
                     };
@@ -1296,7 +1303,8 @@ async function onExamDateChange() {
                 // a combined (FULL PAPER) upload fills the common subjects that have no own upload
                 Object.keys(sectionPaperMap).forEach(key => {
                     const full = uploadedPapersMap[key] && uploadedPapersMap[key]['FULL PAPER'];
-                    if (full) sectionPaperMap[key].forEach(e => { if (!e.groupKey && !e.optionalSubject) Object.assign(e, full); });
+                    // ... or a subject's own upload that is older than it (the newest upload is the paper)
+                    if (full) sectionPaperMap[key].forEach(e => { if (!e.optionalSubject && (!e.groupKey || (e.uploadedAt || 0) < full.uploadedAt)) Object.assign(e, full); });
                 });
             } catch (e) {
                 console.error("Error building paper map:", e);
@@ -3573,6 +3581,8 @@ async function omrGetKey(groupKey) {
     if (!groupKey) return null;
     if (omrKeyCache[groupKey] === undefined) {
         try { const d = await getCollection('answer_keys').doc(groupKey).get(); omrKeyCache[groupKey] = d.exists ? d.data() : null; } catch (e) { omrKeyCache[groupKey] = null; }
+        // one key per paper group: the paper group's saved key is laid over this upload's copy
+        if (omrKeyCache[groupKey] && window.PaperPublish) { try { omrKeyCache[groupKey] = await PaperPublish.withMaster(db, omrKeyCache[groupKey]); } catch (e) { } }
     }
     return omrKeyCache[groupKey];
 }
@@ -4183,6 +4193,8 @@ async function printRoomAnswerKeys(returnDoc) {
         akSnap.forEach(doc => {
             akDatabase[doc.id] = doc.data();
         });
+        // one key per paper group: the paper group's saved key is laid over each upload's copy
+        if (window.PaperPublish) for (const id of Object.keys(akDatabase)) { try { akDatabase[id] = await PaperPublish.withMaster(db, akDatabase[id]); } catch (e) { } }
 
         // --- STRICT MISSING ANSWER KEY SCANNER ---
         let missingUploads = new Set();
