@@ -913,3 +913,15 @@ exports.pushTopics = onRequest({ region: "asia-south1", memory: "256MiB", timeou
     const r = await pushSrv.setTopics(admin, req.body || {});
     res.status(r.status).send(r.json);
 });
+
+// ============================================================================
+// MEETING REMINDER (see meeting-reminder.js): every 5 minutes, meetings starting in the next
+// 20 minutes get ONE phone alert to their audience and are marked reminderSent (never repeated).
+// Needs Cloud Scheduler (enabled by the deploy on the Blaze plan).
+// ============================================================================
+const { onSchedule } = require("firebase-functions/v2/scheduler");
+const meetingReminder = require("./meeting-reminder");
+exports.meetingReminder = onSchedule({ schedule: "every 5 minutes", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "256MiB", timeoutSeconds: 120, retryCount: 0 }, async () => {
+    try { const r = await meetingReminder.remindMeetings(admin, pushSrv.sendOutbox); if (r.reminded.length) console.log("[meeting-reminder]", JSON.stringify(r)); }
+    catch (e) { console.error("[meeting-reminder]", e); }
+});

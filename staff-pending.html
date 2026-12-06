@@ -12,6 +12,7 @@
     <script src="staff-cache.js?v=1"></script>
     <script src="offer-letters.js?v=3"></script>
     <script src="applicant-record.js?v=1"></script>
+    <script src="push-send.js?v=2"></script>
     <style>
         .mo-chip { display: inline-block; background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; border-radius: 6px; padding: 0 6px; margin: 0 1px; font-family: 'Plus Jakarta Sans', Arial, sans-serif; font-size: 12px; font-weight: 800; line-height: 1.5; white-space: nowrap; user-select: all; cursor: default; }
         .mo-chip[data-field^="form:"] { background: #e0e7ff; color: #3730a3; border-color: #a5b4fc; }
@@ -856,6 +857,42 @@
             return (nameKey && det[nameKey]) ? String(det[nameKey]).trim() : (app.email || 'Unnamed Applicant');
         }
 
+        // ---------- phone alert to the staff member chosen to take an interview / round (push-send.js) ----------
+        // Only the applicant's name goes in the text (no phone, email or address). Sent only when that person is new
+        // for the applicant, never to the person doing the assigning, and only to registered staff (admins are skipped).
+        function alertApplicantName(app) {
+            const det = (app && app.details) || {};
+            const keys = Object.keys(det);
+            const k = keys.find(k => /^\s*(full\s*)?name\s*$/i.test(k))
+                || keys.find(k => /name/i.test(k) && !/father|mother|husband|spouse|guardian|school|college|institut|user|file/i.test(k));
+            const v = k && typeof det[k] === 'string' ? det[k].replace(/\s+/g, ' ').trim() : '';
+            return v.slice(0, 40) || 'An applicant';
+        }
+        function alertInterviewAssigned(apps, toEmail, round) {
+            try {
+                const to = String(toEmail || '').trim().toLowerCase();
+                if (!window.MinervaPush || !to || to === currentActor.email) return;
+                if (!registeredStaffList.some(s => s.email === to)) { console.warn('[push] interview alert skipped, not a registered staff email:', to); return; }
+                const fresh = (apps || []).filter(a => a && String(a.assignedToEmail || '').trim().toLowerCase() !== to);
+                if (!fresh.length) return;
+                const hr = String(round || '').toUpperCase() === 'HR';
+                const what = hr ? 'HR round' : 'Interview / demo';
+                let title, body;
+                if (fresh.length === 1) {
+                    const a = fresh[0], post = applicantDeptList(a).join(', ').slice(0, 40);
+                    const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+                    const when = a.scheduledDate && String(a.scheduledDate).slice(0, 10) >= today ? ' on ' + MinervaPush.fmtDate(a.scheduledDate) : '';
+                    title = hr ? '🧑‍💼 HR round assigned' : '🧑‍💼 Interview assigned';
+                    body = `${alertApplicantName(a)}${post ? ' · ' + post : ''} · ${what}${when} — please take the ${hr ? 'HR round' : 'interview'}`;
+                } else {
+                    title = `🧑‍💼 ${fresh.length} ${hr ? 'HR rounds' : 'interviews'} assigned`;
+                    const names = fresh.slice(0, 5).map(alertApplicantName).join(', ') + (fresh.length > 5 ? ` +${fresh.length - 5} more` : '');
+                    body = `${names} · ${what} — please take the ${hr ? 'HR rounds' : 'interviews'}`;
+                }
+                MinervaPush.send({ kind: 'INTERVIEW_ASSIGNED', title, body, link: 'staff-pending.html', emails: [to], except: currentActor.email });
+            } catch (e) { console.warn('[push]', e && e.message); }
+        }
+
         function getApplicantBranch(app) {
             const det = app.details || {};
             const bKey = Object.keys(det).find(k => k.toLowerCase().includes('branch') || k.toLowerCase().includes('cent'));
@@ -1629,6 +1666,7 @@
             if (!staffEmail) return alert('Please select a registered staff member to delegate.');
 
             const targetStaff = registeredStaffList.find(s => s.email === staffEmail);
+            const alertApps = [...selectedAppIds].map(id => pendingApplications.find(a => a.id === id)).filter(Boolean);
             const batch = db.batch();
             const auditEntry = buildDelegationAuditEntry(
                 `Delegated to ${roundType} Round`,
@@ -1650,6 +1688,7 @@
             });
 
             await batch.commit();
+            alertInterviewAssigned(alertApps, staffEmail, roundType);
             selectedAppIds.clear();
             document.getElementById('master-checkbox').checked = false;
             alert(`✅ Delegated to ${targetStaff ? targetStaff.name : staffEmail} (${roundType} Round).`);
@@ -1988,6 +2027,7 @@
                 history: firebase.firestore.FieldValue.arrayUnion(auditEntry),
                 delegationHistory: firebase.firestore.FieldValue.arrayUnion(auditEntry)
             });
+            alertInterviewAssigned([pendingApplications.find(a => a.id === activeModalAppId)], staffEmail, routeType);
 
             alert(`✅ Delegated to ${targetStaff ? targetStaff.name : staffEmail} (${routeType} Round).`);
             await loadApplicationsAndStaff();
@@ -2427,6 +2467,7 @@
                 history: firebase.firestore.FieldValue.arrayUnion(reassignAudit),
                 delegationHistory: firebase.firestore.FieldValue.arrayUnion(reassignAudit)
             });
+            alertInterviewAssigned([app], nextEmail, 'Academic');
 
             alert(`✅ Reassigned to ${nextStaff ? nextStaff.name : nextEmail}. You have 3 edit attempts within 3 days if needed.`);
             await loadApplicationsAndStaff();
@@ -2568,6 +2609,7 @@
             }
 
             await db.collection('staff_applications').doc(activeModalAppId).update(updatePayload);
+            if (outcome === 'RECOMMEND_HR' && !sendDirectToAdmin) alertInterviewAssigned([app], nextHrEmail, 'HR');
             alert('✅ Evaluation submitted! You can edit your score/remarks up to 3 times within 3 days.');
             await loadApplicationsAndStaff();
             if (outcome === 'REJECT') {
