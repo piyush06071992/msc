@@ -3762,6 +3762,7 @@ function openPrintRoomModal() {
           ${item('att', '📋 Attendance sheet', 'A4 portrait · both sides')}
           ${item('omr', '📝 OMR sheets', 'A4 portrait · one side')}
           ${item('qp', '📄 Question papers', 'Optional papers included · all A3: A3 landscape, flip on long edge · all A4: A4 portrait · A3 + A4: two prints, one per size')}
+          ${item('qprows', '📄 Question papers, row by row', 'Same papers, one small print per row (Row 1, Row 2 …): a mistake costs one row, not the whole room')}
           ${item('ak', '🔑 Answer key chits', 'A4 portrait · one side (to cut)')}
         </div>
         <div id="pr-parts-warn"></div>
@@ -3866,7 +3867,8 @@ async function prAttendancePdf(room, date, seats) {
 }
 
 async function runPrintRoom(kind) {
-    const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', ak: 'Answer key chits' };
+    const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qprows: 'Question papers row-wise', ak: 'Answer key chits' };
+    const rowMode = kind === 'qprows';
     if (!NAMES[kind]) return;
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
@@ -3878,7 +3880,7 @@ async function runPrintRoom(kind) {
     if (!seats.length) return alert(`No students are seated in ${room.name}.`);
 
     // papers missing? (same check as before)
-    if (kind === 'qp') {
+    if (kind === 'qp' || rowMode) {
         const missing = new Set();
         seats.forEach(({ stu }) => {
             if (omrOptionalPaperOf(stu)) return;
@@ -3942,7 +3944,7 @@ async function runPrintRoom(kind) {
             }
         }
 
-        if (kind === 'qp') {
+        if (kind === 'qp' || rowMode) {
             say('Stamping question papers on the cloud… (big rooms take up to a minute)', 5);
             const tick = setInterval(() => say('Stamping question papers on the cloud… (big rooms take up to a minute)', Math.min(70, pctNow + 1)), 1500);
             let r; try { r = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'normal' }); } finally { clearInterval(tick); }
@@ -3956,11 +3958,12 @@ async function runPrintRoom(kind) {
             say('Downloading the question papers…', 78);
             const main = await prFetchBytes(r.url);
             const known = r.paperSizes && !r2 && (r.paperSizes.a3 || 0) + (r.paperSizes.a4 || 0) > 0 ? r.paperSizes : null;
-            if (known && !(known.a3 > 0 && known.a4 > 0)) {
+            if (known && !(known.a3 > 0 && known.a4 > 0) && !rowMode) {
                 bytes = main;                                            // one size only: the cloud file already has its print settings
                 sizes = known;
             } else {
                 const all = await PDFDocument.load(main);
+                const mainCount = all.getPageCount();
                 if (r2) {
                     say('Adding the optional papers…', 84);
                     const opt = await PDFDocument.load(await prFetchBytes(r2.url));
@@ -3969,7 +3972,38 @@ async function runPrintRoom(kind) {
                 const isA3 = (pg) => Math.abs(Math.max(pg.getWidth(), pg.getHeight()) - 1190.55) < 40;
                 const idx = { a4: [], a3: [] };
                 all.getPages().forEach((pg, i) => idx[isA3(pg) ? 'a3' : 'a4'].push(i));
-                if (idx.a3.length && idx.a4.length) {
+                const segs = rowMode ? [...(r.pageMap || []).map((x, i) => ({ ...x, i })), ...((r2 && r2.pageMap) || []).map((x, i) => ({ ...x, from: x.from + mainCount, i: 100000 + i }))] : [];
+                if (rowMode && !segs.length) notes.push('Row-wise split is not available on the print server yet: this is the whole room in one file.');
+                if (rowMode && segs.length) {
+                    // one print per row (seat ids are "<room>-R<row>-S<seat>"), and per paper size inside a row
+                    const pages = all.getPages();
+                    const rowOf = (id) => { const m = /-R(\d+)-/i.exec(String(id || '').slice(shifted.length)); return m ? parseInt(m[1], 10) : null; };
+                    const seatOf = (id) => { const m = /-S(\d+)\s*$/i.exec(String(id || '')); return m ? 'S' + m[1] : String(id || '').slice(shifted.length + 1); };
+                    const groups = new Map();
+                    const keyOf = (x) => x.seatId == null ? 'shared' : (rowOf(x.seatId) == null ? 'other' : rowOf(x.seatId));
+                    segs.sort((a, b) => {
+                        const ka = keyOf(a), kb = keyOf(b), ra = typeof ka === 'number' ? ka : (ka === 'shared' ? -1 : 1e9), rb = typeof kb === 'number' ? kb : (kb === 'shared' ? -1 : 1e9);
+                        return ra - rb || (a.seatId && b.seatId ? omrSeatOrder(a.seatId, b.seatId) : 0) || a.i - b.i;
+                    }).forEach(x => { const k = keyOf(x); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); });
+                    for (const [k, list] of groups) {
+                        const label = k === 'shared' ? 'Shared copies' : (k === 'other' ? 'Other seats' : 'Row ' + k);
+                        const bySize = { a3: [], a4: [] }, idsBy = { a3: [], a4: [] };
+                        list.forEach(x => { for (let p = x.from; p < x.from + x.count && p < pages.length; p++) { const sz = isA3(pages[p]) ? 'a3' : 'a4'; bySize[sz].push(p); if (x.seatId && !idsBy[sz].includes(x.seatId)) idsBy[sz].push(x.seatId); } });
+                        const both = bySize.a3.length && bySize.a4.length;
+                        for (const sz of ['a3', 'a4']) {
+                            if (!bySize[sz].length) continue;
+                            say(`Making ${label}${both ? ' ' + sz.toUpperCase() : ''}…`, Math.min(97, 84 + files.length));
+                            const d = await PDFDocument.create();
+                            (await d.copyPages(all, bySize[sz])).forEach(pg => d.addPage(pg));
+                            MinervaPrintGuide.setPrefs(d, { duplex: true });
+                            const ps = { a3: sz === 'a3' ? bySize.a3.length : 0, a4: sz === 'a4' ? bySize.a4.length : 0 };
+                            const ids = idsBy[sz];
+                            files.push({ row: true, label: label + (both ? ' · ' + sz.toUpperCase() : ''), pages: bySize[sz].length, size: sz.toUpperCase(),
+                                seats: ids.length, range: ids.length ? seatOf(ids[0]) + (ids.length > 1 ? '–' + seatOf(ids[ids.length - 1]) : '') : '',
+                                bytes: await d.save({ objectsPerTick: Infinity }), st: MinervaPrintGuide.steps('qp', { paperSizes: ps }) });
+                        }
+                    }
+                } else if (idx.a3.length && idx.a4.length) {
                     // printer cannot switch trays: one file per paper size, printed one after the other
                     for (const sz of ['a4', 'a3']) {
                         say(`Making the ${sz.toUpperCase()} file…`, sz === 'a4' ? 88 : 94);
@@ -4010,14 +4044,37 @@ async function runPrintRoom(kind) {
             ${note ? `<div class="mt-1.5 text-[11px] font-semibold text-slate-600">${prEsc(note)}</div>` : ''}</div>`;
         };
         files.forEach(f => {
-            f.name = `${multi ? 'Question papers ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+            f.name = `${f.row ? 'Question papers ' + f.label : multi ? 'Question papers ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
             f.url = URL.createObjectURL(new Blob([f.bytes], { type: 'application/pdf' }));
             f.dl = () => { const a = document.createElement('a'); a.href = f.url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); };
             setTimeout(() => URL.revokeObjectURL(f.url), 30 * 60 * 1000);
         });
         const done = document.getElementById('pr-done');
         done.classList.remove('hidden');
-        if (!multi) {
+        if (rowMode && files.some(f => f.row)) {
+            // one print per row: open, print, tick; fold-check the first booklet before the rest
+            const tickKey = (f) => 'prRowDone|' + date + '|' + room.name + '|' + f.label;
+            const isDone = (f) => { try { return localStorage.getItem(tickKey(f)) === '1'; } catch (e) { return false; } };
+            const kinds = [...new Map(files.map(f => [f.st.title, f.st])).values()];
+            document.getElementById('pr-title').textContent = `✅ Question papers ready: ${files.length} print(s), row by row`;
+            document.getElementById('pr-hint').textContent = notes.join(' ');
+            done.innerHTML = `<div class="p-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50 text-xs font-bold text-indigo-900">Print one row at a time. After the first row, fold one booklet and check the pages run in order before printing the next rows. Tick ✅ each row when it is printed.</div>
+                <div class="grid gap-2">${files.map((f, i) => `<div class="p-2.5 rounded-2xl border-2 ${isDone(f) ? 'border-emerald-300 bg-emerald-50' : 'border-slate-200'}" id="pr-row-${i}">
+                    <div class="flex items-center justify-between gap-2"><div class="min-w-0"><b class="text-sm text-slate-900">${prEsc(f.label)}</b>
+                    <div class="text-[11px] font-bold text-slate-500">${f.seats ? f.seats + ' student(s)' + (f.range ? ' · ' + prEsc(f.range) : '') + ' · ' : ''}${f.pages} ${prEsc(f.size)} side(s)</div></div>
+                    <label class="flex items-center gap-1.5 text-[11px] font-black text-emerald-700 shrink-0"><input type="checkbox" id="pr-tick-${i}" class="w-5 h-5 accent-emerald-600" ${isDone(f) ? 'checked' : ''}> Printed</label></div>
+                    <div class="grid grid-cols-2 gap-2 mt-2"><button type="button" id="pr-open-${i}" class="py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] uppercase tracking-widest">📄 Open</button>
+                    <button type="button" id="pr-dl-${i}" class="${btn}">⬇ Download</button></div></div>`).join('')}</div>`
+                + kinds.map(st => settingsBox(st)).join('') + `<div class="grid grid-cols-2 gap-2"><button type="button" id="pr-more" class="${btn}">🖨️ Print another</button>
+                <button type="button" id="pr-close" class="${btn}">Close</button></div>`;
+            files.forEach((f, i) => {
+                document.getElementById('pr-tick-' + i).onchange = (e) => {
+                    try { if (e.target.checked) localStorage.setItem(tickKey(f), '1'); else localStorage.removeItem(tickKey(f)); } catch (er) {}
+                    const box = document.getElementById('pr-row-' + i);
+                    box.classList.toggle('border-emerald-300', e.target.checked); box.classList.toggle('bg-emerald-50', e.target.checked); box.classList.toggle('border-slate-200', !e.target.checked);
+                };
+            });
+        } else if (!multi) {
             const f = files[0];
             f.dl();                                                        // saved to Downloads (for Adobe Reader)
             document.getElementById('pr-title').textContent = `✅ ${NAMES[kind]} ready`;
