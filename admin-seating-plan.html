@@ -20,7 +20,7 @@
    <!-- JsBarcode for OMR Barcodes -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=11"></script>
+    <script src="omr-sheet.js?v=12"></script>
     <script src="exam-score.js?v=2"></script>
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
@@ -3655,10 +3655,23 @@ async function omrBuildSheets(seatIds, date) {
     if (offline.length && newCount === 0) return { sheets: [], problems, warnings, useOld: true };
     offline.forEach(it => { if (!omrIsNewKey(keys[it.paper.groupKey])) problems.push(`Class ${it.stu.className} ${it.stu.section} (${it.paper.subject}): answer key with OMR settings not saved yet (admin-exam → Manage Uploads → Answer Key)`); });
     // Sheets are printed by COPY, not by student: for each class + section + paper of this room, N identical sheets
-    // "Copy 1 / N". No name, roll, seat or QR — the student bubbles the roll (10-digit grid: first or last columns)
+    // "Copy 1 / N". No name, roll, seat, date or QR — the student bubbles the roll (grid as wide as the section's rolls)
     // and OMR Checking finds them by it in this branch, then uses their own paper's key.
-    const ROLL_DIGITS = 10;
-    const prettyDate = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+    // roll grid: as wide as the longest roll number of the section (all its students, not only this room)
+    const secRollDigits = {};
+    const rollDigitsOf = (stu) => {
+        const sk = `${norm(stu.className)}|${norm(stu.section)}`;
+        if (secRollDigits[sk] === undefined) {
+            const all = (typeof allApprovedStudents !== 'undefined' ? allApprovedStudents : []).filter(x => `${norm(x.className)}|${norm(x.section)}` === sk);
+            secRollDigits[sk] = Math.max(1, ...all.map(x => omrNum(x.rollNo).length), ...offline.filter(it => `${norm(it.stu.className)}|${norm(it.stu.section)}` === sk).map(it => omrNum(it.stu.rollNo).length));
+        }
+        return secRollDigits[sk];
+    };
+    // NORMAL / OPTIONAL is written only for a section that has an optional paper (or optional subject) staged today
+    const secHasOptional = (stu) => {
+        const sk = `${norm(stu.className)}|${norm(stu.section)}`;
+        return (sectionPaperMap[sk] || []).some(x => x.optionalSubject) || (window._extraPapers || []).some(e => e.secs && e.secs.has(sk));
+    };
     const paperType = (p) => {
         const clean = (t) => String(t || '').replace(/\s*·\s*Optional paper$/i, '').trim();
         if (p.extra) return `OPTIONAL (${clean(p.subject)})`;
@@ -3668,26 +3681,27 @@ async function omrBuildSheets(seatIds, date) {
     const layouts = {}, bundles = new Map();
     offline.forEach(it => {
         const k = keys[it.paper.groupKey]; if (!omrIsNewKey(k)) return;
-        const gk = it.paper.groupKey;
-        if (!layouts[gk]) layouts[gk] = MinervaOMR.layout({ questions: omrQuestions(k), numericDigits: k.omr.numericDigits, rollDigits: Math.max(ROLL_DIGITS, omrNum(it.stu.rollNo).length), mcqLabels: k.omr.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(k.choiceRules) : [] });
-        if (!layouts[gk].fits) problems.push(`${it.paper.subject}: ${layouts[gk].reason}`);
-        const type = paperType(it.paper);
-        const bk = `${norm(it.stu.className)}|${norm(it.stu.section)}|${type}|${gk}`;
+        const rd = rollDigitsOf(it.stu);
+        const gk = it.paper.groupKey, lk = gk + '|' + rd;
+        if (!layouts[lk]) layouts[lk] = MinervaOMR.layout({ questions: omrQuestions(k), numericDigits: k.omr.numericDigits, rollDigits: rd, mcqLabels: k.omr.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(k.choiceRules) : [] });
+        if (!layouts[lk].fits) problems.push(`${it.paper.subject}: ${layouts[lk].reason}`);
+        const type = secHasOptional(it.stu) ? paperType(it.paper) : '';
+        const bk = `${norm(it.stu.className)}|${norm(it.stu.section)}|${type}|${lk}`;
         if (!bundles.has(bk)) {
             const st = (globalStructureData || []).find(x => norm(x.className) === norm(it.stu.className) && norm(x.sectionName || x.section) === norm(it.stu.section));
             const classLabel = (st && (st.registerName || '').trim()) || it.stu.section;   // short register / ledger name from admin-classes
             const seatM = it.seatId.match(/^(.*)-(R\d+-S\d+)$/);
-            bundles.set(bk, { className: it.stu.className, section: it.stu.section, classLabel, type, gk, room: seatM ? seatM[1] : '', count: 0 });
+            bundles.set(bk, { className: it.stu.className, section: it.stu.section, classLabel, type, lk, room: seatM ? seatM[1] : '', count: 0 });
         }
         bundles.get(bk).count++;
     });
     const ord = [...bundles.values()].sort((x, y) => String(x.className).localeCompare(String(y.className), undefined, { numeric: true })
-        || String(x.section).localeCompare(String(y.section), undefined, { numeric: true }) || (x.type === 'NORMAL' ? -1 : y.type === 'NORMAL' ? 1 : x.type.localeCompare(y.type)));
+        || String(x.section).localeCompare(String(y.section), undefined, { numeric: true }) || ((x.type === 'NORMAL' || !x.type) ? -1 : (y.type === 'NORMAL' || !y.type) ? 1 : x.type.localeCompare(y.type)));
     const sheets = [];
     ord.forEach(bu => {
         for (let i = 1; i <= bu.count; i++) {
-            sheets.push({ seatId: '', layout: layouts[bu.gk], data: { name: '', rollNo: '', className: bu.className, section: bu.section, classLabel: bu.classLabel,
-                room: bu.room, seat: '', date: prettyDate, dateISO: date, paperCode: '', branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
+            sheets.push({ seatId: '', layout: layouts[bu.lk], data: { name: '', rollNo: '', className: bu.className, section: bu.section, classLabel: bu.classLabel,
+                room: bu.room, seat: '', date: '', dateISO: '', paperCode: '', branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
                 blank: true, paperType: bu.type, copy: `${i} / ${bu.count}` } });
         }
     });

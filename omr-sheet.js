@@ -125,7 +125,7 @@
                 x += wdt;
             });
         };
-        if (d.copy) strip(9, [['ROOM', roomName, 40], ['TIMING', timing, 36], ['PAPER', d.paperType || 'NORMAL', 74], ['COPY', d.copy, 28]]);     // printed by copy: no seat / roll
+        if (d.copy) strip(9, [['ROOM', roomName, 40], ['TIMING', timing, 36], [d.paperType ? 'PAPER' : '', d.paperType || '', 74], ['COPY', d.copy, 28]]);     // printed by copy: no seat / roll
         else strip(9, [['ROOM', roomName, 56], ['TIMING', timing, 46], ['SEAT', d.seat, 36], ['ROLL NO.', d.rollNo, 40]]);
         // a thin frame of small light-grey text around the page, between the paper edge and the
         // black corner squares (inside the printable margin; light grey, so the reader ignores it)

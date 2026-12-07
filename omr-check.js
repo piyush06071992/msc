@@ -471,6 +471,8 @@
     function rollLengths(room) {
         const n = {}; room.students.forEach(s => { const l = digits(s.rollNo).length; if (l) n[l] = (n[l] || 0) + 1; });
         const out = Object.keys(n).map(Number).sort((a, b) => n[b] - n[a] || b - a);
+        // the room print sizes the grid by the longest roll of the whole SECTION: a room may hold only its shorter rolls
+        out.slice().forEach(l => { if (!out.includes(l + 1)) out.push(l + 1); });
         if (!out.includes(10)) out.push(10);           // reusable sheets are usually printed with the 10-digit grid
         return out;
     }
