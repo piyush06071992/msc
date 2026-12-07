@@ -1185,7 +1185,7 @@
                     subOptionsHtml = secSubs.list.map(sub => subjectTickHtml(sub, activeSubs.includes(sub), 'sub-tick-'+safeId, "updateStagingData('"+safeId+"')", false)).join('')
                         + secSubs.extra.map(sub => subjectTickHtml(sub, true, 'sub-tick-'+safeId, "updateStagingData('"+safeId+"')", true)).join('')
                         + noStructNote
-                        + (optPapers.length ? '<div class="col-span-full text-[10px] font-bold text-amber-700 p-1">🎯 Optional paper: '+axOptLine(optPapers)+' (they do not write this main paper; change it on the 🎯 Optional paper screen)</div>' : '');
+                        + (optPapers.length ? '<div class="col-span-full text-[10px] font-bold text-amber-700 p-1">🎯 Optional paper: '+axOptLine(optPapers)+' — only students ticked in Students Manager → 📝 Optional paper with that optional subject write it instead of this main paper; everyone else writes this main paper. Change it on the 🎯 Optional paper screen.</div>' : '');
                     labelTxt = activeSubs.length > 0 ? activeSubs.length + ' Selected' : 'Select Subjects';
                     pillsHtml = activeSubs.map(s => '<span class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded text-[9px] font-black uppercase">'+s+'</span>').join('');
                 }
@@ -1610,7 +1610,7 @@
                             const sylCell = sylDone === secRows.length ? '<span class="ax-chip bg-emerald-50 text-emerald-700 border-emerald-200">✓ added for all '+secRows.length+'</span>' : '<span class="ax-chip bg-rose-50 text-rose-600 border-rose-200">⚠️ missing for '+(secRows.length-sylDone)+' of '+secRows.length+'</span>';
                             const secOpt = []; secRows.forEach(r => (r.optPapers || []).forEach(p => { if (!secOpt.some(q => q.optionalSubject === p.optionalSubject)) secOpt.push(p); }));
                             const subjChips = secRows.filter(r => r.inMain).map(r => '<span class="ax-chip bg-indigo-50 text-indigo-700 border-indigo-200">'+r.subject+'</span>').join(' ')
-                                + secOpt.map(p => ' <span class="ax-chip bg-amber-500 text-white border-amber-500" title="Separate paper: only '+p.optionalSubject+' students write it (not the main paper)">🎯 Optional paper · '+p.optionalSubject+' students: '+p.subjects.join(', ')+'</span>').join('');
+                                + secOpt.map(p => ' <span class="ax-chip bg-amber-500 text-white border-amber-500" title="Separate paper: only students ticked for the optional paper (Students Manager → 📝) with optional subject '+p.optionalSubject+' write it instead of the main paper">🎯 Optional paper · '+p.optionalSubject+' students: '+p.subjects.join(', ')+'</span>').join('');
                             const secOpen = window._axOpenSecs && window._axOpenSecs.has(secDetId);
                             secsHtml += '<tr class="border-t border-slate-200 align-top hover:bg-slate-50/70">'
                                 + '<td class="p-3 pl-5"><div class="font-black text-slate-900 text-sm whitespace-nowrap">'+sName+'</div></td>'
@@ -2103,13 +2103,14 @@
             return c === cur ? ExamCtx.prefix() : ExamCtx.prefixOf(c);
         }
         // copies to print for each paper (one copy per student who writes it), split by branch.
-        // A normal paper: the section's students, less those who write their own optional paper instead.
-        // An optional-subject paper: only the students with that optional subject.
+        // A normal paper: the section's students, less those who write a full optional paper instead (ticked in
+        // Students Manager → 📝 Optional paper AND with that optional subject: optional-paper-rule.js).
+        // An optional-subject paper: a full one (replaces the main paper) -> only those ticked students; an extra one -> by optional subject.
         async function axCopyCounts(groups) {
             const N = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
             const need = {};
             groups.forEach(g => (g.sectionKeys || []).forEach(k => { const [b, c] = String(k).split('|'); (need[b] = need[b] || new Set()).add(c); }));
-            const bySec = {};          // "BRANCH|CLASS|SEC" -> optional subject of each student
+            const bySec = {};          // "BRANCH|CLASS|SEC" -> { optionalSubject, optionalPaper } of each student
             await Promise.all(Object.keys(need).map(async b => {
                 const cls = [...need[b]];
                 for (let i = 0; i < cls.length; i += 10) {
@@ -2117,19 +2118,18 @@
                         (await db.collection(axPrefix(b) + 'students').where('className', 'in', cls.slice(i, i + 10)).get()).forEach(d => {
                             const s = d.data();
                             if (s.isActive === false || (s.admissionStatus && s.admissionStatus !== 'APPROVED')) return;
-                            const k = `${b}|${N(s.className)}|${N(s.section)}`; (bySec[k] = bySec[k] || []).push(N(s.optionalSubject));
+                            const k = `${b}|${N(s.className)}|${N(s.section)}`; (bySec[k] = bySec[k] || []).push({ optionalSubject: s.optionalSubject || '', optionalPaper: s.optionalPaper === true });
                         });
                     } catch (e) { console.warn('student counts not loaded', b, e); }
                 }
             }));
-            const optHit = (so, o) => !!so && !!o && (so === o || so.includes(o) || o.includes(so));
             groups.forEach(g => {
                 const per = {}; let total = 0;
                 (g.sectionKeys || []).forEach(k => {
                     const [b, c, s] = String(k).split('|');
                     const list = bySec[`${b}|${N(c)}|${N(s)}`] || [];
-                    const skip = ((g.skipBySection || {})[k] || []).map(N);
-                    const n = g.optionalSubject ? list.filter(o => optHit(o, N(g.optionalSubject))).length : list.filter(o => !skip.some(x => optHit(o, x))).length;
+                    const n = g.optionalSubject ? list.filter(st => OptPaperRule.writesOptSubjectPaper(st, g, groups, k)).length
+                        : list.filter(st => !OptPaperRule.skipsMain(st, g, k)).length;
                     per[b] = (per[b] || 0) + n; total += n;
                 });
                 g.copies = { total, per };
@@ -2708,7 +2708,7 @@ window._examMapView = 'class'; // Default view mode
             if (!g.optionalSubject) return '';          // main paper: no extra label (the optional paper has its own card)
             const t = g.paperType === 'SUBJECTIVE' ? ' · subjective' : (g.paperType === 'OBJECTIVE' ? ' · OMR' : '');
             const full = (g.subjectSet ? [...g.subjectSet] : (g.subjects || [])).length > 1;
-            return ' <span class="bg-amber-100 text-amber-800 border border-amber-300 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="Only students whose optional subject is '+g.optionalSubject+' write this paper">🎯 '+(full ? 'Optional paper · '+g.optionalSubject+' students' : 'Optional subject: '+g.optionalSubject)+t+'</span>';
+            return ' <span class="bg-amber-100 text-amber-800 border border-amber-300 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="'+(full ? 'Only students ticked in Students Manager → 📝 Optional paper whose optional subject is '+g.optionalSubject+' write this paper (instead of the main paper)' : 'Only students whose optional subject is '+g.optionalSubject+' write this paper')+'">🎯 '+(full ? 'Optional paper · '+g.optionalSubject+' students' : 'Optional subject: '+g.optionalSubject)+t+'</span>';
         }
         // the same colours as the timetable / lesson planner (sky, emerald, purple, rose, amber)
         const AX_MAP_THEMES = [
@@ -3828,7 +3828,8 @@ function renderMasterUploadGroups() {
     </div>
     <script src="answer-key-editor.js?v=10"></script>
     <script src="paper-extra.js?v=2"></script>
-    <script src="omr-check.js?v=19"></script>
+    <script src="optional-paper-rule.js?v=1"></script>
+    <script src="omr-check.js?v=20"></script>
     <script src="exam-index.js?v=2"></script>
 
     <script>

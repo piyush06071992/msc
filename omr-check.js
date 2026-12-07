@@ -1222,6 +1222,26 @@
         if (OC.groups[id] === undefined) { try { const d = await db.collection('admin_paper_groups').doc(id).get(); OC.groups[id] = d.exists ? { id, ...d.data() } : null; } catch (e) { OC.groups[id] = null; } }
         return OC.groups[id];
     }
+    // every paper group of the date (one read per date): tells whether an optional-subject paper replaces the main paper
+    async function dateGroups() {
+        if (OC._dgDate !== OC.date || !OC._dg) {
+            OC._dgDate = OC.date;
+            OC._dg = db.collection('admin_paper_groups').where('date', '==', OC.date).get()
+                .then(sn => sn.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded)).catch(() => []);
+        }
+        return OC._dg;
+    }
+    // Students Manager "📝 Optional paper" tick: the live student record (read once per student, only when a paper
+    // of the date depends on it); the seat copy when it cannot be read
+    async function tickOf(stu) {
+        if (!stu || !stu.id) return !!(stu && stu.optionalPaper === true);
+        OC._tick = OC._tick || {};
+        if (OC._tick[stu.id] === undefined) {
+            OC._tick[stu.id] = getCollection('students').doc(stu.id).get()
+                .then(d => d.exists ? d.data().optionalPaper === true : stu.optionalPaper === true).catch(() => stu.optionalPaper === true);
+        }
+        return OC._tick[stu.id];
+    }
     // the evaluator's paper group of this student's section for this answer key
     async function groupFor(key, stu) {
         const ids = key.paperGroupIds || [];
@@ -1229,11 +1249,15 @@
         const want = [activeCenter, stu.className, stu.section].map(nm).join('|');
         // an extra paper for selected students (admin-exam → Exam Mapping) counts only for the students on its list
         const listedExtra = (g) => !g.isExtra || (stu.id && (g.onlyStudentIds || []).includes(stu.id)) || (g.onlyRolls || []).map(r => String(r).toUpperCase()).includes(`${String(activeCenter).toUpperCase()}|${digits(stu.rollNo)}`);
-        // an optional-subject paper (IT / P.ED ...) counts only for students with that optional subject
-        const optM = (a) => { const x = nm(a), y = nm(stu.optionalSubject); return !!x && !!y && (x === y || x.includes(y) || y.includes(x)); };
-        // a main paper with skipOptional is not written by those optional subjects' students (they write their own paper)
-        const skipsOf = (g) => { const by = g.skipBySection; if (!by || !Object.keys(by).length) return g.skipOptional || []; const k = Object.keys(by).find(x => x.split('|').map(nm).join('|') === want); return k ? by[k] : []; };
-        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !skipsOf(g).some(optM); return optM(g.optionalSubject); };
+        // optional-subject papers (IT / P.ED ...): an extra paper counts for students with that optional subject; a FULL
+        // optional paper (the main paper skips that subject) only for students ticked in Students Manager → 📝 Optional
+        // paper with that subject — everyone else is checked against the main paper (as printed: optional-paper-rule.js)
+        const secKey = [activeCenter, stu.className, stu.section].join('|');
+        const R = window.OptPaperRule;
+        const needRule = gs.some(g => !g.isExtra && (g.optionalSubject ? R.optSubMatch(g.optionalSubject, stu.optionalSubject) : R.skipsAt(g, secKey).some(o => R.optSubMatch(o, stu.optionalSubject))));
+        const me = needRule ? { optionalSubject: stu.optionalSubject, optionalPaper: await tickOf(stu) } : stu;
+        const all = needRule ? await dateGroups() : [];
+        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !R.skipsMain(me, g, secKey); return R.writesOptSubjectPaper(me, g, all, secKey); };
         const listed = (g) => listedExtra(g) && optOk(g);
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
         if (hit) return hit.id;

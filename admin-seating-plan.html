@@ -12,6 +12,7 @@
     <script src="minerva-context.js?v=1"></script>
     <script src="exam-context.js?v=1"></script>
     <script src="paper-publish.js?v=1"></script>
+    <script src="optional-paper-rule.js?v=1"></script>
     <script src="staff-session-guard.js?v=1"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-storage-compat.js"></script>
    <!-- SheetJS for Excel Processing -->
@@ -575,6 +576,7 @@
                         if (liveStu && liveStu.optionalSubject) {
                             stu.optionalSubject = liveStu.optionalSubject;
                         }
+                        if (liveStu) stu.optionalPaper = liveStu.optionalPaper === true;   // Students Manager tick (full optional paper)
                     }
 
                     if (stu && stu.className && stu.section) {
@@ -3540,21 +3542,50 @@ function seatPapersToCheck(stu) {
     return own.paper && own.paper.fullOptional ? [own.paper] : all.filter(x => !x.optionalSubject);
 }
 // section with optional papers staged: the student's ONE paper — own optional subject's paper, else the main paper
-// "Optional paper" mark = the student is ticked in Students Manager → 📝 Optional paper (the easy / subjective paper),
-// or is listed on an optional paper of this date. Not the optional subject (IT / P.ED).
+// "Optional paper" mark (badge / Excel): never the optional subject (IT / P.ED) alone.
+// Marked only when the student really gets an optional paper on this date: listed on an optional paper, or a full
+// optional paper of their optional subject while ticked. Ticked students with no such paper today write the normal one.
 function seatWritesOptPaper(stu) {
     if (!stu) return false;
-    const live = stu.id && typeof allApprovedStudents !== 'undefined' ? allApprovedStudents.find(x => x.id === stu.id) : null;
-    if ((live || stu).optionalPaper === true) return true;
-    return !!omrOptionalPaperOf(stu);
+    if (omrOptionalPaperOf(stu)) return true;
+    const own = seatOwnPaper(stu);
+    return !!(own && own.paper && own.paper.fullOptional);
+}
+// the student as Students Manager has them now (optional subject + 📝 Optional paper tick); the seat copy otherwise
+function seatLiveStudent(stu) {
+    const live = stu && stu.id && typeof allApprovedStudents !== 'undefined' ? allApprovedStudents.find(x => x.id === stu.id) : null;
+    return { optionalSubject: (live && live.optionalSubject) || (stu && stu.optionalSubject) || '',
+             optionalPaper: live ? live.optionalPaper === true : !!(stu && stu.optionalPaper === true) };
+}
+// a FULL optional paper (it replaces the main paper) is written ONLY by students ticked for the optional paper
+// whose optional subject matches — never by optional subject alone (optional-paper-rule.js)
+function seatWritesFullOptional(stu, entry) {
+    const me = seatLiveStudent(stu);
+    return window.OptPaperRule ? OptPaperRule.writesFullOptional(me, entry) : (me.optionalPaper === true && omrOptMatch(entry && entry.optionalSubject, me.optionalSubject));
+}
+// safety check before printing a room's question papers: a section whose students in this room ALL get an optional
+// paper while the section has a normal paper uploaded is almost always a mistake (e.g. optional paper by optional
+// subject instead of by the 📝 tick). Returns false when the user cancels.
+function seatAllOptionalOk(seats) {
+    const per = {};
+    (seats || []).forEach(({ stu }) => {
+        if (!stu || !stu.className) return;
+        const key = `${norm(stu.className)}|${norm(stu.section)}`;
+        const o = per[key] || (per[key] = { label: `${stu.className} ${stu.section}`, n: 0, opt: 0 });
+        o.n++;
+        if (seatWritesOptPaper(stu)) o.opt++;
+    });
+    const bad = Object.keys(per).filter(key => per[key].n && per[key].opt === per[key].n
+        && (sectionPaperMap[key] || []).some(x => !x.fullOptional && !x.optionalSubject && x.hasQp));
+    if (!bad.length) return true;
+    return confirm(bad.map(key => `All ${per[key].n} students of ${per[key].label} in this room get an optional paper and none the normal paper.`).join('\n')
+        + '\n\nOnly students ticked in Students Manager → 📝 Optional paper should get it. Continue?');
 }
 function seatOwnPaper(stu) {
     const all = sectionPaperMap[`${norm(stu.className)}|${norm(stu.section)}`] || [];
     const full = all.filter(x => x.fullOptional);
     if (!full.length) return null;
-    const live = stu.id && typeof allApprovedStudents !== 'undefined' ? allApprovedStudents.find(x => x.id === stu.id) : null;
-    const myOpt = (live && live.optionalSubject) || stu.optionalSubject || '';
-    const mine = full.find(x => omrOptMatch(x.optionalSubject, myOpt));
+    const mine = full.find(x => seatWritesFullOptional(stu, x));
     if (mine) return { paper: mine, papers: [mine], label: mine.subject + ' · OPTIONAL PAPER' };
     const main = all.filter(x => !x.optionalSubject);
     const c = main.find(x => x.groupKey) || main.find(x => x.subject === 'FULL PAPER' || x.subject === 'UNMAPPED EXAM') || main[0];
@@ -3906,6 +3937,7 @@ async function runPrintRoom(kind) {
             else papers.forEach(p => { if (!p.hasQp) missing.add(`Class ${stu.className} Sec ${stu.section} (${p.subject})`); });
         });
         if (missing.size) return alert(`🚨 CANNOT PRINT: question papers missing\n\n- ${[...missing].join('\n- ')}\n\nUpload them in the Exam Manager (if you just uploaded, press F5 here).`);
+        if (!seatAllOptionalOk(seats)) return;
     }
 
     const md = document.getElementById('pr-modal'); if (md) md.remove();
@@ -3965,6 +3997,7 @@ async function runPrintRoom(kind) {
             say('Stamping question papers on the cloud… (big rooms take up to a minute)', 5);
             const tick = setInterval(() => say('Stamping question papers on the cloud… (big rooms take up to a minute)', Math.min(70, pctNow + 1)), 1500);
             let r; try { r = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'normal' }); } finally { clearInterval(tick); }
+            if (r.notes && r.notes.length) notes.push(...r.notes);
             let r2 = null;
             if (r.optionalSeats) {
                 say('Stamping optional papers…', 72);
@@ -4496,6 +4529,7 @@ async function downloadRoomPrintPackage() {
         alert(`🚨 CANNOT PRINT ROOM PACKAGE\n\nThe Question Papers for the following sections are missing:\n\n- ${missingList}\n\nPlease upload them in the Exam Manager to proceed.`);
         return;
     }
+    if (!seatAllOptionalOk(Object.keys(currentAllocations).filter(id => id.startsWith(`${shiftedRoomName}-`) && currentAllocations[id] && currentAllocations[id].className).map(seatId => ({ seatId, stu: currentAllocations[seatId] })))) return;
     // ----------------------------------
 
     btn.disabled = true;
@@ -4515,6 +4549,7 @@ async function downloadRoomPrintPackage() {
 
      btn.dataset.downloadUrl = result.url;
         window.open(result.url, '_blank');
+        if (result.notes && result.notes.length) alert(`⚠️ Please check:\n\n- ${result.notes.join('\n- ')}`);
         if (window.MinervaPrintGuide) MinervaPrintGuide.show('qp', result);
         // optional-paper seats print from their own file (paper size may differ: never mixed with the normal paper)
         const ob = document.getElementById('btn-room-optional-print');
@@ -4597,7 +4632,9 @@ async function downloadRoomOptionalPapers() {
                     id: s.id || "", name: s.name || "", rollNo: s.rollNo || "",
                     admNo: s.admNo || "", className: s.className || "", section: s.section || "",
                     cheatRisk: s.cheatRisk || false, cheatRiskDetails: s.cheatRiskDetails || [],
-                    optionalSubject: optSubject
+                    optionalSubject: optSubject,
+                    // Students Manager "📝 Optional paper" tick (only ticked students write a full optional paper)
+                    optionalPaper: liveStu ? liveStu.optionalPaper === true : s.optionalPaper === true
                 };
             }
         });
