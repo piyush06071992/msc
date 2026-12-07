@@ -3521,6 +3521,95 @@ async function fetchMasterUploadsForDate() {
     }
 }
 
+// ---------- Manage Uploads: download the paper, alone or with its answer key (for teachers to proof-check) ----------
+// The key pages list the answers subject by subject in the admin's subject order (Exam Mapping → 📐), else by number.
+function mdSafeText(t) { return String(t == null ? '' : t).replace(/[–—·]/g, '-').replace(/[^\x20-\x7E]/g, ''); }
+async function mdKeyBlocks(g) {
+    let k = window._loadedAnswerKeys ? window._loadedAnswerKeys[g.groupKey] : null;
+    if (!k) return null;
+    if (window.PaperPublish) try { k = await PaperPublish.withMaster(db, k); } catch (e) { }
+    const ans = MinervaParts.flatAnswers(k.answers);
+    const qs = Object.keys(ans).map(Number).filter(q => q > 0).sort((a, b) => a - b);
+    if (!qs.length) return null;
+    const o = k.omr || {};
+    let ranges = (k.subjectRanges || o.subjectRanges || []).map(r => ({ subject: String(r.subject || '').toUpperCase(), start: Number(r.from ?? r.start), end: Number(r.to ?? r.end) }));
+    if (!ranges.length && g.parts && g.parts.b && g.parts.b.order) ranges = g.parts.b.order.map(o => ({ subject: String(o.subject || '').toUpperCase(), start: Number(o.start), end: Number(o.end) }));
+    if (!ranges.length) (k.structure || o.structure || []).forEach(st => {      // evaluator blocks: one range per subject run
+        const sub = String(st.subject || '').toUpperCase(), last = ranges[ranges.length - 1];
+        if (last && last.subject === sub && Number(st.start) === last.end + 1) last.end = Number(st.end);
+        else ranges.push({ subject: sub, start: Number(st.start), end: Number(st.end) });
+    });
+    ranges = ranges.filter(r => r.subject && r.start > 0 && r.end >= r.start);
+    // the admin's order for this paper's class + sections + subjects
+    if (!window._axPatterns) { try { window._axPatterns = {}; (await db.collection('paper_patterns').get()).forEach(d => { window._axPatterns[d.id] = d.data(); }); } catch (e) { } }
+    const t0 = (g.targets || [])[0] || {};
+    const secs = [...new Set((g.targets || []).filter(t => String(t.cls).toUpperCase() === String(t0.cls).toUpperCase()).map(t => String(t.sec).toUpperCase()))];
+    const pat = ranges.length ? MinervaParts.pickPattern(window._axPatterns || {}, t0.cls, ranges.map(r => r.subject), secs) : null;
+    const pos = (s) => { const i = ((pat && pat.order) || []).map(x => String(x).toUpperCase()).indexOf(s); return i < 0 ? 999 : i; };
+    ranges.sort((a, b) => pos(a.subject) - pos(b.subject) || a.start - b.start);
+    const blocks = ranges.map(r => ({ title: `${r.subject}  (Q${r.start} - Q${r.end})`, qs: qs.filter(q => q >= r.start && q <= r.end) })).filter(b => b.qs.length);
+    const rest = qs.filter(q => !ranges.some(r => q >= r.start && q <= r.end));
+    if (rest.length) blocks.push({ title: ranges.length ? 'OTHER QUESTIONS' : 'ALL QUESTIONS', qs: rest });
+    const show = (v) => Array.isArray(v) ? v.join(' / ') : String(v == null ? '' : v);
+    const bc = k.bonusConfig || o.bonusConfig || {};       // { q: 'DROP' | 'ALL' | 'ATTEMPTED' }
+    return { blocks, ans, show, bonus: new Set(Object.keys(bc).filter(q => bc[q] === 'ALL' || bc[q] === 'ATTEMPTED').map(Number)), drop: new Set(Object.keys(bc).filter(q => bc[q] === 'DROP').map(Number)) };
+}
+async function mdAddKeyPages(pdf, g, title) {
+    const K = await mdKeyBlocks(g); if (!K) throw new Error('No answer key saved for this paper yet.');
+    const { StandardFonts, rgb } = PDFLib;
+    const bold = await pdf.embedFont(StandardFonts.HelveticaBold), reg = await pdf.embedFont(StandardFonts.Helvetica);
+    const W = 595, H = 842, M = 40, COLS = 5, CW = (W - 2 * M) / COLS, RH = 18;
+    let page, y;
+    const newPage = () => {
+        page = pdf.addPage([W, H]); y = H - M;
+        page.drawText('ANSWER KEY', { x: M, y: y - 14, size: 16, font: bold, color: rgb(0, 0, 0) });
+        page.drawText(mdSafeText(title), { x: M + 120, y: y - 13, size: 10, font: reg, color: rgb(0.25, 0.25, 0.25), maxWidth: W - 2 * M - 120 });
+        y -= 30; page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: 1, color: rgb(0, 0, 0) }); y -= 14;
+    };
+    newPage();
+    K.blocks.forEach(b => {
+        if (y < M + 2 * RH + 20) newPage();
+        page.drawRectangle({ x: M, y: y - 16, width: W - 2 * M, height: 20, color: rgb(0.92, 0.92, 0.96) });
+        page.drawText(mdSafeText(b.title), { x: M + 6, y: y - 10, size: 11, font: bold, color: rgb(0.1, 0.1, 0.35) });
+        y -= 30;
+        for (let i = 0; i < b.qs.length; i += COLS) {
+            if (y < M + RH) newPage();
+            b.qs.slice(i, i + COLS).forEach((q, c) => {
+                const x = M + c * CW;
+                const note = K.drop.has(q) ? ' (dropped)' : K.bonus.has(q) ? ' (bonus)' : '';
+                page.drawText(`Q${q}`, { x, y, size: 10, font: reg, color: rgb(0.35, 0.35, 0.35) });
+                page.drawText(mdSafeText(K.show(K.ans[q]) + note), { x: x + 32, y, size: 11, font: bold, color: rgb(0, 0, 0), maxWidth: CW - 36 });
+            });
+            y -= RH;
+        }
+        y -= 8;
+    });
+}
+async function mdDownloadPaper(groupKey, withKey) {
+    const g = (window._masterUploadGroups || {})[groupKey]; if (!g) return;
+    // teacher parts: the plain joined paper (pages in reading order), not the booklet print file
+    const url = (g.parts && g.parts.b && g.parts.b.joinedUrl) || g.qpUrl;
+    if (!url) return alert('No paper PDF uploaded for this batch.');
+    const code = g.sharedGroupCode || [...new Set((g.targets || []).map(t => `${t.cls}-${t.sec}`))].join(' ');
+    const title = [code, 'Series ' + (g.series && g.series !== 'DEFAULT' ? g.series : 'A'), (document.getElementById('manage-uploads-date') || {}).value || ''].filter(Boolean).join(' · ');
+    const name = (title + (withKey ? ' - paper + answer key' : ' - paper')).replace(/[^a-zA-Z0-9_\- ]+/g, '_') + '.pdf';
+    const btn = event && event.currentTarget, orig = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Making…'; }
+    try {
+        const r = await fetch(url, { cache: 'no-store' });
+        if (!r.ok) throw new Error('Could not download the paper (' + r.status + ')');
+        let bytes = new Uint8Array(await r.arrayBuffer());
+        if (withKey) {
+            const pdf = await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true });
+            await mdAddKeyPages(pdf, g, title);
+            bytes = await pdf.save();
+        }
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })); a.download = name;
+        document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    } catch (e) { alert(e.message); }
+    finally { if (btn) { btn.disabled = false; btn.innerHTML = orig; } }
+}
+
 // teacher parts of one paper, subject by subject: who uploaded, the question numbers, the paper and the key
 // (the same paper_parts records as Exam Mapping → 📄 Papers & answer keys)
 function mdPartsList(subjects, parts) {
@@ -3590,6 +3679,10 @@ function renderMasterUploadGroups() {
         batchCards = groups.map((g, idx) => {
             let links = [];
             if (g.qpUrl) links.push(`<a href="${g.qpUrl}" target="_blank" class="bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">📄 QP PDF</a>`);
+            if (g.qpUrl || (g.parts && g.parts.b && g.parts.b.joinedUrl)) {
+                links.push(`<button onclick="mdDownloadPaper('${g.groupKey}', false)" class="bg-sky-50 border border-sky-200 text-sky-700 hover:bg-sky-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1" title="For proof-checking: the question paper only">⬇️ Paper only</button>`);
+                if (window._loadedAnswerKeys && window._loadedAnswerKeys[g.groupKey]) links.push(`<button onclick="mdDownloadPaper('${g.groupKey}', true)" class="bg-teal-50 border border-teal-200 text-teal-700 hover:bg-teal-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1" title="For proof-checking: the paper, then its answer key in the subject order">⬇️ Paper + answer key</button>`);
+            }
            if (g.omrUrl) links.push(`<a href="${g.omrUrl}" target="_blank" class="bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">⭕ OMR PDF</a>`);
                 if (!(g.optional && g.optional.paperType === 'SUBJECTIVE') && !(g.optSub && g.optSub.paperType === 'SUBJECTIVE')) links.push(`<button onclick="openAnswerKeyModal('${g.groupKey}')" class="bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm inline-flex items-center gap-1">🔑 Answer Key</button>`);
 
