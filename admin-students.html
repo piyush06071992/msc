@@ -1245,6 +1245,10 @@
                 rollToAssign = document.getElementById('manual-roll-input').value.trim();
                 if (!rollToAssign) return alert("Please enter a manual roll number.");
             }
+            {
+                const other = rollTakenBy(rollToAssign, stuId);
+                if (other) return alert(rollTakenMsg(rollToAssign, other));
+            }
 
             const btn = document.getElementById('confirm-approve-btn');
             const origHTML = btn.innerHTML;
@@ -1295,6 +1299,16 @@
             });
 
             if (filtered.length === 0) return alert("No students to approve in the current view.");
+
+            {
+                const bad = rollProblems(filtered, null, false);
+                if (bad.length) {
+                    const badSet = new Set(bad.map(b => b.stu));
+                    if (!confirm(`⛔ ${bad.length} student(s) cannot be approved — their roll number is already used in this branch, or two students here have the same roll:\n\n${bad.slice(0, 15).map(b => `${b.stu.name} · Roll ${b.stu.rollNo || '—'} — ${b.why}`).join('\n')}${bad.length > 15 ? `\n…and ${bad.length - 15} more` : ''}\n\nOK = approve the others now (give these a correct roll first), Cancel = approve nobody.`)) return;
+                    filtered = filtered.filter(x => !badSet.has(x));
+                    if (!filtered.length) return;
+                }
+            }
 
             if (!confirm(`Are you sure you want to approve and enroll these ${filtered.length} student(s) simultaneously? Their provided Roll Numbers will be safely retained.`)) return;
 
@@ -1486,6 +1500,7 @@
 
                     bulkUploadData = [];
                     let duplicateCount = 0;
+                    const rollsInFile = {};   // roll -> first name with it in this file
                     
              jsonData.forEach(row => {
                         let rawClass = String(row["Class"] || currentTargetClass || "").trim();
@@ -1511,8 +1526,14 @@
                             );
 
                             const matchedRecord = activeMatch || pendingMatch;
+                            const rk = rollNo.toUpperCase();
+                            const twinInFile = rk && rollsInFile[rk];
+                            if (rk && !twinInFile) rollsInFile[rk] = cName;
 
-                            if (matchedRecord) {
+                            if (twinInFile && !matchedRecord) {
+                                duplicateCount++;
+                                matchReason = `Roll #${rollNo} repeated in this file (${twinInFile})`;
+                            } else if (matchedRecord) {
                                 duplicateCount++;
                                 if (rollNo && matchedRecord.rollNo && matchedRecord.rollNo.toUpperCase() === rollNo.toUpperCase()) {
                                     matchReason = `Roll #${rollNo} exists (${matchedRecord.name})`;
@@ -1553,7 +1574,7 @@
                                 station: String(row["Station"] || "").trim(),
                               admissionStatus: "PENDING", 
                                 timestamp: Date.now(),
-                                isDuplicate: !!matchedRecord,
+                                isDuplicate: !!matchedRecord || !!twinInFile,
                                 duplicateReason: matchReason
                             });
                         }
@@ -1665,6 +1686,16 @@
                 return stu;
             });
 
+            {
+                const bad = rollProblems(itemsToSave, null, true);
+                if (bad.length) {
+                    const badSet = new Set(bad.map(b => b.stu));
+                    if (!confirm(`⛔ ${bad.length} student(s) cannot be added — their roll number is already used in this branch, or repeated in this file:\n\n${bad.slice(0, 15).map(b => `${b.stu.name} · Roll ${b.stu.rollNo} — ${b.why}`).join('\n')}${bad.length > 15 ? `\n…and ${bad.length - 15} more` : ''}\n\nOK = add the others now (fix these and upload them again), Cancel = add nothing.`)) return;
+                    itemsToSave = itemsToSave.filter(x => !badSet.has(x));
+                    if (!itemsToSave.length) return;
+                }
+            }
+
             const btn = document.getElementById('save-bulk-btn');
             const orig = btn.innerHTML;
             btn.innerHTML = "⏳ Saving Database...";
@@ -1719,7 +1750,7 @@
                 const additionalSections = addSecRaw ? addSecRaw.split(',').map(s => s.trim().toUpperCase()).filter(s => s) : [];
 
            const rollInput = clean('man-roll-no');
-                const takenBy = rollTakenBy(rollInput, '');
+                const takenBy = rollTakenBy(rollInput, '') || (globalPendingData || []).find(s => rollKey(s.rollNo) && rollKey(s.rollNo) === rollKey(rollInput));
                 if (takenBy) { alert(rollTakenMsg(rollInput, takenBy)); return; }
 
               const stu = {
@@ -2458,6 +2489,22 @@ async function saveStudentProfileInline(e) {
         function rollTakenBy(roll, exceptId) {
             const k = rollKey(roll); if (!k) return null;
             return (globalStudentsData || []).find(s => s.id !== exceptId && rollKey(s.rollNo) === k) || null;
+        }
+        // students being added/approved together: roll used by an enrolled student (or, for new uploads, by a
+        // pending one too), or repeated inside the list itself. Returns [{stu, why}]
+        function rollProblems(list, _unused, includePending) {
+            const out = [], seen = {};
+            (list || []).forEach(stu => {
+                const k = rollKey(stu.rollNo);
+                if (!k) return;
+                const enrolled = (globalStudentsData || []).find(s => s.id !== stu.id && rollKey(s.rollNo) === k);
+                const pending = includePending ? (globalPendingData || []).find(s => s.id !== stu.id && rollKey(s.rollNo) === k) : null;
+                if (enrolled) out.push({ stu, why: `already used by ${enrolled.name || 'a student'} (${enrolled.className || '?'}-${enrolled.section || '?'})` });
+                else if (pending) out.push({ stu, why: `already used by ${pending.name || 'a student'} waiting for approval` });
+                else if (seen[k]) out.push({ stu, why: `same roll as ${seen[k].name || 'another student'} in this list` });
+                if (!seen[k]) seen[k] = stu;
+            });
+            return out;
         }
         function rollTakenMsg(roll, other) {
             return `⛔ Roll number ${roll} is already used by ${other.name || 'another student'} (Class ${other.className || '?'} · Sec ${other.section || '?'}).\n\nEach student needs their own roll number, otherwise their exam results get mixed. Please use a different roll number.`;
