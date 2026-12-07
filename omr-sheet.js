@@ -144,7 +144,7 @@
             }
         };
         // left side only, ONCE, in the middle (reads bottom to top)
-        fixed.push({ t: 'text', x: SX0, y: (SY0 + SY1) / 2, s: brandText, size: BS * 1.25, bold: true, fill: '#000', anchor: 'middle', maxW: SY1 - SY0 - 20, rot: -90 });
+        if (!d.blank) fixed.push({ t: 'text', x: SX0, y: (SY0 + SY1) / 2, s: brandText, size: BS * 1.25, bold: true, fill: '#000', anchor: 'middle', maxW: SY1 - SY0 - 20, rot: -90 });   // sheets by copy: the name is in the top-right box
         // written fields, pre-printed with the student's details
         const field = (label, x, y, w, h, val) => {
             fixed.push({ t: 'text', x, y: y - 0.8, s: label, size: 2.1, bold: true, fill: '#333' });
@@ -175,11 +175,16 @@
         if (d.blank) {
             // REUSABLE sheet (no QR, no paper code, no name): only the branch. OMR Checking finds the student
             // from the bubbled roll number (in the branch it is uploaded under), then the paper of their section.
-            const cx = lay.qr.x + lay.qr.size / 2;
-            fixed.push({ t: 'rect', x: lay.qr.x, y: lay.qr.y, w: lay.qr.size, h: lay.qr.size, stroke: '#111', sw: 0.3 });
-            fixed.push({ t: 'text', x: cx, y: lay.qr.y + lay.qr.size * 0.34, s: 'BRANCH', size: 2.0, bold: true, fill: '#555', anchor: 'middle' });
-            fixed.push({ t: 'text', x: cx, y: lay.qr.y + lay.qr.size * 0.58, s: String(d.branchName || '').toUpperCase(), size: 3.0, bold: true, fill: '#000', anchor: 'middle', maxW: lay.qr.size - 2 });
-            fixed.push({ t: 'text', x: cx, y: lay.qr.y + lay.qr.size * 0.84, s: 'FILL ROLL NO. CAREFULLY', size: 1.7, bold: true, fill: '#333', anchor: 'middle', maxW: lay.qr.size - 2 });
+            // the school's name and branch in the QR place: double frame, MINERVA large, STUDY CIRCLE spaced, branch on a dark band
+            const Q = lay.qr, cx = Q.x + Q.size / 2, W = Q.size;
+            fixed.push({ t: 'rect', x: Q.x, y: Q.y, w: W, h: W, stroke: '#111', sw: 0.5 });
+            fixed.push({ t: 'rect', x: Q.x + 1, y: Q.y + 1, w: W - 2, h: W - 2, stroke: '#111', sw: 0.2 });
+            fixed.push({ t: 'text', x: cx, y: Q.y + W * 0.30, s: 'MINERVA', size: W * 0.17, bold: true, fill: '#000', anchor: 'middle', maxW: W - 4 });
+            fixed.push({ t: 'text', x: cx, y: Q.y + W * 0.44, s: 'S T U D Y \u00a0 \u00a0 C I R C L E', size: W * 0.072, bold: true, fill: '#222', anchor: 'middle', maxW: W - 4 });
+            fixed.push({ t: 'line', x1: Q.x + 4, y1: Q.y + W * 0.51, x2: Q.x + W - 4, y2: Q.y + W * 0.51, stroke: '#111', sw: 0.25 });
+            fixed.push({ t: 'rect', x: Q.x + 2.5, y: Q.y + W * 0.56, w: W - 5, h: W * 0.2, fill: '#111' });
+            fixed.push({ t: 'text', x: cx, y: Q.y + W * 0.56 + W * 0.145, s: String(d.branchName || '').toUpperCase(), size: W * 0.1, bold: true, fill: '#fff', anchor: 'middle', maxW: W - 7 });
+            fixed.push({ t: 'text', x: cx, y: Q.y + W * 0.9, s: 'FILL ROLL NO. CAREFULLY', size: W * 0.062, bold: true, fill: '#333', anchor: 'middle', maxW: W - 4 });
         } else {
             own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
             own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
