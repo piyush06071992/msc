@@ -173,7 +173,10 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         return hit ? (by[hit] || []) : [];
     };
     osGroups.forEach(g => {
-        g._replacesKeys = new Set((g.sectionKeys || []).filter(k => mainGroups.some(m => (m.sectionKeys || []).some(mk => keyN(mk) === keyN(k) && skipsAt(m, mk).some(o => optSubMatch(o, g.optionalSubject))))).map(keyN));
+        // a FULL optional paper (subjects besides its optional subject, e.g. PCB + P.ED) replaces the main paper in all
+        // its sections even when the main paper has no skip set (optional-paper-rule.js isFull: keep the two the same)
+        const full = (g.subjects || []).some(s => !optSubMatch(s, g.optionalSubject));
+        g._replacesKeys = new Set((g.sectionKeys || []).filter(k => full || mainGroups.some(m => (m.sectionKeys || []).some(mk => keyN(mk) === keyN(k) && skipsAt(m, mk).some(o => optSubMatch(o, g.optionalSubject))))).map(keyN));
         g._replaces = g._replacesKeys.size > 0;
     });
     const seatSecKey = (stu) => `${norm(center)}|${norm(stu.className)}|${norm(stu.section)}`;
