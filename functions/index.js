@@ -157,12 +157,50 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         (g.sectionKeys || []).some(k => { const p = String(k).split('|'); return norm(p[0]) === norm(center) && norm(p[1]) === norm(stu.className) && norm(p[2]) === norm(stu.section); }) &&
         optSubMatch(g.optionalSubject, stu.optionalSubject));
     let optSubTasks = [];
-    // a full optional paper (e.g. PCM + P.ED for P.ED students): the main paper of its sections skips these students,
-    // so they get ONLY their optional paper (one paper per student)
-    const mainGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => !g.optionalSubject && !g.isExtra && (g.skipOptional || []).length);
+    // a full optional paper (e.g. PCM + P.ED): the main paper of a section skips that optional subject -> the
+    // optional-subject paper REPLACES the main paper there. OPTIONAL PAPER is not OPTIONAL SUBJECT: only students
+    // ticked in Students Manager (students.optionalPaper === true) with that optional subject write it; everyone
+    // else (whatever their optional subject) writes the NORMAL main paper. Same rule as optional-paper-rule.js
+    // (browser pages) — change both together.
+    const mainGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded)
+        .filter(g => !g.optionalSubject && !g.isExtra && !g.isOptionalPaper && ((g.skipOptional || []).length || Object.keys(g.skipBySection || {}).length));
+    const keyN = (k) => String(k || "").split("|").map(norm).join("|");
     // skips per section (skipBySection); old records: skipOptional for all their sections
-    const skipsAt = (m, k) => (m.skipBySection && Object.keys(m.skipBySection).length) ? (m.skipBySection[k] || []) : (m.skipOptional || []);
-    osGroups.forEach(g => { g._replaces = mainGroups.some(m => (m.sectionKeys || []).some(k => (g.sectionKeys || []).includes(k) && skipsAt(m, k).some(o => optSubMatch(o, g.optionalSubject)))); });
+    const skipsAt = (m, k) => {
+        const by = m.skipBySection || {};
+        if (!Object.keys(by).length) return m.skipOptional || [];
+        const hit = Object.keys(by).find(x => keyN(x) === keyN(k));
+        return hit ? (by[hit] || []) : [];
+    };
+    osGroups.forEach(g => {
+        g._replacesKeys = new Set((g.sectionKeys || []).filter(k => mainGroups.some(m => (m.sectionKeys || []).some(mk => keyN(mk) === keyN(k) && skipsAt(m, mk).some(o => optSubMatch(o, g.optionalSubject))))).map(keyN));
+        g._replaces = g._replacesKeys.size > 0;
+    });
+    const seatSecKey = (stu) => `${norm(center)}|${norm(stu.className)}|${norm(stu.section)}`;
+    const replacesFor = (g, stu) => !!g && !!g._replacesKeys && g._replacesKeys.has(seatSecKey(stu));
+    // Students Manager tick, read live ONLY for seats whose optional subject has a replacing paper here
+    // (seat allocations do not carry it reliably). Not readable -> the NORMAL paper + a note (counts only).
+    const tickById = {};
+    let tickUnread = 0;
+    if (docType === 'qp' && part !== 'optional') {
+        const need = [...new Set(roomOccupants.map(o => o.student)
+            .filter(st => st && st.className && st.section && st.id && !optionalFor(st))
+            .filter(st => replacesFor(optSubjectFor(st), st)).map(st => String(st.id)))];
+        if (need.length) {
+            try {
+                const col = admin.firestore().collection(`${prefix}students`);
+                const docs = await admin.firestore().getAll(...need.map(id => col.doc(id)));
+                docs.forEach(d => { if (d.exists) tickById[d.id] = (d.data() || {}).optionalPaper === true; });
+            } catch (e) {
+                console.warn(`[optional paper] Students Manager tick not read for ${need.length} seat(s): ${e.message}`);
+            }
+        }
+    }
+    const writesFullOptional = (stu) => {
+        if (stu.id && tickById[String(stu.id)] !== undefined) return tickById[String(stu.id)];
+        tickUnread++;
+        return false;
+    };
 
     let papersBySection = {}; 
     let layoutBySection = {};
@@ -297,8 +335,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         if (part === 'optional') continue;                                  // 'optional' part: only the optional papers
 
         // the student's optional-subject paper (printed right after their common paper)
-        const osg = docType === 'qp' ? optSubjectFor(student) : null;
-        if (osg && osg._replaces) {                  // writes only the optional paper
+        let osg = docType === 'qp' ? optSubjectFor(student) : null;
+        if (osg && replacesFor(osg, student) && !writesFullOptional(student)) osg = null;   // not ticked: the NORMAL main paper only
+        if (osg && replacesFor(osg, student)) {      // ticked + optional subject: writes only the full optional paper
             const osSeries = Object.keys(osg._papers).sort();
             if (!osSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${osg.optionalSubject} students' optional paper not uploaded`); continue; }
             const osLayout = osg._layout || 'A4_STANDARD';
@@ -542,7 +581,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         vp.setDuplex(docType === 'omr' ? Duplex.Simplex : Duplex.DuplexFlipLongEdge);
         vp.setPickTrayByPDFSize(true);
     } catch (e) { console.warn('print settings', e.message); }
-    const extra = { optionalSeats, missingOptional: Array.from(missingOptional), paperSizes, pageMap };
+    const notes = [];
+    if (tickUnread) notes.push(`${tickUnread} student(s) with a full optional paper subject: the Students Manager "Optional paper" tick could not be read, so they got the NORMAL paper. Check them.`);
+    const extra = { optionalSeats, missingOptional: Array.from(missingOptional), notes, paperSizes, pageMap };
     if (mergedPdf.getPageCount() > 0) {
         const mergedPdfBytes = await mergedPdf.save();
         return { bytes: mergedPdfBytes, ...extra };
@@ -648,7 +689,7 @@ exports.compileSingleRoomOnDemand = onRequest({
         
         const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined);
         const mergedPdfBytes = pkg && pkg.bytes;
-        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], docType };
+        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], notes: (pkg && pkg.notes) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], docType };
 
         if (!mergedPdfBytes) {
             if (pkgInfo.optionalSeats && part === 'optional') { res.status(200).send({ success: true, url: null, ...pkgInfo }); return; }   // optional paper(s) not uploaded: listed, nothing to print
