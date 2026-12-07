@@ -3514,11 +3514,98 @@ async function fetchMasterUploadsForDate() {
 
         window._tabularMasterUploadsData = { expectedExams, uploadedPapers, fullCover, partsGroups };
         renderMasterUploadGroups();
+        mdLoadCopyPlan(date);
 
     } catch (e) {
         console.error(e);
         container.innerHTML = `<div class="text-center py-20 text-rose-500 font-bold uppercase text-xs">Error: ${e.message}</div>`;
     }
+}
+
+// ---------- Manage Uploads: copies to print, room by room ----------
+// The print server works out, for every room of the date, which paper each seated student gets (series, optional
+// papers, optional subjects: the same rules as 🖨️ Print Room) and returns the counts only. Exact: no spares.
+async function mdLoadCopyPlan(date) {
+    window._mdCopyPlan = { date, loading: true, byUrl: {} };
+    let out = { date, byUrl: {}, error: '', notes: [] };
+    try {
+        const r = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/compileSingleRoomOnDemand", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ center: activeCenter, date, mode: 'counts' }) });
+        const res = await r.json();
+        if (!r.ok) throw new Error(res.error || ('print server ' + r.status));
+        (res.rooms || []).forEach(rm => {
+            (rm.notes || []).forEach(n => out.notes.push(rm.room + ': ' + n));
+            (rm.plan || []).forEach(e => {
+                const x = out.byUrl[e.pdfUrl] = out.byUrl[e.pdfUrl] || { rooms: [], total: 0, students: 0, half: !!e.half };
+                x.rooms.push({ room: rm.room, copies: e.copies, students: e.students, sections: e.sections || [] });
+                x.total += e.copies; x.students += e.students;
+            });
+        });
+    } catch (e) { out.error = e.message; }
+    if ((document.getElementById('manage-uploads-date') || {}).value !== date) return;   // another date was picked meanwhile
+    window._mdCopyPlan = out;
+    renderMasterUploadGroups();
+}
+function mdRoomName(r) { return String(r || '').replace(/\s*\[.*\]\s*$/, ''); }
+function mdCopiesHtml(g) {
+    const P = window._mdCopyPlan;
+    if (!g.qpUrl || !P || P.date !== ((document.getElementById('manage-uploads-date') || {}).value || '')) return '';
+    if (P.loading) return `<div class="mb-3 text-[10px] font-bold text-slate-400 uppercase tracking-widest">🖨️ Counting copies room by room…</div>`;
+    if (P.error) return `<div class="mb-3 text-[10px] font-bold text-rose-600">🖨️ Copies could not be counted: ${mdEsc(P.error)}</div>`;
+    const x = P.byUrl[g.qpUrl];
+    if (!x) return `<div class="mb-3 text-[10px] font-bold text-slate-500 uppercase tracking-widest">🖨️ No seated student gets this paper yet (check the seating plan)</div>`;
+    const rooms = x.rooms.slice().sort((a, b) => a.room.localeCompare(b.room, undefined, { numeric: true }));
+    return `<div class="mb-3 bg-indigo-50 border-2 border-indigo-200 rounded-2xl p-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-[11px] font-black text-indigo-900 uppercase tracking-widest">🖨️ Copies to print: <span class="bg-indigo-600 text-white px-2.5 py-0.5 rounded-lg text-sm">${x.total} in total</span>${x.half ? ` <span class="text-[10px] text-indigo-700 normal-case">(half-sheet paper: one copy = two students · ${x.students} students)</span>` : ''}</div>
+            <button onclick="mdPhotocopyPaper('${g.groupKey}')" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase shadow-sm" title="One clean copy of this paper, after a page with the number of copies for each room">⬇️ Paper for photocopy</button>
+        </div>
+        <div class="flex flex-wrap gap-1.5 mt-2">${rooms.map(rm => `<span class="bg-white border border-indigo-200 rounded-lg px-2 py-1 text-[10px] font-black text-slate-800 uppercase" title="${mdEsc(rm.sections.map(sc => 'Class ' + sc.className + ' Sec ' + sc.section + ': ' + sc.students).join(', '))}">${mdEsc(mdRoomName(rm.room))}: <span class="text-indigo-700">${rm.copies}</span></span>`).join('')}</div>
+    </div>`;
+}
+async function mdPhotocopyPaper(groupKey) {
+    const g = (window._masterUploadGroups || {})[groupKey]; if (!g || !g.qpUrl) return;
+    const x = ((window._mdCopyPlan || {}).byUrl || {})[g.qpUrl]; if (!x) return alert('No copies counted for this paper.');
+    const date = (document.getElementById('manage-uploads-date') || {}).value || '';
+    const code = g.sharedGroupCode || [...new Set((g.targets || []).map(t => `${t.cls}-${t.sec}`))].join(' ');
+    const series = 'Series ' + (g.series && g.series !== 'DEFAULT' ? g.series : 'A');
+    const btn = event && event.currentTarget, orig = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Making…'; }
+    try {
+        const r = await fetch(g.qpUrl, { cache: 'no-store' });
+        if (!r.ok) throw new Error('Could not download the paper (' + r.status + ')');
+        const { PDFDocument, StandardFonts, rgb } = PDFLib;
+        const paper = await PDFDocument.load(new Uint8Array(await r.arrayBuffer()), { ignoreEncryption: true });
+        const out = await PDFDocument.create();
+        const bold = await out.embedFont(StandardFonts.HelveticaBold), reg = await out.embedFont(StandardFonts.Helvetica);
+        const first = paper.getPages()[0], { width, height } = first ? first.getSize() : { width: 595.28, height: 841.89 };
+        const colW = (width > height ? width / 2 : width) - 100;
+        const rooms = x.rooms.slice().sort((a, b) => a.room.localeCompare(b.room, undefined, { numeric: true }));
+        // cover page(s): one line per room (and its class / section split), then the total
+        const lines = [];
+        rooms.forEach(rm => lines.push({ t: `${mdRoomName(rm.room)}:  ${rm.copies} cop${rm.copies === 1 ? 'y' : 'ies'}`, sub: rm.sections.map(sc => `Class ${sc.className} Sec ${sc.section}: ${sc.students}${x.half ? ' student(s)' : ''}`).join('   ') }));
+        const perPage = Math.max(4, Math.floor((height - 260) / 40));
+        const coverPages = Math.max(1, Math.ceil(lines.length / perPage));
+        for (let pI = 0; pI < coverPages; pI++) {
+            const pg = out.addPage([width, height]);
+            let y = height - 60;
+            const put = (t, size, f, c) => { let s2 = mdSafeText(t); while (s2.length > 1 && f.widthOfTextAtSize(s2, size) > colW) s2 = s2.slice(0, -1); pg.drawText(s2, { x: 50, y, size, font: f, color: c || rgb(0, 0, 0) }); y -= size + 10; };
+            put('PAPER FOR PHOTOCOPY' + (coverPages > 1 ? `  (page ${pI + 1} of ${coverPages})` : ''), 11, bold, rgb(0.4, 0.4, 0.4));
+            put(code, 18, bold); put(series, 12, reg, rgb(0.3, 0.3, 0.3));
+            if (pI === 0) { y -= 20; pg.drawRectangle({ x: 44, y: y - 12, width: colW + 12, height: 38, borderColor: rgb(0, 0, 0), borderWidth: 1.5 }); put(`TOTAL: ${x.total} COP${x.total === 1 ? 'Y' : 'IES'}`, 22, bold); y -= 10; }
+            lines.slice(pI * perPage, (pI + 1) * perPage).forEach(l => { put(l.t, 14, bold); if (l.sub) { y += 4; put(l.sub, 9, reg, rgb(0.35, 0.35, 0.35)); } y -= 4; });
+            y -= 6;
+            if (x.half) put('Half-sheet paper: one copy = two students (cut in half).', 10, reg, rgb(0.35, 0.35, 0.35));
+            put('Copies are exact: one per student, no spares. The pages after this sheet are the paper.', 10, reg, rgb(0.35, 0.35, 0.35));
+        }
+        if (out.getPageCount() % 2) out.addPage([width, height]).drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: rgb(1, 1, 1) });   // paper starts on a new sheet (both sides)
+        (await out.copyPages(paper, paper.getPageIndices())).forEach(pg => out.addPage(pg));
+        const bytes = await out.save();
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        a.download = (`${code} ${series} ${date} - for photocopy (${x.total} copies)`).replace(/[^a-zA-Z0-9_\-() ]+/g, '_') + '.pdf';
+        document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    } catch (e) { alert(e.message); }
+    finally { if (btn) { btn.disabled = false; btn.innerHTML = orig; } }
 }
 
 // ---------- Manage Uploads: download the paper, alone or with its answer key (for teachers to proof-check) ----------
@@ -3734,6 +3821,7 @@ function renderMasterUploadGroups() {
                             ${g.parts ? '' : `<button onclick="deleteMasterUploadBatch('${g.groupKey}')" class="bg-rose-50 border border-rose-200 text-rose-600 hover:bg-rose-600 hover:text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-colors shadow-sm font-black">🗑️ Destroy Full Batch</button>`}
                         </div>
                     </div>
+                    ${mdCopiesHtml(g)}
                     <div>
                         <h5 class="font-black text-slate-500 text-[10px] uppercase tracking-widest mb-2">Linked Target Classes, Sections & Subjects:</h5>
                         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -3788,6 +3876,7 @@ function renderMasterUploadGroups() {
 
     let html = `<div class="flex flex-wrap items-center gap-2 mb-3">
         ${chip('bg-emerald-100 text-emerald-800 border-emerald-300', '🟢 ' + tot.up + ' uploaded')}
+        ${(() => { const P = window._mdCopyPlan; if (!P || P.loading || P.error || P.date !== dateNow) return ''; const urls = new Set(groups.map(g => g.qpUrl).filter(Boolean)); const n = Object.keys(P.byUrl).filter(u => urls.has(u)).reduce((a, u) => a + P.byUrl[u].total, 0); return n ? chip('bg-indigo-100 text-indigo-800 border-indigo-300', '🖨️ ' + n + ' question paper copies in all') : ''; })()}
         ${tot.miss ? chip('bg-rose-100 text-rose-800 border-rose-300', '❌ ' + tot.miss + ' paper(s) missing') : ''}
         ${tot.parts ? chip('bg-violet-100 text-violet-800 border-violet-300', '📦 ' + tot.parts + ' parts paper(s) pending') : ''}
         ${tot.opt ? chip('bg-fuchsia-100 text-fuchsia-800 border-fuchsia-300', '📝 ' + tot.opt + ' optional missing') : ''}

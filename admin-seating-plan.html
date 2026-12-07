@@ -3816,6 +3816,8 @@ async function printRoomOMRsSeatWise() {
 //                        A4 only: A4 portrait, both sides, flip on long edge
 //                        A3 + A4: TWO files (A4 papers, A3 papers): the printer cannot switch trays by itself
 //                        (optional papers come after the main papers, in the same file)
+//                        every copy: CLASS · SEC · COPY n/N and the room (no name, roll no or seat), class by class
+//   📑 to photocopy      one clean copy of each different paper of the room, after a page with the exact copy count
 //   🔑 answer key chits  A4 portrait, one side (they are cut)
 // The settings are saved inside each PDF (Adobe Acrobat Reader fills them in) and shown on screen.
 // =====================================================================================
@@ -3838,7 +3840,8 @@ function openPrintRoomModal() {
         <div class="mt-4 grid gap-2">
           ${item('att', '📋 Attendance sheet', 'A4 portrait · both sides')}
           ${item('omr', '📝 OMR sheets', 'A4 portrait · one side')}
-          ${item('qp', '📄 Question papers', 'Optional papers included · all A3: A3 landscape, flip on long edge · all A4: A4 portrait · A3 + A4: two prints, one per size')}
+          ${item('qp', '📄 Question papers: every copy', 'One combined PDF, class by class, section by section. Each copy says Class · Sec · Copy 1/10, no name or roll no. Optional papers included')}
+          ${item('qpcopy', '📑 Question papers to photocopy', 'One clean copy of each different paper in this room, after a page that says exactly how many copies to make')}
           ${item('qprows', '📄 Question papers, row by row', 'Same papers, one small print per row (Row 1, Row 2 …): a mistake costs one row, not the whole room')}
           ${item('ak', '🔑 Answer key chits', 'A4 portrait · one side (to cut)')}
         </div>
@@ -3944,8 +3947,8 @@ async function prAttendancePdf(room, date, seats) {
 }
 
 async function runPrintRoom(kind) {
-    const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qprows: 'Question papers row-wise', ak: 'Answer key chits' };
-    const rowMode = kind === 'qprows';
+    const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', ak: 'Answer key chits' };
+    const rowMode = kind === 'qprows', photo = kind === 'qpcopy';
     if (!NAMES[kind]) return;
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
@@ -3957,7 +3960,7 @@ async function runPrintRoom(kind) {
     if (!seats.length) return alert(`No students are seated in ${room.name}.`);
 
     // papers missing? (same check as before)
-    if (kind === 'qp' || rowMode) {
+    if (kind === 'qp' || rowMode || photo) {
         const missing = new Set();
         seats.forEach(({ stu }) => {
             if (omrOptionalPaperOf(stu)) return;
@@ -4022,15 +4025,22 @@ async function runPrintRoom(kind) {
             }
         }
 
-        if (kind === 'qp' || rowMode) {
-            say('Stamping question papers on the cloud… (big rooms take up to a minute)', 5);
-            const tick = setInterval(() => say('Stamping question papers on the cloud… (big rooms take up to a minute)', Math.min(70, pctNow + 1)), 1500);
-            let r; try { r = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'normal' }); } finally { clearInterval(tick); }
+        if (kind === 'qp' || rowMode || photo) {
+            const what = photo ? 'Counting copies and making the photocopy file' : 'Stamping question papers on the cloud';
+            say(what + '… (big rooms take up to a minute)', 5);
+            const tick = setInterval(() => say(what + '… (big rooms take up to a minute)', Math.min(70, pctNow + 1)), 1500);
+            // every copy: class / section / copy n of N, no name or roll no; grouped by class + section (row-wise: seat order)
+            let r; try { r = await prCloud(photo ? { center: activeCenter, date, roomName: shifted, mode: 'photocopy' } : { center: activeCenter, date, roomName: shifted, part: 'normal', mode: 'copies', order: rowMode ? 'seat' : 'group' }); } finally { clearInterval(tick); }
             if (r.notes && r.notes.length) notes.push(...r.notes);
+            if (photo) {
+                if (r.missingOptional && r.missingOptional.length) notes.push(`Optional paper not uploaded: ${r.missingOptional.join(', ')}`);
+                const plan = r.plan || [];
+                if (plan.length) notes.unshift(`Copies (exact, no spares): ${plan.map(e => `${e.sections.map(sc => sc.className + ' ' + sc.section).join(' + ')}${e.label ? ' ' + e.label : ''}${e.series && e.series !== 'SERIES A' ? ' ' + e.series : ''}: ${e.copies}`).join(' · ')} · TOTAL ${plan.reduce((a, e) => a + e.copies, 0)}.`);
+            }
             let r2 = null;
-            if (r.optionalSeats) {
+            if (r.optionalSeats && !photo) {
                 say('Stamping optional papers…', 72);
-                r2 = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'optional' });
+                r2 = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'optional', mode: 'copies', order: rowMode ? 'seat' : 'group' });
                 if (r2.missingOptional && r2.missingOptional.length) notes.push(`Optional paper not uploaded: ${r2.missingOptional.join(', ')}`);
                 if (!r2.url) r2 = null;
             }
@@ -4123,7 +4133,7 @@ async function runPrintRoom(kind) {
             ${note ? `<div class="mt-1.5 text-[11px] font-semibold text-slate-600">${prEsc(note)}</div>` : ''}</div>`;
         };
         files.forEach(f => {
-            f.name = `${f.row ? 'Question papers ' + f.label : multi ? 'Question papers ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+            f.name = `${f.row ? 'Question papers ' + f.label : multi ? (photo ? NAMES[kind] : 'Question papers') + ' ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
             f.url = URL.createObjectURL(new Blob([f.bytes], { type: 'application/pdf' }));
             f.dl = () => { const a = document.createElement('a'); a.href = f.url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); };
             setTimeout(() => URL.revokeObjectURL(f.url), 30 * 60 * 1000);
@@ -4166,7 +4176,7 @@ async function runPrintRoom(kind) {
             // A3 and A4 in one room: the printer cannot switch trays, so one print command per paper size
             document.getElementById('pr-title').textContent = '✅ Question papers ready: 2 prints';
             document.getElementById('pr-hint').textContent = notes.join(' ');
-            done.innerHTML = `<div class="p-3 rounded-2xl border-2 border-amber-400 bg-amber-50 text-xs font-bold text-amber-900">This room has A4 and A3 papers. Your printer cannot switch trays by itself, so print them one after the other: load the paper, open the file, print. Every copy has the seat number and name on it.</div>` + files.map((f, i) => `<div class="p-3 rounded-2xl border-2 border-slate-200">
+            done.innerHTML = `<div class="p-3 rounded-2xl border-2 border-amber-400 bg-amber-50 text-xs font-bold text-amber-900">This room has A4 and A3 papers. Your printer cannot switch trays by itself, so print them one after the other: load the paper, open the file, print. Every copy says its class, section and copy number (no name or roll no).</div>` + files.map((f, i) => `<div class="p-3 rounded-2xl border-2 border-slate-200">
                 <div class="flex items-center justify-between gap-2"><b class="text-sm text-slate-900">Print ${i + 1}: ${prEsc(f.label)}</b><span class="text-[11px] font-bold text-slate-500">${f.pages} page(s)</span></div>
                 <div class="grid grid-cols-2 gap-2 mt-2"><button type="button" id="pr-open-${i}" class="py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-[11px] uppercase tracking-widest">📄 Open ${prEsc(f.label.split(' ')[0])} PDF</button>
                 <button type="button" id="pr-dl-${i}" class="${btn}">⬇ Download</button></div>
