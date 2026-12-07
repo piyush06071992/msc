@@ -926,6 +926,16 @@
         let manualActiveSection = null;
         let manualActiveSubject = null;
         let manualActiveStudents = [];
+        // Results are saved as "<paper>_<ROLL>". The same roll may exist in two branches; a result that belongs to
+        // another branch (or another student) must never be overwritten. Returns a reason, or '' when it is safe.
+        function resultOwnerClash(existing, stu, center) {
+            if (!existing) return '';
+            const C = String(center || '').trim().toUpperCase();
+            if (existing.center && C && String(existing.center).trim().toUpperCase() !== C) return `this paper already has a result for roll ${existing.rollNo} of ${existing.center} branch`;
+            if (existing.studentId && stu && stu.id && existing.studentId !== stu.id) return `this paper already has a result for roll ${existing.rollNo} of another student`;
+            return '';
+        }
+        const stuBranch = (s) => String((s && (s.actualBranch || s.center || s.branch)) || activeCenter || '').trim().toUpperCase();
 
 window.onload = async () => {
            // 1. Lock sensitive tabs by default (inline style prevents accidental CSS overrides)
@@ -3330,6 +3340,8 @@ function getGroupForStudent(stu, dateStr) {
 
                         const att = activeAttendanceCache[stu.id] || 'U';
                         const existing = activeExistingSubmissions[`${group.id}_${rollNo}`];
+                        const ownerClash = resultOwnerClash(existing, stu, targetCenter);
+                        if (ownerClash) { activeParsedExcelRows.push({ id: `r_${i}`, rollNo, status: 'ERROR', error: `Not saved: ${ownerClash}. Please tell the admin.`, action: 'SKIP' }); continue; }
 
                         let warnings = [];
                         let defaultAction = 'SAVE';
@@ -3525,7 +3537,7 @@ function getGroupForStudent(stu, dateStr) {
                     batch.set(docRef, {
                         groupId: groupId,
                         rollNo: rollNo,
-                        ...(data.stu && data.stu.id ? { studentId: data.stu.id, center: String(document.getElementById('map-center').value || '').toUpperCase() } : {}),
+                        ...(data.stu && data.stu.id ? { studentId: data.stu.id, center: String(document.getElementById('map-center').value || '').trim().toUpperCase() } : {}),
                         directScores: finalScores, 
                         isDirectImport: true,      
                         updatedAt: Date.now()
@@ -4321,6 +4333,27 @@ function closeManualGradingModal() {
 
             if (updates.length === 0) return alert("No valid scores entered to save.");
 
+            // one roll = one student on this paper; never overwrite another branch's / student's result
+            const rollStudents = (roll) => (manualActiveStudents || []).filter(x => String(x.rollNo || '').trim().toUpperCase() === String(roll || '').trim().toUpperCase());
+            if (!isDraftSave) {
+                const problems = [];
+                const twin = updates.filter(u => rollStudents(u.rollNo).length > 1);
+                twin.forEach(u => problems.push(`Roll ${u.rollNo}: ${rollStudents(u.rollNo).map(x => `${x.name} (${stuBranch(x)})`).join(' and ')} have the same roll on this paper`));
+                const snaps = await Promise.all(updates.map(u => db.collection("omr_submissions").doc(`${manualActiveGroup.id}_${u.rollNo}`).get().catch(() => null)));
+                updates.forEach((u, i) => {
+                    const ms = rollStudents(u.rollNo);
+                    const ex = snaps[i] && snaps[i].exists ? snaps[i].data() : null;
+                    const why = ms.length === 1 ? resultOwnerClash(ex, ms[0], stuBranch(ms[0])) : '';
+                    if (why) problems.push(`Roll ${u.rollNo}: ${why}`);
+                });
+                if (problems.length) {
+                    const bad = new Set(problems.map(p => p.split(':')[0].replace('Roll ', '')));
+                    if (!confirm(`⚠️ These marks cannot be saved, because results would get mixed:\n\n${problems.slice(0, 10).join('\n')}\n\nPlease tell the admin.\n\nOK = save all the other marks now, Cancel = save nothing.`)) return;
+                    updates = updates.filter(u => !bad.has(String(u.rollNo)));
+                    if (!updates.length) return;
+                }
+            }
+
             const btn = document.getElementById('btn-save-manual');
             const orig = btn.innerHTML;
             btn.innerHTML = "⏳ Syncing with Cloud..."; btn.disabled = true;
@@ -4354,7 +4387,7 @@ function closeManualGradingModal() {
                         batch.set(docRef, {
                             groupId: manualActiveGroup.id,
                             rollNo: u.rollNo,
-                            ...(ms.length === 1 && ms[0].id ? { studentId: ms[0].id } : {}),
+                            ...(ms.length === 1 && ms[0].id ? { studentId: ms[0].id, center: stuBranch(ms[0]) } : {}),
                             isDirectImport: true,
                             updatedAt: Date.now(),
                             directScores: { [manualActiveSubject]: u.score }
@@ -6723,6 +6756,6 @@ alert(`✅ Action successful. Student exam ${decision}.`);
     </script>
     <script src="paper-publish.js?v=1"></script>
     <script src="optional-paper-rule.js?v=2"></script>
-    <script src="omr-check.js?v=21"></script>
+    <script src="omr-check.js?v=22"></script>
 </body>
 </html>

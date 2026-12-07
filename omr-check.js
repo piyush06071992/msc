@@ -744,6 +744,15 @@
         renderRoom();
     }
 
+    // The same roll may exist in two branches. A result of another branch (or another student) is never replaced.
+    function ownerClash(ex, stu) {
+        if (!ex) return '';
+        const C = String(activeCenter || '').trim().toUpperCase();
+        if (ex.center && C && String(ex.center).trim().toUpperCase() !== C) return `This paper already has a result for roll ${ex.rollNo} of ${ex.center} branch — not replaced. Tell the admin.`;
+        if (ex.studentId && stu && stu.id && ex.studentId !== stu.id) return `This paper already has a result for roll ${ex.rollNo} of another student — not replaced. Tell the admin.`;
+        return '';
+    }
+
     // save one certain sheet at once; false = keep it for review (with the reason in its notes)
     async function autoSave(room, R, sh, who, pics) {
         if (OC.mode !== 'admin' || !sh.stuId || !sh.keyId || sh.error) return false;
@@ -761,6 +770,7 @@
         const docId = `${groupId}_${ROLL(stu.rollNo)}`;
         try {
             const ex = await db.collection('omr_submissions').doc(docId).get();
+            if (ex.exists && ownerClash(ex.data(), stu)) { sh.notes.push(ownerClash(ex.data(), stu)); return false; }
             if (ex.exists) { const x = ex.data(); sh.notes.push(`Already has a saved result (${x.source === 'omr-check' ? 'OMR · ' + (x.checkedBy || '') : (x.source || 'entered')}) — check, then save to replace`); return false; }
             const it = { sh, stu, key, groupId, docId, roomId: stu._roomId, roomName: stu._roomName, auto: true };
             const r = resultData(it, room, who, 'none');
@@ -1332,8 +1342,14 @@
                 snaps.forEach((s, k) => { if (s.exists) existing[part[k].docId] = s.data(); });
             }
             const foreign = todo.filter(it => existing[it.docId] && existing[it.docId].source !== 'omr-check');
-            const locked = todo.filter(it => existing[it.docId] && isLocked(existing[it.docId]));
             let skip = new Set();
+            // another branch's / another student's result on the same paper + roll: never replaced
+            const clashes = todo.filter(it => ownerClash(existing[it.docId], it.stu));
+            if (clashes.length) {
+                clashes.forEach(it => { skip.add(it.docId); it.sh.notes = it.sh.notes || []; if (!it.sh.notes.includes(ownerClash(existing[it.docId], it.stu))) it.sh.notes.push(ownerClash(existing[it.docId], it.stu)); });
+                alert(`${clashes.length} sheet(s) will NOT be saved — the same roll of another branch or student already has a result on this paper:\n${clashes.slice(0, 10).map(it => `${it.stu.rollNo} ${it.stu.name}`).join('\n')}\n\nPlease tell the admin.`);
+            }
+            const locked = todo.filter(it => existing[it.docId] && !skip.has(it.docId) && isLocked(existing[it.docId]));
             if (locked.length) {
                 if (who.isRealAdmin) { if (!confirm(`${locked.length} result(s) were saved more than ${LOCK_DAYS} days ago (locked for staff).\nReplace them? OK = replace, Cancel = keep the old ones.`)) locked.forEach(it => skip.add(it.docId)); }
                 else { locked.forEach(it => skip.add(it.docId)); alert(`${locked.length} result(s) are locked (saved more than ${LOCK_DAYS} days ago) and will be skipped. Ask admin to change them.`); }
