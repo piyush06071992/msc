@@ -1257,7 +1257,7 @@
         const needRule = gs.some(g => !g.isExtra && (g.optionalSubject ? R.optSubMatch(g.optionalSubject, stu.optionalSubject) : R.skipsAt(g, secKey).some(o => R.optSubMatch(o, stu.optionalSubject))));
         const me = needRule ? { optionalSubject: stu.optionalSubject, optionalPaper: await tickOf(stu) } : stu;
         const all = needRule ? await dateGroups() : [];
-        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !R.skipsMain(me, g, secKey); return R.writesOptSubjectPaper(me, g, all, secKey); };
+        const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !R.skipsMain(me, g, secKey, all); return R.writesOptSubjectPaper(me, g, all, secKey); };
         const listed = (g) => listedExtra(g) && optOk(g);
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
         if (hit) return hit.id;
