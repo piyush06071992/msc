@@ -20,7 +20,7 @@
    <!-- JsBarcode for OMR Barcodes -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=10"></script>
+    <script src="omr-sheet.js?v=11"></script>
     <script src="exam-score.js?v=2"></script>
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
@@ -3654,30 +3654,45 @@ async function omrBuildSheets(seatIds, date) {
     const newCount = offline.filter(it => omrIsNewKey(keys[it.paper.groupKey])).length;
     if (offline.length && newCount === 0) return { sheets: [], problems, warnings, useOld: true };
     offline.forEach(it => { if (!omrIsNewKey(keys[it.paper.groupKey])) problems.push(`Class ${it.stu.className} ${it.stu.section} (${it.paper.subject}): answer key with OMR settings not saved yet (admin-exam → Manage Uploads → Answer Key)`); });
-    // paper code for the sheets
-    let codes = {};
-    try { const g = await db.collection('admin_paper_groups').where('date', '==', date).get(); g.forEach(d => { codes[d.id] = d.data().combinedCode || d.data().groupKey || ''; }); } catch (e) {}
-    // roll grid width per paper: the longest roll number among this paper's students here
-    const rd = {};
-    offline.forEach(it => { const gk = it.paper.groupKey; rd[gk] = Math.max(rd[gk] || 1, omrNum(it.stu.rollNo).length || 1); });
+    // Sheets are printed by COPY, not by student: for each class + section + paper of this room, N identical sheets
+    // "Copy 1 / N". No name, roll, seat or QR — the student bubbles the roll (10-digit grid: first or last columns)
+    // and OMR Checking finds them by it in this branch, then uses their own paper's key.
+    const ROLL_DIGITS = 10;
     const prettyDate = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-    const layouts = {};
-    const sheets = [];
+    const paperType = (p) => {
+        const clean = (t) => String(t || '').replace(/\s*·\s*Optional paper$/i, '').trim();
+        if (p.extra) return `OPTIONAL (${clean(p.subject)})`;
+        if (p.optionalSubject) return `OPTIONAL (${clean(p.optionalSubject)})`;
+        return 'NORMAL';
+    };
+    const layouts = {}, bundles = new Map();
     offline.forEach(it => {
         const k = keys[it.paper.groupKey]; if (!omrIsNewKey(k)) return;
         const gk = it.paper.groupKey;
-        if (!layouts[gk]) layouts[gk] = MinervaOMR.layout({ questions: omrQuestions(k), numericDigits: k.omr.numericDigits, rollDigits: rd[gk], mcqLabels: k.omr.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(k.choiceRules) : [] });
+        if (!layouts[gk]) layouts[gk] = MinervaOMR.layout({ questions: omrQuestions(k), numericDigits: k.omr.numericDigits, rollDigits: Math.max(ROLL_DIGITS, omrNum(it.stu.rollNo).length), mcqLabels: k.omr.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(k.choiceRules) : [] });
         if (!layouts[gk].fits) problems.push(`${it.paper.subject}: ${layouts[gk].reason}`);
-        const code = ((k.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.subject;
-        const roll = omrNum(it.stu.rollNo);
-        const st = (globalStructureData || []).find(x => norm(x.className) === norm(it.stu.className) && norm(x.sectionName || x.section) === norm(it.stu.section));
-        const classLabel = (st && (st.registerName || '').trim()) || `${it.stu.className} - ${it.stu.section}`;   // short register / ledger name from admin-classes
-        const seatM = it.seatId.match(/^(.*)-(R\d+-S\d+)$/);
-        sheets.push({ seatId: it.seatId, layout: layouts[gk], data: { name: it.stu.name || '', rollNo: String(it.stu.rollNo || ''), className: it.stu.className, section: it.stu.section, classLabel,
-            room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date, paperCode: code, branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
-            qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll, rollDigits: rd[gk] }) } });
+        const type = paperType(it.paper);
+        const bk = `${norm(it.stu.className)}|${norm(it.stu.section)}|${type}|${gk}`;
+        if (!bundles.has(bk)) {
+            const st = (globalStructureData || []).find(x => norm(x.className) === norm(it.stu.className) && norm(x.sectionName || x.section) === norm(it.stu.section));
+            const classLabel = (st && (st.registerName || '').trim()) || it.stu.section;   // short register / ledger name from admin-classes
+            const seatM = it.seatId.match(/^(.*)-(R\d+-S\d+)$/);
+            bundles.set(bk, { className: it.stu.className, section: it.stu.section, classLabel, type, gk, room: seatM ? seatM[1] : '', count: 0 });
+        }
+        bundles.get(bk).count++;
     });
-    return { sheets, problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length };
+    const ord = [...bundles.values()].sort((x, y) => String(x.className).localeCompare(String(y.className), undefined, { numeric: true })
+        || String(x.section).localeCompare(String(y.section), undefined, { numeric: true }) || (x.type === 'NORMAL' ? -1 : y.type === 'NORMAL' ? 1 : x.type.localeCompare(y.type)));
+    const sheets = [];
+    ord.forEach(bu => {
+        for (let i = 1; i <= bu.count; i++) {
+            sheets.push({ seatId: '', layout: layouts[bu.gk], data: { name: '', rollNo: '', className: bu.className, section: bu.section, classLabel: bu.classLabel,
+                room: bu.room, seat: '', date: prettyDate, dateISO: date, paperCode: '', branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
+                blank: true, paperType: bu.type, copy: `${i} / ${bu.count}` } });
+        }
+    });
+    const summary = ord.map(bu => ({ className: bu.className, section: bu.section, type: bu.type, count: bu.count }));
+    return { sheets, summary, problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length };
 }
 // The room's sheets as ONE small PDF (made here, no browser print): opens in a new tab to print or save.
 async function omrPrintSheets(sheets, title) {

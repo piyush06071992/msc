@@ -8,6 +8,7 @@
 //        roll: { boxes, bubbles }, qr: { x, y, size }, markers: [...] }
 // render(lay, data, fill) -> SVG string
 //   data: { name, rollNo, className, section, classLabel, room "Lh1 [08:50 - 12:00]", seat, date, dateISO, paperCode, qrText, branchName }
+//         printed by copy: { blank: true, paperType 'NORMAL' | 'OPTIONAL (PE)', copy '3 / 10' } (no name / roll / seat / QR)
 // toPdf(sheets [{layout,data}], onProgress) -> PDF bytes (fixed part drawn once per paper, so files stay small)
 //   fill: { answers: { q: 'A' | '25' } } to show a filled key, or null for a blank sheet
 // =====================================================================================
@@ -124,7 +125,8 @@
                 x += wdt;
             });
         };
-        strip(9, [['ROOM', roomName, 56], ['TIMING', timing, 46], ['SEAT', d.seat, 36], ['ROLL NO.', d.rollNo, 40]]);
+        if (d.copy) strip(9, [['ROOM', roomName, 40], ['TIMING', timing, 36], ['PAPER', d.paperType || 'NORMAL', 74], ['COPY', d.copy, 28]]);     // printed by copy: no seat / roll
+        else strip(9, [['ROOM', roomName, 56], ['TIMING', timing, 46], ['SEAT', d.seat, 36], ['ROLL NO.', d.rollNo, 40]]);
         // a thin frame of small light-grey text around the page, between the paper edge and the
         // black corner squares (inside the printable margin; light grey, so the reader ignores it)
         // frame: the same words evenly spaced along each side, the top / bottom lines running exactly
