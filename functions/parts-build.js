@@ -354,12 +354,18 @@ async function buildGroup(admin, date, groupKey) {
     const parts = {}; partsSnap.forEach((d) => { if (d.data().storagePath) parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });   // an "unlock only" / deleted record has no file
     if (!pg || !pg.combinedCode) return status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) });
 
-    const pk = patternKey(pg.className, pg.subjects);
+    // order: the newest one saved for one of this paper's sections; else the class's; else another class's
+    let pk = patternKey(pg.className, pg.subjects);
+    const secs = [...new Set((pg.sectionKeys || []).map((k) => String(k).split("|")).filter((p) => p.length >= 3 && up(p[1]) === up(pg.className)).map((p) => up(p[2])))];
+    const secIds = secs.map((sec) => (keyPart(pg.className) || "ANY") + "@" + keyPart(sec) + "__" + pk.split("__")[1]);
+    const secDocs = secIds.length ? await Promise.all(secIds.map((id) => fs.collection("paper_patterns").doc(id).get())) : [];
+    const ownSec = secDocs.filter((d) => d.exists).sort((a, b) => (b.data().updatedAt || 0) - (a.data().updatedAt || 0))[0];
     const pd = await fs.collection("paper_patterns").doc(pk).get();
-    let pattern = pd.exists ? pd.data() : null;
+    let pattern = ownSec ? ownSec.data() : pd.exists ? pd.data() : null;
+    if (ownSec) pk = ownSec.id;
     if (!pattern) {                                     // no order for this class: the same subjects of another class
         const same = await fs.collection("paper_patterns").where("subjectsKey", "==", pk.split("__")[1]).get();
-        pattern = same.docs.map((d) => d.data()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+        pattern = same.docs.map((d) => d.data()).filter((d) => !d.section).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     }
     if (!pattern) return status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) });
     // a subject without the teacher's own upload here uses: the same HOD paper's upload in another live paper,

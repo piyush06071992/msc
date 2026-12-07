@@ -19,16 +19,40 @@
     function patternKey(className, subjects) {
         return (keyPart(className) || 'ANY') + '__' + [...new Set((subjects || []).map(keyPart).filter(Boolean))].sort().join('_');
     }
-    // the saved pattern for this class + subjects; else the newest one with the same subjects (another class)
-    async function loadPattern(className, subjects) {
+    // a section's own order (saved only when the admin saved the order for a paper of that section)
+    function sectionPatternKey(className, section, subjects) {
+        return (keyPart(className) || 'ANY') + '@' + keyPart(section) + '__' + patternKey(className, subjects).split('__')[1];
+    }
+    // "CENTER|CLASS|SEC" keys (or plain section names) -> section names of this class
+    function sectionsOf(className, keysOrSecs) {
+        return [...new Set((keysOrSecs || []).map(k => { const p = String(k).split('|'); return p.length >= 3 ? (norm(p[1]) === norm(className) ? norm(p[2]) : '') : norm(String(k).replace(/^SEC\s+/i, '')); }).filter(Boolean))];
+    }
+    // Order of a paper (class + subjects, its sections): the newest order saved for one of its sections;
+    // else the class's order; else the newest order of another class with the same subjects.
+    // P = all saved patterns { id: data } (pages that loaded them) — or null to read from the database.
+    function pickPattern(P, className, subjects, sections) {
+        const newest = (ids) => ids.filter(i => P[i]).sort((a, b) => (P[b].updatedAt || 0) - (P[a].updatedAt || 0))[0];
+        const own = newest((sections || []).map(sec => sectionPatternKey(className, sec, subjects)));
+        if (own) return { ...P[own], id: own, exact: true, bySection: true };
+        const id = patternKey(className, subjects);
+        if (P[id]) return { ...P[id], id, exact: true };
+        const sk = id.split('__')[1];
+        const other = newest(Object.keys(P).filter(i => P[i].subjectsKey === sk && !P[i].section));
+        return other ? { ...P[other], id: other, exact: false } : null;
+    }
+    async function loadPattern(className, subjects, sections) {
         const id = patternKey(className, subjects);
         try {
-            const d = await DB().collection('paper_patterns').doc(id).get();
-            if (d.exists) return { id, ...d.data(), exact: true };
-            const subjKey = id.split('__')[1];
-            const sn = await DB().collection('paper_patterns').where('subjectsKey', '==', subjKey).get();
-            const best = sn.docs.map(x => x.data()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-            if (best) return { ...best, id, className, exact: false };
+            const P = {};
+            const secIds = (sections || []).map(sec => sectionPatternKey(className, sec, subjects));
+            const docs = await Promise.all([id, ...secIds].map(x => DB().collection('paper_patterns').doc(x).get()));
+            docs.forEach(d => { if (d.exists) P[d.id] = d.data(); });
+            if (!docs[0].exists && !docs.slice(1).some(d => d.exists)) {
+                const sn = await DB().collection('paper_patterns').where('subjectsKey', '==', id.split('__')[1]).get();
+                sn.forEach(d => { P[d.id] = d.data(); });
+            }
+            const p = pickPattern(P, className, subjects, sections);
+            if (p) return p;
         } catch (e) { console.warn('pattern', e); }
         return null;
     }
@@ -58,7 +82,8 @@
             return row;
         });
     }
-    async function savePattern(className, subjects, p) {
+    // saved for the class (used by its sections that have no own order) and, given sections, for each of them
+    async function savePattern(className, subjects, p, sections) {
         const id = patternKey(className, subjects);
         const data = {
             className: norm(className), subjects: [...new Set(subjects.map(norm))].sort(),
@@ -66,8 +91,11 @@
             order: p.order.map(norm),
             updatedAt: Date.now(), updatedBy: p.by || ''
         };
-        await DB().collection('paper_patterns').doc(id).set(data);
-        return { id, ...data };
+        const out = [{ id, ...data }];
+        for (const sec of (sections || [])) out.push({ id: sectionPatternKey(className, sec, subjects), ...data, section: norm(sec) });
+        // sections first: the class write starts the rebuild of the joined papers, which then finds the sections' orders
+        for (const x of out.slice(1).concat(out[0])) { const { id: did, ...d } = x; await DB().collection('paper_patterns').doc(did).set(d); }
+        return out;
     }
     // a short text: "PHYSICS → CHEMISTRY → MATHEMATICS"
     function patternText(p) {
@@ -407,5 +435,5 @@
         return true;
     }
 
-    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
