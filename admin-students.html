@@ -10,6 +10,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
+    <script src="minerva-context.js?v=1"></script>
     <!-- SheetJS for Excel Processing -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <style>
@@ -1718,6 +1719,8 @@
                 const additionalSections = addSecRaw ? addSecRaw.split(',').map(s => s.trim().toUpperCase()).filter(s => s) : [];
 
            const rollInput = clean('man-roll-no');
+                const takenBy = rollTakenBy(rollInput, '');
+                if (takenBy) { alert(rollTakenMsg(rollInput, takenBy)); return; }
 
               const stu = {
                     name: clean('man-name'),
@@ -2308,6 +2311,7 @@ async function saveStudentProfileInline(e) {
             const stu = globalStudentsData.find(s => s.id === activeProfileStudentId);
             
             let requiresMigration = false;
+            let rollMoveNote = "";
 
             // --- NEW: Detect Roll Number Changes ---
             const oldRollNo = stu.rollNo || "";
@@ -2316,6 +2320,10 @@ async function saveStudentProfileInline(e) {
             
             if (oldRollNo !== "" && newRollNo !== "" && oldRollNo.toUpperCase() !== newRollNo.toUpperCase()) {
                 requiresRollMigration = true;
+            }
+            if (newRollNo !== "" && newRollNo.toUpperCase() !== oldRollNo.toUpperCase()) {
+                const takenBy = rollTakenBy(newRollNo, stu ? stu.id : '');
+                if (takenBy) { alert(rollTakenMsg(newRollNo, takenBy)); return; }
             }
 
             if (stu && origOptSub && origOptSub !== newOptSub && newOptSub !== "") {
@@ -2367,12 +2375,13 @@ async function saveStudentProfileInline(e) {
                 
                 // --- NEW: Execute Score Migration ---
                if (requiresRollMigration) {
-                    btn.innerHTML = "⏳ Migrating Exam Scores...";
-                    await executeScoreRollMigration(oldRollNo, newRollNo);
+                    btn.innerHTML = "⏳ Moving exam results...";
+                    try { rollMoveNote = await executeScoreRollMigration(stu, oldRollNo, newRollNo); }
+                    catch (e) { console.error('roll result move failed', e); rollMoveNote = `⚠️ Roll number changed, but old exam results could not be moved (${e.message}). They are still on roll ${oldRollNo}. Please tell the developer.`; }
                 }
 
                 await db.collection("system_metadata").doc("students_version").set({ lastUpdated: Date.now() }, { merge: true });
-                alert("✅ Profile Updated Successfully!");
+                alert("✅ Profile Updated Successfully!" + (rollMoveNote ? "\n\n" + rollMoveNote : ""));
                 closeStudentProfile();
             } catch (err) {
                 console.error(err);
@@ -2443,24 +2452,118 @@ async function saveStudentProfileInline(e) {
             }
         }
 
-        async function executeScoreRollMigration(oldRoll, newRoll) {
-            const oldRollUpper = String(oldRoll).trim().toUpperCase();
-            const newRollUpper = String(newRoll).trim().toUpperCase();
-            
+        // ---- roll numbers: one roll = one student in a branch ----
+        const rollKey = (r) => String(r || '').trim().toUpperCase();
+        // another student of this branch already using this roll (pending admissions included)
+        function rollTakenBy(roll, exceptId) {
+            const k = rollKey(roll); if (!k) return null;
+            return (globalStudentsData || []).find(s => s.id !== exceptId && rollKey(s.rollNo) === k) || null;
+        }
+        function rollTakenMsg(roll, other) {
+            return `⛔ Roll number ${roll} is already used by ${other.name || 'another student'} (Class ${other.className || '?'} · Sec ${other.section || '?'}).\n\nEach student needs their own roll number, otherwise their exam results get mixed. Please use a different roll number.`;
+        }
+        // other branches (current session) that have a student with this roll; null = could not check
+        async function otherBranchesWithRoll(roll) {
+            if (!window.MinervaContext) return null;
+            const MC = window.MinervaContext;
+            try {
+                const list = (await MC.loadBranches(db)).filter(b => MC.branchCode(b) !== String(activeCenter).toUpperCase());
+                const found = [];
+                for (const b of list) {
+                    const ses = (MC.currentSession(b) || {}).session;
+                    const name = MC.collectionName('students', b, ses);
+                    const raw = String(roll).trim();
+                    const tries = Array.from(new Set([raw, raw.toUpperCase()]));
+                    for (const t of tries) {
+                        const q = await db.collection(name).where('rollNo', '==', t).limit(1).get();
+                        if (!q.empty) { found.push(MC.branchCode(b)); break; }
+                    }
+                }
+                return found;
+            } catch (e) { console.warn('branch roll check failed', e); return null; }
+        }
+
+        // Results are saved as "<paper>_<ROLL>". When a student's roll changes, move ONLY the results that are
+        // surely this student's: never when another student of this branch has the same old roll (we cannot tell
+        // whose results they are), and never results of another branch's paper. Returns a note for the admin.
+        async function executeScoreRollMigration(stu, oldRoll, newRoll) {
+            const oldRollUpper = rollKey(oldRoll);
+            const newRollUpper = rollKey(newRoll);
+            const CENTER = String(activeCenter).toUpperCase();
+
+            const sharer = (globalStudentsData || []).find(s => s.id !== stu.id && rollKey(s.rollNo) === oldRollUpper);
             const snap = await db.collection("omr_submissions").where("rollNo", "==", oldRollUpper).get();
-            if (snap.empty) return;
+            if (snap.empty) return '';
+            if (sharer) {
+                return `⚠️ ${snap.size} old exam result(s) were NOT moved: ${sharer.name || 'another student'} (Class ${sharer.className} · Sec ${sharer.section}) also had roll ${oldRoll}, so the system cannot tell whose results they are. They stay on roll ${oldRoll}. A teacher should check them against the answer sheets and re-enter this student's marks under roll ${newRoll}.`;
+            }
 
-            const batch = db.batch();
-            snap.docs.forEach(doc => {
+            const groupCache = {};
+            async function groupCenters(gid) {
+                if (!(gid in groupCache)) {
+                    try {
+                        const g = await db.collection("admin_paper_groups").doc(gid).get();
+                        groupCache[gid] = g.exists ? new Set((g.data().sectionKeys || []).map(k => String(k).split('|')[0].trim().toUpperCase())) : null;
+                    } catch (e) { groupCache[gid] = null; }
+                }
+                return groupCache[gid];
+            }
+            let others;   // other branches that use the same roll (asked only when needed)
+            const moves = []; let notMine = 0, unsure = 0, clash = 0;
+            for (const doc of snap.docs) {
                 const data = doc.data();
-                const groupId = data.groupId;
-                
-                const newDocRef = db.collection("omr_submissions").doc(`${groupId}_${newRollUpper}`);
-                batch.set(newDocRef, { ...data, rollNo: newRollUpper });
-                batch.delete(doc.ref);
-            });
+                const gid = String(data.groupId || '');
+                let mine;
+                if (data.studentId) mine = data.studentId === stu.id;
+                else if (/^legacy_/i.test(gid)) mine = gid.toUpperCase().startsWith(`LEGACY_${CENTER}_`);
+                else {
+                    const cs = await groupCenters(gid);
+                    if (cs) {
+                        if (!cs.has(CENTER)) mine = false;
+                        else if (cs.size === 1) mine = true;
+                        else {
+                            // paper shared by branches: mine unless a sharing branch also has this roll
+                            if (others === undefined) others = await otherBranchesWithRoll(oldRoll);
+                            mine = others === null ? 'unsure' : !others.some(c => cs.has(c));
+                        }
+                    } else {
+                        // paper no longer exists: safe only when no other branch has this roll
+                        if (others === undefined) others = await otherBranchesWithRoll(oldRoll);
+                        mine = (others && others.length === 0) ? true : 'unsure';
+                    }
+                }
+                if (mine === 'unsure') { unsure++; continue; }
+                if (!mine) { notMine++; continue; }
+                const newRef = db.collection("omr_submissions").doc(`${gid}_${newRollUpper}`);
+                moves.push({ doc, data, gid, newRef });
+            }
+            // never overwrite a result already saved on the new roll
+            const exist = await Promise.all(moves.map(m => m.newRef.get()));
+            let batch = db.batch(), n = 0, moved = 0;
+            for (let i = 0; i < moves.length; i++) {
+                if (exist[i].exists) { clash++; continue; }
+                const m = moves[i];
+                batch.set(m.newRef, { ...m.data, rollNo: newRollUpper, studentId: stu.id, center: CENTER, rollChangedFrom: oldRollUpper, rollChangedAt: Date.now() });
+                batch.delete(m.doc.ref);
+                moved++; n += 2;
+                if (n >= 400) { await batch.commit(); batch = db.batch(); n = 0; }
+            }
+            if (n) await batch.commit();
 
-            await batch.commit();
+            // syllabus progress is saved as "<roll>_<class>_<section>"
+            try {
+                const mid = (r) => `${r}_${stu.className}_${stu.section}`.replace(/[^a-zA-Z0-9]/g, '_');
+                const from = db.collection("student_mastery").doc(mid(String(oldRoll).trim()));
+                const to = db.collection("student_mastery").doc(mid(String(newRoll).trim()));
+                const [f, t] = await Promise.all([from.get(), to.get()]);
+                if (f.exists && !t.exists) { await to.set(f.data()); await from.delete(); }
+            } catch (e) { console.warn('syllabus progress move failed', e); }
+
+            const parts = moved ? [`📦 ${moved} old exam result(s) moved to roll ${newRoll}.`] : [];
+            if (notMine) parts.push(`${notMine} result(s) on roll ${oldRoll} belong to another branch and were left alone.`);
+            if (unsure) parts.push(`⚠️ ${unsure} result(s) were left on roll ${oldRoll} because another branch has a student with the same roll and the paper no longer shows whose it is. Please check them.`);
+            if (clash) parts.push(`⚠️ ${clash} result(s) were left on roll ${oldRoll} because roll ${newRoll} already has a result for the same paper.`);
+            return parts.join('\n');
         }
 
         async function openStudentAttendance() {
