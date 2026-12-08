@@ -1333,6 +1333,12 @@
         const noKey = R.sheets.filter(s => s.stuId && !s.keyId);
         const dupStu = Object.entries(ready.reduce((a, s) => { a[s.stuId] = (a[s.stuId] || 0) + 1; return a; }, {})).filter(([, n]) => n > 1);
         if (dupStu.length) return alert(`${dupStu.length} student(s) have more than one sheet. Open Review and remove or re-assign the wrong one first.`);
+        // nothing new: the sheets were saved as they were read (⚡ Save sure sheets automatically)
+        if (!ready.length && !others.length) {
+            const saved = R.sheets.filter(s => s.savedAt).length;
+            return alert(saved ? `✅ Nothing left to save: all ${saved} sheet(s) are already saved to the students' results.\n\nThey were saved as they were read. Open 📂 Saved results to see them.`
+                : `Nothing to save yet.${unmatched.length ? `\n\n${unmatched.length} sheet(s) are not matched to a student: open them and choose the student first.` : ''}${noKey.length ? `\n\n${noKey.length} sheet(s) have no answer key: save the key in Manage Uploads first.` : ''}`);
+        }
         const m = document.createElement('div'); m.id = 'oc-save';
         m.className = 'fixed inset-0 bg-slate-900/70 z-[330] flex items-center justify-center p-3';
         m.innerHTML = `<div class="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"><div class="bg-indigo-700 text-white px-4 py-3 font-black text-sm uppercase tracking-widest">💾 Save results · ${esc(room.roomName)}</div>
