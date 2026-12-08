@@ -19,7 +19,7 @@
     <script src="paper-layout.js?v=2"></script>
     <script src="paper-publish.js?v=2"></script>
     <script src="paper-parts.js?v=13"></script>
-    <script src="paper-group-engine.js?v=6"></script>
+    <script src="paper-group-engine.js?v=7"></script>
     <script src="syllabus-view.js?v=2"></script>
     <!-- SHEETJS (XLSX) FOR EXCEL PARSING -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
@@ -899,7 +899,7 @@
             const all = (d.subjects || []).map(U);
             if (Array.isArray(d.optionalPapers)) return {
                 main: Array.isArray(d.mainSubjects) ? d.mainSubjects.map(U) : all,
-                opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))], ...(p.mergeKey ? { mergeKey: p.mergeKey } : {}) })).filter(p => p.optionalSubject && p.subjects.length)
+                opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))], ...(p.mergeKey ? { mergeKey: p.mergeKey } : {}), ...(p.type ? { type: p.type } : {}), ...(p.mode ? { mode: p.mode } : {}) })).filter(p => p.optionalSubject && p.subjects.length)
             };
             const legacy = (d.optionalStaged || []).map(U);       // first version: the optional subject alone
             return { main: all.filter(x => !legacy.includes(x)), opt: legacy.map(x => ({ optionalSubject: x, subjects: [x] })) };
@@ -1322,14 +1322,17 @@
                     // optional screen: {optional subject: [subjects of its paper]}
                     const mergeOf = (o) => (((window.stagedOptContext[cName+'|'+sName] || {}).merge || {})[o]);
                     const withMerge = (k, v) => ({ optionalSubject: k, subjects: v, ...(mergeOf(k) ? { mergeKey: mergeOf(k) } : {}) });
-                    const optPapersNew = window._stageOpt ? Object.entries(raw || {}).filter(([, v]) => v.length).map(([k, v]) => withMerge(k, v)) : null;
-                    const subs = window._stageOpt ? [] : raw;
                     const type = document.getElementById('type_'+safeId).value;
                     const mode = document.getElementById('mode_'+safeId).value;
+                    // optional papers keep their OWN exam type and mode (the section's main paper may be another type / mode)
+                    const oldOpt = (window.stagedDocsContext[cName+'|'+sName] || []).flatMap(id => ((window.stagedDocData[id] || {}).optionalPapers) || []);
+                    const keepTM = (p) => { const o = oldOpt.find(x => axUp(x.optionalSubject) === axUp(p.optionalSubject)); return o && (o.type || o.mode) ? { ...p, ...(o.type ? { type: o.type } : {}), ...(o.mode ? { mode: o.mode } : {}) } : p; };
+                    const optPapersNew = window._stageOpt ? Object.entries(raw || {}).filter(([, v]) => v.length).map(([k, v]) => ({ ...withMerge(k, v), type, mode })) : null;
+                    const subs = window._stageOpt ? [] : raw;
                     
                     const key = cName+'|'+sName;
                     const oldDocs = window.stagedDocsContext[key] || [];
-                    const prevPapers = Object.entries((window.stagedOptContext[key] || {}).papers || {}).filter(([, v]) => v.length).map(([k, v]) => withMerge(k, v));
+                    const prevPapers = Object.entries((window.stagedOptContext[key] || {}).papers || {}).filter(([, v]) => v.length).map(([k, v]) => keepTM(withMerge(k, v)));
                     const normalSubs = window._stageOpt ? (window.stagedContext[key] || { subjects: [] }).subjects : subs;
                     const optionalPapers = window._stageOpt ? optPapersNew : prevPapers;
                     if (window._stageOpt ? (!optPapersNew.length && !prevPapers.length) : !subs.length) return;      // nothing to save here
@@ -1613,14 +1616,16 @@
                             const sylDone = secRows.filter(r => r.syllabus && String(r.syllabus).trim()).length;
                             const sylCell = sylDone === secRows.length ? '<span class="ax-chip bg-emerald-50 text-emerald-700 border-emerald-200">✓ added for all '+secRows.length+'</span>' : '<span class="ax-chip bg-rose-50 text-rose-600 border-rose-200">⚠️ missing for '+(secRows.length-sylDone)+' of '+secRows.length+'</span>';
                             const secOpt = []; secRows.forEach(r => (r.optPapers || []).forEach(p => { if (!secOpt.some(q => q.optionalSubject === p.optionalSubject)) secOpt.push(p); }));
+                            const curType = secRows[0].type || 'UT';
                             const subjChips = secRows.filter(r => r.inMain).map(r => { const ok = r.syllabus && String(r.syllabus).trim(); return '<span class="ax-chip '+(ok ? 'bg-emerald-50 text-emerald-800 border-emerald-300' : 'bg-rose-50 text-rose-700 border-rose-300')+'" title="'+(ok ? 'Syllabus filled'+(r.syllabusBy ? ' by '+String(r.syllabusBy).replace(/"/g,'') : '') : 'No syllabus yet')+'">'+(ok ? '✓ ' : '⏳ ')+r.subject+(ok && r.syllabusBy ? ' <span class="font-bold normal-case opacity-70">· '+String(r.syllabusBy).replace(/</g,'&lt;')+'</span>' : '')+'</span>'; }).join(' ')
-                                + secOpt.map(p => ' <span class="ax-chip bg-amber-500 text-white border-amber-500" title="Separate paper: only students ticked for the optional paper (Students Manager → 📝) with optional subject '+p.optionalSubject+' write it instead of the main paper">🎯 Optional paper · '+p.optionalSubject+' students: '+p.subjects.join(', ')+'</span>').join('');
+                                + secOpt.map(p => { const ids = [...new Set(secRows.map(r => r.id))].join(','), ot = p.type || curType, om = p.mode || currentMode;
+                                    const sel = (field, val, opts) => '<select title="'+(field === 'type' ? 'Exam type' : 'Mode')+' of this optional paper" class="ml-1 bg-white text-slate-800 rounded px-1 py-0.5 text-[9px] font-black uppercase" onclick="event.stopPropagation()" onchange="axSetOptPaperTM(\''+dateStr+'\',\''+ids+'\',\''+cName+'\',\''+sName+'\',\''+p.optionalSubject+'\',\''+field+'\',this.value,this)">'+[...new Set([...opts, val])].map(o => '<option value="'+o+'"'+(o === val ? ' selected' : '')+'>'+o+'</option>').join('')+'</select>';
+                                    return ' <div class="mt-1"><span class="ax-chip bg-amber-500 text-white border-amber-500" title="Separate paper: only students ticked for the optional paper (Students Manager → 📝) with optional subject '+p.optionalSubject+' write it instead of the main paper">🎯 Optional paper · '+p.optionalSubject+' students: '+p.subjects.join(', ')+sel('type', ot, ['UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam'])+sel('mode', om, ['Offline', 'Online'])+'</span></div>'; }).join('');
                             const secOpen = window._axOpenSecs && window._axOpenSecs.has(secDetId);
                             // who staged this section's exam (name + department, saved with every staging, normal or optional)
                             const axEsc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
                             const stagedBy = [...new Set(secRows.map(r => [r.savedBy, r.savedByDept].filter(Boolean).join(' · ')).filter(Boolean))];
                             const stagedByHtml = stagedBy.length ? '<div class="mt-1 text-[9px] font-bold text-slate-500 uppercase tracking-wide leading-snug">👤 Staged by<br><span class="font-black text-slate-700">' + stagedBy.map(axEsc).join('<br>') + '</span></div>' : '';
-                            const curType = secRows[0].type || 'UT';
                             const typeTc = curType === 'UT' ? 'bg-blue-50 text-blue-800 border-blue-300' : curType === 'OT' ? 'bg-amber-50 text-amber-800 border-amber-300' : 'bg-rose-50 text-rose-800 border-rose-300';
                             const typeSel = '<select title="Exam type of this section (change if picked by mistake)" class="p-1.5 border rounded-lg text-[10px] font-black outline-none cursor-pointer uppercase '+typeTc+'" onchange="updateLiveSectionType(\''+dateStr+'\', \''+cName+'\', \''+sName+'\', this.value, this)">'
                                 + [...new Set(['UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam', curType])].map(t => '<option value="'+t+'"'+(t === curType ? ' selected' : '')+'>'+t+'</option>').join('') + '</select>'
@@ -1749,6 +1754,32 @@
             }
         }
 
+        // an optional paper's own exam type / mode (the section's main paper may differ): saved on the optional paper and its paper record
+        async function axSetOptPaperTM(dateStr, ids, cName, sName, optSub, field, val, sel) {
+            try {
+                const U = (x) => String(x || '').trim().toUpperCase();
+                let done = 0;
+                for (const id of String(ids).split(',').filter(Boolean)) {
+                    const ref = getCollection("exam_schedules").doc(id), snap = await ref.get();
+                    if (!snap.exists || !Array.isArray(snap.data().optionalPapers)) continue;
+                    const list = snap.data().optionalPapers.map(p => U(p.optionalSubject) === U(optSub) ? { ...p, [field]: val } : p);
+                    if (!list.some(p => U(p.optionalSubject) === U(optSub))) continue;
+                    await ref.update({ optionalPapers: list }); done++;
+                }
+                if (!done) throw new Error('optional paper not found on this section');
+                // its paper record: type (and the code prefix) or mode
+                const sk = (String(activeCenter).toUpperCase() + '|' + cName + '|' + sName).toUpperCase();
+                const pg = await db.collection('admin_paper_groups').where('date', '==', dateStr).get();
+                const pb = db.batch(); let n = 0;
+                pg.forEach(d => {
+                    const v = d.data();
+                    if (U(v.optionalSubject) !== U(optSub) || !(v.sectionKeys || []).some(k => String(k).toUpperCase() === sk)) return;
+                    const upd = field === 'type' ? { examType: val, ...(v.combinedCode ? { combinedCode: String(v.combinedCode).replace(/^[^/]*\//, String(val).toUpperCase() + '/') } : {}) } : { mode: val };
+                    pb.update(d.ref, upd); n++;
+                });
+                if (n) await pb.commit();
+            } catch (e) { alert('Could not change the optional paper: ' + e.message); if (sel) sel.value = sel.getAttribute('data-old') || sel.value; }
+        }
         // exam type picked by mistake (e.g. OT instead of UT): change it on this section's schedule and on its papers
         async function updateLiveSectionType(dateStr, cName, sName, newType, sel) {
             const snap = await getCollection("exam_schedules").where("date", "==", dateStr).get();
@@ -1762,11 +1793,13 @@
                 await batch.commit();
                 // paper records of this section on that date: type + code prefix
                 const sk = (String(activeCenter).toUpperCase() + '|' + cName + '|' + sName).toUpperCase();
+                const ownTyped = new Set(docs.flatMap(doc => (doc.data().optionalPapers || []).filter(op => op.type).map(op => String(op.optionalSubject).toUpperCase())));
                 const pg = await db.collection('admin_paper_groups').where('date', '==', dateStr).get();
                 const pb = db.batch(); let n = 0;
                 pg.forEach(d => {
                     const v = d.data();
                     if (!(v.sectionKeys || []).some(k => String(k).toUpperCase() === sk)) return;
+                    if (v.optionalSubject && ownTyped.has(String(v.optionalSubject).toUpperCase())) return;   // optional paper with its own type
                     const upd = { examType: newType };
                     if (v.combinedCode) upd.combinedCode = String(v.combinedCode).replace(/^[^/]*\//, String(newType).toUpperCase() + '/');
                     pb.update(d.ref, upd); n++;

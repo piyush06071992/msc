@@ -22,7 +22,8 @@
         const all = (d.subjects || []).map(U);
         if (Array.isArray(d.optionalPapers)) return {
             main: Array.isArray(d.mainSubjects) ? d.mainSubjects.map(U) : all,
-            opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))], ...(p.mergeKey ? { mergeKey: p.mergeKey } : {}) })).filter(p => p.optionalSubject && p.subjects.length)
+            // an optional paper can have its own exam type / mode (e.g. main paper OT online, optional paper UT offline)
+            opt: d.optionalPapers.map(p => ({ optionalSubject: U(p.optionalSubject), subjects: [...new Set((p.subjects || []).map(U))], ...(p.mergeKey ? { mergeKey: p.mergeKey } : {}), ...(p.type ? { type: p.type } : {}), ...(p.mode ? { mode: p.mode } : {}) })).filter(p => p.optionalSubject && p.subjects.length)
         };
         const legacy = (d.optionalStaged || []).map(U);
         return { main: all.filter(x => !legacy.includes(x)), opt: legacy.map(x => ({ optionalSubject: x, subjects: [x] })) };
@@ -119,7 +120,7 @@
         const hod = (secKey, sub) => { const [b, c, s] = secKey.split('|'); return mapRes.get(b, c, s, sub); };
 
         // 3. sections with the same subjects + the same HOD codes = one paper
-        const fingerprintGroups = {}, fpSubjects = {}, fpOptional = {}, fpSkip = {}, fpOptPaper = {};
+        const fingerprintGroups = {}, fpSubjects = {}, fpOptional = {}, fpSkip = {}, fpOptPaper = {}, fpType = {}, fpMode = {};
         const optBySec = {};
         codes.forEach((c, i) => struct[i].forEach(d => {
             const st = d.data();
@@ -149,6 +150,8 @@
                 const fp = 'OPTPAPER|' + op.optionalSubject + '|' + (op.mergeKey ? 'M:' + op.mergeKey : secKey);
                 add(fp, subs, op.optionalSubject);
                 fpOptPaper[fp] = op.mergeKey || '';
+                if (op.type) fpType[fp] = op.type;
+                if (op.mode) fpMode[fp] = op.mode;
             });
             all.filter(sub => opts.has(nn(sub))).forEach(sub => add('OPTSUB|' + sub + ':' + code(sub), [sub], sub));
         });
@@ -190,10 +193,10 @@
                 branchClassSections,
                 sections: sections.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
                 subjectSet: new Set(subjects), subjectDetails,
-                examType: examTypeBySection[secKeys[0]] || 'EXAM', status,
+                examType: fpType[fp] || examTypeBySection[secKeys[0]] || 'EXAM', status,
                 // online only when every section is online: a paper printed for any section needs its PDF
-                mode: secKeys.every(k => examModeBySection[k] === 'Online') ? 'Online' : 'Offline',
-                mixedMode: new Set(secKeys.map(k => examModeBySection[k] || 'Offline')).size > 1,
+                mode: fpMode[fp] || (secKeys.every(k => examModeBySection[k] === 'Online') ? 'Online' : 'Offline'),
+                mixedMode: fpMode[fp] ? false : new Set(secKeys.map(k => examModeBySection[k] || 'Offline')).size > 1,
                 optionalSubject: fpOptional[fp] || '',
                 skipBySection: fpSkip[fp] || {},
                 skipOptional: [...new Set(Object.values(fpSkip[fp] || {}).flat())].sort(),
@@ -238,7 +241,11 @@
                 if (d.combinedCode) upd.combinedCode = combinedCodeOf({ ...g, examType: d.examType || g.examType }, date, secCodeMap);
             }
             if (!same([...(d.subjects || [])].sort(), Array.from(g.subjectSet).sort())) upd.subjects = Array.from(g.subjectSet);
-            if (d.autoCreated && (d.mode || 'Offline') !== g.mode) upd.mode = g.mode;   // staging changed online/offline (a mode the admin set by hand stays)
+            if (d.autoCreated && (d.mode || 'Offline') !== g.mode) upd.mode = g.mode;
+            if (g.isOptPaper) {                              // optional paper: its own type / mode follow the staging
+                if ((d.mode || 'Offline') !== g.mode) upd.mode = g.mode;
+                if (d.examType && d.examType !== g.examType) { upd.examType = g.examType; if (d.combinedCode) upd.combinedCode = String(d.combinedCode).replace(/^[^/]*\//, String(g.examType).toUpperCase() + '/'); }
+            }   // staging changed online/offline (a mode the admin set by hand stays)
             if (!g.isOptPaper) { const se = subExamsOf(g); if (!same(d.subExams || {}, se)) upd.subExams = se; }
             if (Object.keys(upd).length) writes.push({ id: d.id, data: upd });
             Object.assign(d, upd);
