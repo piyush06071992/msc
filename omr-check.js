@@ -854,8 +854,12 @@
     }
 
     // save one certain sheet at once; false = keep it for review (with the reason in its notes)
+    // direct upload: save sure sheets at once (default) or keep every sheet for review (this browser remembers it)
+    function autoSaveOn() { try { return localStorage.getItem('ocAutoSave') !== 'off'; } catch (e) { return true; } }
+    window.ocSetAutoSave = function (on) { try { localStorage.setItem('ocAutoSave', on ? 'on' : 'off'); } catch (e) { } ocRender(); };
     async function autoSave(room, R, sh, who, pics) {
         if (OC.mode !== 'admin' || !sh.stuId || !sh.keyId || sh.error) return false;
+        if (!autoSaveOn()) return false;
         // a sheet without QR (reusable sheet, or a QR that could not be read) is saved by itself only when its roll
         // bubbles were read cleanly: the roll found the student and the sheet's layout is that student's paper
         if (!sh.qr && !sh.matchedByRoll) return false;
@@ -1001,7 +1005,14 @@
             if (unassigned.length) issues.push(['rose', `${unassigned.length} sheet(s) not matched to a student ${room.direct ? 'seated on this date' : 'of this room'}`, unassigned.map(s => `${s.label}: ${s.error || (s.notes || []).join(', ') || 'no match'}`)]);
             if (dup.length) issues.push(['rose', `${dup.length} student(s) with more than one sheet`, dup.map(s => `${s.rollNo} ${s.name}`)]);
             if (doubtSheets.length) issues.push(['amber', `${nDoubts} doubtful answer(s) on ${doubtSheets.length} sheet(s) to review`, doubtSheets.map(s => `${s.label}: ${s.doubts.length} doubt(s)`)]);
-            if (!issues.length) issues.push(['emerald', `All clear: ${R.sheets.length} sheets match the ${c.P} present students`, []]);
+            const pIn = room.students.filter(s => inScope(s) && attOf(s) === 'P').length;
+            const roomNames = [...new Set(room.students.filter(s => inScope(s)).map(s => s._roomName))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+            if (!issues.length) issues.push(['emerald', room.direct ? `All clear: ${R.sheets.length} sheet(s) for the ${pIn} present student(s) of ${roomNames.length === 1 ? 'room ' + roomNames[0] : roomNames.length + ' rooms'} uploaded` : `All clear: ${R.sheets.length} sheets match the ${c.P} present students`, room.direct ? roomNames.map(String) : []]);
+            if (room.direct) {
+                const other = {}; room.students.forEach(s => { if (!inScope(s) && attOf(s) === 'P') other[s._roomName] = (other[s._roomName] || 0) + 1; });
+                const ks = Object.keys(other).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+                if (ks.length) issues.push(['slate', `${c.P - pIn} present student(s) in ${ks.length} other room(s): sheets not uploaded yet`, ks.map(k => `${k}: ${other[k]} present`)]);
+            }
         }
         if (R.failed.length) issues.unshift(['rose', `${R.failed.length} page(s) could not be read — press Retry`, R.failed.map(f => `${f.label}: ${f.why || ''}`)]);
         const issueHtml = issues.map(([col, t, list]) => `<details class="mb-2 bg-${col}-50 border border-${col}-200 rounded-xl"><summary class="cursor-pointer p-2.5 text-xs font-black text-${col}-800">${esc(t)}</summary>${list.length ? `<div class="px-3 pb-2 text-[11px] font-bold text-slate-700">${list.map(esc).join('<br>')}</div>` : ''}</details>`).join('');
@@ -1044,6 +1055,7 @@
             <span class="ml-auto"></span>
             ${canEdit() ? `<label class="oc-btn bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer">⬆ Upload sheets (PDF / JPG)<input type="file" accept="application/pdf,image/*" multiple class="hidden" onchange="ocUpload(this)"></label>` : ''}
             ${R.failed.length ? `<button onclick="ocRetryFailed()" class="oc-btn bg-rose-600 text-white">↻ Retry ${R.failed.length} failed</button>` : ''}
+            ${room.direct && canEdit() && OC.mode === 'admin' ? `<label class="oc-btn bg-white border border-slate-200 text-slate-700 cursor-pointer" title="On: a sheet with a clear QR / roll, a present student, no doubtful answer and no earlier result is saved as soon as it is read. Off: every sheet waits for you in To review; Save all results saves them."><input type="checkbox" class="mr-1 align-middle" ${autoSaveOn() ? 'checked' : ''} onchange="ocSetAutoSave(this.checked)">⚡ Save sure sheets automatically</label>` : ''}
             <button onclick="ocLoadSaved()" class="oc-btn bg-white border border-slate-200 text-slate-700" title="Show the results already saved for this room">📂 Saved results</button>
             ${R.sheets.length ? `<button onclick="OMRCheck.showStats=!OMRCheck.showStats;ocRender()" class="oc-btn bg-white border border-slate-200 text-slate-700">${OC.showStats ? '▾ Hide' : '▸ Show'} subject-wise</button>` : ''}
             ${canEdit() && R.sheets.length ? `<button onclick="ocClearRoom()" class="oc-btn bg-rose-50 border border-rose-200 text-rose-700">Clear</button>` : ''}
@@ -1057,7 +1069,7 @@
           ${room.direct ? '' : `<div class="mb-2">${secHtml}</div>`}
           ${room.direct && !R.sheets.length ? '' : `<div class="oc-card overflow-x-auto"><table class="oc-t w-full text-xs"><thead class="text-[10px] uppercase tracking-widest text-slate-500"><tr>
             <th class="p-2 text-left">${room.direct ? 'Room · Seat' : 'Seat'}</th><th class="p-2 text-left">Roll</th><th class="p-2 text-left">Name</th><th class="p-2 text-left">Class</th><th class="p-2">Att.</th><th class="p-2 text-left">Sheet</th><th class="p-2">Doubts</th><th class="p-2 text-right">Marks</th><th></th></tr></thead>
-            <tbody>${rows}${extra}</tbody></table></div>`}
+            <tbody>${rows}${extra}${!rows && !extra && room.direct ? `<tr><td colspan="8" class="p-6 text-center text-xs font-black text-slate-500">${(OC.dShow || 'review') === 'missing' ? 'No present student of the uploaded room(s) is without a sheet.' : 'Nothing to review.'} ${R.sheets.some(x => x.savedAt) ? `<button onclick="ocDShow('all')" class="ml-1 underline text-indigo-700">Show all ${R.sheets.filter(x => x.savedAt).length} saved sheet(s)</button>` : ''}</td></tr>` : ''}</tbody></table></div>`}
           ${room.direct ? '' : `<p class="text-[11px] text-slate-500 mt-3 font-bold">≈ marks change once doubts are fixed. Saved results go to the evaluator; a picture of each sheet is kept ${KEEP_DAYS} days.</p>`}`;
     }
     window.ocRender = () => renderRoom();
