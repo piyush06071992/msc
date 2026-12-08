@@ -46,7 +46,7 @@
         const series = N(o.series || 'DEFAULT');
         const byBranch = {};
         o.sections.forEach(s => { const b = U(s.branch); (byBranch[b] = byBranch[b] || new Set()).add(`${N(s.className)}|${N(s.section)}`); });
-        const retired = new Set();
+        const retired = new Set(), gone = [];       // gone: the replaced records (who uploaded them, when): upload history
         // optional papers (IT / P.ED students' paper, student-list paper): an upload of one only replaces that same paper,
         // and a normal upload never replaces one (a teacher's optional upload has no isOptionalPaper flag: know it by its group)
         const isOptG = (g) => !!(g.optionalSubject || g.isOptionalPaper);
@@ -72,11 +72,49 @@
                     : subs.has(sub);
                 if (!hit) return;
                 if (x.storagePath || x.url) retired.add(uploadKey(x.storagePath, x.omrStoragePath));
+                gone.push({ ...x, branch: b });
                 batch.delete(d.ref); n++;
             });
             if (n) await batch.commit();
         }
-        return [...retired];
+        const out = [...retired]; out.replaced = summarize(gone);
+        return out;
+    }
+
+    // ---------- upload history: who uploaded / replaced / deleted which paper (collection paper_upload_log) ----------
+    function who() {
+        try { const an = sessionStorage.getItem('minervaAdminName'); if (an) return { name: an, email: sessionStorage.getItem('minervaAdminEmail') || '', role: sessionStorage.getItem('minervaAdminRole') || 'admin', side: 'admin' }; } catch (e) { }
+        try { const st = JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null') || {}; return { name: st.name || st.email || 'Staff', email: st.email || '', role: 'teacher', side: 'teacher' }; } catch (e) { }
+        return { name: 'Unknown', email: '', role: '', side: '' };
+    }
+    const secLabel = (x) => `${x.className}-${x.section}` + (x.branch ? ` (${String(x.branch).toUpperCase()})` : '');
+    // question_papers records → one entry per uploaded file: who, when, which sections
+    function summarize(list) {
+        const m = new Map();
+        (list || []).forEach(x => {
+            const k = (x.storagePath || x.url || x.fileName || '') + '|' + (x.uploadedAt || '');
+            if (!m.has(k)) m.set(k, { fileName: x.fileName || x.omrFileName || '', by: x.uploadedBy || '', at: Number(x.uploadedAt) || 0, code: x.sharedGroupCode || '', series: x.series || '', sections: [] });
+            const e = m.get(k), l = secLabel(x); if (!e.sections.includes(l)) e.sections.push(l);
+        });
+        return [...m.values()];
+    }
+    // the records that these doc ids already hold (an upload with the same id overwrites them): byBranch {BRANCH: [ids]}
+    async function existing(db, date, byBranch) {
+        const out = [];
+        for (const b of Object.keys(byBranch || {})) {
+            const ids = new Set(byBranch[b]);
+            try { (await db.collection(prefixOf(b) + 'question_papers').where('date', '==', date).get()).forEach(d => { if (ids.has(d.id) && (d.data().storagePath || d.data().url)) out.push({ ...d.data(), branch: b }); }); } catch (e) { }
+        }
+        return summarize(out);
+    }
+    // e: { action: 'upload' | 'replace-pdf' | 'delete' | 'delete-key', date, series, code, paperGroupId, kind, fileName, sections: [], replaced: [] }
+    async function log(db, e) {
+        try { await db.collection('paper_upload_log').add({ ...e, sections: (e.sections || []).map(x => typeof x === 'string' ? x : secLabel(x)), who: who(), at: Date.now() }); }
+        catch (err) { console.warn('upload history not saved', err); }
+    }
+    async function history(db, date) {
+        const snap = await db.collection('paper_upload_log').where('date', '==', date).get();
+        return snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.at || 0) - (a.at || 0));
     }
 
     // the OMR layout of a key that has none (key saved in the evaluator / joined from parts)
@@ -125,5 +163,5 @@
         return out;
     }
 
-    window.PaperPublish = { setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => Object.keys(masterCache).forEach(k => delete masterCache[k]) };
+    window.PaperPublish = { setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, who, summarize, existing, log, history, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => Object.keys(masterCache).forEach(k => delete masterCache[k]) };
 })();
