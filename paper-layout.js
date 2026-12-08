@@ -10,19 +10,44 @@
 // Needs pdf-lib (window.PDFLib).
 (function (g) {
     const BOOKLETS = ['A3_BOOKLET', 'A5_BOOKLET'];
+    const A4W = 595.28, A4H = 841.89;
+
+    // A PDF saved again with "Print → Save as PDF" (e.g. downloaded from another site) can come back as Letter size,
+    // with mixed page sizes, a page /Rotate flag or a crop box. Every page is put on an A4 portrait page, scaled to
+    // fit and centred, turned the way it is shown on screen, so printing and booklets always get the same size.
+    // A PDF whose pages are already A4 portrait is left exactly as it is.
+    async function normalizeA4(doc) {
+        const { PDFDocument, degrees } = g.PDFLib;
+        const pages = doc.getPages();
+        const rotOf = (p) => (((p.getRotation().angle || 0) % 360) + 360) % 360;
+        const isA4 = (p) => { const { width, height } = p.getSize(); return rotOf(p) === 0 && Math.abs(width - A4W) < 2 && Math.abs(height - A4H) < 2; };
+        if (!pages.length || pages.every(isA4)) return doc;
+        const out = await PDFDocument.create();
+        const emb = await out.embedPages(pages);
+        pages.forEach((p, i) => {
+            const e = emb[i], r = rotOf(p), w = e.width, h = e.height;
+            const side = r === 90 || r === 270;
+            const rw = side ? h : w, rh = side ? w : h;                    // size as shown on screen
+            const k = Math.min(A4W / rw, A4H / rh), dw = rw * k, dh = rh * k;
+            const ox = (A4W - dw) / 2, oy = (A4H - dh) / 2;
+            const pg = out.addPage([A4W, A4H]);
+            const o = { width: w * k, height: h * k };
+            if (r === 90) pg.drawPage(e, { ...o, x: ox, y: oy + dh, rotate: degrees(-90) });         // shown turned clockwise
+            else if (r === 180) pg.drawPage(e, { ...o, x: ox + dw, y: oy + dh, rotate: degrees(180) });
+            else if (r === 270) pg.drawPage(e, { ...o, x: ox + dw, y: oy, rotate: degrees(90) });
+            else pg.drawPage(e, { ...o, x: ox, y: oy });
+        });
+        return out;
+    }
 
     async function prepare(input, layout) {
         const { PDFDocument, rgb, degrees } = g.PDFLib;
         const bytes = input instanceof ArrayBuffer || ArrayBuffer.isView(input) ? input : await input.arrayBuffer();
-        const pdfDoc = await PDFDocument.load(bytes);
+        const pdfDoc = await normalizeA4(await PDFDocument.load(bytes, { ignoreEncryption: true }));
         const mergedPdf = await PDFDocument.create();
 
-        let sourceWidth = 595.28, sourceHeight = 841.89;
-        pdfDoc.getPages().forEach(p => {
-            p.setRotation(degrees(0));
-            const { width, height } = p.getSize();
-            sourceWidth = width; sourceHeight = height;
-        });
+        // every page is A4 portrait now (normalizeA4), whatever the PDF was saved as
+        const sourceWidth = A4W, sourceHeight = A4H;
         const blank = () => { const b = pdfDoc.addPage([sourceWidth, sourceHeight]); b.drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: rgb(1, 1, 1) }); };
 
         if (!BOOKLETS.includes(layout)) {
@@ -118,5 +143,5 @@
         return docs.length;
     }
 
-    g.MinervaPaperLayout = { prepare, isPrepared, BOOKLETS, allPrefixes, recordsOfFile, deleteEverywhere, replaceEverywhere };
+    g.MinervaPaperLayout = { normalizeA4, prepare, isPrepared, BOOKLETS, allPrefixes, recordsOfFile, deleteEverywhere, replaceEverywhere };
 })(window);

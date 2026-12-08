@@ -317,7 +317,16 @@
         }
         const subj = norm(ctx.subject), version = (p.version || 0) + 1, at = Date.now();
         const sref = g.firebase.storage().ref().child(`question_papers/PARTS/${ctx.date}/${ctx.groupKey}/${subj.replace(/[^A-Z0-9]/g, '_')}${ser === 'A' ? '' : '_SERIES_' + ser}_v${version}_${at}.pdf`);
-        await sref.put(file, { contentType: 'application/pdf' });
+        // a part saved again with "Print → Save as PDF" (Letter size, rotated pages …): put on A4 like every other paper
+        let body = file;
+        try {
+            if (g.MinervaPaperLayout && g.MinervaPaperLayout.normalizeA4 && g.PDFLib) {
+                const src = await g.PDFLib.PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
+                const fixed = await g.MinervaPaperLayout.normalizeA4(src);
+                if (fixed !== src) body = new Blob([await fixed.save()], { type: 'application/pdf' });
+            }
+        } catch (e) { console.warn('part kept as uploaded', e); }
+        await sref.put(body, { contentType: 'application/pdf' });
         const url = await sref.getDownloadURL();
         const by = (who && (who.name || who.email)) || (opts.admin ? 'Admin' : 'Teacher');
         const doc = {
