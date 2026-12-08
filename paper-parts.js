@@ -400,23 +400,26 @@
         return until;
     }
 
-    // the whole-paper key of x's paper group, when edited by hand: the same questions corrected there (true = patched)
+    // the whole-paper key of x's paper group: the same questions corrected there at once (the join that follows
+    // makes the same answers). An earlier correction of these questions by the exam office is replaced by this one.
     async function patchHandKey(x, changed, answers, by) {
         const pgId = x.paperGroupId || pgIdOf(x.date, x.groupKey), L = seriesOf(x.series);
         let off = 0;     // where the part's numbers sit in the whole paper, as the server joins them
         try { const b = await DB().collection('paper_builds').doc(pgId).get(); const row = ((b.exists && b.data().order) || []).find(o => norm(o.subject) === norm(x.subject));
               if (row && row.start > 0) off = row.start - (Number(x.start) || row.start); } catch (e) {}
         const kref = DB().collection('exam_answer_keys').doc(L === 'A' ? pgId : pgId + '__S' + L), k = await kref.get();
-        if (!k.exists || k.data().source === 'parts') return false;      // joined from parts: the server remakes it
-        const a = JSON.parse(JSON.stringify(k.data().answers || {})), first = Object.keys(a)[0], nested = first !== undefined && isNaN(parseInt(first, 10));
+        if (!k.exists) return false;
+        const d = k.data(), a = JSON.parse(JSON.stringify(d.answers || {})), first = Object.keys(a)[0], nested = first !== undefined && isNaN(parseInt(first, 10));
+        const over = { ...(d.answerOverrides || {}) };
         changed.forEach(q => {
             const pq = String(q + off);
+            delete over[pq];
             if (!nested) { a[pq] = answers[q]; return; }
             const box = Object.keys(a).find(s => a[s] && a[s][pq] !== undefined) || Object.keys(a).find(s => norm(s) === norm(x.subject)) || norm(x.subject);
             (a[box] = a[box] || {})[pq] = answers[q];
         });
-        await kref.set({ answers: a, updatedAt: Date.now(), updatedBy: by + ' · ' + norm(x.subject) + ' part key' }, { merge: true });   // before the part: the rebuild copies this key to every branch
-        return true;
+        await kref.set({ answers: a, ...(d.answerOverrides ? { answerOverrides: over } : {}), updatedAt: Date.now(), updatedBy: by + ' · ' + norm(x.subject) + ' part key' }, { merge: true });
+        return d.source !== 'parts';
     }
     // admin: correct answers of an uploaded part from the 🔑 Key window. edits = { ownQ: 'A' | '12' } (the part's own numbers).
     // The part is saved with the new answers → the server joins the paper again and remakes the combined key.
@@ -449,13 +452,19 @@
     // b = paper_builds doc (or null), uploaded = number of parts uploaded
     function buildStatus(b, uploaded) {
         uploaded = uploaded || 0;
+        // a join running now (the server marks it; a run that died is asked for again by the server's watchdog)
+        if (b && b.buildingAt) {
+            const min = Math.floor((Date.now() - b.buildingAt) / 60000);
+            return min < 10 ? { tone: 'waiting', text: `⏳ Joining the paper… (started ${min ? min + ' min ago' : 'just now'})${b.status === 'ready' ? ' · the old copy is shown until it is done' : ''}` }
+                : { tone: 'error', text: `⚠️ Joining is taking long — the server tries again by itself${b.buildTries ? ' (try ' + (b.buildTries + 1) + ' of 3)' : ''}` };
+        }
         if (b && b.status === 'ready') {
             const ser = (b.series || []).length ? ` · Series A${b.series.map(x => ', ' + x.series).join('')}` : '';
             const warn = (b.seriesWarnings || []).length ? ' · ⚠️ ' + b.seriesWarnings.join('; ') : '';
             return { tone: (b.seriesWarnings || []).length ? 'error' : 'ready', text: `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}${ser}${(b.gaps || []).length ? ' · ⚠️ unused numbers ' + b.gaps.join('; ') : ''}${warn}` };
         }
         if (b && b.status === 'manual') return { tone: 'manual', text: '✋ Full paper uploaded by hand (parts not used)' };
-        if (b && b.status === 'error') return { tone: 'error', text: '⚠️ Joining failed' + (b.reason ? ': ' + b.reason : '') };
+        if (b && b.status === 'error') return { tone: 'error', text: '⚠️ Joining failed' + (b.reason ? ': ' + b.reason : '') + ((b.buildTries || 0) < 3 && !/Press Rebuild/.test(b.reason || '') ? ' · the server tries again by itself in a few minutes' : '') };
         if (b && b.status === 'waiting') {
             const n = (b.order || []).length;
             if ((b.clash || []).length) return { tone: 'error', text: '⚠️ Question numbers clash: ' + b.clash.join('; ') };

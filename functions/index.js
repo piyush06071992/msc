@@ -1020,15 +1020,33 @@ exports.adminAccess = onRequest({
 // (see parts-build.js). Rebuilt when a part, the admin's pattern or the paper group changes.
 // ============================================================================
 const partsBuild = require("./parts-build");
-const partsOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "1GiB", timeoutSeconds: 300, retry: false });
-const rebuildParts = async (date, groupKey) => {
+const partsOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "2GiB", timeoutSeconds: 540, retry: false });
+// ONE PAPER GROUP PER RUN, NEVER LEFT HALF-DONE:
+//   the build marks paper_builds.buildingAt first (the pages show "⏳ Joining…"); a run killed by a timeout or a crash
+//   never clears it, so the watchdog below (every 5 minutes) asks for the build again, up to BUILD_TRIES times.
+//   An error is retried the same way. Other papers that share an upload get their own run (paper_build_requests).
+const BUILD_TRIES = 3, BUILD_STALE = 9 * 60 * 1000;
+const rebuildParts = async (date, groupKey, retry) => {
     if (!date || !groupKey) return;
+    const ref = admin.firestore().collection("paper_builds").doc(partsBuild.pgIdOf(date, groupKey));
+    const stamp = Date.now();
+    await ref.set({ date, groupKey, buildingAt: stamp, buildTries: retry ? admin.firestore.FieldValue.increment(1) : 0 }, { merge: true });
     try { await partsBuild.buildGroup(admin, date, groupKey); }
     catch (e) {
         console.error("parts build", date, groupKey, e);
-        await admin.firestore().collection("paper_builds").doc(partsBuild.pgIdOf(date, groupKey)).set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now() }, { merge: true });
+        await ref.set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now(), errorAt: Date.now() }, { merge: true });
+    } finally {
+        // a finished build (any outcome) takes its mark off; a newer run's mark stays
+        try { await admin.firestore().runTransaction(async (t) => { const d = await t.get(ref); if (d.exists && d.data().buildingAt === stamp) t.update(ref, { buildingAt: admin.firestore.FieldValue.delete(), ...(d.data().status === "error" ? {} : { buildTries: 0 }) }); }); }
+        catch (e) { console.error("build mark", e); }
     }
 };
+// a build asked for by the watchdog or by a shared upload: its own run
+const requestBuild = (date, groupKey, why, retry) => admin.firestore().collection("paper_build_requests").doc(partsBuild.pgIdOf(date, groupKey)).set({ date, groupKey, why, retry: !!retry, at: Date.now() });
+exports.paperBuildRequest = onDocumentWritten(partsOpts("paper_build_requests/{id}"), async (event) => {
+    const x = event.data.after.exists ? event.data.after.data() : null;
+    if (x) await rebuildParts(x.date, x.groupKey, x.retry);
+});
 const partsCleanup = require("./parts-cleanup");
 // only the history / cleanup marks changed (written by the cleanup itself): nothing to build
 const onlyHousekeeping = (a, b) => {
@@ -1046,7 +1064,7 @@ exports.paperPartsBuild = onDocumentWritten(partsOpts("paper_parts/{id}"), async
     // the same HOD paper in other live papers (sections split by another subject's clubbing): one upload serves all
     const src = after || before;
     if (src && src.date && src.groupKey && src.subject) {
-        try { for (const gk of await partsBuild.siblingGroups(admin, src.date, src.groupKey, src.subject)) await rebuildParts(src.date, gk); }
+        try { for (const gk of await partsBuild.siblingGroups(admin, src.date, src.groupKey, src.subject)) await requestBuild(src.date, gk, "shared upload " + src.subject); }
         catch (e) { console.error("parts siblings", e); }
     }
     // storage: keep the latest two versions of this part; once in a while remove files of exams over 30 days old
@@ -1066,6 +1084,29 @@ exports.paperPartsGroupChanged = onDocumentWritten(partsOpts("admin_paper_groups
     // parts of this group, or of that day (an older clubbing of these sections whose parts are used again)
     const has = await admin.firestore().collection("paper_parts").where("date", "==", g.date).limit(1).get();
     if (!has.empty) await rebuildParts(g.date, g.groupKey);
+});
+
+// the watchdog: a build whose run died (mark older than BUILD_STALE) or that failed is asked for again,
+// for today's and later exams, at most BUILD_TRIES times; then it stays "⚠️ Joining failed" with the reason
+exports.paperBuildWatchdog = require("firebase-functions/v2/scheduler").onSchedule({ schedule: "every 5 minutes", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "256MiB", timeoutSeconds: 120, retryCount: 0 }, async () => {
+    const fs = admin.firestore(), now = Date.now();
+    const today = new Date(now + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const [stale, failed] = await Promise.all([
+        fs.collection("paper_builds").where("buildingAt", "<", now - BUILD_STALE).get(),
+        fs.collection("paper_builds").where("status", "==", "error").get()
+    ]);
+    const seen = new Set();
+    for (const d of [...stale.docs, ...failed.docs]) {
+        const b = d.data();
+        if (seen.has(d.id) || !b.date || !b.groupKey || b.date < today) continue;
+        seen.add(d.id);
+        if (b.buildingAt && b.buildingAt >= now - BUILD_STALE) continue;          // running now
+        if ((b.buildTries || 0) >= BUILD_TRIES) {
+            if (b.buildingAt) await d.ref.set({ buildingAt: admin.firestore.FieldValue.delete(), status: "error", reason: `Joining did not finish after ${BUILD_TRIES} tries${b.reason ? " (" + b.reason + ")" : ""}. Press Rebuild`, updatedAt: now }, { merge: true });
+            continue;
+        }
+        await requestBuild(b.date, b.groupKey, b.buildingAt ? "run did not finish" : "failed: " + (b.reason || ""), true);
+    }
 });
 
 // ============================================================================

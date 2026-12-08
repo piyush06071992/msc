@@ -1018,6 +1018,12 @@ async function akSameAsOtherSeries(pgs, ser, answers) {
     return [...out];
 }
 
+function akFlat(a) {
+    const out = {}; a = a || {}; const f = Object.keys(a)[0];
+    if (f !== undefined && isNaN(parseInt(f, 10))) Object.values(a).forEach(m => Object.keys(m || {}).forEach(q => { out[parseInt(q, 10)] = String(m[q]).trim().toUpperCase(); }));
+    else Object.keys(a).forEach(q => { out[parseInt(q, 10)] = String(a[q]).trim().toUpperCase(); });
+    return out;
+}
 async function saveAnswerKey() {
     if (window._akReadOnly) return alert('This answer key can only be changed by the exam office (admin).');
     const answerData = window._tempGlobalAnswers;
@@ -1041,7 +1047,7 @@ async function saveAnswerKey() {
         // one key per paper group AND series: saving here is saving THE key of this series (evaluator, report cards,
         // OMR checking, every upload of this paper). Series A = exam_answer_keys/{pgId}, B/C/D = {pgId}__SB …
         const ser = akSeriesOf(group.series);
-        for (const pg of pgs) { pg._masterId = akMasterId(pg.id, ser); const k = await db.collection("exam_answer_keys").doc(pg._masterId).get(); pg._keyExists = k.exists; }
+        for (const pg of pgs) { pg._masterId = akMasterId(pg.id, ser); const k = await db.collection("exam_answer_keys").doc(pg._masterId).get(); pg._keyExists = k.exists; pg._key = k.exists ? k.data() : null; }
         const mirror = true;
         // the series are the same questions shuffled: the same answers as another series is usually a wrong file
         const same = await akSameAsOtherSeries(pgs, ser, omr.answers);
@@ -1065,6 +1071,13 @@ async function saveAnswerKey() {
                 const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, series: ser, paperGroupId: pg.id, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
                     omr: keyDoc.omr, marking: omr.marking || null, subjectRanges: omr.subjectRanges || null,
                     omrVersion: 2, source: 'manage-uploads', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
+                // a paper joined from teacher parts stays "joined from parts": each answer changed here is kept as the exam
+                // office's correction (answerOverrides), and bonus / drop / choice rules stay when the server joins it again
+                if (pg._key && pg._key.source === 'parts') {
+                    const was = akFlat(pg._key.answers), over = { ...(pg._key.answerOverrides || {}) };
+                    Object.keys(omr.answers).forEach(q => { const v = String(omr.answers[q]).toUpperCase(); if (was[q] !== undefined && v !== was[q]) over[q] = v; });
+                    Object.assign(payload, { source: 'parts', answerKeyId: pg._key.answerKeyId || pg._masterId, answerOverrides: over, updatedBy: who + ' (exam office)' });
+                }
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
             }
         }
