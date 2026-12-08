@@ -3513,12 +3513,48 @@ async function fetchMasterUploadsForDate() {
         expectedExams.sort((a,b) => String(a.cls).localeCompare(String(b.cls), undefined, {numeric: true}) || String(a.sec).localeCompare(String(b.sec), undefined, {numeric: true}) || String(a.sub).localeCompare(String(b.sub)));
 
         window._tabularMasterUploadsData = { expectedExams, uploadedPapers, fullCover, partsGroups };
+        await mdAttachCodes(date, pgSnap, schedSnap);
         renderMasterUploadGroups();
         mdLoadCopyPlan(date);
 
     } catch (e) {
         console.error(e);
         container.innerHTML = `<div class="text-center py-20 text-rose-500 font-bold uppercase text-xs">Error: ${e.message}</div>`;
+    }
+}
+
+// ---------- Manage Uploads: the combined paper code of every upload ----------
+// 1. the code saved on the upload (coordinator / teacher parts / optional papers)
+// 2. else the live paper group of the date with the same sections and subject (a FULL PAPER covers all subjects)
+// 3. else (exams from before paper codes) worked out the same way the paper group engine makes codes:
+//    exam type (staging) / section short codes (institute structure) / DDMM   -> shown as "worked out"
+async function mdAttachCodes(date, pgSnap, schedSnap) {
+    const n = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const U = (x) => String(x || '').trim().toUpperCase();
+    const br = String(activeCenter || '').toUpperCase();
+    const live = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded && g.combinedCode && !g.isExtra && !g.isOptionalPaper && !g.optionalSubject);
+    let secCodeMap = null, typeBySec = null;
+    const needOld = async () => {
+        if (secCodeMap) return;
+        secCodeMap = {}; typeBySec = {};
+        try { (await getCollection("institute_structure").get()).forEach(d => { const x = d.data(); if (x.className && x.sectionName) secCodeMap[`${br}_${U(x.className)}_${U(x.sectionName)}`] = x.shortCode || x.sectionName; }); } catch (e) { console.warn(e); }
+        schedSnap.forEach(d => { const p = d.data();
+            const put = (c, sec) => { typeBySec[`${n(c)}|${n(sec)}`] = p.type || typeBySec[`${n(c)}|${n(sec)}`] || 'EXAM'; };
+            if (p.targets && p.targets.length) p.targets.forEach(t => (t.sections || []).forEach(x => put(t.className, typeof x === 'object' ? x.section : x)));
+            else put(p.className, p.section); });
+    };
+    for (const g of Object.values(window._masterUploadGroups || {})) {
+        g.code = ''; g.codeWorkedOut = false;
+        if (g.sharedGroupCode) { g.code = g.sharedGroupCode; continue; }
+        const want = g.targets.map(t => ({ key: `${n(br)}|${n(t.cls)}|${n(t.sec)}`, sub: n(t.sub) }));
+        const hit = live.find(pg => { const keys = (pg.sectionKeys || []).map(k => String(k).split('|').map(n).join('|')); const subs = (pg.subjects || []).map(n);
+            return want.some(w => keys.includes(w.key) && (w.sub === 'FULLPAPER' || subs.includes(w.sub))); });
+        if (hit) { g.code = hit.combinedCode; continue; }
+        await needOld();
+        const secs = [...new Map(g.targets.map(t => [`${n(t.cls)}|${n(t.sec)}`, t])).values()];
+        const type = secs.map(t => typeBySec[`${n(t.cls)}|${n(t.sec)}`]).find(Boolean) || 'EXAM';
+        g.code = PGEngine.combinedCodeOf({ examType: type, sectionKeys: secs.map(t => `${br}|${String(t.cls).trim()}|${String(t.sec).trim()}`) }, date, secCodeMap);
+        g.codeWorkedOut = true;
     }
 }
 
@@ -3567,7 +3603,7 @@ async function mdPhotocopyPaper(groupKey) {
     const g = (window._masterUploadGroups || {})[groupKey]; if (!g || !g.qpUrl) return;
     const x = ((window._mdCopyPlan || {}).byUrl || {})[g.qpUrl]; if (!x) return alert('No copies counted for this paper.');
     const date = (document.getElementById('manage-uploads-date') || {}).value || '';
-    const code = g.sharedGroupCode || [...new Set((g.targets || []).map(t => `${t.cls}-${t.sec}`))].join(' ');
+    const code = g.code || g.sharedGroupCode || [...new Set((g.targets || []).map(t => `${t.cls}-${t.sec}`))].join(' ');
     const series = 'Series ' + (g.series && g.series !== 'DEFAULT' ? g.series : 'A');
     const btn = event && event.currentTarget, orig = btn ? btn.innerHTML : '';
     if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Making…'; }
@@ -3677,7 +3713,7 @@ async function mdDownloadPaper(groupKey, withKey) {
     // teacher parts: the plain joined paper (pages in reading order), not the booklet print file
     const url = (g.parts && g.parts.b && g.parts.b.joinedUrl) || g.qpUrl;
     if (!url) return alert('No paper PDF uploaded for this batch.');
-    const code = g.sharedGroupCode || [...new Set((g.targets || []).map(t => `${t.cls}-${t.sec}`))].join(' ');
+    const code = g.code || g.sharedGroupCode || [...new Set((g.targets || []).map(t => `${t.cls}-${t.sec}`))].join(' ');
     const title = [code, 'Series ' + (g.series && g.series !== 'DEFAULT' ? g.series : 'A'), (document.getElementById('manage-uploads-date') || {}).value || ''].filter(Boolean).join(' · ');
     const name = (title + (withKey ? ' - paper + answer key' : ' - paper')).replace(/[^a-zA-Z0-9_\- ]+/g, '_') + '.pdf';
     const btn = event && event.currentTarget, orig = btn ? btn.innerHTML : '';
@@ -3803,6 +3839,7 @@ function renderMasterUploadGroups() {
                                     : g.parts
                                     ? `<span class="bg-violet-600 text-white px-2.5 py-1 rounded-lg text-xs font-black uppercase">📦 Joined from teacher parts · ${mdEsc(g.sharedGroupCode)}</span>`
                                     : `<span class="bg-blue-50 text-blue-700 px-2.5 py-1 rounded-lg text-xs font-black uppercase border border-blue-200">📄 Normal paper</span>`}
+                                ${g.code ? `<span class="bg-slate-900 text-white px-2.5 py-1 rounded-lg text-xs font-black font-mono" title="${g.codeWorkedOut ? 'Worked out from staging (this exam was before paper codes were saved)' : 'Combined paper code'}">🏷️ ${mdEsc(g.code)}${g.codeWorkedOut ? ' <span class=\'text-slate-400 font-sans\'>(worked out)</span>' : ''}</span>` : ''}
                                 <span class="bg-slate-100 text-slate-800 px-2.5 py-1 rounded-lg text-xs font-black uppercase border border-slate-200">SERIES ${g.series || 'A'}</span>
                                 <span class="bg-slate-100 text-slate-600 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border border-slate-200">${(g.layout || 'A4_STANDARD').replace(/_/g, ' ')}</span>
                             </div>
