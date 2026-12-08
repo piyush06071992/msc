@@ -47,6 +47,13 @@
         const byBranch = {};
         o.sections.forEach(s => { const b = U(s.branch); (byBranch[b] = byBranch[b] || new Set()).add(`${N(s.className)}|${N(s.section)}`); });
         const retired = new Set();
+        // optional papers (IT / P.ED students' paper, student-list paper): an upload of one only replaces that same paper,
+        // and a normal upload never replaces one (a teacher's optional upload has no isOptionalPaper flag: know it by its group)
+        const isOptG = (g) => !!(g.optionalSubject || g.isOptionalPaper);
+        const optUpload = !!o.optional || (pgs.length > 0 && pgs.every(isOptG));
+        const optIds = new Set(), optCodes = new Set();
+        try { (await db.collection('admin_paper_groups').where('date', '==', o.date).get()).forEach(d => { const g = d.data(); if (isOptG(g)) { optIds.add(d.id); if (g.combinedCode) optCodes.add(N(g.combinedCode)); } }); } catch (e) {}
+        pgs.filter(isOptG).forEach(g => { optIds.add(g.id); if (g.combinedCode) optCodes.add(N(g.combinedCode)); });
         for (const b of Object.keys(byBranch)) {
             let snap; try { snap = await db.collection(prefixOf(b) + 'question_papers').where('date', '==', o.date).get(); } catch (e) { continue; }
             const batch = db.batch(); let n = 0;
@@ -55,10 +62,12 @@
                 if (keep.has(d.id) || !byBranch[b].has(`${N(x.className)}|${N(x.section)}`)) return;
                 const own = ownIds.has(x.paperGroupId) || (x.sharedGroupCode && ownCodes.has(N(x.sharedGroupCode)));
                 const cov = covered.has(x.paperGroupId) || (x.sharedGroupCode && coveredCodes.has(N(x.sharedGroupCode)));
-                if (x.isOptionalPaper && !own) return;                  // an optional paper is its own paper
+                const optDoc = x.isOptionalPaper || optIds.has(x.paperGroupId) || (x.sharedGroupCode && optCodes.has(N(x.sharedGroupCode)));
+                if (optDoc && !own) return;                             // an optional paper is its own paper
+                if (optUpload && !own) return;                          // an optional upload replaces only its own paper
                 if (x.source !== 'parts' && N(x.series || 'DEFAULT') !== series) return;  // Series A and Series B live side by side
                 const sub = U(x.subject);
-                const hit = o.wholeSection ? (x.source !== 'parts' || cov)
+                const hit = optUpload ? true : o.wholeSection ? (x.source !== 'parts' || cov)
                     : x.source === 'parts' || sub === 'FULL PAPER' ? cov
                     : subs.has(sub);
                 if (!hit) return;
