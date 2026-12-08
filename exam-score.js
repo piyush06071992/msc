@@ -64,5 +64,25 @@
         return (rules || []).map(r => `Q${r.from}${dash}${r.to}: attempt any ${r.attempt}` + (r.rule === 'FIRST' || !r.rule ? ` (first ${r.attempt} attempted checked)` : ''));
     }
 
-    global.ExamScore = { choiceMap, choiceNotes, rulesOf, RULES };
+    // ---------------------------------------------------------------------------------
+    // SERIES (A / B / C / D): the same questions shuffled inside each subject, so every series has its own key.
+    //   exam_answer_keys/{pgId}            Series A (and every paper that has only one series)
+    //   exam_answer_keys/{pgId}__S{B|C|D}  Series B / C / D of that paper group
+    //   omr_submissions.series             the series the student wrote ('' / 'A' = Series A)
+    // ---------------------------------------------------------------------------------
+    function seriesOf(x) {
+        const s = String(x == null ? '' : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '');
+        return /^[B-D]$/.test(s) ? s : 'A';           // '', 'DEFAULT', 'SERIES A' -> A
+    }
+    const seriesKeyId = (pgId, series) => seriesOf(series) === 'A' ? pgId : `${pgId}__S${seriesOf(series)}`;
+    // the key of one saved result: its series' key, else the paper group's
+    const keyFor = (cache, gId, sub) => (sub && seriesOf(sub.series) !== 'A' && cache[seriesKeyId(gId, sub.series)]) || cache[gId];
+    // reads the series keys the results need that are not in the cache yet
+    async function loadSeriesKeys(db, subs, cache) {
+        const ids = [...new Set((subs || []).filter(x => x && x.groupId && seriesOf(x.series) !== 'A').map(x => seriesKeyId(x.groupId, x.series)))].filter(id => cache[id] === undefined);
+        await Promise.all(ids.map(async id => { try { const d = await db.collection('exam_answer_keys').doc(id).get(); if (d.exists) cache[id] = d.data(); } catch (e) { } }));
+        return cache;
+    }
+
+    global.ExamScore = { choiceMap, choiceNotes, rulesOf, RULES, seriesOf, seriesKeyId, keyFor, loadSeriesKeys };
 })(typeof window !== 'undefined' ? window : globalThis);

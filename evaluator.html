@@ -16,9 +16,9 @@
     <!-- SheetJS -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=13"></script>
-    <script src="omr-reader.js?v=12"></script>
-    <script src="exam-score.js?v=2"></script>
+    <script src="omr-sheet.js?v=14"></script>
+    <script src="omr-reader.js?v=13"></script>
+    <script src="exam-score.js?v=3"></script>
     <script src="omr-qreport.js?v=4"></script>
     <!-- Chart.js for Beautiful Analytics -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -1374,6 +1374,7 @@ window.onload = async () => {
                     keysSnap.forEach(d => keysCache[d.id] = d.data());
                     subSnap.forEach(d => allSubmissions.push(d.data()));
                 }
+                await ExamScore.loadSeriesKeys(db, allSubmissions, keysCache);     // Series B / C / D keys
 
             await evEnsureStudents([{ branch: center, cls }]);
             let studentsMap = {};
@@ -1469,7 +1470,7 @@ let globalSubjectsSet = new Set();
                         if (!stuObj.statusChangeDate) return;
                     }
 
-                    const keyMeta = keysCache[gId] || {};
+                    const keyMeta = ExamScore.keyFor(keysCache, gId, sub) || {};
                     const isDirect = sub.isDirectImport === true;
                     
                     let examTotalObt = 0;
@@ -4719,7 +4720,8 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                 });
                 const subs = {};
                 subSnaps.forEach(sn => sn.forEach(doc => { const d = doc.data(); subs[String(d.rollNo).trim().toUpperCase()] = { ...d, __id: doc.id }; }));
-                cached = evResCache[cacheKey] = { keyData: kd0, submissionsMap: subs, att: {} };
+                const sk = {}; await ExamScore.loadSeriesKeys(db, Object.values(subs), sk);     // Series B / C / D keys of these results
+                cached = evResCache[cacheKey] = { keyData: kd0, submissionsMap: subs, att: {}, sk };
             }
             const keyData = cached.keyData;
             // subjective optional paper: max marks from its setup until marks are saved with their own max
@@ -4905,7 +4907,9 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                     });
                 } else {
                         const __ovr = submissionData.marksOverride || {};
-                        const __sc = MinervaQ.score(keyData, studentResponses, __ovr);   // bonus / drop / choice / marks set by hand
+                        const __sk = ExamScore.keyFor(cached.sk || {}, submissionData.groupId, submissionData);     // the student's series
+                        const __kd = __sk ? { ...keyData, answers: __sk.answers || keyData.answers, structure: (__sk.structure && __sk.structure.length) ? __sk.structure : keyData.structure, bonusConfig: __sk.bonusConfig || keyData.bonusConfig, choiceRules: __sk.choiceRules || keyData.choiceRules } : keyData;
+                        const __sc = MinervaQ.score(__kd, studentResponses, __ovr);   // bonus / drop / choice / marks set by hand
                         structure.forEach(sec => {
                             const upperSub = (sec.subject || "UNKNOWN").toUpperCase();
                             if (optSubs.includes(upperSub) && stuOpt !== upperSub) {
@@ -5125,7 +5129,7 @@ const promises = subSnap.docs.map(async (doc) => {
                     const prefix = evPrefix(activeCenter);
                     const [gDoc, kDoc] = await Promise.all([
                         db.collection(prefix + "exam_schedules").doc(gId).get(),
-                        db.collection("exam_answer_keys").doc(gId).get()
+                        db.collection("exam_answer_keys").doc(ExamScore.seriesKeyId(gId, subData.series)).get()      // the student's series (A = the paper group's key)
                     ]);
                     
                     if (gDoc.exists && kDoc.exists) {
@@ -5276,12 +5280,13 @@ const promises = subSnap.docs.map(async (doc) => {
 
                     let keysCache = {};
                     keysSnap.forEach(d => keysCache[d.id] = d.data());
+                    await ExamScore.loadSeriesKeys(db, subSnap.docs.map(d => d.data()), keysCache);     // Series B / C / D keys
 
                     subSnap.forEach(doc => {
                         const subData = doc.data();
                         const gId = subData.groupId;
                         const groupMeta = relevantGroups.find(g => g.id === gId);
-                        const keyMeta = keysCache[gId];
+                        const keyMeta = ExamScore.keyFor(keysCache, gId, subData);
 
                         if(groupMeta && keyMeta) {
                             const date = groupMeta.date;
@@ -5430,8 +5435,11 @@ const promises = subSnap.docs.map(async (doc) => {
                     }).join('')}</div>`;
                 recalculateDirectEditScore();
             } else {
-                const key = globalKeysCache[activeSelectedGroupId] || {};
                 const sub = Object.values(evResCache).map(c => Object.values(c.submissionsMap).find(x => x.__id === stu.submissionId)).find(Boolean) || {};
+                const key0 = globalKeysCache[activeSelectedGroupId] || {};
+                const skc = (Object.values(evResCache).find(c => c.sk && ExamScore.keyFor(c.sk, sub.groupId, sub)) || {}).sk;
+                const sk = skc ? ExamScore.keyFor(skc, sub.groupId, sub) : null;     // the student's series key
+                const key = sk ? { ...key0, answers: sk.answers || key0.answers, structure: (sk.structure && sk.structure.length) ? sk.structure : key0.structure, bonusConfig: sk.bonusConfig || key0.bonusConfig, choiceRules: sk.choiceRules || key0.choiceRules } : key0;
                 grid.innerHTML = `<div class="flex items-center gap-2 flex-wrap mb-2"><div class="text-[11px] font-bold text-slate-500 flex-1">Change the student's answer (empty = not attempted), or type marks to set them by hand.</div>
                     ${sub.scanPath ? `<button onclick="evEditPic('${evEsc(sub.scanPath)}')" class="bg-white border border-slate-200 hover:bg-slate-100 px-3 py-1 rounded-lg text-[10px] font-black uppercase">🖼 Sheet picture</button>` : ''}</div>
                     <div id="edit-result-qt" class="bg-white border border-slate-200 rounded-xl overflow-hidden"></div>`;
@@ -5574,6 +5582,7 @@ const promises = subSnap.docs.map(async (doc) => {
                 const keyIds = [...new Set(subs.map(x => x.groupId))];
                 const keys = {};
                 await Promise.all(keyIds.map(async id => { try { const k = await db.collection('exam_answer_keys').doc(id).get(); if (k.exists) keys[id] = k.data(); } catch (e) { } }));
+                await ExamScore.loadSeriesKeys(db, subs, keys);     // Series B / C / D keys
                 const pgById = Object.fromEntries(pgs.map(g => [g.id, g]));
                 // a result saved under a section's schedule belongs to the paper group of that section
                 const pgOfSched = (sc) => pgs.find(g => !g.isExtra && !g.optionalSubject && (g.sectionKeys || []).map(k => String(k).toUpperCase()).includes(`${sc.branch}|${sc.className}|${sc.section}`.toUpperCase()));
@@ -5584,7 +5593,7 @@ const promises = subSnap.docs.map(async (doc) => {
                     const branch = String(x.center || (sc && sc.branch) || ((pg && (pg.sectionKeys || [])[0]) || '').split('|')[0] || '').toUpperCase();
                     if (branch && !allowed.has(branch)) return;
                     let st = null;
-                    const k = keys[x.groupId] || (x.answerKeyId && keys[x.answerKeyId]);
+                    const k = ExamScore.keyFor(keys, x.groupId, x) || (x.answerKeyId && keys[x.answerKeyId]);
                     if (x.isDirectImport) {
                         const dm = (k && k.directMaxMarks) || {}, sj = {};
                         let tot = 0, max = 0;
@@ -5838,7 +5847,7 @@ const promises = subSnap.docs.map(async (doc) => {
 
                     const [gDoc, kDoc] = await Promise.all([
                         db.collection(prefix + "exam_schedules").doc(gId).get().catch(() => null),
-                        db.collection("exam_answer_keys").doc(gId).get().catch(() => null)
+                        db.collection("exam_answer_keys").doc(ExamScore.seriesKeyId(gId, subData.series)).get().catch(() => null)      // the student's series
                     ]);
 
                     let examDate = "Unknown Date";
@@ -6754,8 +6763,8 @@ alert(`✅ Action successful. Student exam ${decision}.`);
             }
         }
     </script>
-    <script src="paper-publish.js?v=1"></script>
+    <script src="paper-publish.js?v=2"></script>
     <script src="optional-paper-rule.js?v=2"></script>
-    <script src="omr-check.js?v=23"></script>
+    <script src="omr-check.js?v=24"></script>
 </body>
 </html>

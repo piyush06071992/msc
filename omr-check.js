@@ -399,8 +399,10 @@
     // id = full answer key id, or the 6-letter short code printed in the QR of v3 sheets
     async function getKey(id) {
         if (!id) return null;
+        const cm = String(id).match(/^(.+)#S([A-D])$/);       // '<upload key>#SB' = that paper's Series B key
+        if (cm) return seriesKey(id, cm[1], cm[2]);
         if (String(id).length <= 8) {
-            const find = () => Object.keys(OC.keys).find(k => OC.keys[k] && MinervaOMR.shortKey(k) === id);
+            const find = () => Object.keys(OC.keys).find(k => !k.includes('#') && OC.keys[k] && MinervaOMR.shortKey(k) === id);
             let full = find();
             if (!full && OC.date && !OC._dateKeysLoaded) {
                 OC._dateKeysLoaded = true;
@@ -422,8 +424,78 @@
         if (k) k.__id = id;
         return k;
     }
+    // ---------------- SERIES (A B C D: the same questions shuffled inside each subject) ----------------
+    // The sheet is checked with the key of the series the student wrote: the SERIES box on the sheet; if it is blank,
+    // the series the room print gave the student's seat (exam_series_seats) and the sheet goes to review.
+    // A paper with only Series A works exactly as before.
+    const SER = (x) => window.ExamScore ? ExamScore.seriesOf(x) : (/^[B-D]$/.test(String(x || '').toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '')) ? String(x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '') : 'A');
+    const masterOf = (pgId, s) => SER(s) === 'A' ? pgId : `${pgId}__S${SER(s)}`;
+    const baseKeyId = (id) => String(id || '').replace(/#S[A-D]$/, '');
+    async function seriesKey(id, base, S) {
+        if (OC.keys[id] === undefined) {
+            const b = await getKey(base), pg = b && (b.paperGroupIds || [])[0];
+            let m = null; if (pg) try { const d = await db.collection('exam_answer_keys').doc(masterOf(pg, S)).get(); m = d.exists ? d.data() : null; } catch (e) { }
+            if (!m || !m.answers) OC.keys[id] = null;
+            else {
+                const out = { ...b, series: S, __m: true };
+                ['answers', 'structure', 'bonusConfig', 'choiceRules', 'marking', 'subjectRanges'].forEach(f => { if (m[f] != null) out[f] = m[f]; });
+                out.omr = (m.omr && m.omr.total) ? m.omr : b.omr;
+                OC.keys[id] = out;
+            }
+        }
+        if (OC.keys[id]) OC.keys[id].__id = id;
+        return OC.keys[id];
+    }
+    // the series of a paper group that have a saved key: ['A', 'B', …]
+    async function seriesOfPaper(pgId) {
+        OC.pgSeries = OC.pgSeries || {};
+        if (!pgId) return ['A'];
+        if (OC.pgSeries[pgId]) return OC.pgSeries[pgId];
+        const out = ['A'];
+        await Promise.all(['B', 'C', 'D'].map(async s => { try { const d = await db.collection('exam_answer_keys').doc(masterOf(pgId, s)).get(); if (d.exists && d.data().answers) out.push(s); } catch (e) { } }));
+        return (OC.pgSeries[pgId] = out.sort());
+    }
+    async function seatSeriesOf(stuId) {
+        if (!stuId) return '';
+        if (!OC.seatSeries || OC.seatSeries._key !== OC.date + '|' + activeCenter) {
+            const m = { _key: OC.date + '|' + activeCenter };
+            try { (await db.collection('exam_series_seats').where('date', '==', OC.date).get()).forEach(d => { const x = d.data(); if (String(x.center || '').toUpperCase() === String(activeCenter || '').toUpperCase()) Object.assign(m, x.seats || {}); }); } catch (e) { }
+            OC.seatSeries = m;
+        }
+        return OC.seatSeries[stuId] || '';
+    }
+    async function applySeries(sh) {
+        if (!sh || !sh.keyId || sh.manual) return;
+        const base = baseKeyId(sh.keyId);
+        const k0 = await getKey(base), pgId = k0 && (k0.paperGroupIds || [])[0];
+        sh.notes = (sh.notes || []).filter(n => !/^Series /.test(n));
+        const have = await seriesOfPaper(pgId);
+        let S = '', how = '';
+        if (sh.seriesSet) { S = sh.seriesSet; how = 'set'; }
+        else if (sh.seriesStatus === 'ok' && sh.seriesRead) { S = sh.seriesRead; how = 'box'; }
+        else if (sh.seriesStatus === 'faint' && sh.seriesSuggestion) { S = sh.seriesSuggestion; how = 'light'; }
+        else { const seat = await seatSeriesOf(sh.stuId); if (seat) { S = seat; how = 'seat'; } else { S = 'A'; how = 'none'; } }
+        S = SER(S);
+        if (have.length < 2 && S === 'A') { sh.keyId = base; sh.series = ''; return; }        // one series only: as before
+        sh.series = S; sh.keyId = base + '#S' + S;
+        await getKey(sh.keyId);
+        if (!have.includes(S)) { sh.notes.push(`Series ${S} ${how === 'box' || how === 'light' ? 'is filled on the sheet' : how === 'seat' ? 'was given to this seat' : 'chosen'}, but no Series ${S} answer key is saved. Save it in Manage Uploads, then check this sheet again`); return; }
+        const blank = sh.seriesStatus === 'multi' ? 'More than one series filled' : 'Series box blank';
+        if (how === 'light') sh.notes.push(`Series box filled lightly — read as Series ${S}. Check`);
+        else if (how === 'seat') sh.notes.push(`${blank} — taken as Series ${S} from the room print (seat plan). Check the series on the student's question paper`);
+        else if (how === 'none' && have.length > 1) sh.notes.push(`${blank} — taken as Series A (this paper has Series ${have.join(', ')}). Check`);
+    }
+    window.ocSetSeries = async function (id, v) {
+        const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
+        sh.seriesSet = v || ''; if (sh.manual) { sh.series = SER(v); sh.keyId = baseKeyId(sh.keyId) + (v ? '#S' + SER(v) : ''); } else await applySeries(sh);
+        await getKey(sh.keyId);
+        sh.edited = true; sh.savedAt = null;
+        document.getElementById('oc-review') && document.getElementById('oc-review').remove();
+        renderRoom(); ocReview(id);
+    };
+
     // answer keys of this date's papers (used only for sheets whose QR can't be read)
-    function dateKeyIds() { return Object.keys(OC.keys).filter(k => OC.keys[k] && OC.keys[k].date === OC.date && OC.keys[k].omr && OC.keys[k].omr.version >= 2); }
+    function dateKeyIds() { return Object.keys(OC.keys).filter(k => !k.includes('#') && OC.keys[k] && OC.keys[k].date === OC.date && OC.keys[k].omr && OC.keys[k].omr.version >= 2); }
 
     // ---------------- upload + read (one page at a time; failed pages listed for retry) ----------------
     window.ocUpload = async function (input) {
@@ -457,11 +529,11 @@
         const n = Math.max(1, Math.min(4, CORES - 1));
         try {
             OCP.workers = await Promise.all(Array.from({ length: n }, () => new Promise((res, rej) => {
-                const w = new Worker('omr-worker.js?v=6');
+                const w = new Worker('omr-worker.js?v=7');
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 12 });
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 13 });
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
@@ -720,6 +792,7 @@
                         sh.fid = fid;
                         matchSheet(room, sh);
                         await resolveOne(room, sh);
+                        await applySeries(sh);
                         if (await autoSave(room, R, sh, who, pics)) { st = 's'; saved++; pumpPics(); } else review++;
                         if (st === 's') (rec.sv = rec.sv || {})[meta.page] = sh.stuId;   // who it was (counts survive a closed page)
                     } catch (e) { console.error(e); st = 'f'; R.failed.push({ file, page: meta.page, label: meta.label, why: e.message }); }
@@ -802,7 +875,8 @@
     function addSheet(R, meta, res, imgUrl) {
         const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: meta.label, error: res.error || '', warnings: res.warnings || [],
             qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
-            img: imgUrl || '', stuId: '', file: meta.file, page: meta.page };
+            img: imgUrl || '', stuId: '', file: meta.file, page: meta.page,
+            seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '' };
         applyAutoWrong(sh);
         R.sheets.push(sh);
         return sh;
@@ -856,6 +930,10 @@
     }
 
     async function resolveAmbiguous(room) {
+        await resolveAmbiguous0(room);
+        for (const sh of OC.byRoom[room.id].sheets) if (!sh.manual) await applySeries(sh);
+    }
+    async function resolveAmbiguous0(room) {
         const R = OC.byRoom[room.id];
         for (const sh of R.sheets) {
             if (!sh.ambiguous || sh.manual || sh.stuId) continue;
@@ -1034,7 +1112,12 @@
     window.ocReview = async function (id) {
         const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
         if (!sh.img && sh.scanPath) { try { sh.img = await firebase.storage().ref(sh.scanPath).getDownloadURL(); } catch (e) { sh.imgMissing = true; } }
-        const key = OC.keys[sh.keyId];
+        const key = OC.keys[sh.keyId] !== undefined ? OC.keys[sh.keyId] : await getKey(sh.keyId);
+        const k0 = sh.keyId ? await getKey(baseKeyId(sh.keyId)) : null;
+        const serHave = await seriesOfPaper(k0 && (k0.paperGroupIds || [])[0]);
+        const serRow = serHave.length > 1 || sh.series ? `<div class="mb-2 flex items-center gap-2 text-xs font-bold bg-indigo-50 border border-indigo-200 rounded p-2"><span class="text-indigo-800 font-black uppercase text-[10px]">Series</span>
+            <select ${!canEdit() ? 'disabled' : ''} onchange="ocSetSeries('${sh.id}', this.value)" class="border rounded px-2 py-1 font-black">${['A', 'B', 'C', 'D'].map(x => `<option value="${x}" ${SER(sh.series) === x ? 'selected' : ''}>${x}${serHave.includes(x) ? '' : ' (no key)'}</option>`).join('')}</select>
+            <span class="text-[10px] text-slate-500">${sh.seriesSet ? 'chosen by hand' : sh.seriesStatus === 'ok' ? 'read from the series box' : 'series box not read'} · marks use this series' answer key</span></div>` : '';
         const labels = key && key.omr && key.omr.mcqLabels === '1234' ? ['1', '2', '3', '4'] : ['A', 'B', 'C', 'D'];
         const numSet = new Set(((key && key.omr && key.omr.numericQuestions) || []).map(Number));
         const stu = room.students.find(s => s.id === sh.stuId);
@@ -1068,6 +1151,7 @@
               <div class="text-[10px] font-bold text-slate-600 mt-1">Green rings = marks the reader saw. Orange = doubtful question. Click the picture to zoom.</div></div>
             <div class="md:w-1/2 overflow-auto p-3 text-slate-800">
               ${sh.error ? `<div class="mb-2 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">${esc(sh.error)}</div>` : ''}
+              ${serRow}
               ${(sh.warnings || []).concat(sh.notes || []).length ? `<div class="mb-2 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">${(sh.warnings || []).concat(sh.notes || []).map(esc).join('<br>')}</div>` : ''}
               <label class="block text-[10px] font-black uppercase text-slate-500">Show the sheet of</label>
               <div class="flex gap-1 mb-1">
@@ -1138,7 +1222,7 @@
             img.canvas.width = img.canvas.height = 0;
         }, [sh.page || 1]);
         if (!res || !res.layout) { alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
-        Object.assign(sh, { error: '', keyId: res.keyId, answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
+        Object.assign(sh, { error: '', keyId: res.keyId, seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
             matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
         applyAutoWrong(sh);
         return true;
@@ -1292,7 +1376,7 @@
         const roll = ROLL(it.stu.rollNo), date = OC.date, center = activeCenter;
         const scanPath = it.sh.img && String(it.sh.img).startsWith('data:') ? `omr_scans/${center}/${date}/${it.roomId}/${roll}.jpg` : (it.sh.scanPath || '');
         return { scanPath, data: {
-            groupId: it.groupId, rollNo: roll, responses, source: 'omr-check', answerKeyId: it.sh.keyId,
+            groupId: it.groupId, rollNo: roll, responses, source: 'omr-check', answerKeyId: it.sh.keyId, series: it.sh.series || '',
             studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
             center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
             doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
@@ -1464,7 +1548,7 @@
                 const aw = new Set((x.autoWrong || []).map(a => String(a.q)));
                 const answers = {}; Object.keys(x.responses || {}).forEach(q => { if (x.responses[q] !== '?' || aw.has(String(q))) answers[q] = x.responses[q]; });
                 const doubts = Object.keys(x.responses || {}).filter(q => x.responses[q] === '?' && !aw.has(String(q))).map(q => ({ q: +q, type: 'MCQ', reason: 'saved as doubt', suggestion: '' }));
-                R.sheets.push({ autoWrong: (x.autoWrong || []).slice(), id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, answers, doubts, overrides: x.marksOverride || {}, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
+                R.sheets.push({ autoWrong: (x.autoWrong || []).slice(), id: 'V' + d.id, label: `Saved ${timeOf(x.updatedAt)} by ${x.checkedBy || ''}`, error: '', warnings: [], qr: null, roll: digits(x.rollNo), keyId: x.answerKeyId, series: x.series || '', seriesSet: x.series || '', answers, doubts, overrides: x.marksOverride || {}, stuId: x.studentId, manual: true, notes: [], savedAt: x.updatedAt, scanPath: x.scanPath || '', img: '' });
                 added++;
             }
             if (p) p.innerHTML = `<div class="text-xs font-bold text-indigo-700">${added} saved result(s) loaded${snap.size - added ? `, ${snap.size - added} already on screen` : ''}.</div>`;

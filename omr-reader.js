@@ -352,10 +352,19 @@
                 if (!roll.value && lightRoll) { res.roll = lightRoll; res.rollStatus = 'ok'; res.warnings.push(`Roll bubbles filled lightly — read as ${lightRoll}`); }
                 res.error = null; res.matchedByRoll = true;
             }
+            // series box (A B C D): '' when blank (old sheets have none: the seat's series is used then)
+            res.series = ''; res.seriesStatus = 'none';
+            if (lay.series) {
+                const ss = lay.series.bubbles.map((b, i) => adj(bubbleScore(G, map, pxmm, b), 'M' + i));
+                const r = decide(ss, lay.series.bubbles.map(b => b.value), T);
+                res.series = r.status === 'ok' ? r.value : ''; res.seriesStatus = r.status; res.seriesSuggestion = r.suggestion || '';
+                res._seriesFilled = lay.series.bubbles.filter((b, i) => ss[i] >= T.filled);
+            }
             res.keyId = key.__id || at.keyId; res.layout = lay; res.key = key;
             res.filled = [];                                            // every bubble seen as filled (for the review picture)
             lay.items.forEach((it, k) => it.bubbles.forEach((b, i) => { if (itemScores[k][i] >= T.filled) res.filled.push(b); }));
             lay.roll.bubbles.forEach((b, i) => { if (rollScores[i] >= T.filled) res.filled.push(b); });
+            (res._seriesFilled || []).forEach(b => res.filled.push(b)); delete res._seriesFilled;
             lay.items.forEach((it, k) => {
                 const sc = itemScores[k];
                 let r;
@@ -456,6 +465,7 @@
     function plain(res) {
         return { error: res.error || '', warnings: res.warnings || [], doubts: res.doubts || [], answers: res.answers || {}, roll: res.roll || '',
             rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', qr: res.qr || null, keyId: res.keyId || '',
+            series: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '',
             matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout };
     }
     // a page picture (ImageBitmap) -> canvas the reader can use

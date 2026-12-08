@@ -446,7 +446,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             }
             if (!pdfUrl) continue; 
             
-            seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl, layout, matchedSubKey });
+            seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl, layout, matchedSubKey, main: true, multi: roomSeriesList.length > 1 });
         }
     }
 
@@ -479,6 +479,16 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const firstSec = (e) => e.sections[0] ? `${e.sections[0].className}|${e.sections[0].section}` : "";
     plan.sort((a, b) => sortSec(firstSec(a), firstSec(b)) || a.label.localeCompare(b.label) || a.series.localeCompare(b.series));
     const notesOut = () => { const n = []; if (tickUnread) n.push(`${tickUnread} student(s) with a full optional paper subject: the Students Manager "Optional paper" tick could not be read, so they got the NORMAL paper. Check them.`); return n; };
+    // SERIES of every seat (main paper): OMR Checking uses it when a student leaves the sheet's series box blank
+    if (docType === 'qp' && mode === 'copies' && !opts.single) {
+        const seats = {};
+        seatSpecificTasks.filter(t => t.main && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); seats[t.student.id] = m ? m[1] : 'A'; });
+        if (Object.values(seats).some(x => x !== 'A')) {
+            const rid = `${date}_${String(center).toUpperCase()}_${String(roomName)}`.replace(/[^a-zA-Z0-9_\-]/g, '_').substring(0, 140);
+            try { await admin.firestore().collection('exam_series_seats').doc(rid).set({ date, center: String(center).toUpperCase(), room: String(roomName), seats, order: opts.order || 'seat', updatedAt: Date.now() }); }
+            catch (e) { console.warn('series seats not saved', e.message); }
+        }
+    }
     if (mode === 'counts') return { bytes: null, plan, optionalSeats, missingOptional: Array.from(missingOptional), notes: notesOut() };
 
     if (docType === 'omr' && missingOmrSections.size > 0) {
@@ -591,7 +601,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
                     topLeftText = `CLASS ${stu.className} · SEC ${stu.section}`;
                     topRightText = opts.single ? '' : `COPY ${task._copy}/${total}`;
                     bottomLeftText = `ROOM: ${roomName}`;
-                    bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && task.assignedSeries !== 'SERIES A' ? task.assignedSeries : ''].filter(Boolean).join(' · ');
+                    bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : ''].filter(Boolean).join(' · ');
                 }
                 
             // Shifted Y to 12 for the footer to print strictly below the black OMR corner dots

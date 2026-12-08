@@ -12,6 +12,9 @@
     const prefixOf = (b) => prefixFn ? prefixFn(b) : ((window.ExamCtx && ExamCtx.prefixOf) ? ExamCtx.prefixOf(b) : '');
     const uploadKey = (qpPath, omrPath) => btoa(encodeURIComponent((qpPath || 'NO_QP') + '|||' + (omrPath || 'NO_OMR'))).replace(/=/g, '');
     const KEY_FIELDS = ['answers', 'structure', 'bonusConfig', 'choiceRules', 'omr', 'marking', 'subjectRanges'];
+    // Series B / C / D have their own master key: exam_answer_keys/{pgId}__S{B|C|D} (exam-score.js)
+    const seriesOf = (x) => { const s = String(x == null ? '' : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, ''); return /^[B-D]$/.test(s) ? s : 'A'; };
+    const masterId = (pgId, series) => seriesOf(series) === 'A' ? pgId : `${pgId}__S${seriesOf(series)}`;
 
     // normal paper groups (not superseded) of these sections on this date that cover these subjects.
     // sections: [{branch, className, section}], subjects: [] = any subject, code = the coordinator's paper code
@@ -81,13 +84,13 @@
     async function copyKey(db, o) {
         const pgIds = (o.pgIds || []).filter(Boolean);
         let src = null;
-        for (const id of pgIds) { try { const d = await db.collection('exam_answer_keys').doc(id).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
+        for (const id of pgIds) { try { const d = await db.collection('exam_answer_keys').doc(masterId(id, o.series)).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
         if (!src) for (const k of (o.fromKeys || [])) {
             for (const b of o.branches) { try { const d = await db.collection(prefixOf(b) + 'answer_keys').doc(k).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
             if (src) break;
         }
         if (!src) return false;
-        const doc = { groupKey: o.uploadKey, date: o.date, paperGroupIds: pgIds, updatedAt: Date.now(), updatedBy: o.by || 'Upload', copiedFrom: pgIds[0] || 'previous upload' };
+        const doc = { groupKey: o.uploadKey, date: o.date, paperGroupIds: pgIds, series: seriesOf(o.series), updatedAt: Date.now(), updatedBy: o.by || 'Upload', copiedFrom: pgIds[0] || 'previous upload' };
         KEY_FIELDS.forEach(f => { if (src[f] != null) doc[f] = src[f]; });
         doc.omr = omrOf(src);
         if (!doc.omr) return false;
@@ -97,9 +100,10 @@
 
     // the key a reader should use: the copy, with the paper group's master key laid over it
     const masterCache = {};
-    async function withMaster(db, key) {
+    // series: of the upload, for key copies saved before keys carried their series
+    async function withMaster(db, key, series) {
         if (!key) return key;
-        const id = (key.paperGroupIds || [])[0];
+        const id = (key.paperGroupIds || [])[0] ? masterId(key.paperGroupIds[0], key.series || series) : '';
         if (!id) return key;
         if (masterCache[id] === undefined) {
             try { const d = await db.collection('exam_answer_keys').doc(id).get(); masterCache[id] = d.exists ? d.data() : null; } catch (e) { masterCache[id] = null; }
@@ -112,5 +116,5 @@
         return out;
     }
 
-    window.PaperPublish = { setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, copyKey, withMaster, omrOf, clearCache: () => Object.keys(masterCache).forEach(k => delete masterCache[k]) };
+    window.PaperPublish = { setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => Object.keys(masterCache).forEach(k => delete masterCache[k]) };
 })();
