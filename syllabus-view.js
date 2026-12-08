@@ -54,7 +54,7 @@
                 </div>`;
             });
             if (unset) html += `<div style="border:1px dashed #fda4af;border-radius:14px;padding:10px 12px;background:#fff1f2">
-                    <div style="font-size:10px;font-weight:900;color:#be123c;text-transform:uppercase;margin-bottom:6px">⏳ Syllabus not set yet</div>
+                    <div style="font-size:10px;font-weight:900;color:#be123c;text-transform:uppercase;margin-bottom:6px">${esc(o.unsetTitle || '⏳ Syllabus not set yet')}</div>${o.unsetHint ? `<div style="font-size:11px;font-weight:700;color:#9f1239;margin-bottom:6px">${esc(o.unsetHint)}</div>` : ''}
                     <div style="display:flex;flex-wrap:wrap;gap:4px">${unset.labels.map(l => `<span style="font-size:10px;font-weight:800;background:#fff;color:#9f1239;border:1px solid #fecdd3;border-radius:999px;padding:1px 8px">${esc(l)}</span>`).join('')}</div>
                 </div>`;
             html += '</div>';
