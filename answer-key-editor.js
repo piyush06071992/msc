@@ -244,6 +244,16 @@ async function deleteAnswerKey(groupKey) {
         alert("Failed to delete answer key: " + e.message);
     }
 }        
+// upload history (paper-publish.js): who deleted / replaced which paper
+function akLogPaper(action, group, extra) {
+    if (!window.PaperPublish || !PaperPublish.log || !group) return Promise.resolve();
+    const t0 = (group.targets || [])[0] || {};
+    return PaperPublish.log(db, Object.assign({ action, date: group.date || t0.date || (typeof akDate === 'function' ? akDate() : ''), series: group.series || '', code: group.code || group.sharedGroupCode || '',
+        paperGroupId: '', kind: group.optional || group.optSub ? 'optional' : 'normal', fileName: group.qpName || '',
+        sections: [...new Set((group.targets || []).map(t => `${t.cls}-${t.sec}` + (t.branch ? ` (${String(t.branch).toUpperCase()})` : '')))],
+        subjects: [...new Set((group.targets || []).map(t => t.sub).filter(Boolean))],
+        replaced: [{ fileName: group.qpName || '', by: group.uploadedBy || '', at: Number(group.uploadedAt) || 0, sections: [] }] }, extra || {}));
+}
 async function deleteMasterUploadBatch(groupKey) {
     const group = window._masterUploadGroups[groupKey];
     if (!group) return;
@@ -262,6 +272,7 @@ async function deleteMasterUploadBatch(groupKey) {
         else if (group.qpPath) await firebase.storage().ref(group.qpPath).delete().catch(e => console.log("Storage QP delete error:", e));
         if (group.omrPath) await firebase.storage().ref(group.omrPath).delete().catch(e => console.log("Storage OMR delete error:", e));
 
+        await akLogPaper('delete', group);
         alert("✅ Master batch and physical files successfully deleted.");
         akRefreshList(); 
     } catch (e) {
@@ -284,6 +295,7 @@ function replaceMasterUploadPdf(groupKey) {
         if (file.type !== 'application/pdf') return alert('Only PDF files are allowed.');
         try {
             const n = await MinervaPaperLayout.replaceEverywhere(group.qpPath, file, layout);
+            await akLogPaper('replace-pdf', group, { fileName: file.name });
             alert(`✅ Paper replaced (${name}) for ${n} section record(s). The answer key is kept.`);
         } catch (e) { console.error(e); alert('Replace failed: ' + e.message); }
         akRefreshList();
@@ -299,6 +311,7 @@ async function removeSingleTargetFromMaster(groupKey, docId) {
 
     try {
         await getCollection("question_papers").doc(docId).delete();
+        await akLogPaper('unlink', Object.assign({}, group, { targets: [targetInfo] }));
         alert("✅ Subject unlinked from Master PDF.");
         akRefreshList(); 
     } catch (e) {

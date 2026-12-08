@@ -17,7 +17,7 @@
    <!-- PDF-LIB FOR CLIENT-SIDE IMPOSITION -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=2"></script>
-    <script src="paper-publish.js?v=3"></script>
+    <script src="paper-publish.js?v=4"></script>
     <script src="paper-parts.js?v=13"></script>
     <script src="paper-group-engine.js?v=7"></script>
     <script src="syllabus-view.js?v=3"></script>
@@ -2602,6 +2602,8 @@ async function uploadQuestionPaper() {
                 const secs = [{ branch: activeCenter, className: cls, section: sec }];
                 const pgs = await PaperPublish.groupsFor(db, date, secs, []);
                 const retired = await PaperPublish.retire(db, { date, series, sections: secs, wholeSection: true, pgs, keepIds: [docId] });
+                await PaperPublish.log(db, { action: 'upload', date, series, kind: 'section', fileName: payload.fileName || payload.omrFileName || '', code: '', paperGroupId: '',
+                    sections: secs, subjects: [], replaced: (before && (before.storagePath || before.url) ? PaperPublish.summarize([{ ...before, branch: activeCenter }]) : []).concat(retired.replaced || []) });
                 const now = { ...(before || {}), ...payload };
                 const fromKeys = before && (before.storagePath || before.url) ? [PaperPublish.uploadKey(before.storagePath, before.omrStoragePath), ...retired] : retired;
                 const keyCopied = (now.storagePath || now.url) ? await PaperPublish.copyKey(db, { date, series, uploadKey: PaperPublish.uploadKey(now.storagePath, now.omrStoragePath), pgIds: pgs.map(g => g.id), fromKeys, branches: [activeCenter], by: uploaderName }) : false;
@@ -3337,11 +3339,15 @@ function mdRender() {
                 <span class="flex flex-col gap-0.5"><span class="text-[11px] font-black text-slate-800 uppercase">✋ Choose sections myself</span>
                 <span class="text-[10px] font-bold text-slate-500">Tick classes, sections and subjects one by one</span></span></label>`;
         if (!manual) { container.innerHTML = cards; return; }
-        cards += '<div class="col-span-full text-[10px] font-black text-slate-500 uppercase tracking-widest mt-2">✋ Sections</div>';
     }
-    container.innerHTML = cards + window._mdItems.map(item => {
+    // ✋ only what no paper card covers: a section + subject in a card is uploaded with that card
+    const inCard = (item) => { const set = new Set(); groups.forEach(g => { if (mdAllSecs(g).some(x => x.branch === mdU(activeCenter) && mdU(x.cls) === mdU(item.className) && mdU(x.sec) === mdU(item.section))) (g.subjects || []).forEach(sb => set.add(mdU(sb))); }); return set; };
+    const leftOf = (item) => { const c = inCard(item); const base = Array.isArray(item.mainSubjects) && item.mainSubjects.length ? item.mainSubjects : (Array.isArray(item.subjects) ? item.subjects : [item.subject || 'FULL PAPER']); return base.filter(sb => !c.has(mdU(sb))); };
+    const manualItems = window._mdItems.filter(item => leftOf(item).length);
+    if (groups.length) cards += `<div class="col-span-full text-[10px] font-black text-slate-500 uppercase tracking-widest mt-2">✋ Not in any paper card above${manualItems.length ? '' : ': nothing left, every section and subject is in a card'}</div>`;
+    container.innerHTML = cards + manualItems.map(item => {
         // normal paper only: the optional subjects (IT, P.ED …) are in the optional paper, never ticked here
-        const rawSubs = Array.isArray(item.mainSubjects) && item.mainSubjects.length ? item.mainSubjects : (Array.isArray(item.subjects) ? item.subjects : [item.subject || 'FULL PAPER']);
+        const rawSubs = leftOf(item);
         const subs = [...rawSubs].sort((a, b) => String(a).localeCompare(String(b)));
         const subCheckboxes = subs.map(sub => `
                 <label class="inline-flex items-center gap-1 bg-white border border-slate-200 px-2 py-1 rounded text-[9px] font-black uppercase cursor-pointer hover:bg-blue-50 transition-colors shadow-2xs">
@@ -3480,7 +3486,7 @@ async function saveMasterPdfUpload() {
         const norm = (str) => (str || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
         const batch = db.batch();
-        const newIds = [];
+        const newIds = [], idsByBranch = {};
 
         batchPayloads.forEach(target => {
             target.subjects.forEach(sub => {
@@ -3489,6 +3495,8 @@ async function saveMasterPdfUpload() {
                 // a paper card's sections can be in other branches: each copy goes to its own branch
                 const ref = target.branch && target.branch !== mdU(activeCenter) ? db.collection(axPrefix(target.branch) + "question_papers").doc(docId) : getCollection("question_papers").doc(docId);
                 newIds.push(docId);
+                const tb = target.branch && target.branch !== mdU(activeCenter) ? target.branch : mdU(activeCenter);
+                (idsByBranch[tb] = idsByBranch[tb] || []).push(docId);
 
                 let payload = {
                     center: target.branch && target.branch !== mdU(activeCenter) ? target.branch : activeCenter,
@@ -3520,6 +3528,10 @@ async function saveMasterPdfUpload() {
             });
         });
 
+        // upload history: the papers these records held before (same doc id = overwritten)
+        PaperPublish.setPrefix(axPrefix);
+        let replaced = [];
+        try { replaced = await PaperPublish.existing(db, date, idsByBranch); } catch (e) { }
         await batch.commit();
 
         // one paper per paper group: replace older uploads of the same subjects / series, link the saved key
@@ -3531,9 +3543,14 @@ async function saveMasterPdfUpload() {
             const pgs = optPaper ? [optPaper] : await PaperPublish.groupsFor(db, date, secs, subs);
             const retired = await PaperPublish.retire(db, { date, series, sections: secs, subjects: subs, pgs, keepIds: newIds, optional: !!optPaper });
             retiredN = retired.length;
+            replaced = replaced.concat(retired.replaced || []);
             keyCopied = await PaperPublish.copyKey(db, { date, series, uploadKey: PaperPublish.uploadKey(qpStoragePath, omrStoragePath), pgIds: pgs.map(g => g.id), fromKeys: retired, branches: [...new Set(secs.map(x => String(x.branch).toUpperCase()))], by: uploaderName });
         }
-        const extra = (retiredN ? "\nIt replaces the paper uploaded before for these subjects (only the newest paper is printed)." : "") + (keyCopied ? "\nThe saved answer key is linked to this paper — no need to enter it again." : "");
+        await PaperPublish.log(db, { action: 'upload', date, series, kind: optPaper ? 'optional' : 'normal', fileName: qpFileName || omrFileName || '',
+            code: (optPaper || grpPaper || {}).combinedCode || '', paperGroupId: (optPaper || grpPaper || {}).id || '',
+            sections: batchPayloads.map(t => ({ className: t.cls, section: t.sec, branch: t.branch || mdU(activeCenter) })), subjects: [...new Set(batchPayloads.flatMap(t => t.subjects))], replaced });
+        const fmtR = (r) => `• ${r.fileName || 'paper'} by ${r.by || 'unknown'}${r.at ? ' (' + new Date(r.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ')' : ''}`;
+        const extra = (replaced.length ? "\n\nIt replaces:\n" + replaced.map(fmtR).join("\n") + "\n(only the newest paper is printed)" : retiredN ? "\nIt replaces the paper uploaded before for these subjects (only the newest paper is printed)." : "") + (keyCopied ? "\nThe saved answer key is linked to this paper — no need to enter it again." : "");
         alert((optPaper ? "✅ Optional paper uploaded. Only its listed students get it in room printing." : "✅ Normal paper uploaded to all checked subjects and sections!") + extra);
         closeMasterUploadModal();
     } catch (e) {
@@ -3543,6 +3560,40 @@ async function saveMasterPdfUpload() {
       btn.innerHTML = orig;
         btn.disabled = false;
     }
+}
+
+// upload history of a date (paper_upload_log, written by paper-publish.js): every admin user and teacher, newest first
+async function mdShowHistory() {
+    const date = (document.getElementById('manage-uploads-date') || {}).value || '';
+    if (!date) return alert('Choose the exam date first.');
+    const old = document.getElementById('md-hist'); if (old) old.remove();
+    const m = document.createElement('div'); m.id = 'md-hist';
+    m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[600] flex items-center justify-center p-2 sm:p-4';
+    m.onclick = (e) => { if (e.target === m) m.remove(); };
+    m.innerHTML = `<div class="bg-white rounded-[1.5rem] w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">
+        <div class="p-4 bg-indigo-700 text-white flex items-center justify-between"><div><div class="font-black uppercase tracking-tight">📜 Upload history · ${mdEsc(new Date(date + 'T00:00:00').toDateString())}</div>
+        <div class="text-[10px] font-bold text-indigo-200 uppercase tracking-widest">Who uploaded, replaced or deleted which paper · admin users and teachers · all branches</div></div>
+        <button onclick="document.getElementById('md-hist').remove()" class="w-8 h-8 rounded-full bg-indigo-800 hover:bg-rose-500 font-black">✕</button></div>
+        <div id="md-hist-body" class="flex-1 overflow-auto p-3"><div class="text-center py-10"><span class="loader border-t-indigo-600"></span></div></div></div>`;
+    document.body.appendChild(m);
+    const body = m.querySelector('#md-hist-body');
+    try {
+        const rows = await PaperPublish.history(db, date);
+        if (!rows.length) { body.innerHTML = '<div class="text-center py-10 text-slate-400 font-black text-xs uppercase">No uploads recorded for this date yet. (History starts from this update.)</div>'; return; }
+        const t = (ms) => ms ? new Date(ms).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—';
+        const ACT = { upload: ['⬆️ Uploaded', '#059669', '#ecfdf5'], 'replace-pdf': ['🔁 Replaced PDF', '#2563eb', '#eff6ff'], delete: ['🗑️ Deleted', '#e11d48', '#fff1f2'], unlink: ['✂️ Unlinked', '#d97706', '#fffbeb'] };
+        body.innerHTML = `<table class="w-full text-left border-collapse text-xs" style="min-width:900px"><thead class="bg-slate-800 text-white text-[9px] uppercase tracking-widest font-black"><tr>
+            <th class="p-2">When</th><th class="p-2">Who</th><th class="p-2">What</th><th class="p-2">Paper</th><th class="p-2">Sections</th><th class="p-2">Replaced (whose paper)</th></tr></thead><tbody>` +
+            rows.map(r => { const a = ACT[r.action] || [r.action, '#475569', '#f8fafc'], w = r.who || {};
+                const rep = (r.replaced || []).filter(x => x.fileName || x.by);
+                return `<tr class="border-b border-slate-200 align-top" style="background:${a[2]}">
+                <td class="p-2 font-black text-slate-700 whitespace-nowrap" style="border-left:5px solid ${a[1]}">${mdEsc(t(r.at))}</td>
+                <td class="p-2"><div class="font-black text-slate-800">${mdEsc(w.name || '—')}</div><div class="text-[9px] font-bold uppercase text-slate-400">${mdEsc(w.side === 'teacher' ? 'Teacher' : (w.role || 'admin'))}</div></td>
+                <td class="p-2 font-black whitespace-nowrap" style="color:${a[1]}">${a[0]}<div class="text-[9px] text-slate-500 uppercase">${mdEsc(r.kind === 'optional' ? '📝 optional paper' : r.kind === 'section' ? 'one section' : 'normal paper')}${r.series ? ' · ' + mdEsc(r.series) : ''}</div></td>
+                <td class="p-2"><div class="font-bold text-slate-800 break-all">${mdEsc(r.fileName || '—')}</div>${r.code ? `<div class="font-mono text-[9px] text-slate-500 break-all">${mdEsc(r.code)}</div>` : ''}${(r.subjects || []).length ? `<div class="text-[9px] font-bold text-slate-500 uppercase">${mdEsc(r.subjects.join(' + '))}</div>` : ''}</td>
+                <td class="p-2"><div class="flex flex-wrap gap-1">${(r.sections || []).map(x => `<span class="bg-white border border-slate-200 rounded px-1.5 py-0.5 text-[9px] font-black">${mdEsc(x)}</span>`).join('')}</div></td>
+                <td class="p-2">${rep.length ? rep.map(x => `<div class="text-[10px] font-bold text-rose-700">↩ ${mdEsc(x.fileName || 'paper')} · by <b>${mdEsc(x.by || 'unknown')}</b> · ${mdEsc(t(x.at))}</div>`).join('') : '<span class="text-[10px] text-slate-400 font-bold">—</span>'}</td></tr>`; }).join('') + '</tbody></table>';
+    } catch (e) { body.innerHTML = `<div class="text-center py-10 text-rose-600 font-black text-xs">Could not read the history: ${mdEsc(e.message)}</div>`; }
 }
 
 // ── UPLOADS MANAGER LOGIC ───────────────────────────────────────────
@@ -3659,7 +3710,7 @@ async function fetchMasterUploadsForDate() {
                     layout: data.layout || 'A4_STANDARD',
                     qpUrl: data.url, qpPath: data.storagePath, qpName: data.fileName,
                     omrUrl: data.omrUrl, omrPath: data.omrStoragePath, omrName: data.omrFileName,
-                    uploadedBy: data.uploadedBy || 'Unknown',
+                    uploadedBy: data.uploadedBy || 'Unknown', uploadedAt: Number(data.uploadedAt) || 0, date: data.date || '',
                     sharedGroupCode: data.sharedGroupCode || '',      // a coordinator's upload: its paper group's code
                     parts: data.source === 'parts' ? (partsGroups.find(x => x.g.id === data.paperGroupId) || { b: builds[data.paperGroupId] || null, parts: partsByPg[data.paperGroupId] || [], g: pgByCode[mdU(data.sharedGroupCode)] || null }) : null,   // joined from teacher parts
                     optional: optByCode[mdU(data.sharedGroupCode)] || null,   // an optional paper's upload
@@ -4244,6 +4295,7 @@ function renderMasterUploadGroups() {
                     </select>
                 </div>
                 <button onclick="fetchMasterUploadsForDate()" class="mt-4 bg-teal-100 text-teal-700 hover:bg-teal-200 px-4 py-2 rounded-lg font-black uppercase text-[10px] tracking-widest transition-colors border border-teal-200">🔄 Refresh</button>
+                <button onclick="mdShowHistory()" class="mt-4 bg-indigo-600 text-white hover:bg-indigo-500 px-4 py-2 rounded-lg font-black uppercase text-[10px] tracking-widest transition-colors" title="Who uploaded, replaced or deleted which paper, and when">📜 Upload history</button>
             </div>
 
             <div class="flex-1 overflow-y-auto custom-scroll p-4 sm:p-6 bg-slate-100/50" id="master-uploads-list-container">
@@ -4251,7 +4303,7 @@ function renderMasterUploadGroups() {
             </div>
         </div>
     </div>
-    <script src="answer-key-editor.js?v=14"></script>
+    <script src="answer-key-editor.js?v=15"></script>
     <script src="paper-extra.js?v=2"></script>
     <script src="optional-paper-rule.js?v=2"></script>
     <script src="omr-check.js?v=24"></script>
