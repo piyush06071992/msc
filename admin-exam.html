@@ -1339,7 +1339,7 @@
                     const merged = [...new Set([...normalSubs, ...optionalPapers.flatMap(p => p.subjects)])];
                     // keep the syllabus already written for these subjects
                     const syllabi = {};
-                    oldDocs.forEach(id => { const od = window.stagedDocData[id] || {}; Object.entries(od.syllabi || {}).forEach(([k, v]) => { if (merged.includes(String(k).toUpperCase()) || merged.includes(k)) syllabi[k] = v; }); });
+                    oldDocs.forEach(id => { const od = window.stagedDocData[id] || {}; Object.entries(od.syllabi || {}).forEach(([k, v]) => { if (merged.includes(String(k).toUpperCase()) || merged.includes(k) || (/^OPT:[^:]*:/.test(k) && merged.includes(String(k).replace(/^OPT:[^:]*:/, '')))) syllabi[k] = v; }); });
                     const simple = oldDocs.length === 1 && (window.stagedDocData[oldDocs[0]] || {}).className && !((window.stagedDocData[oldDocs[0]] || {}).targets || []).length;
                     if (!merged.length) { oldDocs.forEach(docId => batch.delete(getCollection("exam_schedules").doc(docId))); return; }
                     const rec = { date, type, mode, className:cName, section:sName, subjects:merged, mainSubjects:normalSubs, optionalPapers, optionalStaged:[], syllabi, timestamp:Date.now(), savedBy:sName2, savedByDept:sDept };
@@ -1352,7 +1352,7 @@
                         // the section's record keeps its id: a teacher's open page still saves its syllabus to it,
                         // and who saved the syllabus / the HOD's syllabus lock stay with the subjects that remain
                         const keepId = oldDocs.find(id => (window.stagedDocData[id] || {}).className && !((window.stagedDocData[id] || {}).targets || []).length);
-                        const keepOf = (field) => { const o = {}; oldDocs.forEach(id => Object.entries((window.stagedDocData[id] || {})[field] || {}).forEach(([k, v]) => { if (merged.includes(String(k).toUpperCase()) || merged.includes(k)) o[k] = v; })); return o; };
+                        const keepOf = (field) => { const o = {}; oldDocs.forEach(id => Object.entries((window.stagedDocData[id] || {})[field] || {}).forEach(([k, v]) => { if (merged.includes(String(k).toUpperCase()) || merged.includes(k) || (/^OPT:[^:]*:/.test(k) && merged.includes(String(k).replace(/^OPT:[^:]*:/, '')))) o[k] = v; })); return o; };
                         const full = { ...rec, syllabiMeta: keepOf('syllabiMeta'), syllabusLocked: keepOf('syllabusLocked') };
                         oldDocs.forEach(docId => { if (docId !== keepId) batch.delete(getCollection("exam_schedules").doc(docId)); });
                         batch.set(keepId ? getCollection("exam_schedules").doc(keepId) : getCollection("exam_schedules").doc(), full);
@@ -1468,6 +1468,29 @@
             axRefreshDateWindow();
         }
         document.addEventListener('click', (e) => { document.querySelectorAll('details.ax-more[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; }); });
+        // who has to add a missing syllabus: the subject teacher of that section in the timetable (read once)
+        async function axFillResponsible() {
+            try {
+                if (!window._axTT || window._axTTCenter !== activeCenter) {
+                    const snap = await getCollection("timetable").get();
+                    const m = {};
+                    const nk = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+                    snap.forEach(d => { const t = d.data(), name = String(t.teacherName || t.teacher || '').trim(); if (!name || /^(NONE|ASSIGN IN DUTY HUB)$/i.test(name) || !t.className || !t.section || !t.subject) return;
+                        const k = nk(t.className) + '|' + nk(t.section), sub = nk(t.subject); ((m[k] = m[k] || {})[sub] = m[k][sub] || new Set()).add(name); });
+                    window._axTT = m; window._axTTCenter = activeCenter;
+                }
+                const nk = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+                document.querySelectorAll('#ax-date-body .ax-resp').forEach(el => {
+                    const [c, sc, sub] = String(el.getAttribute('data-k')).split('|'), bySub = window._axTT[nk(c) + '|' + nk(sc)] || {}, want = nk(sub);
+                    // "MATHEMATICS" in the exam, "MATHS" in the timetable: same subject
+                    const AL = { MATHS: 'MATHEMATICS', MATH: 'MATHEMATICS', BIO: 'BIOLOGY', CHEM: 'CHEMISTRY', PHY: 'PHYSICS', PHYS: 'PHYSICS', ENG: 'ENGLISH', PE: 'PHYSICALEDUCATION', PED: 'PHYSICALEDUCATION', PHED: 'PHYSICALEDUCATION', CS: 'COMPUTERSCIENCE', SST: 'SOCIALSCIENCE', SSC: 'SOCIALSCIENCE', EVS: 'ENVIRONMENTALSTUDIES' };
+                    const canon = (x) => AL[x] || x;
+                    const hit = Object.keys(bySub).find(x => canon(x) === canon(want));
+                    const names = hit ? bySub[hit] : null;
+                    el.textContent = names && names.size ? ' · 👤 ' + [...names].join(', ') : ' · 👤 no teacher in timetable';
+                });
+            } catch (e) { console.warn('timetable not read', e); }
+        }
         function axCloseDate() { window._axOpenDate = null; const m = document.getElementById('ax-date-win'); if (m) m.classList.add('hidden'); }
         function axRefreshDateWindow() {
             const d = window._axOpenDate, m = document.getElementById('ax-date-win');
@@ -1482,7 +1505,8 @@
                 <div class="flex-1 min-w-[220px]"><div class="text-[10px] font-black uppercase tracking-widest text-indigo-300">${activeCenter}</div><div class="text-xl sm:text-2xl font-black">📅 ${ExamIndex.pretty(d)}</div><div class="mt-1 flex flex-wrap gap-1">${axDaysLabel(d)} ${[...new Set(r.agg.map(x => x.type))].map(axTypeChip).join(' ')}</div></div>
                 <div class="grid grid-cols-3 sm:grid-cols-5 gap-2">${pill(r.classCount, 'classes')}${pill(secs, 'sections')}${pill(r.agg.length, 'subject papers')}${pill(online, 'online')}${pill(pending, 'syllabus missing')}</div>
                 <div class="flex gap-2 w-full sm:w-auto justify-end"><button onclick="rescheduleExamDate('${d}')" class="ax-btn bg-amber-400 text-slate-900 border-amber-400">📅 Reschedule</button><button onclick="shareViaWhatsApp('${d}')" class="ax-btn bg-green-500 text-white border-green-500">💬 Share</button><button onclick="axCloseDate()" class="ax-btn bg-white/10 text-white border-white/20 hover:bg-rose-600">✕ Close</button></div></div>`;
-            document.getElementById('ax-date-body').innerHTML = `<div class="text-[11px] font-bold text-slate-500 mb-2">Syllabus text opens with ▾ Subjects → 📄 View Syllabus. Filters on the main page apply here too.</div>` + r.classesHtml;
+            document.getElementById('ax-date-body').innerHTML = `<div class="text-[11px] font-bold text-slate-500 mb-2">Syllabus text opens with ⋯ → Subjects → 📄 View Syllabus. A red subject shows who has to add its syllabus (the section's subject teacher in the timetable). Papers are uploaded by the teachers, or in Manage Uploads.</div>` + r.classesHtml;
+            axFillResponsible();
         }
 
         // ---------------- exam list: Next exam (default) · All upcoming · Past (one month at a time) ----------------
@@ -1618,7 +1642,7 @@
                             const sylCell = sylDone === secRows.length ? '<span class="ax-chip bg-emerald-50 text-emerald-700 border-emerald-200">✓ added for all '+secRows.length+'</span>' : '<span class="ax-chip bg-rose-50 text-rose-600 border-rose-200">⚠️ missing for '+(secRows.length-sylDone)+' of '+secRows.length+'</span>';
                             const secOpt = []; secRows.forEach(r => (r.optPapers || []).forEach(p => { if (!secOpt.some(q => q.optionalSubject === p.optionalSubject)) secOpt.push(p); }));
                             const curType = secRows[0].type || 'UT';
-                            const subjChips = secRows.filter(r => r.inMain).map(r => { const ok = r.syllabus && String(r.syllabus).trim(); return '<span class="ax-chip '+(ok ? 'bg-emerald-50 text-emerald-800 border-emerald-300' : 'bg-rose-50 text-rose-700 border-rose-300')+'" title="'+(ok ? 'Syllabus filled'+(r.syllabusBy ? ' by '+String(r.syllabusBy).replace(/"/g,'') : '') : 'No syllabus yet')+'">'+(ok ? '✓ ' : '⏳ ')+r.subject+(ok && r.syllabusBy ? ' <span class="font-bold normal-case opacity-70">· '+String(r.syllabusBy).replace(/</g,'&lt;')+'</span>' : '')+'</span>'; }).join(' ')
+                            const subjChips = secRows.filter(r => r.inMain).map(r => { const ok = r.syllabus && String(r.syllabus).trim(); return '<span class="ax-chip '+(ok ? 'bg-emerald-50 text-emerald-800 border-emerald-300' : 'bg-rose-50 text-rose-700 border-rose-300')+'" title="'+(ok ? 'Syllabus filled'+(r.syllabusBy ? ' by '+String(r.syllabusBy).replace(/"/g,'') : '') : 'No syllabus yet')+'">'+(ok ? '✓ ' : '⏳ ')+r.subject+(ok && r.syllabusBy ? ' <span class="font-bold normal-case opacity-70">· '+String(r.syllabusBy).replace(/</g,'&lt;')+'</span>' : '')+(ok ? '' : '<span class="ax-resp font-bold normal-case" data-k="'+axUp(cName+'|'+sName+'|'+r.subject).replace(/"/g,'')+'"></span>')+'</span>'; }).join(' ')
                                 + secOpt.map(p => { const ids = [...new Set(secRows.map(r => r.id))].join(','), ot = p.type || curType, om = p.mode || currentMode;
                                     const sel = (field, val, opts) => '<select title="'+(field === 'type' ? 'Exam type' : 'Mode')+' of this optional paper" class="ml-1 bg-white text-slate-800 rounded px-1 py-0.5 text-[9px] font-black uppercase" onclick="event.stopPropagation()" onchange="axSetOptPaperTM(\''+dateStr+'\',\''+ids+'\',\''+cName+'\',\''+sName+'\',\''+p.optionalSubject+'\',\''+field+'\',this.value,this)">'+[...new Set([...opts, val])].map(o => '<option value="'+o+'"'+(o === val ? ' selected' : '')+'>'+o+'</option>').join('')+'</select>';
                                     return ' <div class="mt-1"><span class="ax-chip bg-amber-500 text-white border-amber-500" title="Separate paper: only students ticked for the optional paper (Students Manager → 📝) with optional subject '+p.optionalSubject+' write it instead of the main paper">🎯 Optional paper · '+p.optionalSubject+' students: '+p.subjects.join(', ')+sel('type', ot, ['UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam'])+sel('mode', om, ['Offline', 'Online'])+'</span></div>'; }).join('');
@@ -1636,7 +1660,7 @@
                                 + '<td class="p-3">'+typeSel+'</td>'
                                 + '<td class="p-3">'+secModeHtml.replace('ml-3 ','')+'</td>'
                                 + '<td class="p-3"><div class="flex flex-wrap gap-1">'+subjChips+'</div><button type="button" onclick="this.nextElementSibling.classList.toggle(\'hidden\')" class="mt-1.5 text-[9px] font-black uppercase text-indigo-700 hover:underline">✏️ Change subjects</button><div class="ax-sec-edit hidden mt-1">'+editUiHtml+'</div></td>'
-                                + '<td class="p-2"><div class="flex flex-nowrap gap-1 justify-end items-start"><button type="button" onclick="openPaperUploadModal(\''+dateStr+'\',\''+cName+'\',\''+sName+'\')" class="ax-btn bg-blue-600 text-white border-blue-600 hover:bg-blue-500">📄 Papers</button><details class="relative ax-more"><summary class="ax-btn bg-white text-slate-700 border-slate-300 hover:bg-slate-100 list-none cursor-pointer select-none" title="Share, subjects, remove">⋯</summary><div class="absolute right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-xl p-1.5 grid gap-1 w-44"><button type="button" onclick="shareViaWhatsApp(\''+dateStr+'\',\''+cName+'\',\''+sName+'\')" class="w-full text-left ax-btn bg-green-50 text-green-700 border-green-200 hover:bg-green-100">💬 Share</button><button type="button" id="'+secDetId+'_b" onclick="axToggleSec(\''+secDetId+'\')" class="w-full text-left ax-btn bg-white text-slate-700 border-slate-300 hover:bg-slate-100">'+(secOpen?'▴ Subjects':'▾ Subjects')+'</button><button type="button" onclick="axRemoveSectionBlock(\''+[...new Set(secRows.map(r=>r.id))].join(',')+'\')" class="w-full text-left ax-btn bg-white text-rose-600 border-rose-200 hover:bg-rose-50" title="Cancel this section\'s exam on this date">🗑️ Remove Block</button></div></details></div></td></tr>'
+                                + '<td class="p-2"><div class="flex flex-nowrap gap-1 justify-end items-start"><details class="relative ax-more"><summary class="ax-btn bg-white text-slate-700 border-slate-300 hover:bg-slate-100 list-none cursor-pointer select-none" title="Share, subjects, remove">⋯</summary><div class="absolute right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-xl p-1.5 grid gap-1 w-44"><button type="button" onclick="shareViaWhatsApp(\''+dateStr+'\',\''+cName+'\',\''+sName+'\')" class="w-full text-left ax-btn bg-green-50 text-green-700 border-green-200 hover:bg-green-100">💬 Share</button><button type="button" id="'+secDetId+'_b" onclick="axToggleSec(\''+secDetId+'\')" class="w-full text-left ax-btn bg-white text-slate-700 border-slate-300 hover:bg-slate-100">'+(secOpen?'▴ Subjects':'▾ Subjects')+'</button><button type="button" onclick="axRemoveSectionBlock(\''+[...new Set(secRows.map(r=>r.id))].join(',')+'\')" class="w-full text-left ax-btn bg-white text-rose-600 border-rose-200 hover:bg-rose-50" title="Cancel this section\'s exam on this date">🗑️ Remove Block</button></div></details></div></td></tr>'
                                 + '<tr id="'+secDetId+'" class="'+(secOpen?'':'hidden')+'"><td colspan="5" class="px-5 pb-4 bg-slate-50"><div class="overflow-x-auto custom-scroll bg-white border border-slate-200 rounded-xl"><table class="w-full text-left min-w-[600px]"><thead class="bg-slate-50 text-slate-500 text-[10px] uppercase tracking-widest border-b border-slate-200"><tr><th class="p-3 w-[40px]">#</th><th class="p-3 w-[80px]">Type</th><th class="p-3">Subject</th><th class="p-3">Syllabus</th><th class="p-3">Staged By</th><th class="p-3 text-right">Action</th></tr></thead><tbody>'+rowsHtml+'</tbody></table></div></td></tr>';
                         });
                         const clsDetId = ('det_cls_'+dateStr+'_'+cName).replace(/[^a-zA-Z0-9_]/g, '_');
@@ -1725,7 +1749,7 @@
                 else if (activeStaff&&activeStaff.name) { sName2=activeStaff.name; sDept=activeStaff.dept?(Array.isArray(activeStaff.dept)?activeStaff.dept[0]:activeStaff.dept.split(',')[0]):"Management"; }
 
                 const newRef = keepId ? getCollection("exam_schedules").doc(keepId) : getCollection("exam_schedules").doc();
-                const stays = (k) => checkedSubs.includes(k) || keepOpt.some(p => p.subjects.includes(k));
+                const stays = (k0) => { const k = String(k0).replace(/^OPT:[^:]*:/, ''); return checkedSubs.includes(k) || keepOpt.some(p => p.subjects.includes(k)); };
                 batch.set(newRef, { 
                     syllabiMeta: Object.fromEntries(Object.entries(keepMeta).filter(([k]) => stays(k))),
                     syllabusLocked: Object.fromEntries(Object.entries(keepLock).filter(([k]) => stays(k))),
@@ -1738,7 +1762,7 @@
                     mainSubjects: checkedSubs,
                     optionalPapers: keepOpt,
                     optionalStaged: [],
-                    syllabi: Object.fromEntries(Object.entries(keepSyl).filter(([k]) => checkedSubs.includes(k) || keepOpt.some(p => p.subjects.includes(k)))),
+                    syllabi: Object.fromEntries(Object.entries(keepSyl).filter(([k]) => { const b = String(k).replace(/^OPT:[^:]*:/, ''); return checkedSubs.includes(b) || keepOpt.some(p => p.subjects.includes(b)); })),
                     timestamp: Date.now(), 
                     savedBy: sName2, 
                     savedByDept: sDept 
@@ -2800,11 +2824,14 @@ window._examMapView = 'class'; // Default view mode
             Array.from(g.subjectSet).sort().forEach(sub => g.sectionKeys.forEach(sk => {
                 const [b, c, s] = sk.split('|');
                 const recs = (window._axSchedDocs || {})[sk] || [];
-                const rec = recs.find(r => syl(r.data.syllabi, sub));
-                const text = rec ? syl(rec.data.syllabi, sub) : '';
-                const metaMap = (rec && rec.data.syllabiMeta) || {}, mk = Object.keys(metaMap).find(k => n(k) === n(sub));
+                const optKey = g.optionalSubject ? 'OPT:' + String(g.optionalSubject).toUpperCase() + ':' + String(sub).toUpperCase() : '';
+                const recOpt = optKey ? recs.find(r => r.data.syllabi && typeof r.data.syllabi[optKey] === 'string' && r.data.syllabi[optKey].trim()) : null;
+                const rec = recOpt || recs.find(r => syl(r.data.syllabi, sub));
+                const text = recOpt ? recOpt.data.syllabi[optKey] : (rec ? syl(rec.data.syllabi, sub) : '');
+                const metaMap = (rec && rec.data.syllabiMeta) || {}, mk = recOpt ? optKey : Object.keys(metaMap).find(k => n(k) === n(sub));
                 const by = mk !== undefined && metaMap[mk] && metaMap[mk].by ? String(metaMap[mk].by) : '';
-                items.push({ subject: sub, text, by, label: c + ' · ' + s + (multi ? ' (' + b + ')' : '') });
+                const sameAsMain = optKey && !recOpt && text;
+                items.push({ subject: sub, text, by, label: c + ' · ' + s + (multi ? ' (' + b + ')' : '') + (sameAsMain ? ' · same as main paper' : '') });
             }));
             SyllabusView.open({ title: '📖 Syllabus · ' + Array.from(g.subjectSet).sort().join(', '), sub: (g.combinedCode || 'Class ' + g.className) + ' · ' + g.sectionKeys.length + ' section(s)', items });
         }
