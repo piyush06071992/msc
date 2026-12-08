@@ -496,20 +496,23 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
     }
     let seatsOut;
-    if (opts.seats) {                            // check list before printing with names: one line per seat
+    if (opts.seats || opts.names) {              // check list before printing with names: one line per seat
         const sm = (x) => { const m = /-R(\d+)-S(\d+)$/i.exec(x || ''); return m ? { row: +m[1], seat: +m[2] } : { row: 0, seat: 0 }; };
         seatsOut = roomOccupants.map(({ seatId, student }) => {
             const st = student || {}, pos = sm(seatId);
             const mine = seatSpecificTasks.filter(t => t.seatId === seatId);
             const papers = mine.map(t => [cleanLabel(t.matchedSubKey), t.assignedSeries && (t.multi || t.assignedSeries !== 'SERIES A') ? t.assignedSeries : ''].filter(Boolean).join(' · ') || 'Paper');
-            const problems = [];
+            const problems = [], warnings = [];       // problems stop the print with names; warnings do not
             if (!st.className || !st.section) problems.push('No class / section on this seat');
             else if (!mine.length && !(seatId in halfSeat)) problems.push('NO PAPER uploaded for this student');
-            if (seatId in halfSeat) { papers.push((cleanLabel(halfSeat[seatId]) || 'Paper') + ' (half sheet)'); problems.push('Half-sheet paper: shared copy, the name is not printed'); }
+            if (seatId in halfSeat) { papers.push((cleanLabel(halfSeat[seatId]) || 'Paper') + ' (half sheet)'); warnings.push('Half-sheet paper: shared copy, the name is not printed'); }
             const nm = String(st.name || '');
             [...missingOptional].forEach(m => { if (nm && m.startsWith(nm + ' (')) problems.push('Optional paper not uploaded'); });
-            return { seatId, row: pos.row, seat: pos.seat, name: nm, rollNo: st.rollNo || '', className: st.className || '', section: st.section || '', papers, problems };
+            return { seatId, row: pos.row, seat: pos.seat, name: nm, rollNo: st.rollNo || '', className: st.className || '', section: st.section || '', papers, problems, warnings };
         });
+        // papers with names: never print a room where any student has a paper missing
+        const missing = seatsOut.filter(x => x.problems.length);
+        if (opts.names && mode === 'copies' && missing.length) throw new Error(`Cannot print papers with names: ${missing.length} student(s) in this room have a paper missing (${missing.slice(0, 5).map(x => `${x.seatId.split('-').slice(-2).join(' ')} ${x.name}: ${x.problems.join(', ')}`).join('; ')}${missing.length > 5 ? ' …' : ''}). Upload the missing paper(s) first.`);
     }
     if (mode === 'counts') return { bytes: null, plan, optionalSeats, missingOptional: Array.from(missingOptional), notes: notesOut(), seats: seatsOut };
 
