@@ -25,6 +25,7 @@
         3: { areaTop: 76, areaBottom: 280, pitches: [5.2, 4.9, 4.6, 4.3, 4.0, 3.8], rr: 0.38, roll: { x: 100, y: 24, p: 3.9 }, qr: { y: 22, size: 25 } }
     };
     const CURRENT = 3;
+    const SERIES_X = 143;                    // left edge of the series box (a roll grid of up to 10 digits ends at 139)
 
     function layoutQuestions(questions, nd, nOpt, pitch, G) {
         const colGap = 3;
@@ -78,7 +79,14 @@
         }
         const qrSize = G.qr.size;
         const qr = { x: RIGHT - qrSize, y: G.qr.y, size: qrSize };
-        const lay = { version, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [],
+        // SERIES box (v3, between the roll grid and the QR): the student fills the series printed on the question
+        // paper (A B C D, like the Test Booklet Code). Old sheets without it read as blank there.
+        let series = null;
+        if (version >= 3 && rx + rd * rp + 3 <= SERIES_X) {
+            const sp = 4.4, sr = 1.55;
+            series = { x: SERIES_X, y: ry, bubbles: ['A', 'B', 'C', 'D'].map((v, k) => ({ cx: SERIES_X + sp * k + sp / 2, cy: ry + 4.6, r: sr, value: v })) };
+        }
+        const lay = { version, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, series, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [],
             choiceNotes: (opts.choiceNotes || []).slice(0, 4) };      // "Q21–30: attempt any 6" lines (printed under the paper code; bubbles do not move)
         if (!qs.fits) lay.reason = `${questions.length} questions do not fit on one A4 sheet with ${nd}-digit numeric grids`;
         if (rx + rd * rp > qr.x - 3) { lay.fits = false; lay.reason = `Roll number of ${rd} digits does not fit in the header`; }
@@ -172,6 +180,17 @@
             fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
             fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
         });
+        if (lay.series) {
+            const S = lay.series;
+            fixed.push({ t: 'text', x: S.x, y: S.y - 1.5, s: 'SERIES (fill)', size: 2.1, bold: true, fill: '#333' });
+            fixed.push({ t: 'rect', x: S.x - 0.6, y: S.y, w: 4.4 * 4 + 1.2, h: 7.6, stroke: '#111', sw: 0.25 });
+            S.bubbles.forEach(b => {
+                fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
+                fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
+            });
+            fixed.push({ t: 'text', x: S.x, y: S.y + 10.2, s: 'as printed on your', size: 1.7, fill: '#555', maxW: 19 });
+            fixed.push({ t: 'text', x: S.x, y: S.y + 12.4, s: 'question paper', size: 1.7, fill: '#555', maxW: 19 });
+        }
         if (d.blank) {
             // REUSABLE sheet (no QR, no paper code, no name): only the branch. OMR Checking finds the student
             // from the bubbled roll number (in the branch it is uploaded under), then the paper of their section.

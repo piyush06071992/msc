@@ -300,25 +300,29 @@
     }
 
     // ---------- saving a part (teacher, or admin for a teacher) ----------
-    const partId = (date, groupKey, subject) => ('pp_' + date + '_' + groupKey + '_' + norm(subject)).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140);
+    // SERIES: Series A is the part itself (id as before); Series B / C / D of the same subject are extra uploads
+    // (the same questions shuffled), id + '__SB' … The server joins one paper per series.
+    const seriesOf = (x) => { const s = String(x == null ? '' : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, ''); return /^[B-D]$/.test(s) ? s : 'A'; };
+    const partId = (date, groupKey, subject, series) => (('pp_' + date + '_' + groupKey + '_' + norm(subject)).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140)) + (seriesOf(series) === 'A' ? '' : '__S' + seriesOf(series));
     const pgIdOf = (date, groupKey) => ('pg_' + date + '_' + groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
     // ctx: { date, groupKey, combinedCode, className, subjects, subject, shortCode, want:{title,code}, marking:{correct,wrong,wrongNum}, duration }
     async function savePart(ctx, file, info, who, opts) {
         opts = opts || {};
-        const id = partId(ctx.date, ctx.groupKey, ctx.subject), ref = DB().collection('paper_parts').doc(id);
+        const ser = seriesOf(ctx.series);
+        const id = partId(ctx.date, ctx.groupKey, ctx.subject, ser), ref = DB().collection('paper_parts').doc(id);
         const prev = await ref.get(), p = prev.exists ? prev.data() : {};
         if (!opts.admin) {
             const lock = await lockInfo(ctx.date);
             if (lock.locked && !(p.unlockedUntil > Date.now())) throw new Error('Uploads for this exam are closed. Ask the admin.');
         }
         const subj = norm(ctx.subject), version = (p.version || 0) + 1, at = Date.now();
-        const sref = g.firebase.storage().ref().child(`question_papers/PARTS/${ctx.date}/${ctx.groupKey}/${subj.replace(/[^A-Z0-9]/g, '_')}_v${version}_${at}.pdf`);
+        const sref = g.firebase.storage().ref().child(`question_papers/PARTS/${ctx.date}/${ctx.groupKey}/${subj.replace(/[^A-Z0-9]/g, '_')}${ser === 'A' ? '' : '_SERIES_' + ser}_v${version}_${at}.pdf`);
         await sref.put(file, { contentType: 'application/pdf' });
         const url = await sref.getDownloadURL();
         const by = (who && (who.name || who.email)) || (opts.admin ? 'Admin' : 'Teacher');
         const doc = {
             date: ctx.date, groupKey: ctx.groupKey, paperGroupId: pgIdOf(ctx.date, ctx.groupKey),
-            combinedCode: ctx.combinedCode || '', className: ctx.className || '', subjects: ctx.subjects || [], subject: subj, shortCode: ctx.shortCode || p.shortCode || '',
+            combinedCode: ctx.combinedCode || '', className: ctx.className || '', subjects: ctx.subjects || [], subject: subj, series: ser, shortCode: ctx.shortCode || p.shortCode || '',
             start: info.firstQ, count: info.count, title: !!ctx.want.title, qLabels: info.qLabels || [],
             marking: cleanMarking(ctx.marking), duration: ctx.want.title ? (Number(ctx.duration) || info.duration || 0) : 0,
             pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName || '',
@@ -340,7 +344,7 @@
     // Teacher: only before the lock (or while the admin has opened it). The file stays in the history.
     async function deletePart(ctx, who, opts) {
         opts = opts || {};
-        const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject));
+        const ref = DB().collection('paper_parts').doc(partId(ctx.date, ctx.groupKey, ctx.subject, ctx.series));
         const prev = await ref.get(); if (!prev.exists) return false;
         const p = prev.data();
         if (!opts.admin) {
@@ -380,7 +384,11 @@
     // b = paper_builds doc (or null), uploaded = number of parts uploaded
     function buildStatus(b, uploaded) {
         uploaded = uploaded || 0;
-        if (b && b.status === 'ready') return { tone: 'ready', text: `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}${(b.gaps || []).length ? ' · ⚠️ unused numbers ' + b.gaps.join('; ') : ''}` };
+        if (b && b.status === 'ready') {
+            const ser = (b.series || []).length ? ` · Series A${b.series.map(x => ', ' + x.series).join('')}` : '';
+            const warn = (b.seriesWarnings || []).length ? ' · ⚠️ ' + b.seriesWarnings.join('; ') : '';
+            return { tone: (b.seriesWarnings || []).length ? 'error' : 'ready', text: `✅ Paper ready · ${b.pages} pages · ${b.layout === 'A3_BOOKLET' ? 'A3 booklet' : 'A4'}${ser}${(b.gaps || []).length ? ' · ⚠️ unused numbers ' + b.gaps.join('; ') : ''}${warn}` };
+        }
         if (b && b.status === 'manual') return { tone: 'manual', text: '✋ Full paper uploaded by hand (parts not used)' };
         if (b && b.status === 'error') return { tone: 'error', text: '⚠️ Joining failed' + (b.reason ? ': ' + b.reason : '') };
         if (b && b.status === 'waiting') {
@@ -435,5 +443,5 @@
         return true;
     }
 
-    g.MinervaParts = { DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);

@@ -161,7 +161,7 @@ function akBranches(group) {
 async function viewAnswerKeyModal(groupKey) {
     let akData = window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null;
     // one key per paper group: what the evaluator uses (exam_answer_keys) is laid over this upload's copy
-    if (akData && window.PaperPublish) try { akData = await PaperPublish.withMaster(db, akData); } catch (e) { }
+    if (akData && window.PaperPublish) try { akData = await PaperPublish.withMaster(db, akData, ((window._masterUploadGroups || {})[groupKey] || {}).series); } catch (e) { }
     if (!akData || !akData.answers) return alert("No answer key found for this batch.");
 
     let uniqueMap = new Map();
@@ -225,7 +225,7 @@ async function viewAnswerKeyModal(groupKey) {
 async function akViewExcel(groupKey) {
     let k = window._loadedAnswerKeys ? window._loadedAnswerKeys[groupKey] : null;
     if (!k || !window.MinervaParts) return alert('No answer key found for this batch.');
-    if (window.PaperPublish) try { k = await PaperPublish.withMaster(db, k); } catch (e) { }
+    if (window.PaperPublish) try { k = await PaperPublish.withMaster(db, k, ((window._masterUploadGroups || {})[groupKey] || {}).series); } catch (e) { }
     const g = (window._masterUploadGroups || {})[groupKey] || {};
     const ranges = (k.subjectRanges || []).map(r => ({ subject: r.subject, start: r.from ?? r.start, end: r.to ?? r.end }));
     if (!ranges.length && g.parts && g.parts.b && g.parts.b.order) g.parts.b.order.forEach(o => ranges.push({ subject: o.subject, start: o.start, end: o.end }));
@@ -329,7 +329,7 @@ async function akOpen(group, saved, opts) {
         const pgs = await akFindPaperGroups();
         const ids = (saved && saved.paperGroupIds && saved.paperGroupIds.length) ? saved.paperGroupIds : pgs.map(p => p.id);
         if (ids.length) {
-            const m = await PaperPublish.withMaster(db, { ...(saved || {}), paperGroupIds: ids });
+            const m = await PaperPublish.withMaster(db, { ...(saved || {}), paperGroupIds: ids }, group.series);
             if (m && m.answers) { fromMaster = !saved; saved = m; }
         }
     } catch (e) { console.warn('paper group key not read', e); }
@@ -941,13 +941,13 @@ function akPrintPreview() {
 
 // saved results of these paper groups: subject-wise marks worked out again with the new key / bonus / drop
 // (the evaluator always works marks out from the saved answers; this keeps the stored summary in step)
-async function akRescoreSaved(groupIds, omr, who) {
+async function akRescoreSaved(groupIds, omr, who, series) {
     if (!window.MinervaQ) return 0;
     const key = { structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules };
     let n = 0;
     for (let i = 0; i < groupIds.length; i += 10) {
         const snap = await db.collection('omr_submissions').where('groupId', 'in', groupIds.slice(i, i + 10)).get();
-        const docs = snap.docs.filter(d => { const x = d.data(); return !x.isDirectImport && x.responses && Object.keys(x.responses).length; });
+        const docs = snap.docs.filter(d => { const x = d.data(); return !x.isDirectImport && x.responses && Object.keys(x.responses).length && akSeriesOf(x.series) === akSeriesOf(series); });   // only this series' students
         for (let j = 0; j < docs.length; j += 400) {
             const batch = db.batch();
             docs.slice(j, j + 400).forEach(d => {
@@ -959,6 +959,19 @@ async function akRescoreSaved(groupIds, omr, who) {
         }
     }
     return n;
+}
+
+// series helpers (same rule as exam-score.js / paper-publish.js)
+function akSeriesOf(x) { const s = String(x == null ? '' : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, ''); return /^[B-D]$/.test(s) ? s : 'A'; }
+function akMasterId(pgId, series) { return akSeriesOf(series) === 'A' ? pgId : `${pgId}__S${akSeriesOf(series)}`; }
+// other series of these paper groups whose saved answers are exactly these
+async function akSameAsOtherSeries(pgs, ser, answers) {
+    const flat = (a) => { const o = {}; Object.keys(a || {}).forEach(q => { const v = a[q]; if (v && typeof v === 'object') Object.keys(v).forEach(k => { o[k] = String(v[k]).trim().toUpperCase(); }); else o[q] = String(v).trim().toUpperCase(); }); return JSON.stringify(Object.keys(o).sort((x, y) => x - y).map(q => [q, o[q]])); };
+    const mine = flat(answers), out = new Set();
+    for (const pg of pgs) for (const other of ['A', 'B', 'C', 'D'].filter(x => x !== ser)) {
+        try { const d = await db.collection('exam_answer_keys').doc(akMasterId(pg.id, other)).get(); if (d.exists && d.data().answers && flat(d.data().answers) === mine) out.add(other); } catch (e) { }
+    }
+    return [...out];
 }
 
 async function saveAnswerKey() {
@@ -981,9 +994,14 @@ async function saveAnswerKey() {
         const examDate = akDate();
         // the same key for the evaluator / report cards (exam_answer_keys of the matching paper group(s))
         const pgs = await akFindPaperGroups();
-        // one key per paper group: saving here is saving THE key (evaluator, report cards, OMR checking, every upload of this paper)
-        for (const pg of pgs) { const k = await db.collection("exam_answer_keys").doc(pg.id).get(); pg._keyExists = k.exists; }
+        // one key per paper group AND series: saving here is saving THE key of this series (evaluator, report cards,
+        // OMR checking, every upload of this paper). Series A = exam_answer_keys/{pgId}, B/C/D = {pgId}__SB …
+        const ser = akSeriesOf(group.series);
+        for (const pg of pgs) { pg._masterId = akMasterId(pg.id, ser); const k = await db.collection("exam_answer_keys").doc(pg._masterId).get(); pg._keyExists = k.exists; }
         const mirror = true;
+        // the series are the same questions shuffled: the same answers as another series is usually a wrong file
+        const same = await akSameAsOtherSeries(pgs, ser, omr.answers);
+        if (same.length && !confirm(`The answers are exactly the same as Series ${same.join(', ')} of this paper.\n\nEach series usually has its questions in a different order, so its answers differ. Did you choose the right file?\n\nOK = save anyway (the series really are the same)\nCancel = do not save`)) return;
 
         const keyDoc = {
             groupKey: group.groupKey,
@@ -992,14 +1010,15 @@ async function saveAnswerKey() {
             omr: { version: 2, total: omr.total, mcqLabels: omr.mcqLabels, numericDigits: omr.numericDigits, numericQuestions: omr.questions.filter(q => q.type === 'NUM').map(q => q.q) },
             marking: omr.marking, subjectRanges: omr.subjectRanges, structure: omr.structure, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
             paperGroupIds: pgs.map(p => p.id),
+            series: ser,
             updatedAt: Date.now(),
             updatedBy: who
         };
         for (const coll of keyColls) await coll.doc(group.groupKey).set(keyDoc);
         if (mirror) {
             for (const pg of pgs) {
-                const ref = db.collection("exam_answer_keys").doc(pg.id);
-                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
+                const ref = db.collection("exam_answer_keys").doc(pg._masterId);
+                const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, series: ser, paperGroupId: pg.id, structure: omr.structure, answers: omr.answers, bonusConfig: omr.bonusConfig, choiceRules: omr.choiceRules,
                     omr: keyDoc.omr, marking: omr.marking || null, subjectRanges: omr.subjectRanges || null,
                     omrVersion: 2, source: 'manage-uploads', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
@@ -1007,7 +1026,7 @@ async function saveAnswerKey() {
         }
 
         if (window.PaperPublish) PaperPublish.clearCache();
-        const rescored = mirror && pgs.length ? await akRescoreSaved(pgs.map(p => p.id), omr, who) : 0;
+        const rescored = mirror && pgs.length ? await akRescoreSaved(pgs.map(p => p.id), omr, who, ser) : 0;
         alert("✅ Answer Key Saved Successfully!" + (rescored ? `\n${rescored} saved result(s) worked out again with this key.` : '') + (pgs.length ? (mirror ? `\nAlso used by the evaluator for ${pgs.length} paper group(s).` : '\nThe evaluator keeps its old key.') : "\n(No matching paper group found in the Paper Group Engine, so the evaluator was not updated.)"));
         closeAnswerKeyModal();
         akRefreshList(); // Refresh UI to show the View AK button instantly

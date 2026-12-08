@@ -36,6 +36,8 @@ const SHORT = { PHYSICS: "Phy", CHEMISTRY: "Chem", MATHEMATICS: "Maths", MATHS: 
 const shortName = (s) => SHORT[up(s)] || (up(s).charAt(0) + up(s).slice(1).toLowerCase());
 
 const up = (x) => String(x || "").trim().toUpperCase();
+// SERIES: a part with series B / C / D is the same subject's questions shuffled (paper-parts.js); '' / A = the part itself
+const seriesOf = (x) => { const s = up(x).replace(/SERIES|SET|[^A-Z]/g, ""); return /^[B-D]$/.test(s) ? s : "A"; };
 const keyPart = (s) => up(s).replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
 const patternKey = (className, subjects) => (keyPart(className) || "ANY") + "__" + [...new Set((subjects || []).map(keyPart).filter(Boolean))].sort().join("_");
 const pgIdOf = (date, groupKey) => ("pg_" + date + "_" + groupKey).replace(/[^a-zA-Z0-9_]/g, "_").substring(0, 80);
@@ -303,7 +305,7 @@ async function donorPart(fs, date, groupKey, subject, pg) {
     let best = null;
     for (const d of snap.docs) {
         const x = d.data();
-        if (!x.storagePath || x.groupKey === groupKey) continue;
+        if (!x.storagePath || x.groupKey === groupKey || seriesOf(x.series) !== "A") continue;
         const og = await fs.collection("admin_paper_groups").doc(pgIdOf(date, x.groupKey)).get();
         if (!og.exists || !og.data().superseded) continue;              // a live paper keeps its own part
         if (!(og.data().sectionKeys || []).some((k) => mine.has(up(k)))) continue;
@@ -323,7 +325,7 @@ async function sharedDonor(fs, date, groupKey, subject, pg) {
     let best = null;
     for (const d of snap.docs) {
         const x = d.data();
-        if (!x.storagePath || x.copiedFrom || x.groupKey === groupKey) continue;      // only a teacher's own upload is a source
+        if (!x.storagePath || x.copiedFrom || x.groupKey === groupKey || seriesOf(x.series) !== "A") continue;      // only a teacher's own upload is a source
         const og = await fs.collection("admin_paper_groups").doc(pgIdOf(date, x.groupKey)).get();
         if (!og.exists || og.data().superseded || codeOf(og.data(), subject) !== code) continue;
         if (!best || (x.uploadedAt || 0) > (best.uploadedAt || 0)) best = { id: d.id, ...x };
@@ -351,7 +353,9 @@ async function buildGroup(admin, date, groupKey) {
     const pg = pgDoc.exists ? pgDoc.data() : null;
     const partsSnap = await fs.collection("paper_parts").where("date", "==", date).where("groupKey", "==", groupKey).get();
     if (partsSnap.docs.some((d) => d.data().filesDeletedAt)) return null;     // an old exam cleaned up after 30 days: the built paper stays as it is
-    const parts = {}; partsSnap.forEach((d) => { if (d.data().storagePath) parts[up(d.data().subject)] = { id: d.id, ...d.data() }; });   // an "unlock only" / deleted record has no file
+    const parts = {}, serParts = {};    // serParts: { B: { SUBJECT: part } } (Series B / C / D uploads)
+    partsSnap.forEach((d) => { const x = d.data(); if (!x.storagePath) return;    // an "unlock only" / deleted record has no file
+        const L = seriesOf(x.series); if (L === "A") parts[up(x.subject)] = { id: d.id, ...x }; else (serParts[L] = serParts[L] || {})[up(x.subject)] = { id: d.id, ...x }; });
     if (!pg || !pg.combinedCode) return status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) });
 
     // order: the newest one saved for one of this paper's sections; else the class's; else another class's
@@ -394,7 +398,8 @@ async function buildGroup(admin, date, groupKey) {
     const rows = ownRanges(order, parts);
     const missing = rows.filter((r) => !r.uploaded).map((r) => r.subject);
     const clash = clashes(rows), gaps = gapsOf(rows);
-    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t3`;
+    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t3`
+        + Object.keys(serParts).sort().map((L) => `#S${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}:${serParts[L][k].version}@${serParts[L][k].storagePath}`).join(",")).join("");
     const unpublish = async () => {
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
             const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
@@ -438,7 +443,8 @@ async function buildGroup(admin, date, groupKey) {
     const count = rows.reduce((a, r) => a + r.count, 0);
     const total = Math.max(...rows.map((r) => r.end));         // the OMR sheet runs to the last question number
     const marks = rows.reduce((a, r, i) => a + r.count * markingOf(ordered[i], pattern).correct, 0);
-    const header = { code: pg.combinedCode, subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total: count };
+    const hasSeries = Object.keys(serParts).length > 0;
+    const header = { code: pg.combinedCode + (hasSeries ? "  SERIES A" : ""), subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total: count };
     const joined = await joinParts(loaded, header);
     const layout = joined.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";
     const printBytes = await impose(joined.bytes, layout);
@@ -489,10 +495,61 @@ async function buildGroup(admin, date, groupKey) {
         await kc.doc(fileKeyId(print.path)).set(copy);
     }
 
+    // ---------- SERIES B / C / D ----------
+    // the same subjects in the same order; each subject uses its own series upload, else its Series A part.
+    // A series upload must have the same question numbers as that subject's Series A (the questions are only shuffled).
+    const seriesOut = [], seriesWarnings = [];
+    const flatKey = (a) => JSON.stringify(Object.keys(a || {}).sort((x, y) => x - y).map((q) => [q, up(a[q])]));
+    for (const L of Object.keys(serParts).sort()) {
+        const sp = serParts[L];
+        const bad = rows.filter((r) => sp[r.subject] && (Number(sp[r.subject].count) !== Number(parts[r.subject].count) || Number(sp[r.subject].start) !== Number(parts[r.subject].start)));
+        if (bad.length) { seriesWarnings.push(`Series ${L} not made: ${bad.map((r) => r.subject).join(", ")} has other question numbers than Series A`); continue; }
+        const loadedL = [];
+        for (const r of rows) { const p = sp[r.subject] || parts[r.subject]; const [bytes] = await bucket.file(p.storagePath).download(); loadedL.push({ bytes, info: p, offset: 0 }); }
+        const joinedL = await joinParts(loadedL, { ...header, code: `${pg.combinedCode}  SERIES ${L}` });
+        const layoutL = joinedL.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";
+        const plainL = await save(`joined_S${L}`, joinedL.bytes), printL = await save(`print_S${L}_` + layoutL, await impose(joinedL.bytes, layoutL));
+        const bL = fs.batch();
+        (pg.sectionKeys || []).forEach((k) => {
+            const [branch, className, section] = String(k).split("|");
+            bL.set(fs.collection(prefixOf(branch) + "question_papers").doc(), {
+                center: branch, date, className, section, subject: "FULL PAPER", series: `SERIES ${L}`,
+                fileName: `${pg.combinedCode} Series ${L}.pdf`, url: printL.url, storagePath: printL.path, layout: layoutL,
+                uploadedAt: stamp, expiresAt: stamp + 30 * 24 * 3600 * 1000, uploadedBy: "Parts (auto-joined)",
+                paperGroupId: pgId, sharedGroupCode: pg.combinedCode, source: "parts", partsSig: sig
+            });
+        });
+        await bL.commit();
+        const keyL = joinedKey(rows, loadedL, pattern);
+        if (flatKey(keyL.answers) === flatKey(key.answers)) seriesWarnings.push(`Series ${L} has exactly the same answers as Series A — check the uploads`);
+        const mRef = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), mOld = await mRef.get();
+        const stL = !mOld.exists || mOld.data().source === "parts" ? "saved" : "kept (edited by hand)";
+        if (stL === "saved") await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, answers: keyL.answers, bonusConfig: {}, choiceRules: [], omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+        const hand = stL === "saved" ? null : mOld.data();
+        const numsL = Object.keys(keyL.answers).filter((q) => !/^[A-D]$/.test(keyL.answers[q])).map(Number);
+        for (const b of branches) {
+            const copy = { groupKey: fileKeyId(printL.path), date, answers: keyL.answers, structure: keyL.structure, bonusConfig: {}, choiceRules: [], series: L,
+                omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: numsL }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
+            if (hand) ["answers", "structure", "bonusConfig", "choiceRules", "omr", "marking", "subjectRanges"].forEach((f) => { if (hand[f] != null) copy[f] = hand[f]; });
+            await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(printL.path)).set(copy);
+        }
+        seriesOut.push({ series: L, subjects: rows.filter((r) => sp[r.subject]).map((r) => r.subject), pages: joinedL.pages, layout: layoutL, joinedUrl: plainL.url, joinedPath: plainL.path, printUrl: printL.url, printPath: printL.path, keyState: stL });
+    }
+    // a series no longer uploaded: its joined key goes (OMR checking then sees only the series that exist)
+    for (const L of ["B", "C", "D"].filter((x) => !seriesOut.some((o) => o.series === x))) {
+        const r = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), d = await r.get();
+        if (d.exists && d.data().source === "parts") await r.delete().catch(() => {});
+    }
+
     // old built files are not needed any more
+    if (prev.exists) for (const o of (prev.data().series || [])) {
+        for (const b of branches) await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(o.printPath)).delete().catch(() => {});
+        for (const p of [o.joinedPath, o.printPath]) if (p) await bucket.file(p).delete().catch(() => {});
+    }
     if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath, ...(prev.data().order || []).map((o) => o.partPath)]) if (p) await bucket.file(p).delete().catch(() => {});
     base.order = base.order.map((o, i) => (partSaved[i] ? { ...o, partUrl: partSaved[i].url, partPath: partSaved[i].path } : o));
-    return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp });
+    return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp,
+        series: seriesOut, seriesWarnings });
 }
 
-module.exports = { buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
