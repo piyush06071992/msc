@@ -140,7 +140,10 @@
                 subs.forEach(x => fpSubjects[fp].add(x));
                 if (opt) fpOptional[fp] = opt;
             };
-            if (subjects.length) { const fp = subjects.map(sub => sub + ':' + code(sub)).join('||'); add(fp, subjects, ''); if (skip.length) (fpSkip[fp] = fpSkip[fp] || {})[secKey] = skip; }
+            // one paper = the same subjects AND the same HOD paper codes. A section where no HOD has mapped any subject
+            // yet has no codes to compare, so it stays its own paper (before: every unmapped section with the same
+            // subjects on the date was shown as one combined paper, across classes and branches)
+            if (subjects.length) { const fp = (subjects.some(sub => code(sub)) ? '' : 'UNMAPPED|' + secKey + '|') + subjects.map(sub => sub + ':' + code(sub)).join('||'); add(fp, subjects, ''); if (skip.length) (fpSkip[fp] = fpSkip[fp] || {})[secKey] = skip; }
             explicit.forEach(op => {
                 const subs = op.subjects.slice().sort();
                 const fp = 'OPTPAPER|' + op.optionalSubject + '|' + (op.mergeKey ? 'M:' + op.mergeKey : secKey);
