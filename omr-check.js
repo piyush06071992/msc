@@ -520,6 +520,7 @@
     //  · Browsers without workers / OffscreenCanvas: the same steps on the page, one at a time.
     // =====================================================================================
     const OCP = { workers: null, broken: false };
+    const PAGE_LIMIT = 4 * 60 * 1000;      // one page: reading + matching never takes this long; past it the page fails
     const CORES = Math.max(2, Math.min(8, navigator.hardwareConcurrency || 2));
     const yieldNow = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });   // not slowed in hidden tabs
     async function readerPool() {
@@ -559,14 +560,18 @@
         if (lock) navigator.locks.request('minerva-omr-reading', () => lock).catch(() => {});
         const guard = (e) => { e.preventDefault(); e.returnValue = 'Sheets are still being read.'; };
         window.addEventListener('beforeunload', guard);
+        let pool = null;
         try {
-            const pool = await readerPool();
+            pool = await readerPool();
             if (pool) pool.forEach(x => x.w.postMessage({ t: 'reset' }));     // answer keys may have changed since the last run
             for (const j of jobs) {
                 if (opts.onFileStart) await opts.onFileStart(j.file);
                 if (pool) await readFileParallel(j, opts, pool); else await readFileSerial(j, opts);
             }
-        } finally { window.removeEventListener('beforeunload', guard); if (opts._unlock) opts._unlock(); }
+        } finally {
+            window.removeEventListener('beforeunload', guard); if (opts._unlock) opts._unlock();
+            if (pool && OCP.workers !== pool) pool.forEach(y => { try { y.w.terminate(); } catch (e) { } });   // a reader got stuck: this set is replaced
+        }
     }
 
     async function readFileParallel(j, opts, pool) {
@@ -578,10 +583,11 @@
             x.w.onmessage = async (e) => {
                 const m = e.data;
                 if (m.t === 'ask') {
+                    if (m.what === 'rolls' && opts.onNote) opts.onNote('A sheet without a readable QR: finding the student by the roll number bubbles…');
                     let value = null;
                     try { if (m.what === 'key') { const k = await getKey(m.arg); value = k ? JSON.parse(JSON.stringify(k)) : null; } else if (m.what === 'rolls') value = await rolls(); } catch (err) { console.warn(err); }
                     x.w.postMessage({ t: 'answer', rid: m.rid, value });
-                } else if (m.t === 'done' || m.t === 'fail') { const p = pending.get(m.id); if (p) { pending.delete(m.id); x.busy--; p(m); } }
+                } else if (m.t === 'done' || m.t === 'fail') { const p = pending.get(m.id); if (p) { pending.delete(m.id); clearTimeout(p.timer); x.busy--; p.r(m); } }
             };
         });
         // at most 2 pages per reader waiting; every waiting page drawer is woken when one finishes
@@ -590,11 +596,19 @@
         const gate = async () => { while (inflight >= limit) await new Promise(r => waiters.push(r)); };
         const released = () => { inflight--; waiters.splice(0).forEach(w => w()); };
         const tasks = [];
+        const stuck = (x) => {
+            for (const [id, p] of [...pending]) if (p.x === x) { pending.delete(id); clearTimeout(p.timer); p.r({ t: 'fail', why: 'Reading this page took too long — use "Retry failed"' }); }
+            try { x.w.terminate(); } catch (e) { }
+            x.busy = 1e9;                                        // not chosen again while another reader is alive
+            if (OCP.workers === pool) OCP.workers = null;        // the next run starts new readers
+        };
         const dispatch = (bmp, meta) => {
             inflight++;
             const x = pool.reduce((a, b) => (b.busy < a.busy ? b : a)); x.busy++;
             const id = ++seq;
-            tasks.push(new Promise(r => pending.set(id, r)).then(async (m) => {
+            // a page never answered (reader stuck) fails after PAGE_LIMIT and the run goes on: "Retry failed" reads it again.
+            // The stuck reader is closed (with the other pages it held) and fresh readers are made for the next run.
+            tasks.push(new Promise(r => pending.set(id, { r, x, timer: setTimeout(() => stuck(x), PAGE_LIMIT) })).then(async (m) => {
                 try { if (m.t === 'done') await opts.onSheet(meta, m.res, m.img); else opts.onFail(meta, m.why); }
                 catch (e) { console.error(e); opts.onFail(meta, e.message); }
                 finally { released(); }
@@ -677,7 +691,17 @@
     function roomRolls(room, cands) {
         return async () => {
             const out = {};
-            for (const k of cands) { const key = await getKey(k), set = new Set(); for (const st of room.students) if (key && await groupFor(key, st)) set.add(digits(st.rollNo)); out[k] = set; }
+            // all students at once (one at a time took minutes for a full-day direct upload: the run looked stuck)
+            const keys = await Promise.all(cands.map(k => getKey(k)));
+            for (let i = 0; i < cands.length; i++) {
+                const key = keys[i], set = new Set();
+                if (key) {
+                    const fit = [];
+                    for (let a = 0; a < room.students.length; a += 150) fit.push(...await Promise.all(room.students.slice(a, a + 150).map(st => groupFor(key, st).catch(() => null))));
+                    room.students.forEach((st, j) => { if (fit[j]) set.add(digits(st.rollNo)); });
+                }
+                out[cands[i]] = set;
+            }
             return out;
         };
     }
@@ -783,6 +807,7 @@
             await readPages([{ file, pages: j.pages || (todo.length === rec.pages ? null : todo) }], {
                 guess: cands.length ? { cands, rds } : null,
                 rolls: ownRolls,
+                onNote: (t) => say(`${file.name}: ${done} of ${todo.length} sheets · ${t}`, Math.round(done / todo.length * 100)),
                 onSheet: async (meta, res, imgUrl) => {
                     done++; read++;
                     let st = 'r';
