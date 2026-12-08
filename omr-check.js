@@ -1057,6 +1057,7 @@
             ${R.failed.length ? `<button onclick="ocRetryFailed()" class="oc-btn bg-rose-600 text-white">↻ Retry ${R.failed.length} failed</button>` : ''}
             ${room.direct && canEdit() && OC.mode === 'admin' ? `<label class="oc-btn bg-white border border-slate-200 text-slate-700 cursor-pointer" title="On: a sheet with a clear QR / roll, a present student, no doubtful answer and no earlier result is saved as soon as it is read. Off: every sheet waits for you in To review; Save all results saves them."><input type="checkbox" class="mr-1 align-middle" ${autoSaveOn() ? 'checked' : ''} onchange="ocSetAutoSave(this.checked)">⚡ Save sure sheets automatically</label>` : ''}
             <button onclick="ocLoadSaved()" class="oc-btn bg-white border border-slate-200 text-slate-700" title="Show the results already saved for this room">📂 Saved results</button>
+            ${!room.direct && OC.mode === 'admin' && st && st.state === 'saved' ? `<button onclick="ocDeleteRoomResults()" class="oc-btn bg-rose-50 border border-rose-200 text-rose-700" title="Delete every saved result of this room for this date">🗑 Delete room results</button>` : ''}
             ${R.sheets.length ? `<button onclick="OMRCheck.showStats=!OMRCheck.showStats;ocRender()" class="oc-btn bg-white border border-slate-200 text-slate-700">${OC.showStats ? '▾ Hide' : '▸ Show'} subject-wise</button>` : ''}
             ${canEdit() && R.sheets.length ? `<button onclick="ocClearRoom()" class="oc-btn bg-rose-50 border border-rose-200 text-rose-700">Clear</button>` : ''}
             ${canEdit() && matched ? `<button onclick="ocSaveOpen()" class="oc-btn bg-indigo-600 hover:bg-indigo-500 text-white shadow">💾 Save ${room.direct ? 'all' : 'room'} results</button>` : ''}
@@ -1075,6 +1076,40 @@
     window.ocRender = () => renderRoom();
     window.ocDShow = (v) => { OC.dShow = v; renderRoom(); };
     // undo one uploaded file: delete the results it saved automatically (and their pictures), forget the file
+    // admin: delete every saved result of this room for this date (OMR checked in the room or by direct upload),
+    // with their sheet pictures; the room is "not started" again and its pages can be uploaded and read again
+    window.ocDeleteRoomResults = async function () {
+        const room = curRoom(); if (!room || room.direct || OC.mode !== 'admin') return;
+        const rid = `${activeCenter}_${OC.date}_${room.id}`;
+        let snap;
+        try { snap = await db.collection('omr_submissions').where('omrRoomId', '==', rid).get(); } catch (e) { return alert('Could not read the saved results: ' + e.message); }
+        if (snap.empty) return alert(`No saved results for ${room.roomName} on this date.`);
+        const edited = snap.docs.filter(d => { const x = d.data(); return (x.editLog && x.editLog.length) || x.marksOverride; }).length;
+        const typed = prompt(`DELETE all ${snap.size} saved result(s) of ${room.roomName} (${prettyDate(OC.date)})?${edited ? `\n\n${edited} of them were changed by hand — they are deleted too.` : ''}\n\nTheir sheet pictures are deleted. This cannot be undone. The sheets can be uploaded again afterwards.\n\nType DELETE to confirm:`);
+        if (typed === null) return;
+        if (String(typed).trim().toUpperCase() !== 'DELETE') return alert('Not deleted (DELETE was not typed).');
+        try {
+            const ids = new Set(snap.docs.map(d => d.data().studentId).filter(Boolean));
+            for (let i = 0; i < snap.docs.length; i += 400) { const b = db.batch(); snap.docs.slice(i, i + 400).forEach(d => b.delete(d.ref)); await b.commit(); }
+            snap.docs.forEach(d => { const p = d.data().scanPath; if (p) { try { firebase.storage().ref(p).delete().catch(() => {}); } catch (e) { } } });
+            await getCollection('omr_checkers').doc(OC.date).set({ status: { [room.id]: firebase.firestore.FieldValue.delete() } }, { merge: true }).catch(() => {});
+            delete OC.assign.status[room.id];
+            // direct upload files: those pages are "not read" again, so choosing the same PDF reads them again
+            await loadInbox();
+            for (const [fid, f] of Object.entries(OC.inbox || {})) {
+                const pages = Object.keys(f.sv || {}).filter(pg => ids.has(f.sv[pg]));
+                if (!pages.length) continue;
+                pages.forEach(pg => { delete f.sv[pg]; if (f.st) delete f.st[pg]; });
+                const FP = firebase.firestore.FieldPath, DEL = firebase.firestore.FieldValue.delete(), args = [];
+                pages.forEach(pg => { args.push(new FP('files', fid, 'sv', String(pg)), DEL, new FP('files', fid, 'st', String(pg)), DEL); });
+                await getCollection('omr_inbox').doc(OC.date).update(...args).catch(e => console.warn('inbox pages not reset', e));
+            }
+            const R = OC.byRoom[room.id]; if (R) { R.sheets = []; R.failed = []; R.lastRun = ''; R.progressMarked = false; }
+            const A = OC.byRoom.__ALL__; if (A) A.sheets = A.sheets.filter(x => !ids.has(x.stuId));
+            alert(`🗑 Deleted ${snap.size} result(s) of ${room.roomName}.`);
+            renderRoom();
+        } catch (e) { alert('Delete stopped: ' + e.message + '\nPress the button again to finish.'); }
+    };
     window.ocRemoveFile = async function (fid) {
         const f = (OC.inbox || {})[fid]; if (!f || OC.mode !== 'admin') return;
         const ids = new Set(Object.values(f.sv || {}).filter(Boolean));
