@@ -4008,6 +4008,24 @@ async function prAttendancePdf(room, date, seats) {
     return doc;
 }
 
+// papers joined from teacher parts that are being joined (again) or whose join failed, for these seats:
+// printing now would print the old copy (or none), so the room print waits for them
+async function prPartsNotReady(date, seats) {
+    try {
+        const C = norm(activeCenter), want = new Set(seats.map(({ stu }) => `${C}|${norm(stu.className)}|${norm(stu.section)}`));
+        const [bs, gs] = await Promise.all([db.collection('paper_builds').where('date', '==', date).get(), db.collection('admin_paper_groups').where('date', '==', date).get()]);
+        const groups = {}; gs.forEach(d => { groups[d.id] = d.data(); });
+        const out = [];
+        bs.forEach(d => {
+            const b = d.data(), g = groups[d.id];
+            if (!g || g.superseded || g.isExtra || g.optionalSubject || g.isOptionalPaper || String(g.mode || '').toUpperCase() === 'ONLINE') return;
+            if (!(g.sectionKeys || []).some(k => want.has(String(k).split('|').map(norm).join('|')))) return;
+            const why = b.buildingAt ? 'being joined right now' : b.status === 'error' ? 'joining failed' + (b.reason ? ' (' + b.reason + ')' : '') : '';
+            if (why) out.push(`${g.combinedCode || d.id} — ${why}`);
+        });
+        return out;
+    } catch (e) { console.warn('paper join state not read', e); return []; }
+}
 async function runPrintRoom(kind, checked) {
     const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', qpnames: 'Question papers with names', qpnamesrows: 'Question papers with names, row-wise', ak: 'Answer key chits' };
     const named = kind === 'qpnames' || kind === 'qpnamesrows';
@@ -4034,6 +4052,8 @@ async function runPrintRoom(kind, checked) {
         });
         if (missing.size) return alert(`🚨 CANNOT PRINT: question papers missing\n\n- ${[...missing].join('\n- ')}\n\nUpload them in the Exam Manager (if you just uploaded, press F5 here).`);
         if (!seatAllOptionalOk(seats)) return;
+        const notReady = await prPartsNotReady(date, seats);
+        if (notReady.length) return alert(`🚨 CANNOT PRINT: papers made from teacher parts are not ready\n\n- ${notReady.join('\n- ')}\n\nThe old copy would be printed. Wait until Manage Uploads shows "✅ Paper ready" (a join takes about a minute), then press F5 here.`);
     }
 
     const md = document.getElementById('pr-modal'); if (md) md.remove();
@@ -4635,6 +4655,11 @@ async function downloadRoomPrintPackage() {
         return;
     }
     if (!seatAllOptionalOk(Object.keys(currentAllocations).filter(id => id.startsWith(`${shiftedRoomName}-`) && currentAllocations[id] && currentAllocations[id].className).map(seatId => ({ seatId, stu: currentAllocations[seatId] })))) return;
+    {
+        const roomSeats = Object.keys(currentAllocations).filter(id => id.startsWith(`${shiftedRoomName}-`) && currentAllocations[id] && currentAllocations[id].className).map(seatId => ({ seatId, stu: currentAllocations[seatId] }));
+        const notReady = await prPartsNotReady(date, roomSeats);
+        if (notReady.length) return alert(`🚨 CANNOT PRINT ROOM PACKAGE: papers made from teacher parts are not ready\n\n- ${notReady.join('\n- ')}\n\nWait until Manage Uploads shows "✅ Paper ready", then press F5 here.`);
+    }
     // ----------------------------------
 
     btn.disabled = true;

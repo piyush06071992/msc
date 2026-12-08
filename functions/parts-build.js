@@ -296,6 +296,23 @@ function joinedKey(rows, parts, pattern) {
     return { answers, structure };
 }
 
+// the joined key + what the exam office set on the paper's key: bonus / drop / choice questions are kept as they are;
+// an answer the office corrected (answerOverrides) wins over the teacher's file. A key saved by hand before
+// overrides existed: every answer that differs from the parts is taken as a correction (nothing it says is lost).
+function keepAdmin(key, old) {
+    const flat = (a) => { const out = {}; a = a || {}; const f = Object.keys(a)[0];
+        if (f !== undefined && isNaN(parseInt(f, 10))) Object.values(a).forEach((m) => Object.keys(m || {}).forEach((q) => { out[parseInt(q, 10)] = up(m[q]); }));
+        else Object.keys(a).forEach((q) => { out[parseInt(q, 10)] = up(a[q]); }); return out; };
+    let over = {};
+    if (old && old.answerOverrides) over = { ...old.answerOverrides };
+    else if (old && old.source !== "parts" && old.answers) { const o = flat(old.answers); Object.keys(o).forEach((q) => { if (key.answers[q] !== undefined && o[q] && o[q] !== key.answers[q]) over[q] = o[q]; }); }
+    Object.keys(over).forEach((q) => { if (key.answers[q] === undefined || over[q] === key.answers[q]) delete over[q]; });     // gone from the paper / now the same
+    const answers = { ...key.answers, ...over };
+    const bonusConfig = (old && old.bonusConfig) || {}, choiceRules = (old && old.choiceRules) || [];
+    const n = Object.keys(over).length, b = Object.keys(bonusConfig).length;
+    return { answers, answerOverrides: over, bonusConfig, choiceRules, kept: [n ? `${n} answer correction(s)` : "", b ? `${b} bonus / dropped question(s)` : "", choiceRules.length ? "choice rules" : ""].filter(Boolean).join(", ") + (n || b || choiceRules.length ? " kept" : "") };
+}
+
 const partIdOf = (date, groupKey, subject) => ("pp_" + date + "_" + groupKey + "_" + up(subject)).replace(/[^a-zA-Z0-9_]/g, "_").substring(0, 140);
 // the newest part of this subject on this date whose old paper group (no longer live) shared a section with this one
 async function donorPart(fs, date, groupKey, subject, pg) {
@@ -474,12 +491,13 @@ async function buildGroup(admin, date, groupKey) {
     });
     await batch.commit();
 
-    // answer key for the evaluator, unless someone edited it by hand
+    // answer key for the evaluator (the exam office's bonus / drop / corrections kept: keepAdmin)
     const key = joinedKey(rows, loaded, pattern);
     const keyRef = fs.collection("exam_answer_keys").doc(pgId), old = await keyRef.get();
-    const keyState = !old.exists || old.data().source === "parts" ? "saved" : "kept (edited by hand)";
-    const handKey = keyState === "saved" ? null : old.data();     // one key per paper group: the paper's copy is the group's key
-    if (keyState === "saved") await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, answers: key.answers, bonusConfig: {}, choiceRules: [], omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+    // the admin's bonus / drop / choice questions and answer corrections stay on every new join
+    const mk = keepAdmin(key, old.exists ? old.data() : null);
+    const keyState = mk.kept ? `saved · ${mk.kept}` : "saved";
+    await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, answers: mk.answers, answerOverrides: mk.answerOverrides, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
 
     // the same key on the uploaded paper (answer_keys of each branch, id from the paper file like every upload):
     // coordinator status and Manage Uploads show "answer key ✓" and can open it
@@ -489,9 +507,8 @@ async function buildGroup(admin, date, groupKey) {
     for (const b of branches) {
         const kc = fs.collection(prefixOf(b) + "answer_keys");
         if (prev.exists && prev.data().printPath) await kc.doc(fileKeyId(prev.data().printPath)).delete().catch(() => {});
-        const copy = { groupKey: fileKeyId(print.path), date, answers: key.answers, structure: key.structure, bonusConfig: {}, choiceRules: [],
+        const copy = { groupKey: fileKeyId(print.path), date, answers: mk.answers, structure: key.structure, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules,
             omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: nums }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
-        if (handKey) ["answers", "structure", "bonusConfig", "choiceRules", "omr", "marking", "subjectRanges"].forEach((f) => { if (handKey[f] != null) copy[f] = handKey[f]; });
         await kc.doc(fileKeyId(print.path)).set(copy);
     }
 
@@ -523,14 +540,12 @@ async function buildGroup(admin, date, groupKey) {
         const keyL = joinedKey(rows, loadedL, pattern);
         if (flatKey(keyL.answers) === flatKey(key.answers)) seriesWarnings.push(`Series ${L} has exactly the same answers as Series A — check the uploads`);
         const mRef = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), mOld = await mRef.get();
-        const stL = !mOld.exists || mOld.data().source === "parts" ? "saved" : "kept (edited by hand)";
-        if (stL === "saved") await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, answers: keyL.answers, bonusConfig: {}, choiceRules: [], omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
-        const hand = stL === "saved" ? null : mOld.data();
+        const mkL = keepAdmin(keyL, mOld.exists ? mOld.data() : null);
+        await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, answers: mkL.answers, answerOverrides: mkL.answerOverrides, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
         const numsL = Object.keys(keyL.answers).filter((q) => !/^[A-D]$/.test(keyL.answers[q])).map(Number);
         for (const b of branches) {
-            const copy = { groupKey: fileKeyId(printL.path), date, answers: keyL.answers, structure: keyL.structure, bonusConfig: {}, choiceRules: [], series: L,
+            const copy = { groupKey: fileKeyId(printL.path), date, answers: mkL.answers, structure: keyL.structure, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, series: L,
                 omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: numsL }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
-            if (hand) ["answers", "structure", "bonusConfig", "choiceRules", "omr", "marking", "subjectRanges"].forEach((f) => { if (hand[f] != null) copy[f] = hand[f]; });
             await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(printL.path)).set(copy);
         }
         seriesOut.push({ series: L, subjects: rows.filter((r) => sp[r.subject]).map((r) => r.subject), pages: joinedL.pages, layout: layoutL, joinedUrl: plainL.url, joinedPath: plainL.path, printUrl: printL.url, printPath: printL.path, keyState: stL });
@@ -552,4 +567,4 @@ async function buildGroup(admin, date, groupKey) {
         series: seriesOut, seriesWarnings });
 }
 
-module.exports = { seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
