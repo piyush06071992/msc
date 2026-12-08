@@ -277,7 +277,7 @@
     // it only checks they do not clash with a subject uploaded already (taken: other subjects, in the paper's order).
     function checkPart(info, want) {
         const out = [], add = (ok, msg) => out.push({ ok, msg });
-        if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again as "Assignment + Answer Key".'); return out; }
+        if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again as the question paper + answer key (website button "Assignment + Answer Key").'); return out; }
         if (!info.questionPages) add(false, 'The PDF has only the answer key page, no questions.');
         const gaps = []; for (let q = info.firstQ; q <= info.lastQ; q++) if (!(q in info.answers)) gaps.push(q);
         if (gaps.length) add(false, `Answer key has no answer for Q${gaps.slice(0, 5).join(', Q')}${gaps.length > 5 ? '…' : ''}.`);
