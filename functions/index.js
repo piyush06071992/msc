@@ -110,6 +110,10 @@ async function loadPdfBytes(pdfUrl) {
 //   'photocopy' ONE clean copy of every different paper of the room, each after a cover page with the exact number
 //               of copies to make (per class + section, and the total)
 //   'counts'    no PDF: { plan } = the same papers and counts as 'copies' would print (Manage Uploads counter)
+//               + opts.seats: { seats[] } one line per seat (seat, roll, name, class, paper, series, problem) = the
+//               check list shown before printing papers with names
+// opts.names (with 'copies'): every copy carries SEAT · ROLL, the student's NAME, CLASS · SEC · ROOM and the paper,
+//               always in seat order (whole room or one row at a time), so each copy is put on its own desk
 async function compileSingleRoomPackage(center, date, roomName, allocations, docType = 'qp', part, opts = {}) {
     const mode = docType === 'omr' ? 'seat' : (opts.mode || 'copies');
     if (!allocations || Object.keys(allocations).length === 0) return false;
@@ -312,13 +316,15 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
     let seatSpecificTasks = [];
     let bulkSplitCounts = {};
-    const bulkAdd = (k, stu) => { const b = bulkSplitCounts[k]; b.count++; const sk = `${stu.className}|${stu.section}`; b.bySec = b.bySec || {}; b.bySec[sk] = (b.bySec[sk] || 0) + 1; };
+    let curSeat = null; const halfSeat = {};
+    const bulkAdd = (k, stu) => { const b = bulkSplitCounts[k]; b.count++; if (curSeat) halfSeat[curSeat] = b.matchedSubKey; const sk = `${stu.className}|${stu.section}`; b.bySec = b.bySec || {}; b.bySec[sk] = (b.bySec[sk] || 0) + 1; };
     let subjectCounters = {};
     let missingOmrSections = new Set();
 
     // PASS 1: Map Subjects, Validate OMR Availability, and Build Processing Tasks
     for (let i = 0; i < roomOccupants.length; i++) {
         const { seatId, student } = roomOccupants[i];
+        curSeat = seatId;
         if (!student || !student.className || !student.section) continue;
 
         const secKey = `${norm(student.className)}${norm(student.section)}`;
@@ -489,7 +495,23 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             catch (e) { console.warn('series seats not saved', e.message); }
         }
     }
-    if (mode === 'counts') return { bytes: null, plan, optionalSeats, missingOptional: Array.from(missingOptional), notes: notesOut() };
+    let seatsOut;
+    if (opts.seats) {                            // check list before printing with names: one line per seat
+        const sm = (x) => { const m = /-R(\d+)-S(\d+)$/i.exec(x || ''); return m ? { row: +m[1], seat: +m[2] } : { row: 0, seat: 0 }; };
+        seatsOut = roomOccupants.map(({ seatId, student }) => {
+            const st = student || {}, pos = sm(seatId);
+            const mine = seatSpecificTasks.filter(t => t.seatId === seatId);
+            const papers = mine.map(t => [cleanLabel(t.matchedSubKey), t.assignedSeries && (t.multi || t.assignedSeries !== 'SERIES A') ? t.assignedSeries : ''].filter(Boolean).join(' · ') || 'Paper');
+            const problems = [];
+            if (!st.className || !st.section) problems.push('No class / section on this seat');
+            else if (!mine.length && !(seatId in halfSeat)) problems.push('NO PAPER uploaded for this student');
+            if (seatId in halfSeat) { papers.push((cleanLabel(halfSeat[seatId]) || 'Paper') + ' (half sheet)'); problems.push('Half-sheet paper: shared copy, the name is not printed'); }
+            const nm = String(st.name || '');
+            [...missingOptional].forEach(m => { if (nm && m.startsWith(nm + ' (')) problems.push('Optional paper not uploaded'); });
+            return { seatId, row: pos.row, seat: pos.seat, name: nm, rollNo: st.rollNo || '', className: st.className || '', section: st.section || '', papers, problems };
+        });
+    }
+    if (mode === 'counts') return { bytes: null, plan, optionalSeats, missingOptional: Array.from(missingOptional), notes: notesOut(), seats: seatsOut };
 
     if (docType === 'omr' && missingOmrSections.size > 0) {
         const missingList = Array.from(missingOmrSections).join(", ");
@@ -530,7 +552,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     // copy number of every seat task: counted inside the room per class + section + paper, in seat order
     const copyTotals = {}, copyKey = (t) => `${t.student.className}|${t.student.section}|${t.pdfUrl}`;
     seatSpecificTasks.forEach(t => { const k = copyKey(t); copyTotals[k] = (copyTotals[k] || 0) + 1; t._copy = copyTotals[k]; });
-    if (mode === 'copies' && opts.order === 'group') {
+    if (mode === 'copies' && opts.order === 'group' && !opts.names) {
         const ord = (t) => `${t.student.className}|${t.student.section}`;
         seatSpecificTasks = seatSpecificTasks.map((t, i) => ({ t, i })).sort((a, b) => sortSec(ord(a.t), ord(b.t)) || cleanLabel(a.t.matchedSubKey).localeCompare(cleanLabel(b.t.matchedSubKey)) || String(a.t.assignedSeries).localeCompare(String(b.t.assignedSeries)) || a.i - b.i).map(x => x.t);
     }
@@ -596,6 +618,12 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
                     topRightText = `ROLL: ${stu.rollNo || "-"}`;
                     bottomLeftText = `${String(stu.name || "").toUpperCase()}`;
                     bottomRightText = `CLASS ${stu.className} - SEC ${stu.section}`;
+                } else if (opts.names) {                      // papers with names: put each copy on its own desk
+                    const sm = /-R(\d+)-S(\d+)$/i.exec(task.seatId || '');
+                    topLeftText = `${sm ? `ROW ${+sm[1]} SEAT ${+sm[2]}` : `SEAT ${task.seatId}`} · ROLL ${stu.rollNo || '-'}`;
+                    topRightText = String(stu.name || '').toUpperCase().replace(/[^\x20-\x7E]/g, '?').substring(0, 34);   // the stamp font has Latin letters only
+                    bottomLeftText = `CLASS ${stu.className} · SEC ${stu.section} · ROOM ${roomName}`;
+                    bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : ''].filter(Boolean).join(' · ');
                 } else {                                      // question papers: never the name, roll number or seat
                     const total = copyTotals[copyKey(task)] || 1;
                     topLeftText = `CLASS ${stu.className} · SEC ${stu.section}`;
@@ -689,7 +717,7 @@ exports.compileSingleRoomOnDemand = onRequest({
     timeoutSeconds: 300,
     cors: true
 }, async (req, res) => {
-    const { center, date, roomName, type, seatId, skipSeatIds, part, mode, order } = req.body;
+    const { center, date, roomName, type, seatId, skipSeatIds, part, mode, order, names, seats } = req.body;
     const qpMode = ['copies', 'photocopy', 'counts'].includes(mode) ? mode : 'copies';
     if (center && date && !roomName && mode === 'counts') {
         // Manage Uploads counter: every room of the date, the same papers and counts the room print makes
@@ -804,8 +832,8 @@ exports.compileSingleRoomOnDemand = onRequest({
 
         const docType = type === 'omr' ? 'omr' : 'qp';
         
-        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { mode: qpMode, order: order === 'group' ? 'group' : 'seat', single: !!(seatId && allocations[seatId]) });
-        if (qpMode === 'counts' && docType === 'qp') { res.status(200).send({ success: true, plan: (pkg && pkg.plan) || [], notes: (pkg && pkg.notes) || [] }); return; }
+        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts' });
+        if (qpMode === 'counts' && docType === 'qp') { res.status(200).send({ success: true, plan: (pkg && pkg.plan) || [], notes: (pkg && pkg.notes) || [], missingOptional: (pkg && pkg.missingOptional) || [], seats: (pkg && pkg.seats) || [] }); return; }
         const mergedPdfBytes = pkg && pkg.bytes;
         const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], notes: (pkg && pkg.notes) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], plan: (pkg && pkg.plan) || [], docType };
 
@@ -815,7 +843,7 @@ exports.compileSingleRoomOnDemand = onRequest({
             return;
         }
 
-        const filePrefix = (seatId ? seatId : roomName) + (part === 'optional' ? '_optional' : '') + (qpMode === 'photocopy' && docType === 'qp' ? '_photocopy' : '');
+        const filePrefix = (seatId ? seatId : roomName) + (part === 'optional' ? '_optional' : '') + (qpMode === 'photocopy' && docType === 'qp' ? '_photocopy' : '') + (names && qpMode === 'copies' && docType === 'qp' ? '_names' : '');
         const timestamp = Date.now(); // FORCES FRESH GENERATION EVERY TIME
         const suffix = docType === 'omr' ? `_omr_package_${timestamp}.pdf` : `_print_package_${timestamp}.pdf`;
         const storagePath = `print_packages/${center}/${date}/${filePrefix}${suffix}`;
