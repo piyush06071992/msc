@@ -323,6 +323,8 @@ async function akOpen(group, saved, opts) {
     window._akOnSaved = opts.onSaved || null;
     // one key per paper group: the group's saved key is THE key of every upload of that paper
     let fromMaster = false;
+    window._akDefaultSubjects = null;
+    try { window._akDefaultSubjects = await akSubjectsFromPaperGroup(); } catch (e) { console.warn('paper group subjects not read', e); }
     if (window.PaperPublish) try {
         const pgs = await akFindPaperGroups();
         const ids = (saved && saved.paperGroupIds && saved.paperGroupIds.length) ? saved.paperGroupIds : pgs.map(p => p.id);
@@ -562,7 +564,27 @@ function akParseRanges(text) {
 function akSubjectsOfGroup() {
     const g = window._currentAkGroup || { targets: [] };
     if (Array.isArray(g.subjects) && g.subjects.length) return g.subjects.slice();      // the paper group's subjects, in order
-    return [...new Set(g.targets.map(t => String(t.sub || '').trim()).filter(Boolean))];
+    const own = [...new Set(g.targets.map(t => String(t.sub || '').trim()).filter(Boolean))];
+    // a FULL PAPER upload (coordinator / older uploads): the subjects of its paper group, in the saved order
+    if (own.every(x => /^FULL\s*PAPER$/i.test(x)) && window._akDefaultSubjects && window._akDefaultSubjects.length) return window._akDefaultSubjects.slice();
+    return own;
+}
+// subjects of this upload's paper group, in the admin's saved order (Exam Mapping → 📐, section → class → other class);
+// with no saved order: Physics, Chemistry, Mathematics / Biology first, the rest as they come
+const AK_USUAL_ORDER = ['PHYSICS', 'CHEMISTRY', 'MATHEMATICS', 'MATHS', 'BIOLOGY', 'BOTANY', 'ZOOLOGY'];
+async function akSubjectsFromPaperGroup() {
+    const g = window._currentAkGroup || { targets: [] };
+    const pg = (await akFindPaperGroups())[0]; if (!pg || !(pg.subjects || []).length) return null;
+    const subs = [...new Set(pg.subjects.map(x => String(x).trim().toUpperCase()))];
+    let order = [];
+    if (typeof MinervaParts !== 'undefined') try {
+        const cls = String(pg.className || (g.targets[0] || {}).cls || '');
+        const pat = await MinervaParts.loadPattern(cls, subs, MinervaParts.sectionsOf(cls, pg.sectionKeys || []));
+        order = ((pat && pat.order) || []).map(x => String(x).toUpperCase()).filter(x => subs.includes(x));
+    } catch (e) { console.warn('subject order not read', e); }
+    const rank = (x) => { const i = AK_USUAL_ORDER.indexOf(x); return i < 0 ? 99 : i; };
+    subs.slice().sort((a, b) => rank(a) - rank(b)).forEach(x => { if (!order.includes(x)) order.push(x); });
+    return order;
 }
 function akAfterParse(answers, saved) {
     const qs = Object.keys(answers).map(Number).filter(n => !isNaN(n)).sort((a, b) => a - b);
@@ -581,7 +603,12 @@ function akAfterParse(answers, saved) {
     const subs = akSubjectsOfGroup();
     if (saved && Array.isArray(saved.subjectRanges) && saved.subjectRanges.length) akSubjRows = saved.subjectRanges.map(r => ({ ...r }));
     else if (subs.length <= 1) akSubjRows = [{ subject: subs[0] || 'GENERAL', from: 1, to: total }];
-    else { const per = Math.ceil(total / subs.length); akSubjRows = subs.map((su, i) => ({ subject: su, from: i * per + 1, to: Math.min(total, (i + 1) * per) })); }
+    else {
+        // a first guess the admin checks: equal parts, Biology counts double next to Physics + Chemistry (NEET: 45 / 45 / 90)
+        const w = subs.map(su => /^BIOLOGY$/i.test(su) && subs.some(x => /^PHYSICS$/i.test(x)) && subs.some(x => /^CHEMISTRY$/i.test(x)) ? 2 : 1);
+        const W = w.reduce((a, b) => a + b, 0); let at = 1;
+        akSubjRows = subs.map((su, i) => { const n = i === subs.length - 1 ? total - at + 1 : Math.round(total * w[i] / W); const r = { subject: su, from: at, to: Math.min(total, at + n - 1) }; at += n; return r; });
+    }
     // digits: saved value, else the longest numeric answer
     const numLens = vals.filter(v => AK_NUM_RE.test(v) && !/^[1-4]$/.test(v)).map(v => v.replace(/[^0-9]/g, '').length);
     // at least 4 boxes, so a short answer (e.g. 25) cannot be guessed from the number of boxes
