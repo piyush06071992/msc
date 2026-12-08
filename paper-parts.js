@@ -155,7 +155,7 @@
         return { lastDay: last, locked: today > last, daysLeft: left, settings: s };
     }
 
-    // ---------- reading an uploaded part (website PDF "Assignment + Answer Key") ----------
+    // ---------- reading an uploaded part (website PDF "Question paper + Answer key") ----------
     const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
     let pdfjsReady = null;
     function loadPdfJs() {
@@ -277,7 +277,7 @@
     // it only checks they do not clash with a subject uploaded already (taken: other subjects, in the paper's order).
     function checkPart(info, want) {
         const out = [], add = (ok, msg) => out.push({ ok, msg });
-        if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again as the question paper + answer key (website button "Assignment + Answer Key").'); return out; }
+        if (!info.count) { add(false, 'No answer key found on the last page. Download the PDF again from the website as "Question paper + Answer key".'); return out; }
         if (!info.questionPages) add(false, 'The PDF has only the answer key page, no questions.');
         const gaps = []; for (let q = info.firstQ; q <= info.lastQ; q++) if (!(q in info.answers)) gaps.push(q);
         if (gaps.length) add(false, `Answer key has no answer for Q${gaps.slice(0, 5).join(', Q')}${gaps.length > 5 ? '…' : ''}.`);
@@ -366,19 +366,30 @@
             history: g.firebase.firestore.FieldValue.arrayUnion({ at: Date.now(), by: by + (opts.admin ? ' (admin)' : ''), deleted: true, version: 0 }) }, { merge: true });
         return true;
     }
-    // opens an uploaded part without its answer key page(s): only the question pages (the key has its own button)
-    async function viewQuestions(url, questionPages) {
-        const w = window.open('', '_blank');               // opened at once (a popup opened later is blocked)
-        try {
+    // opens an uploaded part without its answer key page(s): only the question pages (the key has its own button).
+    // The question-only copy is made once per file and kept (prefetchQuestions makes it before the click), so a
+    // second click, or a click after the card has loaded, opens at once.
+    const _qCache = {};
+    function questionsBlob(url, questionPages) {
+        const k = url + '#' + (questionPages || 0);
+        if (!_qCache[k]) _qCache[k] = (async () => {
             if (!g.PDFLib || !questionPages) throw new Error('no reader');
             const src = await g.PDFLib.PDFDocument.load(await (await fetch(url)).arrayBuffer(), { ignoreEncryption: true });
             const n = Math.min(questionPages, src.getPageCount());
+            if (n >= src.getPageCount()) return null;                       // no key page in the file: open it as it is
             const out = await g.PDFLib.PDFDocument.create();
             (await out.copyPages(src, [...Array(n).keys()])).forEach(pg => out.addPage(pg));
-            const blob = new Blob([await out.save()], { type: 'application/pdf' });
-            const u = URL.createObjectURL(blob);
-            if (w) w.location.href = u; else window.open(u, '_blank');
-        } catch (e) { if (w) w.location.href = url; else window.open(url, '_blank'); }
+            return URL.createObjectURL(new Blob([await out.save()], { type: 'application/pdf' }));
+        })().catch(e => { delete _qCache[k]; throw e; });
+        return _qCache[k];
+    }
+    function prefetchQuestions(url, questionPages) { if (url && questionPages) questionsBlob(url, questionPages).catch(() => {}); }
+    async function viewQuestions(url, questionPages) {
+        const w = window.open('', '_blank');               // opened at once (a popup opened later is blocked)
+        try { if (w) w.document.write('<title>Opening…</title><body style="font:600 15px system-ui;color:#475569;display:flex;align-items:center;justify-content:center;height:90vh">⏳ Opening the question paper…</body>'); } catch (e) {}
+        let u = url;
+        try { u = (await questionsBlob(url, questionPages)) || url; } catch (e) { u = url; }
+        if (w) w.location.href = u; else window.open(u, '_blank');
     }
     // admin: let the teacher upload again after the lock (for some hours)
     async function unlockPart(ctx, hours, who) {
@@ -452,5 +463,5 @@
         return true;
     }
 
-    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
