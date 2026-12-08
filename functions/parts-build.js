@@ -387,7 +387,7 @@ async function buildGroup(admin, date, groupKey) {
             }
             continue;
         }
-        if (own && own.copiedFrom === d.id && own.storagePath === d.storagePath && (own.version || 0) === (d.version || 0)) continue;   // up to date
+        if (own && own.copiedFrom === d.id && own.storagePath === d.storagePath && (own.version || 0) === (d.version || 0) && (own.keyEditedAt || 0) === (d.keyEditedAt || 0)) continue;   // up to date
         const { id: did, history, ...rest } = d;
         const copy = { ...rest, groupKey, paperGroupId: pgId, combinedCode: pg.combinedCode, className: pg.className || rest.className || "", subjects: pg.subjects || rest.subjects || [],
             copiedFrom: did, copiedAt: Date.now(), unlockedUntil: 0, deletedAt: 0 };
@@ -398,7 +398,7 @@ async function buildGroup(admin, date, groupKey) {
     const rows = ownRanges(order, parts);
     const missing = rows.filter((r) => !r.uploaded).map((r) => r.subject);
     const clash = clashes(rows), gaps = gapsOf(rows);
-    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t3`
+    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath + (parts[r.subject].keyEditedAt ? "@k" + parts[r.subject].keyEditedAt : "") : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t3`
         + Object.keys(serParts).sort().map((L) => `#S${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}:${serParts[L][k].version}@${serParts[L][k].storagePath}`).join(",")).join("");
     const unpublish = async () => {
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {

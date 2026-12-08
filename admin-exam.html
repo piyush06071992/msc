@@ -18,7 +18,7 @@
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=3"></script>
     <script src="paper-publish.js?v=4"></script>
-    <script src="paper-parts.js?v=16"></script>
+    <script src="paper-parts.js?v=17"></script>
     <script src="paper-group-engine.js?v=7"></script>
     <script src="syllabus-view.js?v=3"></script>
     <!-- SHEETJS (XLSX) FOR EXCEL PARSING -->
@@ -579,7 +579,8 @@
         }
         // read-only answer key window: one subject's part, or the whole paper's key
         // xl: { file, sheets } for the "⬇️ Excel" button (MinervaParts.keyExcel)
-        function axShowKey(title, sub, answers, marking, note, pdfUrl, xl) {
+        // edit: async (changes {q: answer}) => message — shows "✏️ Edit answers" (admin correction of a part's key)
+        function axShowKey(title, sub, answers, marking, note, pdfUrl, xl, edit) {
             const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
             const qs = Object.keys(answers || {}).sort((a, b) => Number(a) - Number(b));
             const old = document.getElementById('ax-key-modal'); if (old) old.remove();
@@ -595,7 +596,10 @@
                 <div class="font-black text-slate-800 uppercase text-sm break-all">${esc(title)}</div><div class="text-[10px] font-bold text-slate-500">${esc(sub)} · ${qs.length} question(s)</div></div>
                 <button type="button" onclick="document.getElementById('ax-key-modal').remove()" class="w-9 h-9 rounded-full bg-slate-100 font-black shrink-0">✕</button></div>
                 ${mk}${note ? `<div class="text-[10px] font-black text-indigo-700 mb-2">${note}</div>` : ''}
-                ${qs.length ? `<div class="grid grid-cols-4 sm:grid-cols-6 gap-1.5">${qs.map(q => `<div class="border border-slate-200 rounded-lg px-1 py-1.5 text-center"><div class="text-[9px] font-black text-slate-400">Q${q}</div><div class="font-black text-slate-800 text-sm">${esc(answers[q])}</div></div>`).join('')}</div>`
+                ${qs.length && edit ? `<div class="flex items-center gap-2 mb-2"><button type="button" id="ax-key-edit" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">✏️ Edit answers</button>
+                    <button type="button" id="ax-key-save" class="hidden bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">💾 Save &amp; update the paper key</button>
+                    <span id="ax-key-msg" class="text-[10px] font-bold text-slate-500"></span></div>` : ''}
+                ${qs.length ? `<div class="grid grid-cols-4 sm:grid-cols-6 gap-1.5">${qs.map(q => `<div class="border border-slate-200 rounded-lg px-1 py-1.5 text-center"><div class="text-[9px] font-black text-slate-400">Q${q}</div><div class="font-black text-slate-800 text-sm" data-kq="${q}" data-kv="${esc(answers[q])}">${esc(answers[q])}</div></div>`).join('')}</div>`
                     : '<div class="text-sm font-black text-slate-400 text-center py-6">No answer key saved yet.</div>'}
                 ${qs.length ? `<button type="button" id="ax-key-xl" class="mt-3 block text-center w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase tracking-widest text-[11px]">⬇️ Download answer key (Excel)</button>` : ''}
                 ${pdfUrl ? `<a href="${pdfUrl}" target="_blank" class="mt-3 block text-center w-full py-2.5 rounded-xl bg-slate-800 text-white font-black uppercase tracking-widest text-[11px]">📄 Open PDF</a>` : ''}
@@ -603,6 +607,32 @@
             document.body.appendChild(m);
             const xb = m.querySelector('#ax-key-xl');
             if (xb) xb.onclick = () => MinervaParts.keyExcel((xl && xl.file) || ('answer_key ' + title), (xl && xl.sheets) || [{ name: sub || 'Key', answers, marking }]);
+            const eb = m.querySelector('#ax-key-edit'), sb = m.querySelector('#ax-key-save'), msg = m.querySelector('#ax-key-msg');
+            if (eb) eb.onclick = () => {
+                eb.classList.add('hidden'); sb.classList.remove('hidden'); msg.textContent = 'MCQ: A, B, C or D · numeric: the number';
+                m.querySelectorAll('[data-kq]').forEach(c => { c.innerHTML = `<input value="${esc(c.dataset.kv)}" maxlength="8" class="w-full text-center font-black text-sm border border-indigo-300 rounded bg-indigo-50 uppercase py-0.5">`; });
+            };
+            if (sb) sb.onclick = async () => {
+                const changes = {}, bad = [];
+                m.querySelectorAll('[data-kq]').forEach(c => {
+                    const inp = c.querySelector('input'); if (!inp) return;
+                    const v = inp.value.trim().toUpperCase();
+                    if (!/^([A-D]|-?\d+(\.\d+)?)$/.test(v)) { bad.push('Q' + c.dataset.kq); inp.classList.add('border-rose-500', 'bg-rose-50'); return; }
+                    inp.classList.remove('border-rose-500', 'bg-rose-50');
+                    if (v !== String(c.dataset.kv).toUpperCase()) changes[c.dataset.kq] = v;
+                });
+                if (bad.length) { msg.textContent = '⚠️ Not an answer: ' + bad.join(', '); return; }
+                if (!Object.keys(changes).length) { msg.textContent = 'Nothing changed.'; return; }
+                if (!confirm(`Change ${Object.keys(changes).length} answer(s)?\n\n${Object.keys(changes).map(q => `Q${q}: ${answers[q] || '–'} → ${changes[q]}`).join('\n')}\n\nThe whole paper's answer key is updated for every section and branch.`)) return;
+                sb.disabled = true; sb.textContent = '⏳ Saving…';
+                try {
+                    const note = await edit(changes);
+                    Object.keys(changes).forEach(q => { answers[q] = changes[q]; });
+                    m.querySelectorAll('[data-kq]').forEach(c => { c.dataset.kv = answers[c.dataset.kq]; c.textContent = answers[c.dataset.kq]; });
+                    sb.classList.add('hidden'); eb.classList.remove('hidden'); sb.disabled = false; sb.textContent = '💾 Save & update the paper key';
+                    msg.textContent = note || '✅ Saved';
+                } catch (e) { sb.disabled = false; sb.textContent = '💾 Save & update the paper key'; msg.textContent = '❌ ' + e.message; }
+            };
         }
         // the whole paper's key (the one key used for OMR checking and results)
         async function axShowGroupKey(groupKey) {
@@ -3592,7 +3622,7 @@ async function mdShowHistory() {
         const rows = await PaperPublish.history(db, date);
         if (!rows.length) { body.innerHTML = '<div class="text-center py-10 text-slate-400 font-black text-xs uppercase">No uploads recorded for this date yet. (History starts from this update.)</div>'; return; }
         const t = (ms) => ms ? new Date(ms).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—';
-        const ACT = { upload: ['⬆️ Uploaded', '#059669', '#ecfdf5'], 'replace-pdf': ['🔁 Replaced PDF', '#2563eb', '#eff6ff'], delete: ['🗑️ Deleted', '#e11d48', '#fff1f2'], unlink: ['✂️ Unlinked', '#d97706', '#fffbeb'] };
+        const ACT = { upload: ['⬆️ Uploaded', '#059669', '#ecfdf5'], 'replace-pdf': ['🔁 Replaced PDF', '#2563eb', '#eff6ff'], delete: ['🗑️ Deleted', '#e11d48', '#fff1f2'], unlink: ['✂️ Unlinked', '#d97706', '#fffbeb'], 'key-edit': ['🔑 Key corrected', '#7c3aed', '#f5f3ff'] };
         body.innerHTML = `<table class="w-full text-left border-collapse text-xs" style="min-width:900px"><thead class="bg-slate-800 text-white text-[9px] uppercase tracking-widest font-black"><tr>
             <th class="p-2">When</th><th class="p-2">Who</th><th class="p-2">What</th><th class="p-2">Paper</th><th class="p-2">Sections</th><th class="p-2">Replaced (whose paper)</th></tr></thead><tbody>` +
             rows.map(r => { const a = ACT[r.action] || [r.action, '#475569', '#f8fafc'], w = r.who || {};
@@ -3600,7 +3630,7 @@ async function mdShowHistory() {
                 return `<tr class="border-b border-slate-200 align-top" style="background:${a[2]}">
                 <td class="p-2 font-black text-slate-700 whitespace-nowrap" style="border-left:5px solid ${a[1]}">${mdEsc(t(r.at))}</td>
                 <td class="p-2"><div class="font-black text-slate-800">${mdEsc(w.name || '—')}</div><div class="text-[9px] font-bold uppercase text-slate-400">${mdEsc(w.side === 'teacher' ? 'Teacher' : (w.role || 'admin'))}</div></td>
-                <td class="p-2 font-black whitespace-nowrap" style="color:${a[1]}">${a[0]}<div class="text-[9px] text-slate-500 uppercase">${mdEsc(r.kind === 'optional' ? '📝 optional paper' : r.kind === 'section' ? 'one section' : 'normal paper')}${r.series ? ' · ' + mdEsc(r.series) : ''}</div></td>
+                <td class="p-2 font-black whitespace-nowrap" style="color:${a[1]}">${a[0]}<div class="text-[9px] text-slate-500 uppercase">${mdEsc(r.kind === 'optional' ? '📝 optional paper' : r.kind === 'section' ? 'one section' : r.kind === 'part' ? 'teacher part' : 'normal paper')}${r.series ? ' · ' + mdEsc(r.series) : ''}</div>${r.note ? `<div class="text-[10px] font-bold text-violet-700 whitespace-normal">${mdEsc(r.subject || '')} ${mdEsc(r.note)}</div>` : ''}</td>
                 <td class="p-2"><div class="font-bold text-slate-800 break-all">${mdEsc(r.fileName || '—')}</div>${r.code ? `<div class="font-mono text-[9px] text-slate-500 break-all">${mdEsc(r.code)}</div>` : ''}${(r.subjects || []).length ? `<div class="text-[9px] font-bold text-slate-500 uppercase">${mdEsc(r.subjects.join(' + '))}</div>` : ''}</td>
                 <td class="p-2"><div class="flex flex-wrap gap-1">${(r.sections || []).map(x => `<span class="bg-white border border-slate-200 rounded px-1.5 py-0.5 text-[9px] font-black">${mdEsc(x)}</span>`).join('')}</div></td>
                 <td class="p-2">${rep.length ? rep.map(x => `<div class="text-[10px] font-bold text-rose-700">↩ ${mdEsc(x.fileName || 'paper')} · by <b>${mdEsc(x.by || 'unknown')}</b> · ${mdEsc(t(x.at))}</div>`).join('') : '<span class="text-[10px] text-slate-400 font-bold">—</span>'}</td></tr>`; }).join('') + '</tbody></table>';
@@ -4024,8 +4054,17 @@ function mdPartView(i) { const p = (window._mdPartList || [])[i]; if (p && p.url
 function mdPartKey(i) {
     const p = (window._mdPartList || [])[i]; if (!p) return;
     const start = Number(p.start) || 1, end = start + (Number(p.count) || 1) - 1;
-    axShowKey(p.subject + ' · ' + (p.combinedCode || ''), `Version ${p.version || 1} · ${p.uploadedBy || ''}`, p.answers, p.marking, `Q${start}–Q${end} in the paper`, null,
-        { file: `Answer key ${p.subject} ${p.combinedCode || ''}`, sheets: [{ name: p.subject, subject: p.subject, answers: p.answers, marking: p.marking }] });
+    // a key downloaded as 1 2 3 4 is shown as A B C D (the way the paper's key reads it)
+    const vals = Object.values(p.answers || {}).map(v => String(v).trim());
+    const digitsOnly = vals.length && vals.every(v => /^[1-4]$/.test(v));
+    const shown = {}; Object.keys(p.answers || {}).forEach(q => { const v = String(p.answers[q]).trim().toUpperCase(); shown[q] = digitsOnly ? 'ABCD'[+v - 1] : v; });
+    axShowKey(p.subject + ' · ' + (p.combinedCode || ''), `Version ${p.version || 1} · ${p.uploadedBy || ''}`, shown, p.marking, `Q${start}–Q${end} in the paper`, null,
+        { file: `Answer key ${p.subject} ${p.combinedCode || ''}`, sheets: [{ name: p.subject, subject: p.subject, answers: shown, marking: p.marking }] },
+        async (changes) => {
+            const r = await MinervaParts.editPartKey(p, changes, axWho());
+            try { await PaperPublish.log(db, { action: 'key-edit', kind: 'part', date: p.date, code: p.combinedCode || '', fileName: (p.subject || '') + ' part (teacher upload)', subject: p.subject, paperGroupId: p.paperGroupId || '', note: Object.keys(changes).map(q => `Q${q}→${changes[q]}`).join(', ') }); } catch (e) {}
+            return `✅ Saved. ${r.handKey ? 'The whole-paper key (edited by hand) is corrected too. ' : ''}The paper key is remade for every section in about a minute.`;
+        });
 }
 function renderMasterUploadGroups() {
     window._mdPartList = [];

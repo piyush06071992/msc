@@ -400,6 +400,51 @@
         return until;
     }
 
+    // the whole-paper key of x's paper group, when edited by hand: the same questions corrected there (true = patched)
+    async function patchHandKey(x, changed, answers, by) {
+        const pgId = x.paperGroupId || pgIdOf(x.date, x.groupKey), L = seriesOf(x.series);
+        let off = 0;     // where the part's numbers sit in the whole paper, as the server joins them
+        try { const b = await DB().collection('paper_builds').doc(pgId).get(); const row = ((b.exists && b.data().order) || []).find(o => norm(o.subject) === norm(x.subject));
+              if (row && row.start > 0) off = row.start - (Number(x.start) || row.start); } catch (e) {}
+        const kref = DB().collection('exam_answer_keys').doc(L === 'A' ? pgId : pgId + '__S' + L), k = await kref.get();
+        if (!k.exists || k.data().source === 'parts') return false;      // joined from parts: the server remakes it
+        const a = JSON.parse(JSON.stringify(k.data().answers || {})), first = Object.keys(a)[0], nested = first !== undefined && isNaN(parseInt(first, 10));
+        changed.forEach(q => {
+            const pq = String(q + off);
+            if (!nested) { a[pq] = answers[q]; return; }
+            const box = Object.keys(a).find(s => a[s] && a[s][pq] !== undefined) || Object.keys(a).find(s => norm(s) === norm(x.subject)) || norm(x.subject);
+            (a[box] = a[box] || {})[pq] = answers[q];
+        });
+        await kref.set({ answers: a, updatedAt: Date.now(), updatedBy: by + ' · ' + norm(x.subject) + ' part key' }, { merge: true });   // before the part: the rebuild copies this key to every branch
+        return true;
+    }
+    // admin: correct answers of an uploaded part from the 🔑 Key window. edits = { ownQ: 'A' | '12' } (the part's own numbers).
+    // The part is saved with the new answers → the server joins the paper again and remakes the combined key.
+    // A combined key edited by hand (not "joined from parts") is never remade by the server, so the same questions
+    // are corrected in it here too: the whole-paper key always matches the part.
+    async function editPartKey(p, edits, who) {
+        const fv = g.firebase.firestore.FieldValue, by = ((who && (who.name || who.email)) || 'Admin') + ' (admin)';
+        const clean = (v) => { v = String(v == null ? '' : v).toUpperCase().trim(); return /^\d+$/.test(v) ? String(parseInt(v, 10)) : v; };
+        const old = p.answers || {}, vals = Object.values(old).map(clean);
+        const digitsOnly = vals.length && vals.every(v => /^[1-4]$/.test(v));      // key downloaded as 1 2 3 4 = A B C D
+        const answers = {};
+        Object.keys(old).forEach(q => { const v = clean(old[q]); answers[q] = digitsOnly ? 'ABCD'[+v - 1] : v; });
+        const changed = [];
+        Object.keys(edits || {}).forEach(q => { const v = clean(edits[q]); if (v && v !== answers[q]) { answers[q] = v; changed.push(+q); } });
+        if (!changed.length) return { changed: [] };
+        // a part used here as a copy of another paper's upload: the correction goes to that upload (the copies follow it)
+        let src = null;
+        if (p.copiedFrom) try { const d = await DB().collection('paper_parts').doc(p.copiedFrom).get(); if (d.exists) src = { id: d.id, ...d.data() }; } catch (e) {}
+        let handKey = false;
+        for (const x of [p, src].filter(Boolean)) if (await patchHandKey(x, changed, answers, by)) handKey = true;
+        await DB().collection('paper_parts').doc(src ? src.id : partId(p.date, p.groupKey, p.subject, p.series)).set({ answers, keyEditedAt: Date.now(),
+            history: fv.arrayUnion({ at: Date.now(), by, keyEdited: changed.map(q => `Q${q}: ${(digitsOnly ? 'ABCD'[+clean(old[q]) - 1] : clean(old[q])) || '–'}→${answers[q]}`).join(', '), version: p.version || 1 }) }, { merge: true });
+        // the copy used in this paper follows its source at the next join: ask for that join now
+        if (src) await DB().collection('paper_parts').doc(partId(p.date, p.groupKey, p.subject, p.series)).set({ rebuildRequestedAt: Date.now() }, { merge: true });
+        p.answers = answers;
+        return { changed, handKey, shared: !!src };
+    }
+
     // the joined paper's state in words: the same text on Exam Mapping, Manage Uploads and the teacher card
     // b = paper_builds doc (or null), uploaded = number of parts uploaded
     function buildStatus(b, uploaded) {
@@ -463,5 +508,5 @@
         return true;
     }
 
-    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
