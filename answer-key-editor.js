@@ -114,6 +114,7 @@
                             <label>★ Bonus if attempted<input id="ak-bonus-att" oninput="akRefresh()" placeholder="e.g. 7" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
                             <label>⨯ Drop (no marks, not in total)<input id="ak-drop" oninput="akRefresh()" placeholder="e.g. 30" class="mt-1 w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold"></label>
                         </div>
+                        <div id="ak-bonus-pick" class="border border-slate-200 rounded-xl p-2 bg-slate-50/60"></div>
                     </div>
                     <div class="space-y-2">
                         <p class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Choice questions <span class="normal-case tracking-normal font-bold text-slate-400">(e.g. Q21–30: attempt any 6 — printed on the OMR sheet)</span></p>
@@ -786,8 +787,38 @@ function akCompute() {
     if (nB || nD) warnings.push(`${nB ? nB + ' bonus question(s)' : ''}${nB && nD ? ' · ' : ''}${nD ? nD + ' dropped question(s)' : ''} — applied to every student's result.`);
     return { total, questions, answers, bonusConfig, choiceRules, errors: [...new Set(errors)], warnings, mcqLabels: legacy ? '1234' : 'ABCD', numericDigits: nd || 1, marking, subjectRanges, structure };
 }
+// ---- tick questions for bonus / drop: subject first, then the question (writes into the three boxes above) ----
+let akPickMode = 'ALL', akPickSub = 0;
+const AK_PICK = { ALL: { lab: '★ Bonus to everyone', box: 'ak-bonus-all', on: 'bg-emerald-600 text-white border-emerald-700' },
+    ATTEMPTED: { lab: '★ Bonus if attempted', box: 'ak-bonus-att', on: 'bg-sky-600 text-white border-sky-700' },
+    DROP: { lab: '⨯ Drop', box: 'ak-drop', on: 'bg-rose-600 text-white border-rose-700' } };
+function akRenderBonusPick(c) {
+    const el = document.getElementById('ak-bonus-pick'); if (!el) return;
+    if (!c.total) { el.innerHTML = ''; return; }
+    const subs = (akSubjRows.length ? akSubjRows : [{ subject: 'ALL QUESTIONS', from: 1, to: c.total }]).filter(r => +r.to >= +r.from);
+    if (akPickSub >= subs.length) akPickSub = 0;
+    const cur = subs[akPickSub] || { from: 1, to: c.total }, bc = c.bonusConfig || {}, ro = !!window._akReadOnly;
+    const nOf = (r) => { let n = 0; for (let q = +r.from; q <= +r.to; q++) if (bc[q]) n++; return n; };
+    const qs = []; for (let q = +cur.from; q <= Math.min(+cur.to, c.total); q++) qs.push(q);
+    el.innerHTML = `<div class="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">Or tick the questions: 1. subject · 2. what to give · 3. tap the question (tap again to undo)</div>
+        <div class="flex flex-wrap gap-1 mb-1.5">${subs.map((r, i) => `<button type="button" onclick="akPickSub=${i};akRefresh()" class="px-2.5 py-1 rounded-lg border text-[10px] font-black uppercase ${i === akPickSub ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-700 border-slate-300'}">${akEsc(r.subject)} <span class="opacity-70">Q${r.from}–${r.to}</span>${nOf(r) ? ` · ${nOf(r)}` : ''}</button>`).join('')}</div>
+        <div class="flex flex-wrap gap-1 mb-2">${Object.entries(AK_PICK).map(([k, v]) => `<button type="button" onclick="akPickMode='${k}';akRefresh()" class="px-2.5 py-1 rounded-lg border text-[10px] font-black ${akPickMode === k ? v.on : 'bg-white text-slate-700 border-slate-300'}">${v.lab}</button>`).join('')}</div>
+        <div class="grid grid-cols-6 sm:grid-cols-10 gap-1">${qs.map(q => { const r = bc[q], a = (c.answers || {})[q];
+            return `<button type="button" ${ro ? 'disabled' : ''} onclick="akPickQ(${q})" title="${r ? AK_PICK[r].lab : 'normal'}" class="rounded-lg border py-1 leading-tight ${r ? AK_PICK[r].on : 'bg-white border-slate-300 text-slate-800 hover:bg-amber-50'}">
+                <div class="text-[11px] font-black">${r === 'DROP' ? '<s>' + q + '</s>' : q}</div><div class="text-[9px] font-bold ${r ? 'opacity-80' : 'text-slate-400'}">${akEsc(a == null ? '–' : a)}</div></button>`; }).join('')}</div>`;
+}
+function akPickQ(q) {
+    if (window._akReadOnly) return;
+    const lists = {}; Object.entries(AK_PICK).forEach(([k, v]) => { lists[k] = [...akParseRanges((document.getElementById(v.box) || {}).value || '')].filter(x => x !== q); });
+    const was = Object.entries(AK_PICK).find(([k, v]) => akParseRanges((document.getElementById(v.box) || {}).value || '').has(q));
+    if (!was || was[0] !== akPickMode) lists[akPickMode].push(q);          // same choice again = back to normal
+    Object.entries(AK_PICK).forEach(([k, v]) => { const e = document.getElementById(v.box); if (e) e.value = akCompactRanges(lists[k].sort((a, b) => a - b)); });
+    akRefresh();
+}
+
 function akRefresh() {
     const c = akCompute();
+    try { akRenderBonusPick(c); } catch (e) { console.warn('bonus picker', e); }
     const nMcq = c.questions.filter(q => q.type === 'MCQ').length, nNum = c.questions.length - nMcq;
     const posOf = (q) => { const s = c.structure.find(x => q >= x.start && q <= x.end); return s ? +s.correctMarks : 0; };
     let maxMarks = c.structure.reduce((a, s) => { let m = 0; for (let q = s.start; q <= s.end; q++) if ((c.bonusConfig || {})[q] !== 'DROP') m += s.correctMarks; return a + m; }, 0);
