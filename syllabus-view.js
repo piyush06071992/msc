@@ -37,7 +37,7 @@
         let html = '';
         bySubject.forEach((items, subject) => {
             const groups = new Map();      // same syllabus → one block
-            items.forEach(it => { const k = norm(it.text); if (!groups.has(k)) groups.set(k, { text: it.text, labels: [] }); groups.get(k).labels.push(it.label); });
+            items.forEach(it => { const k = norm(it.text); if (!groups.has(k)) groups.set(k, { text: it.text, labels: [] }); groups.get(k).labels.push(it.label + (k && it.by ? ' · ✍ ' + it.by : '')); });   // who filled it, per section
             const set = [...groups.entries()].filter(([k]) => k), unset = groups.get('');
             const differs = set.length > 1;
             html += `<div style="margin-bottom:16px">
