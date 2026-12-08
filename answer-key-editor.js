@@ -794,9 +794,10 @@ async function akFindPaperGroups() {
     try {
         const snap = await db.collection('admin_paper_groups').where('date', '==', date).get();
         // a coordinator's upload (paper code) belongs to its own paper group(s) only — e.g. an optional subject's paper
+        // (a coordinator's FULL PAPER upload, an optional subject's paper, an extra paper): its paper code IS the link
         if (g.sharedGroupCode) {
             const own = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => !pg.superseded).filter(pg => n(pg.combinedCode) === n(g.sharedGroupCode));
-            if (own.some(pg => pg.optionalSubject && !pg.isExtra)) return own;
+            if (own.length) return own;
         }
         return snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(pg => !pg.superseded).filter(pg => {
             // an optional-subject paper (own PDF, e.g. PCM + P.ED) is linked only through its own paper code
@@ -810,7 +811,8 @@ async function akFindPaperGroups() {
             }
             const keys = (pg.sectionKeys || []).map(k => String(k).split('|').map(n).join('|'));
             const subs = (pg.subjects || []).map(n);
-            return want.some(w => keys.includes(w.key) && (!subs.length || subs.includes(w.sub)));
+            // a FULL PAPER upload covers every subject of its sections' paper group
+            return want.some(w => keys.includes(w.key) && (!subs.length || w.sub === 'FULLPAPER' || subs.includes(w.sub)));
         });
     } catch (e) { console.warn(e); return []; }
 }
