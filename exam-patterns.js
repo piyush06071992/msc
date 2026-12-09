@@ -22,19 +22,8 @@
 
     // ---------- ready-made starting points (every field can be changed) ----------
     const sec = (name, type, count, extra) => Object.assign({ name, type, count, attempt: 0, paragraph: false, marks: { ...TYPES[type].marks } }, TYPES[type].digits ? { digits: TYPES[type].digits } : {}, TYPES[type].decimals ? { decimals: TYPES[type].decimals } : {}, TYPES[type].rows ? { rows: TYPES[type].rows, cols: TYPES[type].cols } : {}, extra || {});
-    const PCM = ['Physics', 'Chemistry', 'Mathematics'];
-    const PRESETS = {
-        BLANK: { label: 'Blank', make: () => ({ name: '', style: 'OBJECTIVE', duration: 180, numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', 10)] }] }) },
-        JEE_MAIN: { label: 'JEE Main', make: () => ({ name: 'JEE Main', style: 'OBJECTIVE', duration: 180, numbering: 'CONTINUOUS',
-            instructions: 'Section A: single correct, +4 for correct, −1 for wrong.\nSection B: numerical answers, +4 for correct, −1 for wrong.\nNo marks are deducted for unattempted questions.',
-            subjects: PCM.map(n => ({ name: n, sections: [sec('Section A', 'SINGLE', 20), sec('Section B', 'INTEGER', 5, { marks: { correct: 4, wrong: 1 } })] })) }) },
-        JEE_ADV: { label: 'JEE Advanced', make: () => ({ name: 'JEE Advanced', style: 'OBJECTIVE', duration: 180, numbering: 'PER_SUBJECT',
-            instructions: 'Section 1: single correct, +3 / −1.\nSection 2: one or more correct, +4 if all correct options are chosen, +1 for each correct option chosen when no wrong option is chosen, −2 otherwise.\nSection 3: numerical answer (decimal, 2 places), +4 / 0.\nSection 4: matching lists, single correct, +3 / −1.',
-            subjects: PCM.map(n => ({ name: n, sections: [sec('Section 1', 'SINGLE', 4, { marks: { correct: 3, wrong: 1 } }), sec('Section 2', 'MULTI', 3), sec('Section 3', 'DECIMAL', 6), sec('Section 4', 'SINGLE', 4, { name: 'Section 4 (matching lists)', marks: { correct: 3, wrong: 1 } })] })) }) },
-        NEET: { label: 'NEET', make: () => ({ name: 'NEET', style: 'OBJECTIVE', duration: 180, numbering: 'CONTINUOUS',
-            instructions: 'All questions single correct: +4 for correct, −1 for wrong.',
-            subjects: ['Physics', 'Chemistry', 'Botany', 'Zoology'].map(n => ({ name: n, sections: [sec('Section A', 'SINGLE', 45)] })) }) }
-    };
+    // a new pattern starts empty: the admin defines every subject, section and mark
+    const blank = () => ({ name: '', style: 'OBJECTIVE', duration: '', numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', '')] }] });
 
     // ---------- reading, saving ----------
     async function list() {
@@ -70,7 +59,7 @@
         return {
             name: String(p.name || '').trim().replace(/\s+/g, ' ').slice(0, 80),
             style: ['OBJECTIVE', 'SUBJECTIVE', 'MIXED'].includes(p.style) ? p.style : 'OBJECTIVE',
-            duration: int(p.duration, 180),
+            duration: int(p.duration, 0),
             numbering: p.numbering === 'PER_SUBJECT' ? 'PER_SUBJECT' : 'CONTINUOUS',
             instructions: String(p.instructions || '').slice(0, 4000),
             subjects: (p.subjects || []).map(s => ({
@@ -92,6 +81,7 @@
         const out = [];
         if (!p.name) out.push('Give the pattern a name.');
         else if (all.some(x => x.id !== id && !x.archived && String(x.name).toLowerCase() === p.name.toLowerCase())) out.push(`A pattern called "${p.name}" already exists.`);
+        if (!p.duration) out.push('Enter the duration in minutes.');
         if (!p.subjects.length) out.push('Add at least one subject.');
         const seen = new Set();
         p.subjects.forEach((s, i) => {
@@ -151,14 +141,6 @@
     const STYLE = { OBJECTIVE: 'Objective', SUBJECTIVE: 'Subjective', MIXED: 'Mixed' };
     let opts = { canEdit: false, who: null };
     let subjectList = null;            // departments ticked for some section in Manage Classes (opts.subjects() gives them)
-    const ALIAS = { MATHEMATICS: ['MATHS', 'MATH'], MATHS: ['MATHEMATICS', 'MATH'], BIOLOGY: ['BIO'], BOTANY: ['BIOLOGY'], ZOOLOGY: ['BIOLOGY'] };
-    // a ready-made pattern's subject ("Mathematics") → the department of that name in the list ("MATHS"), or '' to choose
-    function matchSubject(name) {
-        if (!subjectList) return name;
-        const u = String(name || '').toUpperCase().trim(); if (!u) return '';
-        const hit = subjectList.find(x => x.toUpperCase() === u) || subjectList.find(x => (ALIAS[u] || []).includes(x.toUpperCase()));
-        return hit || '';
-    }
 
     function shell(id, inner, wide) {
         const old = document.getElementById(id); if (old) old.remove();
@@ -200,15 +182,12 @@
         };
         const body = m.querySelector('#xp-body');
         body.innerHTML = `
-            ${opts.canEdit ? `<div class="mb-4 bg-indigo-50 border border-indigo-100 rounded-2xl p-3">
-              <div class="text-[11px] font-black uppercase tracking-widest text-indigo-700 mb-2">➕ New pattern, starting from</div>
-              <div class="flex flex-wrap gap-2">${Object.keys(PRESETS).map(k => `<button type="button" data-new="${k}" class="px-3 py-2 rounded-xl bg-white border-2 border-indigo-200 hover:border-indigo-500 text-indigo-800 text-xs font-black">${PRESETS[k].label}</button>`).join('')}</div>
-              <div class="text-[10px] font-bold text-indigo-600 mt-1.5">Every name, subject, section and mark can be changed after choosing.</div></div>` : ''}
+            ${opts.canEdit ? `<button type="button" data-new class="mb-4 w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-black uppercase tracking-widest">➕ New pattern</button>` : ''}
             <div class="grid gap-3">${live.map(card).join('') || '<div class="text-slate-400 font-bold">No patterns yet.</div>'}</div>
             ${old.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🗄 Archived (${old.length})</summary><div class="grid gap-3 mt-2">${old.map(card).join('')}</div></details>` : ''}
             ${log.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🕘 Change history (${log.length})</summary>
               <div class="mt-2 space-y-1.5">${log.slice(0, 100).map(l => `<div class="text-[11px] font-bold text-slate-600 border-l-4 border-slate-200 pl-2"><b class="text-slate-800">${esc(l.name)}</b> · ${esc(l.action)} · ${fdt(l.at)} · ${esc(l.by)}<br><span class="text-slate-500">${(l.changes || []).map(esc).join('<br>')}</span></div>`).join('')}</div></details>` : ''}`;
-        body.querySelectorAll('[data-new]').forEach(b => b.onclick = () => { const p = PRESETS[b.dataset.new].make(); const seen = new Set(); p.subjects.forEach(s => { s.name = matchSubject(s.name); if (s.name && seen.has(s.name)) s.name = ''; if (s.name) seen.add(s.name); }); editor(null, p); });
+        body.querySelectorAll('[data-new]').forEach(b => b.onclick = () => editor(null, blank()));
         body.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { const p = all.find(x => x.id === b.dataset.edit); editor(p.id, JSON.parse(JSON.stringify(p))); });
         body.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => { const p = JSON.parse(JSON.stringify(all.find(x => x.id === b.dataset.copy))); p.name = p.name + ' (copy)'; editor(null, p); });
         body.querySelectorAll('[data-view]').forEach(b => b.onclick = () => view(all.find(x => x.id === b.dataset.view)));
@@ -280,7 +259,7 @@
         const draw = () => {
             form.innerHTML = `
               <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Pattern name<input id="xp-name" value="${esc(p.name)}" maxlength="80" placeholder="e.g. JEE Main – Foundation" class="${inp} w-full block mt-0.5"></label>
+                <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Pattern name<input id="xp-name" value="${esc(p.name)}" maxlength="80" placeholder="e.g. Foundation weekly test" class="${inp} w-full block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Paper style<select id="xp-style" class="${inp} w-full block mt-0.5">${Object.keys(STYLE).map(k => `<option value="${k}" ${p.style === k ? 'selected' : ''}>${STYLE[k]}</option>`).join('')}</select></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Duration (minutes)<input id="xp-dur" type="number" min="0" value="${p.duration}" class="${inp} w-full block mt-0.5"></label>
                 <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Question numbers<select id="xp-numb" class="${inp} w-full block mt-0.5">
@@ -340,12 +319,12 @@
                 if (el.value === 'SUBJECTIVE' && p.style === 'OBJECTIVE') p.style = 'MIXED';
                 draw();
             });
-            form.querySelectorAll('[data-xadd]').forEach(b => b.onclick = () => { const s = p.subjects[+b.dataset.xadd]; s.sections.push(sec('Section ' + String.fromCharCode(65 + s.sections.length), (s.sections[s.sections.length - 1] || {}).type || 'SINGLE', 5)); draw(); });
+            form.querySelectorAll('[data-xadd]').forEach(b => b.onclick = () => { const s = p.subjects[+b.dataset.xadd]; s.sections.push(sec('Section ' + String.fromCharCode(65 + s.sections.length), (s.sections[s.sections.length - 1] || {}).type || 'SINGLE', '')); draw(); });
             form.querySelectorAll('[data-xdel]').forEach(b => b.onclick = () => { const [si, i] = b.dataset.xdel.split(':').map(Number); p.subjects[si].sections.splice(i, 1); draw(); });
             form.querySelectorAll('[data-sdel]').forEach(b => b.onclick = () => { const si = +b.dataset.sdel; if (!confirm(`Remove ${p.subjects[si].name || 'this subject'} and its sections?`)) return; p.subjects.splice(si, 1); draw(); });
             form.querySelectorAll('[data-sup]').forEach(b => b.onclick = () => { const si = +b.dataset.sup; [p.subjects[si - 1], p.subjects[si]] = [p.subjects[si], p.subjects[si - 1]]; draw(); });
             form.querySelectorAll('[data-sdown]').forEach(b => b.onclick = () => { const si = +b.dataset.sdown; [p.subjects[si + 1], p.subjects[si]] = [p.subjects[si], p.subjects[si + 1]]; draw(); });
-            form.querySelector('#xp-sadd').onclick = () => { const last = p.subjects[p.subjects.length - 1]; p.subjects.push({ name: '', sections: last ? JSON.parse(JSON.stringify(last.sections)) : [sec('Section A', 'SINGLE', 10)] }); draw(); };
+            form.querySelector('#xp-sadd').onclick = () => { const last = p.subjects[p.subjects.length - 1]; p.subjects.push({ name: '', sections: last ? JSON.parse(JSON.stringify(last.sections)) : [sec('Section A', 'SINGLE', '')] }); draw(); };
         };
         m.querySelector('#xp-save').onclick = async () => {
             if (!opts.canEdit) return alert('Only the admin can change exam patterns.');
@@ -362,5 +341,5 @@
         draw();
     }
 
-    g.MinervaPatterns = { TYPES, PRESETS, list, get, totals, numbers, clean, problems, describeChanges, open };
+    g.MinervaPatterns = { TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
 })(window);
