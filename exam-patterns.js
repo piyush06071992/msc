@@ -95,7 +95,7 @@
         if (!p.subjects.length) out.push('Add at least one subject.');
         const seen = new Set();
         p.subjects.forEach((s, i) => {
-            if (!s.name) out.push(`Subject ${i + 1} has no name.`);
+            if (!s.name) out.push(`Subject ${i + 1}: choose a subject.`);
             else if (seen.has(s.name.toLowerCase())) out.push(`${s.name} is listed twice.`); else seen.add(s.name.toLowerCase());
             if (!s.sections.length) out.push(`${s.name || 'Subject ' + (i + 1)}: add at least one section.`);
             s.sections.forEach((x, j) => { if (!x.count) out.push(`${s.name || 'Subject ' + (i + 1)} · ${x.name || 'section ' + (j + 1)}: number of questions is 0.`); });
@@ -150,6 +150,15 @@
     const fdt = (t) => t ? new Date(t).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
     const STYLE = { OBJECTIVE: 'Objective', SUBJECTIVE: 'Subjective', MIXED: 'Mixed' };
     let opts = { canEdit: false, who: null };
+    let subjectList = null;            // departments ticked for some section in Manage Classes (opts.subjects() gives them)
+    const ALIAS = { MATHEMATICS: ['MATHS', 'MATH'], MATHS: ['MATHEMATICS', 'MATH'], BIOLOGY: ['BIO'], BOTANY: ['BIOLOGY'], ZOOLOGY: ['BIOLOGY'] };
+    // a ready-made pattern's subject ("Mathematics") → the department of that name in the list ("MATHS"), or '' to choose
+    function matchSubject(name) {
+        if (!subjectList) return name;
+        const u = String(name || '').toUpperCase().trim(); if (!u) return '';
+        const hit = subjectList.find(x => x.toUpperCase() === u) || subjectList.find(x => (ALIAS[u] || []).includes(x.toUpperCase()));
+        return hit || '';
+    }
 
     function shell(id, inner, wide) {
         const old = document.getElementById(id); if (old) old.remove();
@@ -161,6 +170,8 @@
 
     async function open(o) {
         opts = Object.assign({ canEdit: false, who: null }, o || {});
+        if (typeof opts.subjects === 'function') { try { subjectList = (await opts.subjects()) || null; } catch (e) { console.warn('subjects', e); subjectList = null; } }
+        else if (Array.isArray(opts.subjects)) subjectList = opts.subjects;
         const m = shell('xp-list', `<div class="p-5 border-b border-slate-100 flex items-start justify-between gap-3">
               <div><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600">All branches · ${opts.canEdit ? 'admin' : 'view only'}</div>
               <h3 class="text-xl font-black text-slate-900">📐 Exam Patterns</h3>
@@ -197,7 +208,7 @@
             ${old.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🗄 Archived (${old.length})</summary><div class="grid gap-3 mt-2">${old.map(card).join('')}</div></details>` : ''}
             ${log.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🕘 Change history (${log.length})</summary>
               <div class="mt-2 space-y-1.5">${log.slice(0, 100).map(l => `<div class="text-[11px] font-bold text-slate-600 border-l-4 border-slate-200 pl-2"><b class="text-slate-800">${esc(l.name)}</b> · ${esc(l.action)} · ${fdt(l.at)} · ${esc(l.by)}<br><span class="text-slate-500">${(l.changes || []).map(esc).join('<br>')}</span></div>`).join('')}</div></details>` : ''}`;
-        body.querySelectorAll('[data-new]').forEach(b => b.onclick = () => editor(null, PRESETS[b.dataset.new].make()));
+        body.querySelectorAll('[data-new]').forEach(b => b.onclick = () => { const p = PRESETS[b.dataset.new].make(); const seen = new Set(); p.subjects.forEach(s => { s.name = matchSubject(s.name); if (s.name && seen.has(s.name)) s.name = ''; if (s.name) seen.add(s.name); }); editor(null, p); });
         body.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { const p = all.find(x => x.id === b.dataset.edit); editor(p.id, JSON.parse(JSON.stringify(p))); });
         body.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => { const p = JSON.parse(JSON.stringify(all.find(x => x.id === b.dataset.copy))); p.name = p.name + ' (copy)'; editor(null, p); });
         body.querySelectorAll('[data-view]').forEach(b => b.onclick = () => view(all.find(x => x.id === b.dataset.view)));
@@ -280,7 +291,10 @@
                 <div class="border-2 border-slate-200 rounded-2xl overflow-hidden">
                   <div class="bg-slate-50 p-3 flex flex-wrap items-center gap-2">
                     <span class="w-7 h-7 rounded-lg bg-indigo-600 text-white font-black text-xs flex items-center justify-center">${si + 1}</span>
-                    <input value="${esc(s.name)}" data-sname="${si}" placeholder="Subject name" maxlength="60" class="${inp} flex-1 min-w-[10rem]">
+                    ${subjectList ? `<select data-sname="${si}" class="${inp} flex-1 min-w-[10rem] ${s.name ? '' : 'border-amber-400'}"><option value="">— choose subject —</option>
+                      ${(subjectList.some(x => x === s.name) || !s.name ? [] : [s.name]).map(x => `<option value="${esc(x)}" selected>${esc(x)} (not in any section now)</option>`).join('')}
+                      ${subjectList.map(x => { const used = p.subjects.some((o, oi) => oi !== si && o.name === x); return `<option value="${esc(x)}" ${s.name === x ? 'selected' : ''} ${used ? 'disabled' : ''}>${esc(x)}${used ? ' (already added)' : ''}</option>`; }).join('')}</select>`
+                    : `<input value="${esc(s.name)}" data-sname="${si}" placeholder="Subject name" maxlength="60" class="${inp} flex-1 min-w-[10rem]">`}
                     <button type="button" data-sup="${si}" ${si ? '' : 'disabled'} class="w-8 h-8 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move up">↑</button>
                     <button type="button" data-sdown="${si}" ${si < p.subjects.length - 1 ? '' : 'disabled'} class="w-8 h-8 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move down">↓</button>
                     <button type="button" data-sdel="${si}" class="px-2.5 h-8 rounded-lg bg-rose-50 text-rose-700 text-[11px] font-black">✕ Remove subject</button>
@@ -316,7 +330,7 @@
             form.querySelector('#xp-dur').oninput = (e) => { p.duration = e.target.value; summary(); };
             form.querySelector('#xp-numb').onchange = (e) => { p.numbering = e.target.value; summary(); };
             form.querySelector('#xp-ins').oninput = (e) => { p.instructions = e.target.value; };
-            form.querySelectorAll('[data-sname]').forEach(el => el.oninput = () => { p.subjects[+el.dataset.sname].name = el.value; });
+            form.querySelectorAll('[data-sname]').forEach(el => { if (el.tagName === 'SELECT') el.onchange = () => { p.subjects[+el.dataset.sname].name = el.value; draw(); }; else el.oninput = () => { p.subjects[+el.dataset.sname].name = el.value; }; });
             form.querySelectorAll('[data-f]').forEach(el => el.oninput = () => { const { x, f } = at(el.dataset.f); x[f] = el.value; summary(); });
             form.querySelectorAll('[data-fb]').forEach(el => el.onchange = () => { const { x, f } = at(el.dataset.fb); x[f] = el.checked; if (f === 'perRow') draw(); else summary(); });
             form.querySelectorAll('[data-mark]').forEach(el => el.oninput = () => { const [si, i, k] = el.dataset.mark.split(':'); p.subjects[+si].sections[+i].marks[k] = el.value; summary(); });
