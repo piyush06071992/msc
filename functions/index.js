@@ -1020,18 +1020,32 @@ exports.adminAccess = onRequest({
 // (see parts-build.js). Rebuilt when a part, the admin's pattern or the paper group changes.
 // ============================================================================
 const partsBuild = require("./parts-build");
-const partsOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "2GiB", timeoutSeconds: 540, retry: false });
+// concurrency 1: every join gets its own machine (2 GiB each). Many uploads at once (deadline day) then start more
+// machines instead of sharing one machine's memory, which could run out and stop all its joins together.
+const partsOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "2GiB", timeoutSeconds: 540, retry: false, concurrency: 1, maxInstances: 40 });
 // ONE PAPER GROUP PER RUN, NEVER LEFT HALF-DONE:
 //   the build marks paper_builds.buildingAt first (the pages show "⏳ Joining…"); a run killed by a timeout or a crash
 //   never clears it, so the watchdog below (every 5 minutes) asks for the build again, up to BUILD_TRIES times.
 //   An error is retried the same way. Other papers that share an upload get their own run (paper_build_requests).
 const BUILD_TRIES = 3, BUILD_STALE = 9 * 60 * 1000;
+// the teachers' own uploads of a paper (not the builder's copies): changes while a join runs are seen by comparing this
+const partsPrint = async (date, groupKey) => {
+    const snap = await admin.firestore().collection("paper_parts").where("date", "==", date).where("groupKey", "==", groupKey).get();
+    return snap.docs.filter((d) => !d.data().copiedFrom).map((d) => { const x = d.data(); return `${d.id}:${x.version || 0}@${x.storagePath || ""}@${x.keyEditedAt || 0}@${x.deletedAt || 0}`; }).sort().join("|");
+};
 const rebuildParts = async (date, groupKey, retry) => {
     if (!date || !groupKey) return;
     const ref = admin.firestore().collection("paper_builds").doc(partsBuild.pgIdOf(date, groupKey));
     const stamp = Date.now();
+    let before = null;
+    try { before = await partsPrint(date, groupKey); } catch (e) { console.error("parts print", e); }
     await ref.set({ date, groupKey, buildingAt: stamp, buildTries: retry ? admin.firestore.FieldValue.increment(1) : 0 }, { merge: true });
-    try { await partsBuild.buildGroup(admin, date, groupKey); }
+    try {
+        await partsBuild.buildGroup(admin, date, groupKey);
+        // two teachers of one paper uploading in the same minute: a join that started before the second upload can
+        // finish after the join made for it and publish the older paper. A part that changed during this run → join again.
+        if (before !== null && (await partsPrint(date, groupKey)) !== before) await requestBuild(date, groupKey, "a part changed while joining");
+    }
     catch (e) {
         console.error("parts build", date, groupKey, e);
         await ref.set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now(), errorAt: Date.now() }, { merge: true });
