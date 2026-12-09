@@ -155,6 +155,16 @@
         return { lastDay: last, locked: today > last, daysLeft: left, settings: s };
     }
 
+    // teachers correct their own answers (not the paper) from the upload deadline until the end of the first
+    // working day after the exam; after that only the exam office (Exam Manager page) can
+    async function keyFixInfo(examDateIso) {
+        const [s, hol] = await Promise.all([getSettings(), holidays()]);
+        const d = new Date(examDateIso + 'T00:00:00');
+        for (let guard = 0; guard < 60; guard++) { d.setDate(d.getDate() + 1); if (isWorkingDay(iso(d), hol, s.skipSundays)) break; }
+        const lastDay = iso(d), today = iso(new Date());
+        return { lastDay, open: today <= lastDay };
+    }
+
     // ---------- reading an uploaded part (website PDF "Question paper + Answer key") ----------
     const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
     let pdfjsReady = null;
@@ -426,7 +436,7 @@
     // A combined key edited by hand (not "joined from parts") is never remade by the server, so the same questions
     // are corrected in it here too: the whole-paper key always matches the part.
     async function editPartKey(p, edits, who) {
-        const fv = g.firebase.firestore.FieldValue, by = ((who && (who.name || who.email)) || 'Admin') + ' (admin)';
+        const fv = g.firebase.firestore.FieldValue, by = ((who && (who.name || who.email)) || 'Admin') + ' (' + ((who && who.role) || 'admin') + ')';
         const clean = (v) => { v = String(v == null ? '' : v).toUpperCase().trim(); return /^\d+$/.test(v) ? String(parseInt(v, 10)) : v; };
         const old = p.answers || {}, vals = Object.values(old).map(clean);
         const digitsOnly = vals.length && vals.every(v => /^[1-4]$/.test(v));      // key downloaded as 1 2 3 4 = A B C D
@@ -439,7 +449,9 @@
         let src = null;
         if (p.copiedFrom) try { const d = await DB().collection('paper_parts').doc(p.copiedFrom).get(); if (d.exists) src = { id: d.id, ...d.data() }; } catch (e) {}
         let handKey = false;
-        for (const x of [p, src].filter(Boolean)) if (await patchHandKey(x, changed, answers, by)) handKey = true;
+        // the whole-paper key at once (the server join does the same a minute later; a teacher without the right to
+        // write keys only waits for that join)
+        for (const x of [p, src].filter(Boolean)) { try { if (await patchHandKey(x, changed, answers, by)) handKey = true; } catch (e) { if (!(who && who.role === 'teacher')) throw e; } }
         await DB().collection('paper_parts').doc(src ? src.id : partId(p.date, p.groupKey, p.subject, p.series)).set({ answers, keyEditedAt: Date.now(),
             history: fv.arrayUnion({ at: Date.now(), by, keyEdited: changed.map(q => `Q${q}: ${(digitsOnly ? 'ABCD'[+clean(old[q]) - 1] : clean(old[q])) || '–'}→${answers[q]}`).join(', '), version: p.version || 1 }) }, { merge: true });
         // the copy used in this paper follows its source at the next join: ask for that join now
@@ -517,5 +529,5 @@
         return true;
     }
 
-    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);

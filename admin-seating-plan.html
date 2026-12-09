@@ -3635,7 +3635,7 @@ function omrSeatOrder(a, b) {
     const x = m(a), y = m(b); return x[0] - y[0] || x[1] - y[1] || a.localeCompare(b);
 }
 // seats -> sheets. Returns { sheets, problems, useOld }
-async function omrBuildSheets(seatIds, date) {
+async function omrBuildSheets(seatIds, date, named) {      // named: one sheet per seat with name, roll and QR
     // every print reads the answer keys again: a key changed after this page was opened (digits, answers…) is used at once
     Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);
     const problems = [], plan = [], warnings = [];
@@ -3696,6 +3696,27 @@ async function omrBuildSheets(seatIds, date) {
         }
         bundles.get(bk).count++;
     });
+    if (named) {
+        // WITH NAMES: one sheet per student in seat order: name, roll no, seat, date and the QR (paper + roll) printed
+        const codes = {};
+        try { (await db.collection('admin_paper_groups').where('date', '==', date).get()).forEach(d => { codes[d.id] = d.data().combinedCode || d.data().groupKey || ''; }); } catch (e) { }
+        const prettyDate = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+        const list = [];
+        offline.forEach(it => {
+            const k = keys[it.paper.groupKey]; if (!omrIsNewKey(k)) return;
+            const gk = it.paper.groupKey, rd = rollDigitsOf(it.stu), lay = layouts[gk + '|' + rd];
+            const st = (globalStructureData || []).find(x => norm(x.className) === norm(it.stu.className) && norm(x.sectionName || x.section) === norm(it.stu.section));
+            const classLabel = (st && (st.registerName || '').trim()) || it.stu.section;
+            const seatM = it.seatId.match(/^(.*)-(R\d+-S\d+)$/);
+            list.push({ seatId: it.seatId, layout: lay, data: { name: it.stu.name || '', rollNo: String(it.stu.rollNo || ''), className: it.stu.className, section: it.stu.section, classLabel,
+                room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date,
+                paperCode: ((k.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.subject,
+                branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
+                qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll: omrNum(it.stu.rollNo), rollDigits: rd }) } });
+        });
+        list.sort((a, b) => omrSeatOrder(a.seatId, b.seatId));
+        return { sheets: list, summary: [], problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length };
+    }
     const ord = [...bundles.values()].sort((x, y) => String(x.className).localeCompare(String(y.className), undefined, { numeric: true })
         || String(x.section).localeCompare(String(y.section), undefined, { numeric: true }) || ((x.type === 'NORMAL' || !x.type) ? -1 : (y.type === 'NORMAL' || !y.type) ? 1 : x.type.localeCompare(y.type)));
     const sheets = [];
@@ -3840,7 +3861,9 @@ function openPrintRoomModal() {
         </div>
         <div class="mt-4 grid gap-2">
           ${item('att', '📋 Attendance sheet', 'The attendance sheet of this room')}
-          ${item('omr', '📝 OMR sheets', 'OMR sheets of the whole room, in seat order')}
+          ${item('omr', '📝 OMR sheets', 'OMR sheets of the whole room')}
+          <label class="flex items-start gap-2 -mt-1 ml-3 p-2 cursor-pointer"><input type="checkbox" id="pr-omr-named" class="mt-0.5 w-4 h-4 accent-indigo-600">
+            <span class="text-[11px] font-bold text-slate-700"><b class="text-slate-900">OMR with names</b>: one sheet per student in seat order, name · roll no · seat printed, QR code. Not ticked: plain sheets by class and section (Copy 1 / N), students fill their roll no</span></label>
           ${item('qpnamesrows', '🪪 Question papers with names, row by row', 'One print per row (Row 1, Row 2 …) in seat order. Each copy shows Row · Seat · Roll no and the name. A3 and A4 papers of a row are separate prints. A check list comes first')}
         </div>
         <div id="pr-parts-warn"></div>
@@ -4022,6 +4045,7 @@ async function prPartsNotReady(date, seats) {
     } catch (e) { console.warn('paper join state not read', e); return []; }
 }
 async function runPrintRoom(kind, checked) {
+    { const t = document.getElementById('pr-omr-named'); if (t) window.__prOmrNamed = t.checked; }   // OMR with names: read before the menu closes
     const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', qpnames: 'Question papers with names', qpnamesrows: 'Question papers with names, row-wise', ak: 'Answer key chits' };
     const named = kind === 'qpnames' || kind === 'qpnamesrows';
     const rowMode = kind === 'qprows' || kind === 'qpnamesrows', photo = kind === 'qpcopy';
@@ -4088,7 +4112,7 @@ async function runPrintRoom(kind, checked) {
 
         if (kind === 'omr') {
             say('Reading answer keys…', 5);
-            const omrRes = await omrBuildSheets(seats.map(s => s.seatId), date);
+            const omrRes = await omrBuildSheets(seats.map(s => s.seatId), date, !!window.__prOmrNamed);
             if (omrRes.useOld) {
                 say('Making OMR sheets on the cloud…', 20);
                 const online = seats.filter(({ stu }) => seatPapersToCheck(stu).some(p => p.mode === 'Online')).map(s => s.seatId);
