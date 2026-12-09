@@ -3849,6 +3849,13 @@ function openPrintRoomModal() {
           ${item('qpnamesrows', '🪪 Question papers with names: row by row', 'Same, one small print per row in seat order. A check list comes first')}
           ${item('ak', '🔑 Answer key chits', 'A4 portrait · one side (to cut)')}
         </div>
+        <div class="mt-3 p-3 rounded-2xl border-2 border-amber-200 bg-amber-50/60">
+          <div class="text-[10px] font-black uppercase tracking-widest text-amber-800">📄 Rooms with A3 booklets AND A4 papers</div>
+          <label class="flex items-start gap-2 mt-1.5 cursor-pointer"><input type="radio" name="pr-mixed" value="split" ${prMixedMode() === 'split' ? 'checked' : ''} onchange="prMixedMode(this.value)" class="mt-0.5">
+            <span class="text-[11px] font-bold text-slate-700"><b class="text-slate-900">Separate files</b>: one A4 file, one A3 file (two prints, any printer)</span></label>
+          <label class="flex items-start gap-2 mt-1 cursor-pointer"><input type="radio" name="pr-mixed" value="one" ${prMixedMode() === 'one' ? 'checked' : ''} onchange="prMixedMode(this.value)" class="mt-0.5">
+            <span class="text-[11px] font-bold text-slate-700"><b class="text-slate-900">One continuous file</b>: A3 booklets and A4 papers in order, the printer switches trays by page size (try it once: not every printer can)</span></label>
+        </div>
         <div id="pr-parts-warn"></div>
         <p class="mt-3 text-[11px] font-semibold text-slate-500 text-center">The print settings are saved inside each file and shown when it is ready.</p>
       </div>`;
@@ -3861,6 +3868,10 @@ function openPrintRoomModal() {
             ${bad.map(b => `<div class="text-[11px] font-bold text-amber-900 mt-1"><span class="font-mono">${prEsc(b.combinedCode || b.groupKey)}</span> · ${prEsc(b.status === 'error' ? 'joining failed' : ((b.missing || []).length ? 'missing ' + b.missing.join(', ') : (b.outdated || []).length ? 'upload again: ' + b.outdated.join(', ') : (b.reason || 'waiting')))}</div>`).join('')}
             <div class="text-[10px] font-bold text-amber-700 mt-1">Students of these papers get no question paper in the print. Check Exam Mapping → 📦 parts.</div></div>`;
     }).catch(() => {});
+}
+// rooms with A3 booklets and A4 papers: 'split' = one file per paper size, 'one' = one continuous file (tray by page size)
+function prMixedMode(v) {
+    try { if (v) localStorage.setItem('prMixedMode', v); return localStorage.getItem('prMixedMode') === 'one' ? 'one' : 'split'; } catch (e) { return v === 'one' ? 'one' : 'split'; }
 }
 function prEsc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
 
@@ -4030,6 +4041,7 @@ async function runPrintRoom(kind, checked) {
     const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', qpnames: 'Question papers with names', qpnamesrows: 'Question papers with names, row-wise', ak: 'Answer key chits' };
     const named = kind === 'qpnames' || kind === 'qpnamesrows';
     const rowMode = kind === 'qprows' || kind === 'qpnamesrows', photo = kind === 'qpcopy';
+    const mixedOne = prMixedMode() === 'one';         // A3 + A4 papers in one continuous file
     if (!NAMES[kind]) return;
     if (named && !checked) return prNamesCheck(kind);
     const date = document.getElementById('seating-exam-date').value;
@@ -4133,7 +4145,7 @@ async function runPrintRoom(kind, checked) {
             say('Downloading the question papers…', 78);
             const main = await prFetchBytes(r.url);
             const known = r.paperSizes && !r2 && (r.paperSizes.a3 || 0) + (r.paperSizes.a4 || 0) > 0 ? r.paperSizes : null;
-            if (known && !(known.a3 > 0 && known.a4 > 0) && !rowMode) {
+            if (known && (!(known.a3 > 0 && known.a4 > 0) || mixedOne) && !rowMode) {
                 bytes = main;                                            // one size only: the cloud file already has its print settings
                 sizes = known;
             } else {
@@ -4165,6 +4177,18 @@ async function runPrintRoom(kind, checked) {
                         const bySize = { a3: [], a4: [] }, idsBy = { a3: [], a4: [] };
                         list.forEach(x => { for (let p = x.from; p < x.from + x.count && p < pages.length; p++) { const sz = isA3(pages[p]) ? 'a3' : 'a4'; bySize[sz].push(p); if (x.seatId && !idsBy[sz].includes(x.seatId)) idsBy[sz].push(x.seatId); } });
                         const both = bySize.a3.length && bySize.a4.length;
+                        if (both && mixedOne) {                          // one continuous file for the row, pages in seat order
+                            say(`Making ${label}…`, Math.min(97, 84 + files.length));
+                            const order = []; list.forEach(x => { for (let p = x.from; p < x.from + x.count && p < pages.length; p++) order.push(p); });
+                            const d = await PDFDocument.create();
+                            (await d.copyPages(all, order)).forEach(pg => d.addPage(pg));
+                            MinervaPrintGuide.setPrefs(d, { duplex: true });
+                            const ids = [...new Set(list.map(x => x.seatId).filter(Boolean))];
+                            files.push({ row: true, label, pages: order.length, size: 'A3 + A4',
+                                seats: ids.length, range: ids.length ? seatOf(ids[0]) + (ids.length > 1 ? '–' + seatOf(ids[ids.length - 1]) : '') : '',
+                                bytes: await d.save({ objectsPerTick: Infinity }), st: MinervaPrintGuide.steps('qp', { paperSizes: { a3: bySize.a3.length, a4: bySize.a4.length } }) });
+                            continue;
+                        }
                         for (const sz of ['a3', 'a4']) {
                             if (!bySize[sz].length) continue;
                             say(`Making ${label}${both ? ' ' + sz.toUpperCase() : ''}…`, Math.min(97, 84 + files.length));
@@ -4178,7 +4202,7 @@ async function runPrintRoom(kind, checked) {
                                 bytes: await d.save({ objectsPerTick: Infinity }), st: MinervaPrintGuide.steps('qp', { paperSizes: ps }) });
                         }
                     }
-                } else if (idx.a3.length && idx.a4.length) {
+                } else if (idx.a3.length && idx.a4.length && !mixedOne) {
                     // printer cannot switch trays: one file per paper size, printed one after the other
                     for (const sz of ['a4', 'a3']) {
                         say(`Making the ${sz.toUpperCase()} file…`, sz === 'a4' ? 88 : 94);
