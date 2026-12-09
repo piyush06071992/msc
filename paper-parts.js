@@ -426,7 +426,7 @@
     // A combined key edited by hand (not "joined from parts") is never remade by the server, so the same questions
     // are corrected in it here too: the whole-paper key always matches the part.
     async function editPartKey(p, edits, who) {
-        const fv = g.firebase.firestore.FieldValue, by = ((who && (who.name || who.email)) || 'Admin') + ' (admin)';
+        const fv = g.firebase.firestore.FieldValue, by = ((who && (who.name || who.email)) || 'Admin') + ' (' + ((who && who.role) || 'admin') + ')';
         const clean = (v) => { v = String(v == null ? '' : v).toUpperCase().trim(); return /^\d+$/.test(v) ? String(parseInt(v, 10)) : v; };
         const old = p.answers || {}, vals = Object.values(old).map(clean);
         const digitsOnly = vals.length && vals.every(v => /^[1-4]$/.test(v));      // key downloaded as 1 2 3 4 = A B C D
@@ -439,7 +439,9 @@
         let src = null;
         if (p.copiedFrom) try { const d = await DB().collection('paper_parts').doc(p.copiedFrom).get(); if (d.exists) src = { id: d.id, ...d.data() }; } catch (e) {}
         let handKey = false;
-        for (const x of [p, src].filter(Boolean)) if (await patchHandKey(x, changed, answers, by)) handKey = true;
+        // the whole-paper key at once (the server join does the same a minute later; a teacher without the right to
+        // write keys only waits for that join)
+        for (const x of [p, src].filter(Boolean)) { try { if (await patchHandKey(x, changed, answers, by)) handKey = true; } catch (e) { if (!(who && who.role === 'teacher')) throw e; } }
         await DB().collection('paper_parts').doc(src ? src.id : partId(p.date, p.groupKey, p.subject, p.series)).set({ answers, keyEditedAt: Date.now(),
             history: fv.arrayUnion({ at: Date.now(), by, keyEdited: changed.map(q => `Q${q}: ${(digitsOnly ? 'ABCD'[+clean(old[q]) - 1] : clean(old[q])) || '–'}→${answers[q]}`).join(', '), version: p.version || 1 }) }, { merge: true });
         // the copy used in this paper follows its source at the next join: ask for that join now
