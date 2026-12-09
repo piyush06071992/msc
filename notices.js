@@ -65,7 +65,10 @@
     // end of the day `iso` in India (the server uses the same rule)
     const endOfDay = (iso) => Date.parse(iso + 'T23:59:59+05:30');
     const isExpired = (n, now) => !!n.expiresOn && (now || Date.now()) > endOfDay(n.expiresOn);
-    const isLive = (n, now) => !n.archived && !isExpired(n, now) && (!n.showFrom || n.showFrom <= localIso());
+    // a meeting leaves the portals the day after it is held (its notice stays on the admin page till it expires),
+    // unless one of its action items is still due
+    const meetingOver = (n) => n.kind === 'MEETING' && !!n.date && n.date < localIso() && !(n.actions || []).some(a => a.due && a.due >= localIso() && !a.done);
+    const isLive = (n, now) => !n.archived && !isExpired(n, now) && !meetingOver(n) && (!n.showFrom || n.showFrom <= localIso());
     // meetings: from the day after the meeting (or after the last action item's due date)
     function defaultExpiry(n) {
         const d = n.kind === 'MEETING' && n.date ? n.date : localIso();
