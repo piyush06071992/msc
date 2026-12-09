@@ -77,7 +77,7 @@
         const pxmm = W / 210;
         const expect = 6 * pxmm;
         const seen = new Uint8Array(wx * wy);
-        let best = null;
+        const found = [];
         const T = 110;
         for (let yy = 0; yy < wy; yy++) for (let xx = 0; xx < wx; xx++) {
             const idx = yy * wx + xx;
@@ -101,15 +101,41 @@
                 }
             }
             const bw = maxx - minx + 1, bh = maxy - miny + 1;
-            if (bw < expect * 0.45 || bh < expect * 0.45 || bw > expect * 2.4 || bh > expect * 2.4) continue;
-            if (Math.abs(bw - bh) / Math.max(bw, bh) > 0.35) continue;
             if (cnt / (bw * bh) < 0.7) continue;
-            const cx = x0 + sx / cnt, cy = y0 + sy / cnt;
+            // a marker cut by the edge of the scan (the scanner cropped the page): only its inner part is on the
+            // picture. Its uncut side gives its size, and its inner edge gives where its centre really is.
+            const cutY = corner[1] ? y0 + maxy >= H - 1 : y0 + miny <= 0, cutX = corner[0] ? x0 + maxx >= W - 1 : x0 + minx <= 0;
+            let cx = x0 + sx / cnt, cy = y0 + sy / cnt, cut = false;
+            if ((cutY || cutX) && !(cutY && cutX)) {
+                const full = cutY ? bw : bh, part = cutY ? bh : bw;
+                if (full < expect * 0.6 || full > expect * 1.6 || part < expect * 0.2 || part > full * 1.05) continue;
+                if (cutY) cy = corner[1] ? y0 + miny + (full - 1) / 2 : y0 + maxy - (full - 1) / 2;
+                else cx = corner[0] ? x0 + minx + (full - 1) / 2 : x0 + maxx - (full - 1) / 2;
+                cut = true;
+            } else {
+                if (bw < expect * 0.45 || bh < expect * 0.45 || bw > expect * 2.4 || bh > expect * 2.4) continue;
+                if (Math.abs(bw - bh) / Math.max(bw, bh) > 0.35) continue;
+            }
             const dx = (corner[0] ? W - cx : cx), dy = (corner[1] ? H - cy : cy);
             const d = dx * dx + dy * dy;
-            if (!best || d < best.d) best = { x: cx, y: cy, d, size: (bw + bh) / 2 };
+            found.push({ x: cx, y: cy, d, size: cut ? Math.max(bw, bh) : (bw + bh) / 2, cut });
         }
-        return best;
+        // a whole marker is preferred to a cut one, then the one nearest the corner. All of them are returned:
+        // the caller drops a blob whose size does not match the other corners (e.g. the QR code's corner square
+        // when the real marker is cut off by the page edge)
+        found.sort((p, q) => (p.cut - q.cut) || (p.d - q.d));
+        return found;
+    }
+    // one marker per corner: the 4 printed markers are the same size, so a blob far from the others' size is not one
+    function pickMarkers(G) {
+        const all = [[0, 0], [1, 0], [0, 1], [1, 1]].map(c => findMarker(G, c));
+        if (!all.some(l => l.length)) return [null, null, null, null];
+        // reference size: the size most corners agree on (any blob of any corner may set it; ties -> the larger)
+        const sizes = all.flatMap(l => l.slice(0, 3).map(m => m.size));
+        const votes = v => all.filter(l => l.some(m => Math.abs(m.size - v) <= v * 0.2)).length;
+        let ref = 0, best = -1;
+        sizes.forEach(v => { const n = votes(v); if (n > best || (n === best && v > ref)) { best = n; ref = v; } });
+        return all.map(l => l.find(m => Math.abs(m.size - ref) <= ref * 0.2) || null);
     }
 
     // homography from 4 point pairs (page mm -> image px)
@@ -278,7 +304,7 @@
     async function readOnce(canvas, getKey, guess) {
         const G = toGrey(canvas);
         const res = { warnings: [], doubts: [], answers: {}, roll: '', qr: null, colourScan: G.useRed };
-        const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(c => findMarker(G, c));
+        const corners = pickMarkers(G);
         // one marker cut off by a crooked scan: a flat scan keeps the sheet a parallelogram, so it is where
         // the other three put it (TL + BR = TR + BL)
         const lost = corners.map((c, i) => c ? -1 : i).filter(i => i >= 0);
@@ -288,10 +314,14 @@
             corners[i] = i === 0 ? est(tr, bl, br) : i === 1 ? est(tl, br, bl) : i === 2 ? est(tl, br, tr) : est(tr, bl, tl);
             res.warnings.push('One corner marker is cut off in the scan — its position was worked out from the other three. Check the answers.');
         }
+        if (corners.some(c => c && c.cut)) res.warnings.push('The scan cut off part of a corner marker (page edge) — its position was worked out from the part that is visible.');
         if (corners.some(c => !c)) { res.error = 'Corner markers not found (sheet cut, folded or not our OMR)'; return res; }
         const map = homography(MM_MARK_CENTERS, corners.map(c => [c.x, c.y]));
         const pxmm = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y) / 188;
         res.map = map; res.pxmm = pxmm;
+        // our corner markers are 6 mm squares 188 mm apart: a sheet whose corner dots are another size is not ours
+        const real = corners.filter(c => !c.estimated && !c.cut).map(c => c.size / pxmm);
+        const markersOk = real.length >= 2 && real.every(mm => mm > 4.8 && mm < 7.6);
         // QR position is the same on every sheet, so a temporary layout is enough to find it
         const probe = global.MinervaOMR.layout({ questions: [{ q: 1, type: 'MCQ' }], rollDigits: 10 });
         const qrText = readQR(G, map, probe);
@@ -299,7 +329,11 @@
         if (qrText && !res.qr) res.warnings.push('QR is not from a Minerva OMR sheet');
         let attempts = [];
         if (res.qr) attempts = [{ keyId: res.qr.keyId, rollDigits: res.qr.rollDigits, version: res.qr.version }];
-        else { res.warnings.push('QR could not be read'); attempts = (guess && guess.candidates) || []; }
+        else {
+            res.warnings.push('QR could not be read');
+            if (!markersOk) { res.error = 'Not our OMR sheet (no QR and the corner marks do not match our sheet) — check the page'; res.notOurSheet = true; return res; }
+            attempts = (guess && guess.candidates) || [];
+        }
         for (const at of attempts) {
             const key = await getKey(at.keyId);
             if (!key || !key.omr) { res.error = `Answer key ${at.keyId.slice(0, 12)}… not found`; continue; }
@@ -347,9 +381,10 @@
                 // light ballpoint fills read as "faint": the darkest bubble of each column is used, but ONLY if that
                 // exact roll belongs to a student who writes this paper (a random light pattern never matches one)
                 const lightRoll = !roll.value && roll.status === 'faint' && /^\d+$/.test(roll.suggestion || '') ? roll.suggestion : '';
-                const okRoll = roll.value || lightRoll;
+                // the full roll must be bubbled (a single stray digit is not a roll number)
+                const okRoll = [roll.value, lightRoll].find(v => v && v.length === lay.roll.digits) || '';
                 if (!guess.anyRoll && (!okRoll || !(guess.matchRoll && guess.matchRoll(okRoll, at.keyId)))) { res.error = 'QR could not be read and the roll number bubbles do not match a student of this room'; continue; }
-                if (!roll.value && lightRoll) { res.roll = lightRoll; res.rollStatus = 'ok'; res.warnings.push(`Roll bubbles filled lightly — read as ${lightRoll}`); }
+                if (okRoll && okRoll !== roll.value) { res.roll = lightRoll; res.rollStatus = 'ok'; res.warnings.push(`Roll bubbles filled lightly — read as ${lightRoll}`); }
                 res.error = null; res.matchedByRoll = true;
             }
             // series box (A B C D): '' when blank (old sheets have none: the seat's series is used then)
