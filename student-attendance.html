@@ -4740,6 +4740,57 @@ function getActiveTeacherName() {
             select.innerHTML = optionsHtml;
         }
 
+    // exam room: the student's own class / section and the exam register of that date (where the room's marks go)
+    async function examRoomCorrectionTarget(stuId, dateStr) {
+                if (!studentsData || studentsData.length === 0) {
+                    const centerPrefix = MinervaStaffCtx.prefix(activeCenter);
+                    studentsData = await getCachedStudentsRoster(centerPrefix);
+                }
+
+                // Auto-trace the student's actual class and section
+                let stu = studentsData.find(s => s.id === stuId);
+
+                if (!stu && navigator.onLine) {
+                    try {
+                        const stuDoc = await getCollection("students").doc(stuId).get();
+                        if (stuDoc.exists) {
+                            stu = { id: stuDoc.id, ...stuDoc.data() };
+                            studentsData.push(stu);
+                        }
+                    } catch (e) {
+                        console.warn("Direct student lookup failed:", e);
+                    }
+                }
+
+                if (!stu) {
+                    const stuSelect = document.getElementById('corr-student-select');
+                    const selectedText = stuSelect && stuSelect.options[stuSelect.selectedIndex] ? stuSelect.options[stuSelect.selectedIndex].text : "";
+                    const match = selectedText.match(/\(([^-\s()]+)\s*-\s*([^)\s]+)\)\s*$/);
+                    if (match) {
+                        stu = { id: stuId, className: match[1].trim(), section: match[2].trim() };
+                    }
+                }
+
+                if (!stu || !stu.className || !stu.section) return null;
+                const targetClass = stu.className;
+                const targetSection = stu.section;
+                
+                // Find the exact exam subject for this student's class/sec
+                const dObjDetect = new Date(dateStr);
+                const dayNameDetect = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][dObjDetect.getDay()];
+                const snapshotSync = getScheduleSnapshotForDate(dateStr);
+                const activeSched = snapshotSync.isOverride ? snapshotSync.schedule : snapshotSync.schedule.filter(t => t.day === dayNameDetect);
+                
+                const examSlot = activeSched.find(slot => 
+                    normMatch(slot.className) === normMatch(targetClass) && 
+                    normMatch(slot.section || slot.sectionName) === normMatch(targetSection) &&
+                    (slot.subject || slot.title || "").toUpperCase().match(/EXAM|UT|OT|PREBOARD|TERMINAL/)
+                );
+                
+                // Route correction to the actual EXAM register
+                return { className: targetClass, section: targetSection, subject: examSlot ? (examSlot.subject || examSlot.title) : "EXAM", rollNo: stu.rollNo || '', name: stu.name || '' };
+                }
+
     async function submitCorrection() {
             const stuId = document.getElementById('corr-student-select').value;
             const dateStr = document.getElementById('corr-date').value;
@@ -4774,17 +4825,20 @@ function getActiveTeacherName() {
                 // Allow if the teacher explicitly requested this date and the Admin unlocked it
                 const isCurrentlyUnlocked = window.approvedEditUnlocked && document.getElementById('daily-date-picker').value === dateStr;
                 
-                if (!isCurrentlyUnlocked && !currentReg.isExamRoom) {
-                    const stuObj = (getActiveStudentsForDate(currentReg.c, currentReg.s, dateStr) || []).find(x => x.id === stuId) || (studentsData || []).find(x => x.id === stuId) || {};
+                if (!isCurrentlyUnlocked) {
+                    // exam room: the correction goes to the student's exam register (its own class / section)
+                    const ex = currentReg.isExamRoom ? await examRoomCorrectionTarget(stuId, dateStr) : null;
+                    if (currentReg.isExamRoom && !ex) return alert("Student data not found for correction.");
+                    const stuObj = ex ? { name: ex.name, rollNo: ex.rollNo } : ((getActiveStudentsForDate(currentReg.c, currentReg.s, dateStr) || []).find(x => x.id === stuId) || (studentsData || []).find(x => x.id === stuId) || {});
                     const oldStatus = ((currentMonthDoc || {})[dateStr] || {})[stuId] || '';
                     if (oldStatus && oldStatus === newStatus) return alert("That student is already marked " + (newStatus === 'P' ? 'Present' : 'Leave') + " on this date.");
                     const label = (x) => x === 'P' ? 'Present' : (x ? 'Leave' : 'Not marked');
-                    if (!confirm(`Send this correction to the Admin?\n\n#${stuObj.rollNo || 'N/A'} ${stuObj.name || ''}\n${currentReg.c} | Sec ${currentReg.s} · ${currentReg.sub} · ${dateStr}\n${label(oldStatus)} → ${label(newStatus)}\n\nIt is applied to the register as soon as the Admin approves.`)) return;
+                    if (!confirm(`Send this correction to the Admin?\n\n#${stuObj.rollNo || 'N/A'} ${stuObj.name || ''}\n${ex ? `${ex.className} | Sec ${ex.section} · ${ex.subject} (exam room ${currentReg.s})` : `${currentReg.c} | Sec ${currentReg.s} · ${currentReg.sub}`} · ${dateStr}\n${label(oldStatus)} → ${label(newStatus)}\n\nIt is applied to the register as soon as the Admin approves.`)) return;
                     try {
                         const reqPayload = {
-                            center: activeCenter, className: currentReg.c, section: currentReg.s, subject: currentReg.sub, date: dateStr,
+                            center: activeCenter, className: ex ? ex.className : currentReg.c, section: ex ? ex.section : currentReg.s, subject: ex ? ex.subject : currentReg.sub, date: dateStr,
                             teacherEmail: activeStaff.email, teacherName: getActiveTeacherName(), reason,
-                            status: "PENDING", requestType: "CORRECTION", timestamp: Date.now(),
+                            status: "PENDING", requestType: "CORRECTION", timestamp: Date.now(), ...(ex ? { examRoomName: currentReg.s } : {}),
                             studentId: stuId, studentName: stuObj.name || '', rollNo: stuObj.rollNo || '', oldStatus, newStatus
                         };
                         await getCollection("attendance_edit_requests").add(reqPayload);
@@ -4831,53 +4885,9 @@ function getActiveTeacherName() {
             let targetSubject = currentReg.sub;
 
           if (currentReg.isExamRoom) {
-                if (!studentsData || studentsData.length === 0) {
-                    const centerPrefix = MinervaStaffCtx.prefix(activeCenter);
-                    studentsData = await getCachedStudentsRoster(centerPrefix);
-                }
-
-                // Auto-trace the student's actual class and section
-                let stu = studentsData.find(s => s.id === stuId);
-
-                if (!stu && navigator.onLine) {
-                    try {
-                        const stuDoc = await getCollection("students").doc(stuId).get();
-                        if (stuDoc.exists) {
-                            stu = { id: stuDoc.id, ...stuDoc.data() };
-                            studentsData.push(stu);
-                        }
-                    } catch (e) {
-                        console.warn("Direct student lookup failed:", e);
-                    }
-                }
-
-                if (!stu) {
-                    const stuSelect = document.getElementById('corr-student-select');
-                    const selectedText = stuSelect && stuSelect.options[stuSelect.selectedIndex] ? stuSelect.options[stuSelect.selectedIndex].text : "";
-                    const match = selectedText.match(/\(([^-\s()]+)\s*-\s*([^)\s]+)\)\s*$/);
-                    if (match) {
-                        stu = { id: stuId, className: match[1].trim(), section: match[2].trim() };
-                    }
-                }
-
-                if (!stu || !stu.className || !stu.section) return alert("Student data not found for correction.");
-                targetClass = stu.className;
-                targetSection = stu.section;
-                
-                // Find the exact exam subject for this student's class/sec
-                const dObjDetect = new Date(dateStr);
-                const dayNameDetect = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][dObjDetect.getDay()];
-                const snapshotSync = getScheduleSnapshotForDate(dateStr);
-                const activeSched = snapshotSync.isOverride ? snapshotSync.schedule : snapshotSync.schedule.filter(t => t.day === dayNameDetect);
-                
-                const examSlot = activeSched.find(slot => 
-                    normMatch(slot.className) === normMatch(targetClass) && 
-                    normMatch(slot.section || slot.sectionName) === normMatch(targetSection) &&
-                    (slot.subject || slot.title || "").toUpperCase().match(/EXAM|UT|OT|PREBOARD|TERMINAL/)
-                );
-                
-                // Route correction to the actual EXAM register
-                targetSubject = examSlot ? (examSlot.subject || examSlot.title) : "EXAM";
+                const t = await examRoomCorrectionTarget(stuId, dateStr);
+                if (!t) return alert("Student data not found for correction.");
+                targetClass = t.className; targetSection = t.section; targetSubject = t.subject;
             }
 
             const docId = `att_${activeCenter}_${normDoc(targetClass)}_${normDoc(targetSection)}_${normDoc(targetSubject)}_${monthKey}`;
