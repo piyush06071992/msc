@@ -155,6 +155,16 @@
         return { lastDay: last, locked: today > last, daysLeft: left, settings: s };
     }
 
+    // teachers correct their own answers (not the paper) from the upload deadline until the end of the first
+    // working day after the exam; after that only the exam office (Exam Manager page) can
+    async function keyFixInfo(examDateIso) {
+        const [s, hol] = await Promise.all([getSettings(), holidays()]);
+        const d = new Date(examDateIso + 'T00:00:00');
+        for (let guard = 0; guard < 60; guard++) { d.setDate(d.getDate() + 1); if (isWorkingDay(iso(d), hol, s.skipSundays)) break; }
+        const lastDay = iso(d), today = iso(new Date());
+        return { lastDay, open: today <= lastDay };
+    }
+
     // ---------- reading an uploaded part (website PDF "Question paper + Answer key") ----------
     const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
     let pdfjsReady = null;
@@ -519,5 +529,5 @@
         return true;
     }
 
-    g.MinervaParts = { seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
