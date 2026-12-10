@@ -25,6 +25,40 @@
     // a new pattern starts empty: the admin defines every subject, section and mark
     const blank = () => ({ name: '', style: 'OBJECTIVE', duration: '', numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', '')] }] });
 
+    // ---------- ready patterns (open in the editor; the admin checks and saves) ----------
+    const mk = (marks) => ({ marks });
+    const TEMPLATES = {
+        JEE_MAIN: () => ({ name: 'JEE Main', style: 'OBJECTIVE', duration: 180, numbering: 'CONTINUOUS',
+            instructions: 'Options A B C D. Section A: single correct (+4 / −1). Section B: numerical answer (+4 / −1).',
+            subjects: ['Physics', 'Chemistry', 'Mathematics'].map(n => ({ name: n, sections: [
+                sec('Section A', 'SINGLE', 20, mk({ correct: 4, wrong: 1 })),
+                sec('Section B', 'INTEGER', 5, mk({ correct: 4, wrong: 1 }))] })) }),
+        NEET: () => ({ name: 'NEET', style: 'OBJECTIVE', duration: 180, numbering: 'CONTINUOUS',
+            instructions: 'Options 1 2 3 4. Single correct: +4 / −1.',
+            subjects: [['Physics', 45], ['Chemistry', 45], ['Biology', 90]].map(([n, c]) => ({ name: n, sections: [sec('Section A', 'SINGLE', c, mk({ correct: 4, wrong: 1 }))] })) }),
+        // as the mp.minerva.academy JEE Advanced paper: per subject 4 single + 5 one-or-more + 5 numerical + 2 numerical
+        JEE_ADV: () => ({ name: 'JEE Advanced', style: 'OBJECTIVE', duration: 180, numbering: 'CONTINUOUS',
+            instructions: 'Options A B C D.\nSection 1: single correct (+3 / −1).\nSection 2: one or more correct (+4 all correct, +1 each right option when no wrong option is marked, −2 any wrong).\nSection 3: numerical value, up to 3 decimal places (+4 / 0).\nSection 4: numerical value (+2 / 0).',
+            subjects: ['Mathematics', 'Physics', 'Chemistry'].map(n => ({ name: n, sections: [
+                sec('Section 1', 'SINGLE', 4, mk({ correct: 3, wrong: 1 })),
+                sec('Section 2', 'MULTI', 5, mk({ correct: 4, partial: 1, wrong: 2 })),
+                sec('Section 3', 'DECIMAL', 5, { marks: { correct: 4, wrong: 0 }, digits: 7, decimals: 3 }),
+                sec('Section 4', 'INTEGER', 2, { marks: { correct: 2, wrong: 0 }, digits: 4 })] })) })
+    };
+    const TEMPLATE_INFO = [['JEE_MAIN', 'JEE Main', '75 Q · 300 marks · A B C D'], ['NEET', 'NEET', '180 Q · 720 marks · 1 2 3 4'], ['JEE_ADV', 'JEE Advanced', '48 Q · 168 marks · as the Minerva paper']];
+    // the template's subject names → the names used in Manage Classes (Maths / Mathematics, Bio / Biology …)
+    function fitSubjects(p) {
+        if (!subjectList || !subjectList.length) return p;
+        const key = (x) => String(x || '').toLowerCase().replace(/[^a-z]/g, '');
+        const alias = { mathematics: ['maths', 'math', 'mathematics'], biology: ['biology', 'bio'], physics: ['physics', 'phy'], chemistry: ['chemistry', 'chem'] };
+        p.subjects.forEach(s => {
+            const want = alias[key(s.name)] || [key(s.name)];
+            const hit = subjectList.find(x => want.includes(key(x))) || subjectList.find(x => want.some(w => key(x).startsWith(w)));
+            if (hit) s.name = hit;
+        });
+        return p;
+    }
+
     // ---------- reading, saving ----------
     async function list() {
         const d = await DOC().get();
@@ -182,12 +216,20 @@
         };
         const body = m.querySelector('#xp-body');
         body.innerHTML = `
-            ${opts.canEdit ? `<button type="button" data-new class="mb-4 w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-black uppercase tracking-widest">➕ New pattern</button>` : ''}
+            ${opts.canEdit ? `<button type="button" data-new class="mb-2 w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-black uppercase tracking-widest">➕ New pattern</button>
+              <div class="mb-4 border-2 border-dashed border-indigo-200 rounded-2xl p-3"><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600 mb-2">Or start from a ready pattern (opens filled in: check it, then save)</div>
+                <div class="grid sm:grid-cols-3 gap-2">${TEMPLATE_INFO.map(([k, n, d]) => { const made = live.some(x => String(x.name).toLowerCase() === n.toLowerCase());
+                  return `<button type="button" data-tpl="${k}" class="text-left px-3 py-2.5 rounded-xl ${made ? 'bg-slate-50 text-slate-400' : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800'} border border-indigo-100"><div class="text-sm font-black">${n}${made ? ' ✓' : ''}</div><div class="text-[10px] font-bold">${made ? 'already saved: opens as a copy' : d}</div></button>`; }).join('')}</div></div>` : ''}
             <div class="grid gap-3">${live.map(card).join('') || '<div class="text-slate-400 font-bold">No patterns yet.</div>'}</div>
             ${old.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🗄 Archived (${old.length})</summary><div class="grid gap-3 mt-2">${old.map(card).join('')}</div></details>` : ''}
             ${log.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🕘 Change history (${log.length})</summary>
               <div class="mt-2 space-y-1.5">${log.slice(0, 100).map(l => `<div class="text-[11px] font-bold text-slate-600 border-l-4 border-slate-200 pl-2"><b class="text-slate-800">${esc(l.name)}</b> · ${esc(l.action)} · ${fdt(l.at)} · ${esc(l.by)}<br><span class="text-slate-500">${(l.changes || []).map(esc).join('<br>')}</span></div>`).join('')}</div></details>` : ''}`;
         body.querySelectorAll('[data-new]').forEach(b => b.onclick = () => editor(null, blank()));
+        body.querySelectorAll('[data-tpl]').forEach(b => b.onclick = () => {
+            const p = fitSubjects(TEMPLATES[b.dataset.tpl]());
+            if (live.some(x => String(x.name).toLowerCase() === p.name.toLowerCase())) p.name += ' (copy)';
+            editor(null, p);
+        });
         body.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { const p = all.find(x => x.id === b.dataset.edit); editor(p.id, JSON.parse(JSON.stringify(p))); });
         body.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => { const p = JSON.parse(JSON.stringify(all.find(x => x.id === b.dataset.copy))); p.name = p.name + ' (copy)'; editor(null, p); });
         body.querySelectorAll('[data-view]').forEach(b => b.onclick = () => view(all.find(x => x.id === b.dataset.view)));
@@ -342,5 +384,5 @@
         draw();
     }
 
-    g.MinervaPatterns = { TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
+    g.MinervaPatterns = { TEMPLATES, TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
 })(window);
