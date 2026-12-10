@@ -2336,6 +2336,60 @@ let accordionHtml = `
             } catch (e) { alert("Error: " + e.message); }
         }
 
+        // Clock picker for a split substitution: from / to (phone and computer clock), quick halves, free time shown.
+        // Resolves { s, e } in minutes, or null when cancelled.
+        function pickSubWindow(subName, freeS, freeE) {
+            const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+            const toM = (v) => { const [h, m] = String(v || '').split(':').map(Number); return isNaN(h) ? NaN : h * 60 + (m || 0); };
+            const esc = (t) => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+            const mid = freeS + Math.round((freeE - freeS) / 10) * 5;
+            return new Promise(resolve => {
+                const old = document.getElementById('sub-time-modal'); if (old) old.remove();
+                const m = document.createElement('div'); m.id = 'sub-time-modal';
+                m.className = 'fixed inset-0 bg-slate-900/70 z-[9999] flex items-center justify-center p-4';
+                m.innerHTML = `<div class="bg-white rounded-3xl w-full max-w-sm shadow-2xl p-5 space-y-4">
+                    <div><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600">Split class</div>
+                        <div class="text-lg font-black text-slate-900">${esc(subName)}</div>
+                        <div class="text-[11px] font-bold text-emerald-700">Free ${minsTo12H(freeS)} – ${minsTo12H(freeE)}</div></div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <label class="block"><span class="block text-[10px] font-black uppercase text-slate-500 mb-1">From</span>
+                            <input id="stm-s" type="time" step="300" value="${hhmm(freeS)}" class="w-full p-3 border-2 border-slate-200 rounded-xl font-black text-lg text-slate-800 focus:border-indigo-500 outline-none"></label>
+                        <label class="block"><span class="block text-[10px] font-black uppercase text-slate-500 mb-1">To</span>
+                            <input id="stm-e" type="time" step="300" value="${hhmm(freeE)}" class="w-full p-3 border-2 border-slate-200 rounded-xl font-black text-lg text-slate-800 focus:border-indigo-500 outline-none"></label></div>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" data-q="all" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-[10px] font-black uppercase">Whole free time</button>
+                        <button type="button" data-q="h1" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-[10px] font-black uppercase">1st half · ${minsTo12H(freeS).replace(/ (AM|PM)/, '')}–${minsTo12H(mid)}</button>
+                        <button type="button" data-q="h2" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-[10px] font-black uppercase">2nd half · ${minsTo12H(mid).replace(/ (AM|PM)/, '')}–${minsTo12H(freeE)}</button></div>
+                    <div id="stm-msg" class="text-[11px] font-bold text-slate-500">The rest of the class shows again as uncovered, for the next teacher.</div>
+                    <div class="flex gap-2"><button type="button" id="stm-x" class="flex-1 py-3 rounded-2xl bg-slate-100 text-slate-700 font-black uppercase text-xs">Cancel</button>
+                        <button type="button" id="stm-ok" class="flex-[2] py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase text-xs">Assign</button></div></div>`;
+                document.body.appendChild(m);
+                const S = m.querySelector('#stm-s'), E = m.querySelector('#stm-e'), msg = m.querySelector('#stm-msg');
+                const done = (v) => { m.remove(); resolve(v); };
+                const check = () => {
+                    const s = toM(S.value), e = toM(E.value);
+                    if (isNaN(s) || isNaN(e)) return msg.innerHTML = '<span class="text-rose-600">Pick both times.</span>', null;
+                    if (e <= s) return msg.innerHTML = '<span class="text-rose-600">"To" must be after "From".</span>', null;
+                    msg.innerHTML = (s < freeS || e > freeE)
+                        ? `<span class="text-amber-700">⚠️ Outside ${esc(subName)}'s free time (${minsTo12H(freeS)} – ${minsTo12H(freeE)}).</span>`
+                        : `${minsTo12H(s)} – ${minsTo12H(e)} (${e - s} min). The rest of the class shows again for the next teacher.`;
+                    return { s, e };
+                };
+                S.oninput = E.oninput = check;
+                m.querySelectorAll('[data-q]').forEach(b => b.onclick = () => {
+                    const q = b.dataset.q; S.value = hhmm(q === 'h2' ? mid : freeS); E.value = hhmm(q === 'h1' ? mid : freeE); check();
+                });
+                m.querySelector('#stm-x').onclick = () => done(null);
+                m.onclick = (ev) => { if (ev.target === m) done(null); };
+                m.querySelector('#stm-ok').onclick = () => {
+                    const v = check(); if (!v) return;
+                    if ((v.s < freeS || v.e > freeE) && !confirm(`${subName} is free only ${minsTo12H(freeS)} – ${minsTo12H(freeE)}. Assign anyway?`)) return;
+                    done(v);
+                };
+                check();
+            });
+        }
+
      async function adminAssignSub(reqId, clashId, subEmail, subName, calcSMins, calcEMins, calcTimeStr, isCustomMode) {
             const parts = clashId.split('_'); 
             const dateVal = parts[1];
@@ -2350,16 +2404,13 @@ let accordionHtml = `
             let endMins = calcEMins;
             let finalTimeStr = calcTimeStr;
 
-            // ONLY PROMPT FOR TIME IF CUSTOM MODE IS TOGGLED ON!
+            const btn = (typeof event !== 'undefined' && event && event.target) || null;     // before any await
             if (isCustomMode) {
-                const customTime = prompt(`Confirm time window for ${subName}:`, calcTimeStr);
-                if(!customTime) return;
-                
-                finalTimeStr = customTime;
-                if (customTime.includes('-')) {
-                    startMins = timeToMins(customTime.split('-')[0]);
-                    endMins = timeToMins(customTime.split('-')[1]);
-                }
+                // clock picker: this teacher's part of the class (the rest shows again for the next teacher)
+                const pick = await pickSubWindow(subName, calcSMins, calcEMins);
+                if (!pick) return;
+                startMins = pick.s; endMins = pick.e;
+                finalTimeStr = `${minsTo12H(startMins).replace(/ (AM|PM)/i, '')} - ${minsTo12H(endMins)}`;
             } else {
                 if(!confirm(`Assign ${subName} for the full class duration (${calcTimeStr})?`)) return;
             }
@@ -2367,8 +2418,8 @@ let accordionHtml = `
             container.style.opacity = '0.5';
             container.style.pointerEvents = 'none';
 
-            const btn = event.target; const orig = btn.innerText;
-            btn.innerText = "Saving..."; btn.disabled = true;
+            const orig = btn ? btn.innerText : '';
+            if (btn) { btn.innerText = "Saving..."; btn.disabled = true; }
 
             const clsName = container.getAttribute('data-cls') || '';
             const secName = container.getAttribute('data-sec') || '';
@@ -2414,7 +2465,7 @@ let accordionHtml = `
                 runAdminAnalysis();
                 await pushAssigned(req, newAdj, subEmail);
                 
-            } catch(e) { alert("Error: " + e.message); btn.innerText = orig; btn.disabled = false; }
+            } catch(e) { alert("Error: " + e.message); if (btn) { btn.innerText = orig; btn.disabled = false; } container.style.opacity = ''; container.style.pointerEvents = ''; }
         }
 
         async function adminAssignCustomDuty() {
