@@ -13,8 +13,8 @@
     const TYPES = {
         SINGLE: { label: 'Single correct (MCQ)', short: 'Single', omr: '4 bubbles, one answer', marks: { correct: 4, wrong: 1 } },
         MULTI: { label: 'One or more correct', short: 'Multiple', omr: '4 bubbles, one or more answers', marks: { correct: 4, partial: 1, wrong: 2 } },
-        INTEGER: { label: 'Numerical: integer', short: 'Integer', omr: 'digit boxes', marks: { correct: 4, wrong: 0 }, digits: 2 },
-        DECIMAL: { label: 'Numerical: decimal', short: 'Decimal', omr: 'digit boxes with a decimal point', marks: { correct: 4, wrong: 0 }, decimals: 2 },
+        INTEGER: { label: 'Numerical: integer', short: 'Integer', omr: 'digit boxes', marks: { correct: 4, wrong: 0 }, digits: 4 },
+        DECIMAL: { label: 'Numerical: decimal', short: 'Decimal', omr: 'digit boxes with a decimal point', marks: { correct: 4, wrong: 0 }, digits: 4, decimals: 2 },
         MATRIX: { label: 'Matrix match (grid)', short: 'Matrix', omr: 'rows × columns grid', marks: { correct: 3, wrong: 1 }, rows: 4, cols: 5 },
         SUBJECTIVE: { label: 'Subjective (written)', short: 'Subjective', omr: 'no OMR, marks entered by the teacher', marks: { correct: 5 } }
     };
@@ -69,7 +69,7 @@
                     Object.keys(TYPES[t].marks).forEach(k => { marks[k] = num(x.marks && x.marks[k], TYPES[t].marks[k]); });
                     const o = { name: String(x.name || '').trim().slice(0, 60), type: t, count: int(x.count, 0), attempt: int(x.attempt, 0), paragraph: !!x.paragraph, marks };
                     if (o.attempt >= o.count) o.attempt = 0;
-                    if (t === 'INTEGER') o.digits = Math.min(6, Math.max(1, int(x.digits, 2)));
+                    if (t === 'INTEGER' || t === 'DECIMAL') o.digits = Math.min(8, Math.max(4, int(x.digits, 4)));   // OMR: never fewer than 4 answer boxes
                     if (t === 'DECIMAL') { o.decimals = Math.min(4, Math.max(1, int(x.decimals, 2))); o.negative = !!x.negative; }
                     if (t === 'MATRIX') { o.rows = Math.min(6, Math.max(2, int(x.rows, 4))); o.cols = Math.min(8, Math.max(2, int(x.cols, 5))); o.perRow = !!x.perRow; }
                     return o;
@@ -209,7 +209,7 @@
             <div class="p-5 overflow-y-auto flex-1 space-y-4">
               ${(p.subjects || []).map((s, si) => `<div><div class="text-sm font-black text-slate-900 mb-1">${esc(s.name)}</div>
                 <table class="w-full text-left text-[12px]"><thead><tr class="text-[10px] uppercase tracking-widest text-slate-400"><th class="py-1 pr-2">Section</th><th class="pr-2">Questions</th><th class="pr-2">Type</th><th class="pr-2">Attempt</th><th>Marking</th></tr></thead><tbody>
-                ${s.sections.map((x, i) => `<tr class="border-t border-slate-100 font-bold text-slate-700"><td class="py-1.5 pr-2">${esc(x.name)}${x.paragraph ? ' <span class="text-[10px] text-indigo-600">paragraph</span>' : ''}</td><td class="pr-2">${nums[si][i]}</td><td class="pr-2">${TYPES[x.type].label}${x.type === 'INTEGER' ? ' (' + x.digits + ' digits)' : x.type === 'DECIMAL' ? ' (' + x.decimals + ' places' + (x.negative ? ', may be negative' : '') + ')' : x.type === 'MATRIX' ? ' (' + x.rows + '×' + x.cols + (x.perRow ? ', marks per row' : '') + ')' : ''}</td><td class="pr-2">${x.attempt ? 'any ' + x.attempt + ' of ' + x.count : 'all'}</td><td>${markText(x)}</td></tr>`).join('')}
+                ${s.sections.map((x, i) => `<tr class="border-t border-slate-100 font-bold text-slate-700"><td class="py-1.5 pr-2">${esc(x.name)}${x.paragraph ? ' <span class="text-[10px] text-indigo-600">passage based</span>' : ''}</td><td class="pr-2">${nums[si][i]}</td><td class="pr-2">${TYPES[x.type].label}${x.type === 'INTEGER' ? ' (' + x.digits + ' OMR digits)' : x.type === 'DECIMAL' ? ' (' + x.digits + ' OMR digits, ' + x.decimals + ' places' + (x.negative ? ', may be negative' : '') + ')' : x.type === 'MATRIX' ? ' (' + x.rows + '×' + x.cols + (x.perRow ? ', marks per row' : '') + ')' : ''}</td><td class="pr-2">${x.attempt ? 'any ' + x.attempt + ' of ' + x.count : 'all'}</td><td>${markText(x)}</td></tr>`).join('')}
                 </tbody></table></div>`).join('')}
               ${p.instructions ? `<div><div class="text-[11px] font-black uppercase tracking-widest text-slate-400 mb-1">Special instructions</div><div class="text-[12px] font-bold text-slate-700 whitespace-pre-wrap bg-amber-50 border border-amber-200 rounded-xl p-3">${esc(p.instructions)}</div></div>` : ''}
             </div>`);
@@ -247,10 +247,11 @@
             const nums = numbers(p);
             form.querySelectorAll('[data-qn]').forEach(el => { const [a, b] = el.dataset.qn.split(':').map(Number); el.textContent = (nums[a] && nums[a][b]) || ''; });
         };
+        const digitsInput = (x, si, i) => `<label class="text-[10px] font-black text-slate-500 uppercase" title="Answer boxes on the OMR sheet (at least 4)">OMR digits (min 4)<input type="number" min="4" max="8" value="${x.digits}" data-f="${si}:${i}:digits" class="${small} block mt-0.5"></label>`;
         const markInputs = (x, si, i) => Object.keys(TYPES[x.type].marks).map(k => `<label class="text-[10px] font-black text-slate-500 uppercase">${MARK_LABEL[k] && !(x.type === 'SUBJECTIVE') ? MARK_LABEL[k] : 'Max marks'}${x.type === 'MATRIX' && x.perRow && k !== 'partial' ? ' (row)' : ''}
                 <input type="number" min="0" step="0.25" value="${x.marks[k]}" data-mark="${si}:${i}:${k}" class="${small} block mt-0.5"></label>`).join('');
-        const extraInputs = (x, si, i) => x.type === 'INTEGER' ? `<label class="text-[10px] font-black text-slate-500 uppercase">Digits<input type="number" min="1" max="6" value="${x.digits}" data-f="${si}:${i}:digits" class="${small} block mt-0.5"></label>`
-            : x.type === 'DECIMAL' ? `<label class="text-[10px] font-black text-slate-500 uppercase">Decimal places<input type="number" min="1" max="4" value="${x.decimals}" data-f="${si}:${i}:decimals" class="${small} block mt-0.5"></label>
+        const extraInputs = (x, si, i) => x.type === 'INTEGER' ? digitsInput(x, si, i)
+            : x.type === 'DECIMAL' ? `${digitsInput(x, si, i)}<label class="text-[10px] font-black text-slate-500 uppercase">Decimal places<input type="number" min="1" max="4" value="${x.decimals}" data-f="${si}:${i}:decimals" class="${small} block mt-0.5"></label>
                 <label class="flex items-center gap-1 text-[11px] font-black text-slate-600 mt-4"><input type="checkbox" ${x.negative ? 'checked' : ''} data-fb="${si}:${i}:negative" class="w-4 h-4 accent-indigo-600"> may be negative</label>`
             : x.type === 'MATRIX' ? `<label class="text-[10px] font-black text-slate-500 uppercase">Rows<input type="number" min="2" max="6" value="${x.rows}" data-f="${si}:${i}:rows" class="${small} block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Columns<input type="number" min="2" max="8" value="${x.cols}" data-f="${si}:${i}:cols" class="${small} block mt-0.5"></label>
@@ -290,7 +291,7 @@
                         <button type="button" data-xdel="${si}:${i}" class="px-2 h-8 rounded-lg bg-rose-50 text-rose-700 text-[11px] font-black" title="Remove section">✕</button>
                       </div>
                       <div class="flex flex-wrap items-start gap-3 mt-2">${markInputs(x, si, i)}${extraInputs(x, si, i)}
-                        <label class="flex items-center gap-1 text-[11px] font-black text-slate-600 mt-4"><input type="checkbox" ${x.paragraph ? 'checked' : ''} data-fb="${si}:${i}:paragraph" class="w-4 h-4 accent-indigo-600"> paragraph based</label>
+                        <label class="flex items-center gap-1 text-[11px] font-black text-slate-600 mt-4"><input type="checkbox" ${x.paragraph ? 'checked' : ''} data-fb="${si}:${i}:paragraph" class="w-4 h-4 accent-indigo-600" title="One passage (paragraph) is given, and several questions of this section are asked from it"> passage based <span class="text-slate-400 font-bold normal-case">(questions from a given passage)</span></label>
                       </div>
                       <div class="text-[10px] font-bold text-slate-400 mt-1">OMR: ${TYPES[x.type].omr}</div>
                     </div>`).join('')}
