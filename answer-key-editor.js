@@ -230,7 +230,7 @@ async function akViewExcel(groupKey) {
     const g = (window._masterUploadGroups || {})[groupKey] || {};
     const ranges = (k.subjectRanges || []).map(r => ({ subject: r.subject, start: r.from ?? r.start, end: r.to ?? r.end }));
     if (!ranges.length && g.parts && g.parts.b && g.parts.b.order) g.parts.b.order.forEach(o => ranges.push({ subject: o.subject, start: o.start, end: o.end }));
-    const name = [g.sharedGroupCode || [...new Set((g.targets || []).map(t => t.sub))].join(' '), 'Series ' + (g.series || 'A'), akDate()].filter(Boolean).join(' ');
+    const name = [g.sharedGroupCode || [...new Set((g.targets || []).map(t => t.sub))].join(' '), (typeof mdSeriesLabel === 'function' ? mdSeriesLabel(g) : 'Series ' + (g.series || 'A')), akDate()].filter(Boolean).join(' ');
     MinervaParts.keyExcel('Answer key ' + name, [{ name: 'Answer key', answers: k.answers, ranges }]);
 }
 
@@ -910,7 +910,8 @@ async function akPreviewOmr(filled) {
     const code = (pgs[0] && (pgs[0].combinedCode || pgs[0].groupKey)) || (window._currentAkGroup && window._currentAkGroup.qpName) || '';
     const date = akDate();
     const prettyDate = date ? new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
-    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: info.digits, mcqLabels: c.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
+    const multi = await akMultiSeries(pgs, (window._currentAkGroup || {}).series);
+    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: info.digits, mcqLabels: c.mcqLabels, seriesBox: multi, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
     const s = info.sample;
     const data = filled ? { name: 'ANSWER KEY', rollNo: '', className: s ? s.className : '', section: '', date: prettyDate, paperCode: code, qrText: '' }
         : { name: s ? (s.name || '') : 'STUDENT NAME', rollNo: s ? String(s.rollNo || '') : '', className: s ? s.className : '', section: s ? s.section : '', seat: '', date: prettyDate, paperCode: code,
@@ -959,7 +960,8 @@ async function akBlankOmrPdf() {
     const c = akCompute(), btn = document.getElementById('akb-go');
     const br = document.getElementById('akb-br').value, rd = Math.max(1, Math.min(14, parseInt(document.getElementById('akb-rd').value, 10) || 10));
     const n = Math.max(1, Math.min(300, parseInt(document.getElementById('akb-n').value, 10) || 1));
-    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: rd, mcqLabels: c.mcqLabels, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
+    const multi = await akMultiSeries(await akFindPaperGroups(), (window._currentAkGroup || {}).series);
+    const L = MinervaOMR.layout({ questions: c.questions, numericDigits: c.numericDigits, rollDigits: rd, mcqLabels: c.mcqLabels, seriesBox: multi, choiceNotes: window.ExamScore ? ExamScore.choiceNotes(c.choiceRules) : [] });
     if (!L.fits) return alert(L.reason);
     let brName = br;
     try { const b = (window.ExamCtx && ExamCtx.branches || []).find(x => String(MinervaContext.branchCode(x)).toUpperCase() === br); if (b && b.name) brName = b.name; } catch (e) { }
@@ -1007,6 +1009,12 @@ async function akRescoreSaved(groupIds, omr, who, series) {
 
 // series helpers (same rule as exam-score.js / paper-publish.js)
 function akSeriesOf(x) { const s = String(x == null ? '' : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, ''); return /^[B-D]$/.test(s) ? s : 'A'; }
+// true when this paper has Series B / C / D too (then the OMR gets the SERIES box and names say the series)
+async function akMultiSeries(pgs, series) {
+    if (akSeriesOf(series) !== 'A') return true;
+    if (!window.PaperPublish || !PaperPublish.seriesList) return true;
+    try { for (const pg of (pgs || [])) if ((await PaperPublish.seriesList(db, pg.id || pg)).length > 1) return true; return false; } catch (e) { return true; }
+}
 function akMasterId(pgId, series) { return akSeriesOf(series) === 'A' ? pgId : `${pgId}__S${akSeriesOf(series)}`; }
 // other series of these paper groups whose saved answers are exactly these
 async function akSameAsOtherSeries(pgs, ser, answers) {

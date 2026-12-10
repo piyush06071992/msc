@@ -82,7 +82,8 @@
         // SERIES box (v3, between the roll grid and the QR): the student fills the series printed on the question
         // paper (A B C D, like the Test Booklet Code). Old sheets without it read as blank there.
         let series = null;
-        if (version >= 3 && rx + rd * rp + 3 <= SERIES_X) {
+        // only for a paper with more than one series (seriesBox: false = Series A only: no box)
+        if (version >= 3 && o.seriesBox !== false && rx + rd * rp + 3 <= SERIES_X) {
             const sp = 4.4, sr = 1.55;
             series = { x: SERIES_X, y: ry, bubbles: ['A', 'B', 'C', 'D'].map((v, k) => ({ cx: SERIES_X + sp * k + sp / 2, cy: ry + 4.6, r: sr, value: v })) };
         }

@@ -163,5 +163,16 @@
         return out;
     }
 
-    window.PaperPublish = { setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, who, summarize, existing, log, history, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => Object.keys(masterCache).forEach(k => delete masterCache[k]) };
+    // the series of a paper group that have a saved key: ['A'] or ['A', 'B', …] (3 small reads, cached)
+    const serCache = {};
+    function seriesList(db, pgId) {
+        if (!pgId) return Promise.resolve(['A']);
+        if (!serCache[pgId]) serCache[pgId] = Promise.all(['B', 'C', 'D'].map(s => db.collection('exam_answer_keys').doc(`${pgId}__S${s}`).get()
+            .then(d => d.exists && d.data().answers ? s : '').catch(() => ''))).then(r => ['A', ...r.filter(Boolean)]);
+        return serCache[pgId];
+    }
+    // true when a key's paper has Series B / C / D too
+    async function multiSeries(db, key) { const pg = key && (key.paperGroupIds || [])[0]; return (await seriesList(db, pg)).length > 1; }
+
+    window.PaperPublish = { seriesList, multiSeries, setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, who, summarize, existing, log, history, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => { Object.keys(masterCache).forEach(k => delete masterCache[k]); Object.keys(serCache).forEach(k => delete serCache[k]); } };
 })();
