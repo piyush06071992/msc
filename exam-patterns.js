@@ -23,7 +23,7 @@
     // ---------- ready-made starting points (every field can be changed) ----------
     const sec = (name, type, count, extra) => Object.assign({ name, type, count, attempt: 0, paragraph: false, marks: { ...TYPES[type].marks } }, TYPES[type].digits ? { digits: TYPES[type].digits } : {}, TYPES[type].decimals ? { decimals: TYPES[type].decimals } : {}, TYPES[type].rows ? { rows: TYPES[type].rows, cols: TYPES[type].cols } : {}, extra || {});
     // a new pattern starts empty: the admin defines every subject, section and mark
-    const blank = () => ({ name: '', code: '', doubt: false, style: 'OBJECTIVE', duration: '', numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', '')] }] });
+    const blank = () => ({ name: '', code: '', doubt: false, subjectMode: 'FIXED', paperMode: 'ASK', marksEntry: 'TOTAL', style: 'OBJECTIVE', duration: '', numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', '')] }] });
 
     // ---------- reading, saving ----------
     async function list() {
@@ -53,6 +53,8 @@
         return out;
     }
 
+    const ANY = 'ANY';      // the subject name of the one block of an open (STAGING) pattern
+    const isOpen = (p) => !!p && p.subjectMode === 'STAGING';
     function clean(p) {
         const num = (v, d) => { const n = parseFloat(v); return isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : d; };
         const int = (v, d) => { const n = parseInt(v, 10); return isFinite(n) && n >= 0 ? n : d; };
@@ -60,12 +62,20 @@
             name: String(p.name || '').trim().replace(/\s+/g, ' ').slice(0, 80),
             code: String(p.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6),     // short code: paper codes JM/…, like OT/ and UT/
             doubt: !!p.doubt,                                                                    // doubt session after the exam (timetable remark)
+            // FIXED: the subjects listed here (JEE Main, NEET …). STAGING: any subject(s) of the section, chosen at staging;
+            // the one block of sections below is used for every chosen subject.
+            subjectMode: p.subjectMode === 'STAGING' ? 'STAGING' : 'FIXED',
+            // several subjects chosen at staging: PER_SUBJECT = one paper each (own timetable block), COMBINED = one paper
+            // for all, ASK = the person staging chooses. FIXED patterns are always one paper.
+            paperMode: p.subjectMode === 'STAGING' && ['PER_SUBJECT', 'COMBINED'].includes(p.paperMode) ? p.paperMode : 'ASK',
+            // written (subjective) marks: TOTAL = one number per student and subject, SECTION = per section
+            marksEntry: p.marksEntry === 'SECTION' ? 'SECTION' : 'TOTAL',
             style: ['OBJECTIVE', 'SUBJECTIVE', 'MIXED'].includes(p.style) ? p.style : 'OBJECTIVE',
             duration: int(p.duration, 0),
             numbering: p.numbering === 'PER_SUBJECT' ? 'PER_SUBJECT' : 'CONTINUOUS',
             instructions: String(p.instructions || '').slice(0, 4000),
-            subjects: (p.subjects || []).map(s => ({
-                name: String(s.name || '').trim().replace(/\s+/g, ' ').slice(0, 60),
+            subjects: (p.subjectMode === 'STAGING' ? (p.subjects || []).slice(0, 1) : (p.subjects || [])).map(s => ({
+                name: p.subjectMode === 'STAGING' ? ANY : String(s.name || '').trim().replace(/\s+/g, ' ').slice(0, 60),
                 sections: (s.sections || []).map(x => {
                     const t = TYPES[x.type] ? x.type : 'SINGLE', marks = {};
                     Object.keys(TYPES[t].marks).forEach(k => { marks[k] = num(x.marks && x.marks[k], TYPES[t].marks[k]); });
@@ -88,13 +98,15 @@
         else if (['UT', 'OT', 'EXAM', 'TE', 'PB', 'BE'].includes(p.code)) out.push(`${p.code} is already used by the timetable's exam types: choose another short code.`);
         else { const o = all.find(x => x.id !== id && String(x.code || '').toUpperCase() === p.code); if (o) out.push(`The short code ${p.code} is already used by "${o.name}"${o.archived ? ' (archived)' : ''}.`); }
         if (!p.duration) out.push('Enter the duration in minutes.');
-        if (!p.subjects.length) out.push('Add at least one subject.');
+        if (!p.subjects.length) out.push(isOpen(p) ? 'Add at least one section.' : 'Add at least one subject.');
         const seen = new Set();
         p.subjects.forEach((s, i) => {
-            if (!s.name) out.push(`Subject ${i + 1}: choose a subject.`);
+            if (isOpen(p)) { /* subjects are chosen at staging */ }
+            else if (!s.name) out.push(`Subject ${i + 1}: choose a subject.`);
             else if (seen.has(s.name.toLowerCase())) out.push(`${s.name} is listed twice.`); else seen.add(s.name.toLowerCase());
-            if (!s.sections.length) out.push(`${s.name || 'Subject ' + (i + 1)}: add at least one section.`);
-            s.sections.forEach((x, j) => { if (!x.count) out.push(`${s.name || 'Subject ' + (i + 1)} · ${x.name || 'section ' + (j + 1)}: number of questions is 0.`); });
+            const sn = isOpen(p) ? 'Every subject' : (s.name || 'Subject ' + (i + 1));
+            if (!s.sections.length) out.push(`${sn}: add at least one section.`);
+            s.sections.forEach((x, j) => { if (!x.count) out.push(`${sn} · ${x.name || 'section ' + (j + 1)}: number of questions is 0.`); });
         });
         if (p.style === 'OBJECTIVE' && p.subjects.some(s => s.sections.some(x => x.type === 'SUBJECTIVE'))) out.push('An objective paper has a subjective section: choose "Mixed" or change the section.');
         if (p.style === 'SUBJECTIVE' && p.subjects.some(s => s.sections.some(x => x.type !== 'SUBJECTIVE'))) out.push('A subjective paper has objective sections: choose "Mixed" or change the sections.');
@@ -106,7 +118,7 @@
         if (!a) return ['created'];
         const out = [], f = (k, x, y, label) => { if (JSON.stringify(x) !== JSON.stringify(y)) out.push(`${label || k}: ${fmt(x)} → ${fmt(y)}`); };
         const fmt = (v) => v === undefined || v === '' ? '—' : typeof v === 'object' ? Object.keys(v).map(k => k + ' ' + v[k]).join(', ') : String(v);
-        f('name', a.name, b.name, 'Name'); f('code', a.code || '', b.code || '', 'Short code'); f('doubt', !!a.doubt, !!b.doubt, 'Doubt session'); f('style', a.style, b.style, 'Paper style'); f('duration', a.duration, b.duration, 'Duration (min)');
+        f('name', a.name, b.name, 'Name'); f('code', a.code || '', b.code || '', 'Short code'); f('doubt', !!a.doubt, !!b.doubt, 'Doubt session'); f('subjectMode', a.subjectMode || 'FIXED', b.subjectMode || 'FIXED', 'Subjects'); f('paperMode', a.paperMode || 'ASK', b.paperMode || 'ASK', 'Several subjects'); f('marksEntry', a.marksEntry || 'TOTAL', b.marksEntry || 'TOTAL', 'Written marks entry'); f('style', a.style, b.style, 'Paper style'); f('duration', a.duration, b.duration, 'Duration (min)');
         f('numbering', a.numbering, b.numbering, 'Numbering');
         if ((a.instructions || '') !== (b.instructions || '')) out.push('Special instructions changed');
         const an = (a.subjects || []).map(s => s.name), bn = (b.subjects || []).map(s => s.name);
@@ -139,6 +151,43 @@
             tx.set(ref, { patterns: { ...pats, [id]: next }, log, updatedAt: now }, { merge: false });
             return next;
         });
+    }
+
+    // ---------- for staging / timetable / keys (one place that knows fixed and open patterns) ----------
+    const nk = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    // can this pattern be staged for a section that studies these subjects?
+    // FIXED: the section has every subject of the pattern. Open: the section has at least one subject.
+    function fitsSection(p, sectionSubjects) {
+        const have = new Set((sectionSubjects || []).map(nk));
+        if (isOpen(p)) return have.size > 0;
+        return (p.subjects || []).every(s => have.has(nk(s.name)));
+    }
+    // the subjects missing in a section (to show why a pattern is greyed out)
+    function missingIn(p, sectionSubjects) {
+        if (isOpen(p)) return [];
+        const have = new Set((sectionSubjects || []).map(nk));
+        return (p.subjects || []).filter(s => !have.has(nk(s.name))).map(s => s.name);
+    }
+    // is the person staging asked "one paper per subject or one paper for all"?
+    const asksPaperMode = (p) => isOpen(p) && (p.paperMode || 'ASK') === 'ASK';
+    // the papers to stage: [{ subjects: [{ name, sections }], duration, marks, questions }]
+    //   FIXED pattern → one paper with its own subjects. Open pattern → the chosen subjects, each with the
+    //   pattern's sections: one paper each (PER_SUBJECT) or one paper for all (COMBINED). choice = the
+    //   staging person's answer when the pattern says ASK (default PER_SUBJECT).
+    function papersFor(p, chosen, choice) {
+        const mkPaper = (subjects) => { const q = { ...p, subjects }; const t = totals(q); return { subjects, duration: p.duration, marks: t.marks, questions: t.questions }; };
+        if (!isOpen(p)) return [mkPaper(JSON.parse(JSON.stringify(p.subjects || [])))];
+        const block = ((p.subjects || [])[0] || {}).sections || [];
+        const subs = [...new Set((chosen || []).filter(Boolean))].map(n => ({ name: n, sections: JSON.parse(JSON.stringify(block)) }));
+        if (!subs.length) return [];
+        const mode = (p.paperMode && p.paperMode !== 'ASK') ? p.paperMode : (choice === 'COMBINED' ? 'COMBINED' : 'PER_SUBJECT');
+        return mode === 'COMBINED' ? [mkPaper(subs)] : subs.map(s => mkPaper([s]));
+    }
+    // one line about the subjects / papers, for cards and views
+    function modeText(p) {
+        if (!isOpen(p)) return '';
+        const pm = { ASK: 'one paper per subject or one paper for all: chosen at staging', PER_SUBJECT: 'one paper per subject', COMBINED: 'one paper for all chosen subjects' }[p.paperMode || 'ASK'];
+        return `Subjects chosen at staging · ${pm}`;
     }
 
     // ---------- screen ----------
@@ -176,14 +225,15 @@
             return `<div class="border-2 ${p.archived ? 'border-slate-200 bg-slate-50 opacity-70' : 'border-indigo-100'} rounded-2xl p-4">
                 <div class="flex flex-wrap items-start justify-between gap-2">
                   <div><div class="text-base font-black text-slate-900">${esc(p.name)} ${p.code ? `<span class="ml-1 bg-slate-900 text-white px-2 py-0.5 rounded-lg text-[11px] font-black font-mono align-middle">${esc(p.code)}</span>` : '<span class="ml-1 bg-amber-100 text-amber-800 px-2 py-0.5 rounded-lg text-[10px] font-black align-middle">no short code</span>'}${p.doubt ? ' <span class="ml-1 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-lg text-[10px] font-black align-middle">💬 doubt session</span>' : ''}</div>
-                  <div class="text-[11px] font-black text-indigo-700 uppercase tracking-wide">${STYLE[p.style] || ''} · ${p.duration} min · ${t.questions} questions${t.attempt !== t.questions ? ' (attempt ' + t.attempt + ')' : ''} · ${t.marks} marks</div></div>
+                  <div class="text-[11px] font-black text-indigo-700 uppercase tracking-wide">${STYLE[p.style] || ''} · ${p.duration} min · ${t.questions} questions${t.attempt !== t.questions ? ' (attempt ' + t.attempt + ')' : ''} · ${t.marks} marks${isOpen(p) ? ' per subject' : ''}</div>
+                  ${isOpen(p) ? `<div class="text-[11px] font-bold text-emerald-700">📚 ${esc(modeText(p))}</div>` : ''}</div>
                   <div class="flex flex-wrap gap-1.5">
                     <button type="button" data-view="${p.id}" class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-[11px] font-black">👁 View</button>
                     ${opts.canEdit ? `${p.archived ? '' : `<button type="button" data-edit="${p.id}" class="px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-[11px] font-black">✏️ Edit</button>`}
                     <button type="button" data-copy="${p.id}" class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-[11px] font-black">⧉ Copy</button>
                     <button type="button" data-arch="${p.id}" class="px-3 py-1.5 rounded-xl ${p.archived ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'} text-[11px] font-black">${p.archived ? '↩ Restore' : '🗄 Archive'}</button>` : ''}
                   </div></div>
-                <div class="mt-2 flex flex-wrap gap-1.5">${(p.subjects || []).map(s => `<span class="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-lg text-[11px] font-black">${esc(s.name)}: ${(s.sections || []).map(x => x.count + ' ' + TYPES[x.type].short).join(' + ')}</span>`).join('')}</div>
+                <div class="mt-2 flex flex-wrap gap-1.5">${(p.subjects || []).map(s => `<span class="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-lg text-[11px] font-black">${isOpen(p) ? 'Every subject' : esc(s.name)}: ${(s.sections || []).map(x => x.count + ' ' + TYPES[x.type].short).join(' + ')}</span>`).join('')}</div>
                 <div class="mt-1.5 text-[10px] font-bold text-slate-400">Last saved ${fdt(p.updatedAt)} by ${esc(p.updatedBy || '')}</div></div>`;
         };
         const body = m.querySelector('#xp-body');
@@ -211,10 +261,12 @@
               <div><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600">${STYLE[p.style]} · ${p.duration} min · ${p.numbering === 'PER_SUBJECT' ? 'numbers restart per subject' : 'continuous numbers'}</div>
               <h3 class="text-xl font-black text-slate-900">${esc(p.name)}${p.code ? ` <span class="bg-slate-900 text-white px-2 py-0.5 rounded-lg text-sm font-mono align-middle">${esc(p.code)}</span>` : ''}</h3>
               <div class="text-[11px] font-black ${p.doubt ? 'text-emerald-700' : 'text-slate-400'}">${p.doubt ? '💬 Doubt session after the exam' : 'No doubt session'}</div>
+              ${isOpen(p) ? `<div class="text-[11px] font-black text-emerald-700">📚 ${esc(modeText(p))}</div>` : ''}
+              ${p.style !== 'OBJECTIVE' ? `<div class="text-[11px] font-black text-slate-500">Written marks: ${p.marksEntry === 'SECTION' ? 'entered per section' : 'one total per student'}</div>` : ''}
               <div class="text-[11px] font-black text-slate-500">${t.questions} questions${t.attempt !== t.questions ? ' · attempt ' + t.attempt : ''} · maximum ${t.marks} marks</div></div>
               <button type="button" data-x class="w-9 h-9 shrink-0 rounded-xl bg-slate-100 font-black">✕</button></div>
             <div class="p-5 overflow-y-auto flex-1 space-y-4">
-              ${(p.subjects || []).map((s, si) => `<div><div class="text-sm font-black text-slate-900 mb-1">${esc(s.name)}</div>
+              ${(p.subjects || []).map((s, si) => `<div><div class="text-sm font-black text-slate-900 mb-1">${isOpen(p) ? 'Every subject chosen at staging' : esc(s.name)}</div>
                 <table class="w-full text-left text-[12px]"><thead><tr class="text-[10px] uppercase tracking-widest text-slate-400"><th class="py-1 pr-2">Section</th><th class="pr-2">Questions</th><th class="pr-2">Type</th><th class="pr-2">Attempt</th><th>Marking</th></tr></thead><tbody>
                 ${s.sections.map((x, i) => `<tr class="border-t border-slate-100 font-bold text-slate-700"><td class="py-1.5 pr-2">${esc(x.name)}${x.paragraph ? ' <span class="text-[10px] text-indigo-600">passage based</span>' : ''}</td><td class="pr-2">${nums[si][i]}</td><td class="pr-2">${TYPES[x.type].label}${x.type === 'INTEGER' ? ' (' + x.digits + ' OMR digits)' : x.type === 'DECIMAL' ? ' (' + x.digits + ' OMR digits, ' + x.decimals + ' places' + (x.negative ? ', may be negative' : '') + ')' : x.type === 'MATRIX' ? ' (' + x.rows + '×' + x.cols + (x.perRow ? ', marks per row' : '') + ')' : ''}</td><td class="pr-2">${x.attempt ? 'any ' + x.attempt + ' of ' + x.count : 'all'}</td><td>${markText(x)}</td></tr>`).join('')}
                 </tbody></table></div>`).join('')}
@@ -250,7 +302,7 @@
         const summary = () => {
             const t = totals(p);
             m.querySelector('#xp-title').textContent = p.name || 'Untitled pattern';
-            m.querySelector('#xp-sum').textContent = `${t.questions} questions${t.attempt !== t.questions ? ' · attempt ' + t.attempt : ''} · maximum ${t.marks} marks · ${p.duration || 0} min`;
+            m.querySelector('#xp-sum').textContent = `${t.questions} questions${t.attempt !== t.questions ? ' · attempt ' + t.attempt : ''} · maximum ${t.marks} marks${isOpen(p) ? ' per subject' : ''} · ${p.duration || 0} min`;
             const nums = numbers(p);
             form.querySelectorAll('[data-qn]').forEach(el => { const [a, b] = el.dataset.qn.split(':').map(Number); el.textContent = (nums[a] && nums[a][b]) || ''; });
         };
@@ -272,6 +324,16 @@
                 <label class="text-[10px] font-black text-slate-500 uppercase">Duration (minutes)<input id="xp-dur" type="number" min="0" value="${p.duration}" class="${inp} w-full block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase" title="Used in paper codes and HOD codes, like OT/ and UT/">Short code<input id="xp-code" value="${esc(p.code || '')}" maxlength="6" placeholder="e.g. JM" class="${inp} w-full block mt-0.5 uppercase font-mono"></label>
                 <label class="flex items-center gap-2 mt-4 text-[11px] font-black text-slate-700 cursor-pointer"><input id="xp-doubt" type="checkbox" ${p.doubt ? 'checked' : ''} class="w-5 h-5 accent-indigo-600"> Doubt session after the exam</label>
+                <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Subjects<select id="xp-smode" class="${inp} w-full block mt-0.5">
+                  <option value="FIXED" ${!isOpen(p) ? 'selected' : ''}>Fixed subjects, listed below (JEE Main, NEET …)</option>
+                  <option value="STAGING" ${isOpen(p) ? 'selected' : ''}>Chosen at staging: one or more of the section's subjects</option></select></label>
+                ${isOpen(p) ? `<label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">More than one subject on a day<select id="xp-pmode" class="${inp} w-full block mt-0.5">
+                  <option value="ASK" ${(p.paperMode || 'ASK') === 'ASK' ? 'selected' : ''}>Ask at staging (one paper per subject, or one paper for all)</option>
+                  <option value="PER_SUBJECT" ${p.paperMode === 'PER_SUBJECT' ? 'selected' : ''}>Always one paper per subject (each its own time)</option>
+                  <option value="COMBINED" ${p.paperMode === 'COMBINED' ? 'selected' : ''}>Always one paper for all chosen subjects</option></select></label>` : ''}
+                ${p.style !== 'OBJECTIVE' ? `<label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Written marks entry<select id="xp-mentry" class="${inp} w-full block mt-0.5">
+                  <option value="TOTAL" ${p.marksEntry !== 'SECTION' ? 'selected' : ''}>One total per student</option>
+                  <option value="SECTION" ${p.marksEntry === 'SECTION' ? 'selected' : ''}>Marks per section (better analysis)</option></select></label>` : ''}
                 <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Question numbers<select id="xp-numb" class="${inp} w-full block mt-0.5">
                   <option value="CONTINUOUS" ${p.numbering !== 'PER_SUBJECT' ? 'selected' : ''}>Continuous through the paper (1, 2, 3 … to the end)</option>
                   <option value="PER_SUBJECT" ${p.numbering === 'PER_SUBJECT' ? 'selected' : ''}>Restart in every subject (Physics 1–18, Chemistry 1–18 …)</option></select></label>
@@ -279,14 +341,15 @@
               <div class="mt-5 space-y-4">${p.subjects.map((s, si) => `
                 <div class="border-2 border-slate-200 rounded-2xl overflow-hidden">
                   <div class="bg-slate-50 p-3 flex flex-wrap items-center gap-2">
-                    <span class="w-7 h-7 rounded-lg bg-indigo-600 text-white font-black text-xs flex items-center justify-center">${si + 1}</span>
-                    ${subjectList ? `<select data-sname="${si}" class="${inp} flex-1 min-w-[10rem] ${s.name ? '' : 'border-amber-400'}"><option value="">— choose subject —</option>
+                    <span class="w-7 h-7 rounded-lg bg-indigo-600 text-white font-black text-xs flex items-center justify-center">${isOpen(p) ? '★' : si + 1}</span>
+                    ${isOpen(p) ? `<div class="flex-1 text-sm font-black text-slate-800">Every subject chosen at staging <span class="text-[11px] font-bold text-slate-500">(these sections and marks are used for each subject)</span></div>`
+                    : subjectList ? `<select data-sname="${si}" class="${inp} flex-1 min-w-[10rem] ${s.name ? '' : 'border-amber-400'}"><option value="">— choose subject —</option>
                       ${(subjectList.some(x => x === s.name) || !s.name ? [] : [s.name]).map(x => `<option value="${esc(x)}" selected>${esc(x)} (not in any section now)</option>`).join('')}
                       ${subjectList.map(x => { const used = p.subjects.some((o, oi) => oi !== si && o.name === x); return `<option value="${esc(x)}" ${s.name === x ? 'selected' : ''} ${used ? 'disabled' : ''}>${esc(x)}${used ? ' (already added)' : ''}</option>`; }).join('')}</select>`
                     : `<input value="${esc(s.name)}" data-sname="${si}" placeholder="Subject name" maxlength="60" class="${inp} flex-1 min-w-[10rem]">`}
-                    <button type="button" data-sup="${si}" ${si ? '' : 'disabled'} class="w-8 h-8 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move up">↑</button>
+                    ${isOpen(p) ? '' : `<button type="button" data-sup="${si}" ${si ? '' : 'disabled'} class="w-8 h-8 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move up">↑</button>
                     <button type="button" data-sdown="${si}" ${si < p.subjects.length - 1 ? '' : 'disabled'} class="w-8 h-8 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move down">↓</button>
-                    <button type="button" data-sdel="${si}" class="px-2.5 h-8 rounded-lg bg-rose-50 text-rose-700 text-[11px] font-black">✕ Remove subject</button>
+                    <button type="button" data-sdel="${si}" class="px-2.5 h-8 rounded-lg bg-rose-50 text-rose-700 text-[11px] font-black">✕ Remove subject</button>`}
                   </div>
                   <div class="p-3 space-y-2">${s.sections.map((x, i) => `
                     <div class="border border-slate-200 rounded-xl p-3">
@@ -306,7 +369,7 @@
                     </div>`).join('')}
                     <button type="button" data-xadd="${si}" class="w-full py-2 rounded-xl border-2 border-dashed border-slate-300 text-slate-500 hover:border-indigo-400 hover:text-indigo-700 text-xs font-black">➕ Add section to ${esc(s.name || 'this subject')}</button>
                   </div></div>`).join('')}
-                <button type="button" id="xp-sadd" class="w-full py-3 rounded-2xl border-2 border-dashed border-indigo-300 text-indigo-700 hover:bg-indigo-50 text-sm font-black">➕ Add subject</button>
+                ${isOpen(p) ? '' : `<button type="button" id="xp-sadd" class="w-full py-3 rounded-2xl border-2 border-dashed border-indigo-300 text-indigo-700 hover:bg-indigo-50 text-sm font-black">➕ Add subject</button>`}
               </div>
               <label class="block mt-5 text-[10px] font-black text-slate-500 uppercase">Special instructions (printed on the paper's cover, shown before an online test)
                 <textarea id="xp-ins" rows="5" maxlength="4000" class="${inp} w-full block mt-0.5 font-semibold">${esc(p.instructions)}</textarea></label>`;
@@ -315,7 +378,16 @@
         const at = (key) => { const [si, i, f] = key.split(':'); return { x: p.subjects[+si].sections[+i], f }; };
         const bind = () => {
             form.querySelector('#xp-name').oninput = (e) => { p.name = e.target.value; summary(); };
-            form.querySelector('#xp-style').onchange = (e) => { p.style = e.target.value; };
+            form.querySelector('#xp-style').onchange = (e) => { p.style = e.target.value; draw(); };
+            form.querySelector('#xp-smode').onchange = (e) => {
+                if (e.target.value === 'STAGING') {
+                    if (p.subjects.length > 1 && !confirm('Subjects chosen at staging use ONE block of sections for every subject. Keep the sections of the first subject and remove the others?')) { e.target.value = 'FIXED'; return; }
+                    p.subjectMode = 'STAGING'; p.subjects = [{ name: ANY, sections: (p.subjects[0] || { sections: [sec('Section A', 'SINGLE', '')] }).sections }];
+                } else { p.subjectMode = 'FIXED'; p.subjects.forEach(x => { if (x.name === ANY) x.name = ''; }); }
+                draw();
+            };
+            const pm = form.querySelector('#xp-pmode'); if (pm) pm.onchange = (e) => { p.paperMode = e.target.value; };
+            const me = form.querySelector('#xp-mentry'); if (me) me.onchange = (e) => { p.marksEntry = e.target.value; };
             form.querySelector('#xp-code').oninput = (e) => { const v = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); if (v !== e.target.value) e.target.value = v; p.code = v; };
             form.querySelector('#xp-doubt').onchange = (e) => { p.doubt = e.target.checked; };
             form.querySelector('#xp-dur').oninput = (e) => { p.duration = e.target.value; summary(); };
@@ -336,7 +408,7 @@
             form.querySelectorAll('[data-sdel]').forEach(b => b.onclick = () => { const si = +b.dataset.sdel; if (!confirm(`Remove ${p.subjects[si].name || 'this subject'} and its sections?`)) return; p.subjects.splice(si, 1); draw(); });
             form.querySelectorAll('[data-sup]').forEach(b => b.onclick = () => { const si = +b.dataset.sup; [p.subjects[si - 1], p.subjects[si]] = [p.subjects[si], p.subjects[si - 1]]; draw(); });
             form.querySelectorAll('[data-sdown]').forEach(b => b.onclick = () => { const si = +b.dataset.sdown; [p.subjects[si + 1], p.subjects[si]] = [p.subjects[si], p.subjects[si + 1]]; draw(); });
-            form.querySelector('#xp-sadd').onclick = () => { const last = p.subjects[p.subjects.length - 1]; p.subjects.push({ name: '', sections: last ? JSON.parse(JSON.stringify(last.sections)) : [sec('Section A', 'SINGLE', '')] }); draw(); };
+            const sadd = form.querySelector('#xp-sadd'); if (sadd) sadd.onclick = () => { const last = p.subjects[p.subjects.length - 1]; p.subjects.push({ name: '', sections: last ? JSON.parse(JSON.stringify(last.sections)) : [sec('Section A', 'SINGLE', '')] }); draw(); };
         };
         m.querySelector('#xp-save').onclick = async () => {
             if (!opts.canEdit) return alert('Only the admin can change exam patterns.');
@@ -353,5 +425,5 @@
         draw();
     }
 
-    g.MinervaPatterns = { TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
+    g.MinervaPatterns = { ANY, isOpen, fitsSection, missingIn, asksPaperMode, papersFor, modeText, TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
 })(window);
