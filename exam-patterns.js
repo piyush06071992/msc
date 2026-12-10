@@ -23,7 +23,7 @@
     // ---------- ready-made starting points (every field can be changed) ----------
     const sec = (name, type, count, extra) => Object.assign({ name, type, count, attempt: 0, paragraph: false, marks: { ...TYPES[type].marks } }, TYPES[type].digits ? { digits: TYPES[type].digits } : {}, TYPES[type].decimals ? { decimals: TYPES[type].decimals } : {}, TYPES[type].rows ? { rows: TYPES[type].rows, cols: TYPES[type].cols } : {}, extra || {});
     // a new pattern starts empty: the admin defines every subject, section and mark
-    const blank = () => ({ name: '', style: 'OBJECTIVE', duration: '', numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', '')] }] });
+    const blank = () => ({ name: '', code: '', doubt: false, style: 'OBJECTIVE', duration: '', numbering: 'CONTINUOUS', instructions: '', subjects: [{ name: '', sections: [sec('Section A', 'SINGLE', '')] }] });
 
     // ---------- reading, saving ----------
     async function list() {
@@ -58,6 +58,8 @@
         const int = (v, d) => { const n = parseInt(v, 10); return isFinite(n) && n >= 0 ? n : d; };
         return {
             name: String(p.name || '').trim().replace(/\s+/g, ' ').slice(0, 80),
+            code: String(p.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6),     // short code: paper codes JM/…, like OT/ and UT/
+            doubt: !!p.doubt,                                                                    // doubt session after the exam (timetable remark)
             style: ['OBJECTIVE', 'SUBJECTIVE', 'MIXED'].includes(p.style) ? p.style : 'OBJECTIVE',
             duration: int(p.duration, 0),
             numbering: p.numbering === 'PER_SUBJECT' ? 'PER_SUBJECT' : 'CONTINUOUS',
@@ -81,6 +83,10 @@
         const out = [];
         if (!p.name) out.push('Give the pattern a name.');
         else if (all.some(x => x.id !== id && !x.archived && String(x.name).toLowerCase() === p.name.toLowerCase())) out.push(`A pattern called "${p.name}" already exists.`);
+        if (!p.code) out.push('Enter a short code (2 to 6 letters or numbers, e.g. JM).');
+        else if (p.code.length < 2) out.push('The short code needs at least 2 letters or numbers.');
+        else if (['UT', 'OT', 'EXAM', 'TE', 'PB', 'BE'].includes(p.code)) out.push(`${p.code} is already used by the timetable's exam types: choose another short code.`);
+        else { const o = all.find(x => x.id !== id && String(x.code || '').toUpperCase() === p.code); if (o) out.push(`The short code ${p.code} is already used by "${o.name}"${o.archived ? ' (archived)' : ''}.`); }
         if (!p.duration) out.push('Enter the duration in minutes.');
         if (!p.subjects.length) out.push('Add at least one subject.');
         const seen = new Set();
@@ -100,7 +106,7 @@
         if (!a) return ['created'];
         const out = [], f = (k, x, y, label) => { if (JSON.stringify(x) !== JSON.stringify(y)) out.push(`${label || k}: ${fmt(x)} → ${fmt(y)}`); };
         const fmt = (v) => v === undefined || v === '' ? '—' : typeof v === 'object' ? Object.keys(v).map(k => k + ' ' + v[k]).join(', ') : String(v);
-        f('name', a.name, b.name, 'Name'); f('style', a.style, b.style, 'Paper style'); f('duration', a.duration, b.duration, 'Duration (min)');
+        f('name', a.name, b.name, 'Name'); f('code', a.code || '', b.code || '', 'Short code'); f('doubt', !!a.doubt, !!b.doubt, 'Doubt session'); f('style', a.style, b.style, 'Paper style'); f('duration', a.duration, b.duration, 'Duration (min)');
         f('numbering', a.numbering, b.numbering, 'Numbering');
         if ((a.instructions || '') !== (b.instructions || '')) out.push('Special instructions changed');
         const an = (a.subjects || []).map(s => s.name), bn = (b.subjects || []).map(s => s.name);
@@ -169,7 +175,7 @@
             const t = totals(p);
             return `<div class="border-2 ${p.archived ? 'border-slate-200 bg-slate-50 opacity-70' : 'border-indigo-100'} rounded-2xl p-4">
                 <div class="flex flex-wrap items-start justify-between gap-2">
-                  <div><div class="text-base font-black text-slate-900">${esc(p.name)}</div>
+                  <div><div class="text-base font-black text-slate-900">${esc(p.name)} ${p.code ? `<span class="ml-1 bg-slate-900 text-white px-2 py-0.5 rounded-lg text-[11px] font-black font-mono align-middle">${esc(p.code)}</span>` : '<span class="ml-1 bg-amber-100 text-amber-800 px-2 py-0.5 rounded-lg text-[10px] font-black align-middle">no short code</span>'}${p.doubt ? ' <span class="ml-1 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-lg text-[10px] font-black align-middle">💬 doubt session</span>' : ''}</div>
                   <div class="text-[11px] font-black text-indigo-700 uppercase tracking-wide">${STYLE[p.style] || ''} · ${p.duration} min · ${t.questions} questions${t.attempt !== t.questions ? ' (attempt ' + t.attempt + ')' : ''} · ${t.marks} marks</div></div>
                   <div class="flex flex-wrap gap-1.5">
                     <button type="button" data-view="${p.id}" class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-[11px] font-black">👁 View</button>
@@ -203,7 +209,8 @@
         const t = totals(p), nums = numbers(p);
         const m = shell('xp-view', `<div class="p-5 border-b border-slate-100 flex items-start justify-between gap-3">
               <div><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600">${STYLE[p.style]} · ${p.duration} min · ${p.numbering === 'PER_SUBJECT' ? 'numbers restart per subject' : 'continuous numbers'}</div>
-              <h3 class="text-xl font-black text-slate-900">${esc(p.name)}</h3>
+              <h3 class="text-xl font-black text-slate-900">${esc(p.name)}${p.code ? ` <span class="bg-slate-900 text-white px-2 py-0.5 rounded-lg text-sm font-mono align-middle">${esc(p.code)}</span>` : ''}</h3>
+              <div class="text-[11px] font-black ${p.doubt ? 'text-emerald-700' : 'text-slate-400'}">${p.doubt ? '💬 Doubt session after the exam' : 'No doubt session'}</div>
               <div class="text-[11px] font-black text-slate-500">${t.questions} questions${t.attempt !== t.questions ? ' · attempt ' + t.attempt : ''} · maximum ${t.marks} marks</div></div>
               <button type="button" data-x class="w-9 h-9 shrink-0 rounded-xl bg-slate-100 font-black">✕</button></div>
             <div class="p-5 overflow-y-auto flex-1 space-y-4">
@@ -263,6 +270,8 @@
                 <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Pattern name<input id="xp-name" value="${esc(p.name)}" maxlength="80" placeholder="e.g. Foundation weekly test" class="${inp} w-full block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Paper style<select id="xp-style" class="${inp} w-full block mt-0.5">${Object.keys(STYLE).map(k => `<option value="${k}" ${p.style === k ? 'selected' : ''}>${STYLE[k]}</option>`).join('')}</select></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Duration (minutes)<input id="xp-dur" type="number" min="0" value="${p.duration}" class="${inp} w-full block mt-0.5"></label>
+                <label class="text-[10px] font-black text-slate-500 uppercase" title="Used in paper codes and HOD codes, like OT/ and UT/">Short code<input id="xp-code" value="${esc(p.code || '')}" maxlength="6" placeholder="e.g. JM" class="${inp} w-full block mt-0.5 uppercase font-mono"></label>
+                <label class="flex items-center gap-2 mt-4 text-[11px] font-black text-slate-700 cursor-pointer"><input id="xp-doubt" type="checkbox" ${p.doubt ? 'checked' : ''} class="w-5 h-5 accent-indigo-600"> Doubt session after the exam</label>
                 <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Question numbers<select id="xp-numb" class="${inp} w-full block mt-0.5">
                   <option value="CONTINUOUS" ${p.numbering !== 'PER_SUBJECT' ? 'selected' : ''}>Continuous through the paper (1, 2, 3 … to the end)</option>
                   <option value="PER_SUBJECT" ${p.numbering === 'PER_SUBJECT' ? 'selected' : ''}>Restart in every subject (Physics 1–18, Chemistry 1–18 …)</option></select></label>
@@ -307,6 +316,8 @@
         const bind = () => {
             form.querySelector('#xp-name').oninput = (e) => { p.name = e.target.value; summary(); };
             form.querySelector('#xp-style').onchange = (e) => { p.style = e.target.value; };
+            form.querySelector('#xp-code').oninput = (e) => { const v = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); if (v !== e.target.value) e.target.value = v; p.code = v; };
+            form.querySelector('#xp-doubt').onchange = (e) => { p.doubt = e.target.checked; };
             form.querySelector('#xp-dur').oninput = (e) => { p.duration = e.target.value; summary(); };
             form.querySelector('#xp-numb').onchange = (e) => { p.numbering = e.target.value; summary(); };
             form.querySelector('#xp-ins').oninput = (e) => { p.instructions = e.target.value; };
