@@ -1153,6 +1153,10 @@ exports.pushOutbox = onDocumentCreated({ document: "push_outbox/{id}", region: "
     catch (e) { console.error("[push] outbox", e); }
     await snap.ref.delete().catch(() => { });
 });
+// notification history older than 3 days is deleted (see push.js cleanLog)
+exports.pushLogCleanup = require("firebase-functions/v2/scheduler").onSchedule({ schedule: "every 6 hours", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "256MiB", timeoutSeconds: 120, retryCount: 0 }, async () => {
+    try { const n = await pushSrv.cleanLog(admin); if (n) console.log("[push-log] deleted", n); } catch (e) { console.error("[push-log]", e); }
+});
 exports.pushTopics = onRequest({ region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, maxInstances: 5, cors: true }, async (req, res) => {
     if (req.method !== "POST") { res.status(405).send({ ok: false }); return; }
     const r = await pushSrv.setTopics(admin, req.body || {});

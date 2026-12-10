@@ -13,7 +13,12 @@
 //
 // setTopics(admin, body)   — a phone joins its groups (students: branch / class / section, staff: branch).
 //   Called by notify-gate.js when the groups or the phone address change. No database use.
+//
+// Notification history: every alert sent is also kept ONCE in "push_log" for LOG_DAYS days (one doc per alert, not
+// per person): { at, title, body, link, kind, to: [lower-case emails reached, group names] }. The teacher and
+// student portals list their own with one array-contains-any query (push-inbox.js); cleanLog() deletes old ones.
 const SITE = "https://minervaacademy.web.app/";
+const LOG_DAYS = 3;
 const TOPIC_RE = /^(st|su)_[A-Za-z0-9_]{1,100}$/;
 // alerts of these kinds go to the quieter "General updates" type; everything else is "Important alerts"
 const GENERAL_RE = /^(HOLIDAY|EVENT|SYLLABUS|NOTICE_GENERAL)/;
@@ -41,11 +46,12 @@ async function sendOutbox(admin, d) {
     if (!title) return { sent: 0, why: "no title" };
     const except = low(d.except);
     const link = linkOf(d.link);
-    const owner = new Map(), tokens = new Set();
+    const owner = new Map(), tokens = new Set(), reached = new Set();
     const take = (doc) => {
         const s = doc.data();
         if (s.status && s.status !== "approved") return;
         if (except && low(s.email) === except) return;
+        if (s.email) reached.add(low(s.email));
         tokensOf(s).forEach((t) => { tokens.add(t); owner.set(t, { ref: doc.ref, single: s.fcmToken === t }); });
     };
 
@@ -104,7 +110,24 @@ async function sendOutbox(admin, d) {
         const condition = topics.slice(i, i + 5).map((t) => `'${t}' in topics`).join(" || ");
         await admin.messaging().send(msg({ condition })).then(() => { sent++; }).catch((e) => console.error("[push] topic", e.message));
     }
+    // history: one copy of the alert for the people and groups it was meant for (also when a phone was off)
+    const to = [...reached].concat(topics).slice(0, 200);
+    if (to.length) await fs.collection("push_log").add({ at: Date.now(), title, body, link, kind: cut(d.kind, 40), to })
+        .catch((e) => console.error("[push] log", e.message));
     return { sent, staff: seen.size, topics: topics.length };
+}
+
+// delete history older than LOG_DAYS (run by a schedule)
+async function cleanLog(admin) {
+    const fs = admin.firestore(), before = Date.now() - LOG_DAYS * 86400000;
+    let gone = 0;
+    for (let round = 0; round < 20; round++) {
+        const snap = await fs.collection("push_log").where("at", "<", before).limit(400).get();
+        if (snap.empty) break;
+        const b = fs.batch(); snap.forEach((d) => b.delete(d.ref)); await b.commit(); gone += snap.size;
+        if (snap.size < 400) break;
+    }
+    return gone;
 }
 
 async function setTopics(admin, b) {
@@ -117,4 +140,4 @@ async function setTopics(admin, b) {
     return { status: 200, json: { ok: true, topics: now } };
 }
 
-module.exports = { sendOutbox, setTopics, linkOf, TOPIC_RE };
+module.exports = { sendOutbox, setTopics, cleanLog, linkOf, TOPIC_RE, LOG_DAYS };
