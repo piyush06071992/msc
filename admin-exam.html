@@ -4045,13 +4045,38 @@ async function mdDownloadPaper(groupKey, withKey) {
 
 // teacher parts of one paper, subject by subject: who uploaded, the question numbers, the paper and the key
 // (the same paper_parts records as Exam Mapping → 📄 Papers & answer keys)
-function mdPartsList(subjects, parts) {
+// who still owes a part: the teacher the HOD mapped for that subject and these sections (exam_mappings of the date,
+// read once per date and branch, filled in after the list is drawn)
+window._mdWho = window._mdWho || {};
+function mdWhoLoad(date, codes) {
+    const k = date + '|' + codes.join(',');
+    if (!window._mdWho[k]) window._mdWho[k] = Promise.all(codes.map(c => db.collection(axPrefix(c) + 'exam_mappings').where('date', '==', date).get().catch(() => ({ forEach() {} }))))
+        .then(snaps => PGEngine.resolveMappings(codes, snaps)).catch(() => null);
+    return window._mdWho[k];
+}
+let _mdWhoTimer = 0;
+function mdWhoFill() {
+    clearTimeout(_mdWhoTimer);
+    _mdWhoTimer = setTimeout(() => document.querySelectorAll('.md-who[data-sub]:not([data-done])').forEach(el => {
+        el.dataset.done = '1';
+        const date = el.dataset.date, sub = el.dataset.sub, keys = String(el.dataset.secs || '').split('~').filter(Boolean);
+        const codes = [...new Set(keys.map(x => x.split('|')[0]).filter(Boolean))];
+        if (!date || !codes.length) return;
+        mdWhoLoad(date, codes).then(res => {
+            if (!res) return;
+            const names = [...new Set(keys.map(x => { const [b, c, sc] = x.split('|'); const m = res.get(b, c, sc, sub); return m && (m.teacherName || m.teacherEmail); }).filter(Boolean))];
+            el.textContent = names.length ? '· waiting for ' + names.join(', ') : '· no teacher mapped by the HOD yet';
+            el.className = 'md-who text-[9px] font-black ' + (names.length ? 'text-rose-700' : 'text-amber-700');
+        });
+    }), 0);
+}
+function mdPartsList(subjects, parts, pg) {
     const N = (x) => String(x || '').toUpperCase().trim();
     window._mdPartList = window._mdPartList || [];
     const fmt = (t) => t ? new Date(t).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
     const rows = [...new Set(subjects.map(N).concat(parts.map(p => N(p.subject))))].map(su => {
         const p = parts.find(x => N(x.subject) === su && x.storagePath);
-        if (!p) return `<div class="flex items-center gap-2 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1"><span class="text-[10px] font-black text-rose-700 uppercase">❌ ${mdEsc(su)}</span><span class="text-[9px] font-bold text-rose-500">not uploaded yet</span></div>`;
+        if (!p) return `<div class="flex items-center gap-2 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1"><span class="text-[10px] font-black text-rose-700 uppercase">❌ ${mdEsc(su)}</span><span class="text-[9px] font-bold text-rose-500">not uploaded yet</span>${pg && pg.date && (pg.sectionKeys || []).length ? `<span class="md-who text-[9px] font-bold text-slate-400" data-date="${mdEsc(pg.date)}" data-sub="${mdEsc(su)}" data-secs="${mdEsc((pg.sectionKeys || []).join('~'))}">· finding teacher…</span>` : ''}</div>`;
         const i = window._mdPartList.push(p) - 1, start = Number(p.start) || 1;
         return `<div class="flex flex-wrap items-center gap-x-2 gap-y-1 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1">
             <span class="text-[10px] font-black text-emerald-800 uppercase">✅ ${mdEsc(su)} · Q${start}–${start + (Number(p.count) || 1) - 1}</span>
@@ -4059,6 +4084,7 @@ function mdPartsList(subjects, parts) {
             <span class="ml-auto flex gap-1">${p.url && !p.filesDeletedAt ? `<button type="button" onclick="mdPartView(${i})" class="bg-white border border-slate-300 text-slate-700 px-2 py-0.5 rounded text-[9px] font-black uppercase">📄 Paper</button>` : '<span class="text-[9px] font-bold text-slate-400">file removed (30 days)</span>'}
             <button type="button" onclick="mdPartKey(${i})" class="bg-amber-400 text-slate-900 px-2 py-0.5 rounded text-[9px] font-black uppercase">🔑 Key</button></span></div>`;
     });
+    if (pg) mdWhoFill();
     return `<div class="mt-1.5 space-y-1">${rows.join('')}</div>`;
 }
 function mdPartView(i) { const p = (window._mdPartList || [])[i]; if (p && p.url) MinervaParts.viewQuestions(p.url, p.questionPages); }
@@ -4186,7 +4212,7 @@ function renderMasterUploadGroups() {
                             <p class="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1.5">Uploaded by ${g.uploadedBy} • Shared across ${g.targets.length} target(s)</p>
                             ${g.parts ? (() => { const st = MinervaParts.buildStatus(g.parts.b, (g.parts.parts || []).length); const ord = (g.parts.b && g.parts.b.order) || [];
                                 return `<div class="mt-1.5"><span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase">${mdEsc(st.text)}</span></div>
-                                ${mdPartsList(ord.length ? ord.map(o => o.subject) : ((g.parts.g && g.parts.g.subjects) || []), g.parts.parts || [])}
+                                ${mdPartsList(ord.length ? ord.map(o => o.subject) : ((g.parts.g && g.parts.g.subjects) || []), g.parts.parts || [], g.parts.g)}
                                 <p class="text-[10px] font-bold text-violet-700 mt-1">To change this paper, the teacher deletes and uploads their part again (Exam Mapping → 📄 Papers &amp; answer keys). The answer key can be edited here.</p>`; })() : ''}
                         </div>
                         <div class="flex items-center gap-2 flex-wrap">${g._actions}</div>
@@ -4230,7 +4256,7 @@ function renderMasterUploadGroups() {
         const st = MinervaParts.buildStatus(x.b, x.parts.length);
         const subs = ((x.b && x.b.order && x.b.order.length) ? x.b.order.map(o => o.subject) : (x.g.subjects || []).map(norm));
         slot(clsKey(x.secs.map(s => s.cls))).parts.push(pend('violet', '📦', mdEsc(x.g.combinedCode || 'Teacher parts'), `Sec ${mdEsc(x.secs.map(s => s.cls + '-' + s.sec).join(', '))} · teachers upload their subject, the portal joins it`,
-            `<span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest">${mdEsc(st.text)}</span>`, mdPartsList(subs, x.parts)));
+            `<span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest">${mdEsc(st.text)}</span>`, mdPartsList(subs, x.parts, x.g)));
     });
     missingOptional.forEach(o => slot(clsKey(mdOptSecs(o).map(x => x.cls))).opt.push(pend('fuchsia', '📝', `${mdEsc((o.subjects || [])[0] || '')} · optional paper (${mdOptCount(o)})`,
         `Sec ${mdEsc(mdOptSecs(o).map(x => x.cls + '-' + x.sec).join(', '))}`,
@@ -4305,7 +4331,7 @@ function mdUploadsTable(o) {
         if (!x.g.optionalSubject && !x.g.isOptionalPaper && (x.parts.length || (x.b && x.b.status))) {
             const st = MinervaParts.buildStatus(x.b, x.parts.length);
             const subs = (x.b && x.b.order && x.b.order.length) ? x.b.order.map(o => o.subject) : (x.g.subjects || []);
-            return `<span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase">${mdEsc(st.text)}</span><div class="mt-1.5 space-y-1">${mdPartsList(subs, x.parts)}</div>`;
+            return `<span class="${AX_TONE[st.tone]} border px-2 py-0.5 rounded text-[10px] font-black uppercase">${mdEsc(st.text)}</span><div class="mt-1.5 space-y-1">${mdPartsList(subs, x.parts, x.g)}</div>`;
         }
         return `<span class="text-[11px] font-black text-rose-600">❌ Not uploaded</span>`;
     };
