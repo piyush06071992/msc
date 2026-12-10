@@ -57,12 +57,21 @@
         return null;
     }
     // each subject with the numbers its teacher gave (uploaded parts): [{ subject, count, start, end, uploaded }]
+    // option style from a key alone: a letter answer → A B C D; ten or more answers all 1–4 → 1 2 3 4; else unknown
+    function styleOfAnswers(answers) {
+        const v = Object.values(answers || {}).map(x => String(x).trim().toUpperCase()).filter(Boolean);
+        if (v.some(x => /^[A-D]+$/.test(x))) return 'ABCD';
+        if (v.length >= 10 && v.every(x => /^[1-4]$/.test(x))) return '1234';
+        return '';
+    }
+    const styleOf = (p) => (p && (p.optStyle || styleOfAnswers(p.answers))) || '';
+    const STYLE_TXT = { ABCD: 'A) B) C) D)', '1234': '1) 2) 3) 4)' };
     function ownRanges(order, parts) {
         return (order || []).map(s => {
             const p = (parts || {})[norm(s)] || (parts || {})[s];
             if (!p || !p.storagePath || !p.count) return { subject: s, count: 0, start: 0, end: 0, uploaded: false };
             const start = Number(p.start) || 1;
-            return { subject: s, count: Number(p.count), start, end: start + Number(p.count) - 1, uploaded: true };
+            return { subject: s, count: Number(p.count), start, end: start + Number(p.count) - 1, uploaded: true, optStyle: styleOf(p) };
         });
     }
     // the number a subject should start from: after the subject uploaded just before it (if that one is uploaded)
@@ -275,8 +284,14 @@
             ranges.push({ p, a: +a[1], b: +z[1], x0: r1(w.x0), x1: r1(r.words[i + 2].x1), y: r1(r.y), size: r1(w.size), paren, close,
                 px0: paren && own(pw) ? r1(pw.x0) : null, px1: close && own(nw) ? r1(nw.x1) : null, psize: r1((own(pw) ? pw.size : own(nw) ? nw.size : w.size * 1.08)) });
         })));
+        // how the options are labelled: "A) B) C) D)" or "1) 2) 3) 4)" (every subject of one paper must be the same)
+        let optL = 0, optN = 0;
+        rowsOf.slice(0, firstKey).forEach(rows => rows.forEach(r => r.words.forEach(w => {
+            if (/^\(?[A-D]\)$/.test(w.t)) optL++; else if (/^\(?[1-4]\)$/.test(w.t)) optN++;
+        })));
+        const optStyle = optL > 2 * optN && optL >= 4 ? 'ABCD' : optN > 2 * optL && optN >= 4 ? '1234' : styleOfAnswers(answers);
         const durTxt = titleBoxes.duration ? String(titleBoxes.duration.text || '') : '';
-        return {
+        return { optStyle,
             pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer, qLabels, ranges, labelCounts: seenQ,
             duration: parseInt(durTxt.replace(/[^0-9]/g, ''), 10) || 0,
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
@@ -300,6 +315,11 @@
         });
         if (bad.length) add(false, `Your questions Q${info.firstQ}–Q${info.lastQ} clash with ${bad.map(t => `${t.subject} Q${t.start}–Q${t.end}`).join(', ')} (uploaded already). Number your questions on the website as agreed and download again.`);
         else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ used as numbered`);
+        // options labelled the same way as the subjects uploaded already (one paper, one style; the OMR follows it)
+        const others = (want.taken || []).filter(t => t && t.optStyle && norm(t.subject) !== norm(want.subject));
+        const diff = info.optStyle ? others.filter(t => t.optStyle !== info.optStyle) : [];
+        if (diff.length) add(false, `Your options are ${STYLE_TXT[info.optStyle]}, but ${diff.map(t => t.subject).join(', ')} (uploaded already) use ${STYLE_TXT[diff[0].optStyle]}. Download your paper again from the website with options as ${STYLE_TXT[diff[0].optStyle]}.`);
+        else if (info.optStyle && others.length) add(true, `Options ${STYLE_TXT[info.optStyle]} ✓ same as the other subjects`);
         if (want.title) {
             if (!info.titled) add(false, 'Your part must have the title page (you are the first subject). Download "with title".');
             else add(true, 'Title page ✓ (the portal writes the paper code, all subjects, marks, questions and duration on it)');
@@ -342,7 +362,7 @@
         const doc = {
             date: ctx.date, groupKey: ctx.groupKey, paperGroupId: pgIdOf(ctx.date, ctx.groupKey),
             combinedCode: ctx.combinedCode || '', className: ctx.className || '', subjects: ctx.subjects || [], subject: subj, series: ser, shortCode: ctx.shortCode || p.shortCode || '',
-            start: info.firstQ, count: info.count, title: !!ctx.want.title, titled: !!info.titled, qLabels: info.qLabels || [],
+            start: info.firstQ, count: info.count, title: !!ctx.want.title, titled: !!info.titled, optStyle: info.optStyle || '', qLabels: info.qLabels || [],
             marking: cleanMarking(ctx.marking), duration: ctx.want.title ? (Number(ctx.duration) || info.duration || 0) : 0,
             pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName || '',
             titleBoxes: info.titleBoxes || {}, footer: info.footer || null, ranges: info.ranges || [],
