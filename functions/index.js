@@ -1110,6 +1110,16 @@ exports.paperBuildWatchdog = require("firebase-functions/v2/scheduler").onSchedu
         fs.collection("paper_builds").where("status", "==", "error").get()
     ]);
     const seen = new Set();
+    // papers joined by an older version of the joiner: joined again once (today's and later exams only)
+    try {
+        const upcoming = await fs.collection("paper_builds").where("date", ">=", today).get();
+        for (const d of upcoming.docs) {
+            const b = d.data();
+            if (b.status !== "ready" || b.buildingAt || !b.groupKey || String(b.sig || "").includes("#" + partsBuild.BUILD_TAG)) continue;
+            seen.add(d.id);
+            await requestBuild(b.date, b.groupKey, "joined again with the new joiner");
+        }
+    } catch (e) { console.error("rejoin check", e); }
     for (const d of [...stale.docs, ...failed.docs]) {
         const b = d.data();
         if (seen.has(d.id) || !b.date || !b.groupKey || b.date < today) continue;

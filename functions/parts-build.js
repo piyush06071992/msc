@@ -123,6 +123,10 @@ async function renumber(src, labels, offset, ranges) {
 }
 
 // ---------- the joined PDF ----------
+// the part has the website's title page: the reader found its boxes ("titled" was not saved with the part before)
+// changes whenever the way papers are joined changes: built papers of today and later are joined again once
+const BUILD_TAG = "t4";   // t4: title page found from saved title boxes, duration kept, rough-work pages
+const hasTitle = (info) => !!info && (info.titled === true || !!(info.titleBoxes && (info.titleBoxes.name || info.titleBoxes.marks || info.titleBoxes.total)));
 async function joinParts(parts, header) {
     const out = await PDFDocument.create();
     const bold = await out.embedFont(StandardFonts.HelveticaBold), reg = await out.embedFont(StandardFonts.Helvetica);
@@ -148,7 +152,7 @@ async function joinParts(parts, header) {
             pageNo++;
             partPages[k].push(pageNo - 1);
             let pg;
-            if (k === 0 && i === 0 && !info.titled) {
+            if (k === 0 && i === 0 && !hasTitle(info)) {
                 // no title page: shrink the first page and put a header above it
                 const { width: W, height: H } = src.getPage(0).getSize();
                 pg = out.addPage([W, H]);
@@ -168,7 +172,7 @@ async function joinParts(parts, header) {
                         put(pg, header.total, { ...b.total, maxW: pg.getWidth() - b.total.x0 - 20 }, reg);
                         if (header.subjects) put(pg, header.subjects, { ...b.subject, maxW: pg.getWidth() - b.subject.x0 - 20 }, reg);
                     }
-                } else if (i === 0 && info.titled) {            // a title page that is not first any more: its box goes
+                } else if (i === 0 && hasTitle(info)) {            // a title page that is not first any more: its box goes
                     const b = { ...DEFAULT_BOXES, ...(info.titleBoxes || {}) };
                     // the website's box (measured): border 22 pt under the Marks line, 74 pt over the Exam Name line,
                     // 28 pt in from the page sides; the page frame outside it stays
@@ -229,7 +233,7 @@ function writeTitle(pg, b, h, f, ink, white) {
     };
     const subjLab = (b.subject && b.subject.lab ? b.subject.lab.x0 : (b.subject ? b.subject.x0 - 50 : pg.getWidth() - 160));
     const codeEnd = left(b.name, h.code, subjLab - 16);
-    const durEnd = left(b.duration, h.duration ? h.duration + " mins" : "", (b.total && b.total.lab ? b.total.lab.x0 : pg.getWidth()) - 16);
+    const durEnd = b.duration ? b.duration.x1 : 0;      // duration: kept as on the teacher's title page
     left(b.marks, String(h.marks), (b.duration && b.duration.lab ? b.duration.lab.x0 : b.duration ? b.duration.x0 - 60 : pg.getWidth()) - 16);
     right(b.subject, h.subjects, Math.max(codeEnd, b.name ? b.name.x0 : 0) + 16);
     right(b.total, String(h.total), (durEnd || 0) + 20);
@@ -253,9 +257,17 @@ async function impose(bytes, layout) {
     const pdfDoc = await PDFDocument.load(bytes);
     let sw = 595.28, sh = 841.89;
     pdfDoc.getPages().forEach((p) => { p.setRotation(degrees(0)); const s = p.getSize(); sw = s.width; sh = s.height; });
-    const blank = () => { const b = pdfDoc.addPage([sw, sh]); b.drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: rgb(1, 1, 1) }); };
-    if (layout !== "A3_BOOKLET") { if (pdfDoc.getPageCount() % 2) blank(); return pdfDoc.save(); }
-    const rem = pdfDoc.getPageCount() % 4; if (rem) for (let p = 0; p < 4 - rem; p++) blank();
+    // pages added to fill the booklet (a multiple of 4) / the back of an A4 sheet: space for rough work
+    let rf = null;
+    const blank = async () => {
+        const b = pdfDoc.addPage([sw, sh]);
+        rf = rf || await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const t = "SPACE FOR ROUGH WORK", fs = 13, m = 28;
+        b.drawRectangle({ x: m, y: m, width: sw - 2 * m, height: sh - 2 * m, borderColor: rgb(0.55, 0.55, 0.55), borderWidth: 0.8 });
+        b.drawText(t, { x: (sw - rf.widthOfTextAtSize(t, fs)) / 2, y: sh - m - 22, size: fs, font: rf, color: rgb(0.35, 0.35, 0.35) });
+    };
+    if (layout !== "A3_BOOKLET") { if (pdfDoc.getPageCount() % 2) await blank(); return pdfDoc.save(); }
+    const rem = pdfDoc.getPageCount() % 4; if (rem) for (let p = 0; p < 4 - rem; p++) await blank();
     const n = pdfDoc.getPageCount();
     const out = await PDFDocument.create();
     const emb = await out.embedPdf(await pdfDoc.save(), pdfDoc.getPageIndices());
@@ -415,7 +427,7 @@ async function buildGroup(admin, date, groupKey) {
     const rows = ownRanges(order, parts);
     const missing = rows.filter((r) => !r.uploaded).map((r) => r.subject);
     const clash = clashes(rows), gaps = gapsOf(rows);
-    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath + (parts[r.subject].keyEditedAt ? "@k" + parts[r.subject].keyEditedAt : "") : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#t3`
+    const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath + (parts[r.subject].keyEditedAt ? "@k" + parts[r.subject].keyEditedAt : "") : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#${BUILD_TAG}`
         + Object.keys(serParts).sort().map((L) => `#S${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}:${serParts[L][k].version}@${serParts[L][k].storagePath}`).join(",")).join("");
     const unpublish = async () => {
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
@@ -567,4 +579,4 @@ async function buildGroup(admin, date, groupKey) {
         series: seriesOut, seriesWarnings });
 }
 
-module.exports = { keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { BUILD_TAG, keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };

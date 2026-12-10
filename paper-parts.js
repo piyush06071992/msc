@@ -342,7 +342,7 @@
         const doc = {
             date: ctx.date, groupKey: ctx.groupKey, paperGroupId: pgIdOf(ctx.date, ctx.groupKey),
             combinedCode: ctx.combinedCode || '', className: ctx.className || '', subjects: ctx.subjects || [], subject: subj, series: ser, shortCode: ctx.shortCode || p.shortCode || '',
-            start: info.firstQ, count: info.count, title: !!ctx.want.title, qLabels: info.qLabels || [],
+            start: info.firstQ, count: info.count, title: !!ctx.want.title, titled: !!info.titled, qLabels: info.qLabels || [],
             marking: cleanMarking(ctx.marking), duration: ctx.want.title ? (Number(ctx.duration) || info.duration || 0) : 0,
             pages: info.pages, questionPages: info.questionPages, keyPages: info.keyPages, examName: info.examName || '',
             titleBoxes: info.titleBoxes || {}, footer: info.footer || null, ranges: info.ranges || [],
