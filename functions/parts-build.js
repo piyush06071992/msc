@@ -125,7 +125,7 @@ async function renumber(src, labels, offset, ranges) {
 // ---------- the joined PDF ----------
 // the part has the website's title page: the reader found its boxes ("titled" was not saved with the part before)
 // changes whenever the way papers are joined changes: built papers of today and later are joined again once
-const BUILD_TAG = "t4";   // t4: title page found from saved title boxes, duration kept, rough-work pages
+const BUILD_TAG = "t5";   // t5: key + OMR in the paper's option style (1 2 3 4 papers stay 1 2 3 4); t4: title page found from saved title boxes, duration kept, rough-work pages
 const hasTitle = (info) => !!info && (info.titled === true || !!(info.titleBoxes && (info.titleBoxes.name || info.titleBoxes.marks || info.titleBoxes.total)));
 async function joinParts(parts, header) {
     const out = await PDFDocument.create();
@@ -282,7 +282,14 @@ async function impose(bytes, layout) {
 }
 
 // ---------- the joined answer key (evaluator format, like answer-key-editor.js) ----------
+// options of the whole paper: every part's key written as 1 2 3 4 (NEET style, no numeric questions) → "1234";
+// else "ABCD" (JEE style: A–D, numbers are numeric questions; a 1–4 key among A–D parts is read as A–D)
+function paperStyle(parts) {
+    const digitsOnly = (a) => { const v = Object.values(a || {}).map(up); return v.length > 0 && v.every((x) => /^[1-4]$/.test(x)); };
+    return parts.length && parts.every((p) => digitsOnly(p.info.answers)) ? "1234" : "ABCD";
+}
 function joinedKey(rows, parts, pattern) {
+    const style = paperStyle(parts), MCQ = style === "1234" ? /^[1-4]$/ : /^[A-D]$/;
     const answers = {}, structure = [];
     rows.forEach((r, i) => {
         const a = parts[i].info.answers || {}, off = r.start - (Number(parts[i].info.start) || r.start);    // 0: own numbers
@@ -290,23 +297,38 @@ function joinedKey(rows, parts, pattern) {
         const digitsOnly = vals.length && vals.every((v) => /^[1-4]$/.test(v));          // key downloaded as 1 2 3 4
         for (let q = r.start; q <= r.end; q++) {
             let v = up(a[q - off]);
-            if (digitsOnly) v = "ABCD"[+v - 1];
+            if (digitsOnly && style === "ABCD") v = "ABCD"[+v - 1];       // the answers are kept as the teacher's paper shows them
             answers[q] = /^\d+$/.test(v) ? String(parseInt(v, 10)) : v;
         }
     });
-    const numLen = Math.max(4, ...Object.values(answers).filter((v) => !/^[A-D]$/.test(v)).map((v) => v.replace(/[^0-9]/g, "").length));
+    const numLen = Math.max(4, ...Object.values(answers).filter((v) => !MCQ.test(v)).map((v) => v.replace(/[^0-9]/g, "").length));
     rows.forEach((r, i) => {
         const mk0 = markingOf(parts[i].info, pattern);
         for (let q = r.start; q <= r.end; q++) {
-            const t = /^[A-D]$/.test(answers[q]) ? "MCQ" : "Numeric";
+            const t = MCQ.test(answers[q]) ? "MCQ" : "Numeric";
             const mk = { correctMarks: mk0.correct, wrongMarks: -(t === "MCQ" ? mk0.wrong : mk0.wrongNum), unattemptedMarks: 0 };
             const last = structure[structure.length - 1];
             if (last && last.end === q - 1 && last.type === t && last.subject === r.subject && last.correctMarks === mk.correctMarks && last.wrongMarks === mk.wrongMarks) last.end = q;
-            else structure.push({ subject: r.subject, start: q, end: q, type: t, ...mk, ...(t === "Numeric" ? { digits: numLen } : { options: 4, labels: "A,B,C,D" }) });
+            else structure.push({ subject: r.subject, start: q, end: q, type: t, ...mk, ...(t === "Numeric" ? { digits: numLen } : { options: 4, labels: style === "1234" ? "1,2,3,4" : "A,B,C,D" }) });
         }
     });
-    return { answers, structure };
+    return { answers, structure, style };
 }
+// the office's corrections were saved in the other style (paper joined before as A–D): written the paper's way
+function inStyle(answers, style) {
+    const out = {};
+    Object.keys(answers || {}).forEach((q) => {
+        const v = answers[q];
+        out[q] = typeof v === "string" && style === "1234" && /^[A-D]$/.test(v.trim().toUpperCase()) ? String("ABCD".indexOf(v.trim().toUpperCase()) + 1) : v;
+    });
+    return out;
+}
+const styled = (old, style) => (old && old.answerOverrides ? { ...old, answerOverrides: inStyle(old.answerOverrides, style) } : old);
+const omrOfKey = (key, total) => {
+    const MCQ = key.style === "1234" ? /^[1-4]$/ : /^[A-D]$/;
+    return { version: 2, total, mcqLabels: key.style || "ABCD", numericDigits: (key.structure.find((x) => x.type === "Numeric") || {}).digits || 4,
+        numericQuestions: Object.keys(key.answers).filter((q) => !MCQ.test(key.answers[q])).map(Number) };
+};
 
 // the joined key + what the exam office set on the paper's key: bonus / drop / choice questions are kept as they are;
 // an answer the office corrected (answerOverrides) wins over the teacher's file. A key saved by hand before
@@ -507,20 +529,19 @@ async function buildGroup(admin, date, groupKey) {
     const key = joinedKey(rows, loaded, pattern);
     const keyRef = fs.collection("exam_answer_keys").doc(pgId), old = await keyRef.get();
     // the admin's bonus / drop / choice questions and answer corrections stay on every new join
-    const mk = keepAdmin(key, old.exists ? old.data() : null);
+    const mk = keepAdmin(key, styled(old.exists ? old.data() : null, key.style));
+    const omrA = omrOfKey(key, total);
     const keyState = mk.kept ? `saved · ${mk.kept}` : "saved";
-    await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, answers: mk.answers, answerOverrides: mk.answerOverrides, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+    await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, omr: omrA, answers: mk.answers, answerOverrides: mk.answerOverrides, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
 
     // the same key on the uploaded paper (answer_keys of each branch, id from the paper file like every upload):
     // coordinator status and Manage Uploads show "answer key ✓" and can open it
     const fileKeyId = (path) => Buffer.from(encodeURIComponent((path || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
-    const nums = Object.keys(key.answers).filter((q) => !/^[A-D]$/.test(key.answers[q])).map(Number);
-    const numDigits = (key.structure.find((x) => x.type === "Numeric") || {}).digits || 4;
     for (const b of branches) {
         const kc = fs.collection(prefixOf(b) + "answer_keys");
         if (prev.exists && prev.data().printPath) await kc.doc(fileKeyId(prev.data().printPath)).delete().catch(() => {});
         const copy = { groupKey: fileKeyId(print.path), date, answers: mk.answers, structure: key.structure, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules,
-            omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: nums }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
+            omr: omrA, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
         await kc.doc(fileKeyId(print.path)).set(copy);
     }
 
@@ -552,12 +573,12 @@ async function buildGroup(admin, date, groupKey) {
         const keyL = joinedKey(rows, loadedL, pattern);
         if (flatKey(keyL.answers) === flatKey(key.answers)) seriesWarnings.push(`Series ${L} has exactly the same answers as Series A — check the uploads`);
         const mRef = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), mOld = await mRef.get();
-        const mkL = keepAdmin(keyL, mOld.exists ? mOld.data() : null);
-        await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, answers: mkL.answers, answerOverrides: mkL.answerOverrides, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
-        const numsL = Object.keys(keyL.answers).filter((q) => !/^[A-D]$/.test(keyL.answers[q])).map(Number);
+        const mkL = keepAdmin(keyL, styled(mOld.exists ? mOld.data() : null, keyL.style));
+        const omrL = omrOfKey(keyL, total);
+        await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, omr: omrL, answers: mkL.answers, answerOverrides: mkL.answerOverrides, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
         for (const b of branches) {
             const copy = { groupKey: fileKeyId(printL.path), date, answers: mkL.answers, structure: keyL.structure, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, series: L,
-                omr: { version: 2, total, mcqLabels: "ABCD", numericDigits: numDigits, numericQuestions: numsL }, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
+                omr: omrL, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
             await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(printL.path)).set(copy);
         }
         seriesOut.push({ series: L, subjects: rows.filter((r) => sp[r.subject]).map((r) => r.subject), pages: joinedL.pages, layout: layoutL, joinedUrl: plainL.url, joinedPath: plainL.path, printUrl: printL.url, printPath: printL.path, keyState: stL });

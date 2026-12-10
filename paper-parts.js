@@ -459,11 +459,12 @@
         const fv = g.firebase.firestore.FieldValue, by = ((who && (who.name || who.email)) || 'Admin') + ' (' + ((who && who.role) || 'admin') + ')';
         const clean = (v) => { v = String(v == null ? '' : v).toUpperCase().trim(); return /^\d+$/.test(v) ? String(parseInt(v, 10)) : v; };
         const old = p.answers || {}, vals = Object.values(old).map(clean);
-        const digitsOnly = vals.length && vals.every(v => /^[1-4]$/.test(v));      // key downloaded as 1 2 3 4 = A B C D
+        // a key written as 1 2 3 4 (NEET style) stays 1 2 3 4: a correction typed as a letter is written as its number
+        const digitsOnly = vals.length && vals.every(v => /^[1-4]$/.test(v));
         const answers = {};
-        Object.keys(old).forEach(q => { const v = clean(old[q]); answers[q] = digitsOnly ? 'ABCD'[+v - 1] : v; });
+        Object.keys(old).forEach(q => { answers[q] = clean(old[q]); });
         const changed = [];
-        Object.keys(edits || {}).forEach(q => { const v = clean(edits[q]); if (v && v !== answers[q]) { answers[q] = v; changed.push(+q); } });
+        Object.keys(edits || {}).forEach(q => { let v = clean(edits[q]); if (digitsOnly && /^[A-D]$/.test(v)) v = String('ABCD'.indexOf(v) + 1); if (v && v !== answers[q]) { answers[q] = v; changed.push(+q); } });
         if (!changed.length) return { changed: [] };
         // a part used here as a copy of another paper's upload: the correction goes to that upload (the copies follow it)
         let src = null;
@@ -473,7 +474,7 @@
         // write keys only waits for that join)
         for (const x of [p, src].filter(Boolean)) { try { if (await patchHandKey(x, changed, answers, by)) handKey = true; } catch (e) { if (!(who && who.role === 'teacher')) throw e; } }
         await DB().collection('paper_parts').doc(src ? src.id : partId(p.date, p.groupKey, p.subject, p.series)).set({ answers, keyEditedAt: Date.now(),
-            history: fv.arrayUnion({ at: Date.now(), by, keyEdited: changed.map(q => `Q${q}: ${(digitsOnly ? 'ABCD'[+clean(old[q]) - 1] : clean(old[q])) || '–'}→${answers[q]}`).join(', '), version: p.version || 1 }) }, { merge: true });
+            history: fv.arrayUnion({ at: Date.now(), by, keyEdited: changed.map(q => `Q${q}: ${clean(old[q]) || '–'}→${answers[q]}`).join(', '), version: p.version || 1 }) }, { merge: true });
         // the copy used in this paper follows its source at the next join: ask for that join now
         if (src) await DB().collection('paper_parts').doc(partId(p.date, p.groupKey, p.subject, p.series)).set({ rebuildRequestedAt: Date.now() }, { merge: true });
         p.answers = answers;
