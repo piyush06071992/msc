@@ -4049,6 +4049,8 @@ function openPrintRoomModal() {
           <label class="flex items-start gap-2 -mt-1 ml-3 p-2 cursor-pointer"><input type="checkbox" id="pr-omr-named" class="mt-0.5 w-4 h-4 accent-indigo-600">
             <span class="text-[11px] font-bold text-slate-700"><b class="text-slate-900">OMR with names</b>: one sheet per student in seat order, name · roll no · seat printed, QR code. Not ticked: plain sheets by class and section (Copy 1 / N), students fill their roll no</span></label>
           ${item('qpnamesrows', '🪪 Question papers with names, row by row', 'One print per row (Row 1, Row 2 …) in seat order. Each copy shows Row · Seat · Roll no and the name. Half-sheet papers come first as one file for the whole room (no names, cut in two); then each row is one file with the A3 booklet and A4 pages of every student together. A check list comes first')}
+          <div class="mt-2 text-[10px] font-black uppercase tracking-widest text-slate-400">Optional · printer that switches trays by itself</div>
+          ${item('bundle', '🗂️ Whole room in one file (auto tray)', 'One print for the room, in this order: attendance sheet → OMR sheets → half-sheet papers (cut in two) → A4 papers → A3 booklets (on top of the stack, ready to fold). Papers with names, seat order. Print from Adobe Acrobat Reader: both sides, flip on long edge, paper source by PDF page size. A check list comes first')}
         </div>
         <div id="pr-parts-warn"></div>
       </div>`;
@@ -4283,8 +4285,9 @@ async function prPartsNotReady(date, seats) {
 }
 async function runPrintRoom(kind, checked) {
     { const t = document.getElementById('pr-omr-named'); if (t) window.__prOmrNamed = t.checked; }   // OMR with names: read before the menu closes
-    const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', qpnames: 'Question papers with names', qpnamesrows: 'Question papers with names, row-wise', ak: 'Answer key chits' };
-    const named = kind === 'qpnames' || kind === 'qpnamesrows';
+    const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', qpnames: 'Question papers with names', qpnamesrows: 'Question papers with names, row-wise', ak: 'Answer key chits', bundle: 'Whole room in one file' };
+    const bundle = kind === 'bundle';
+    const named = kind === 'qpnames' || kind === 'qpnamesrows' || bundle;
     const rowMode = kind === 'qprows' || kind === 'qpnamesrows', photo = kind === 'qpcopy';
     const mixedOne = prMixedMode() === 'one';         // A3 + A4 papers in one continuous file
     if (!NAMES[kind]) return;
@@ -4346,25 +4349,86 @@ async function runPrintRoom(kind, checked) {
             bytes = await doc.save({ objectsPerTick: Infinity });
         }
 
-        if (kind === 'omr') {
-            say('Reading answer keys…', 5);
+        const omrBytes = async (from, span) => {
+            say('Reading answer keys…', from);
             const omrRes = await omrBuildSheets(seats.map(s => s.seatId), date, !!window.__prOmrNamed);
             if (omrRes.useOld) {
                 say('Making OMR sheets on the cloud…', 20);
                 const online = seats.filter(({ stu }) => seatPapersToCheck(stu).some(p => p.mode === 'Online')).map(s => s.seatId);
                 const r = prCombinedOk(await prCloud({ center: activeCenter, date, ...prRoomArgs(room), type: 'omr', ...(online.length ? { skipSeatIds: online } : {}) }));
                 say('Downloading the OMR sheets…', 80);
-                bytes = await prFetchBytes(r.url);                       // the cloud file already says "one side"
+                return prFetchBytes(r.url);                              // the cloud file already says "one side"
             } else {
                 if (omrRes.problems.length) throw new Error(`OMR sheets:\n- ${omrRes.problems.slice(0, 12).join('\n- ')}`);
                 if (omrRes.warnings && omrRes.warnings.length) notes.push(`${omrRes.warnings.length} student(s) have no optional subject set: only the common OMR sheet.`);
                 if (omrRes.skippedOnline) notes.push(`${omrRes.skippedOnline} online-exam student(s): no OMR sheet.`);
                 if (!omrRes.sheets.length) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no OMR sheets are needed (marks are typed in the Evaluator). Change it in admin-exam → Exam Mapping → ⚙️ Paper settings if this is wrong.' : 'No OMR sheets to print for this room.');
-                bytes = await MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`, 10 + 85 * d / t));   // saved as "one side"
+                return MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`, from + 5 + span * d / t));   // saved as "one side"
             }
+        };
+        if (kind === 'omr') bytes = await omrBytes(5, 85);
+
+        if (bundle) {
+            // 🗂️ one file, one both-sides print (flip on long edge), tray by page size. Order, so the A3 booklets land
+            // on top of the stack: attendance → OMR (empty backs) → half sheets → A4 papers → A3 booklets.
+            // Every part starts on a new sheet: a blank page is added where a part (or a copy) ends on a front.
+            const out = await PDFDocument.create();
+            const isA3 = (pg) => Math.abs(Math.max(pg.getWidth(), pg.getHeight()) - 1190.55) < 40;
+            const blank = (w, h) => { const b = out.addPage([w, h]); b.drawRectangle({ x: 0, y: 0, width: 1, height: 1, color: PDFLib.rgb(1, 1, 1) }); return b; };
+            const evenUp = (from) => { const n = out.getPageCount() - from; if (n % 2) { const last = out.getPage(out.getPageCount() - 1); blank(last.getWidth(), last.getHeight()).setRotation(last.getRotation()); } };
+            const add = async (src, idx) => { if (idx.length) (await out.copyPages(src, idx)).forEach(pg => out.addPage(pg)); };
+            const parts = [];
+            say('Making the attendance sheet…', 3);
+            let at = out.getPageCount();
+            const att = await prAttendancePdf(room, date, seats);
+            await add(att, att.getPageIndices()); evenUp(at);
+            parts.push(`attendance ${(out.getPageCount() - at) / 2} sheet(s)`);
+            // OMR: one side only, so every sheet gets an empty back
+            let omr = null;
+            try { omr = await PDFDocument.load(await omrBytes(6, 20)); }
+            catch (e) { if (/written papers|No OMR sheets/i.test(e.message)) notes.push('No OMR sheets: ' + e.message); else throw e; }
+            if (omr) {
+                for (const i of omr.getPageIndices()) { const [pg] = await out.copyPages(omr, [i]); out.addPage(pg); blank(pg.getWidth(), pg.getHeight()); }
+                parts.push(`OMR ${omr.getPageCount()} sheet(s), back empty`);
+            }
+            // question papers with names (the check list was shown first)
+            const what = 'Stamping question papers on the cloud';
+            say(what + '… (big rooms take up to a minute)', 30);
+            const tick = setInterval(() => say(what + '… (big rooms take up to a minute)', Math.min(75, pctNow + 1)), 1500);
+            let r; try { r = prCombinedOk(await prCloud({ center: activeCenter, date, ...prRoomArgs(room), mode: 'copies', names: true })); } finally { clearInterval(tick); }
+            if (r.notes && r.notes.length) notes.push(...r.notes);
+            if (r.missingOptional && r.missingOptional.length) notes.push(`Optional paper not uploaded: ${r.missingOptional.join(', ')}`);
+            say('Downloading the question papers…', 80);
+            const qp = await PDFDocument.load(await prFetchBytes(r.url));
+            const qpPages = qp.getPages();
+            let segs = (r.pageMap || []).map((x, i) => ({ ...x, i }));
+            if (!segs.length) segs = [{ seatId: 'all', from: 0, count: qpPages.length, i: 0 }];   // older print server: no page list
+            const half = segs.filter(x => x.seatId == null);
+            const own = segs.filter(x => x.seatId != null).sort((a, b) => (a.seatId !== 'all' && b.seatId !== 'all' ? omrSeatOrder(a.seatId, b.seatId) : 0) || a.i - b.i);
+            const pagesOf = (x, a3) => { const l = []; for (let p = x.from; p < x.from + x.count && p < qpPages.length; p++) if (isA3(qpPages[p]) === a3) l.push(p); return l; };
+            say('Putting the room file together…', 86);
+            at = out.getPageCount();
+            for (const x of half) await add(qp, pagesOf(x, false));
+            evenUp(at);
+            if (out.getPageCount() > at) parts.push(`half-sheet papers ${(out.getPageCount() - at) / 2} sheet(s), cut in two`);
+            const sizes4 = { a4: 0, a3: 0 };
+            for (const a3 of [false, true]) {
+                at = out.getPageCount();
+                for (const x of own) { const c = out.getPageCount(); await add(qp, pagesOf(x, a3)); evenUp(c); }   // each copy starts on a new sheet
+                const n = (out.getPageCount() - at) / 2;
+                if (n) parts.push(a3 ? `A3 booklets ${n} sheet(s)` : `A4 papers ${n} sheet(s)`);
+                if (a3) sizes4.a3 = out.getPageCount() - at;
+            }
+            if (!out.getPageCount()) throw new Error('Nothing to print for this room.');
+            out.getPages().forEach(pg => { if (!isA3(pg)) sizes4.a4++; });
+            MinervaPrintGuide.setPrefs(out, { duplex: true });
+            notes.unshift(`In this file: ${parts.join(' → ')}. ${out.getPageCount() / 2} sheet(s) in all.`);
+            say('Saving the PDF…', 94);
+            bytes = await out.save({ objectsPerTick: Infinity });
+            guideKind = 'room'; sizes = sizes4;
         }
 
-        if (kind === 'qp' || rowMode || photo || named) {
+        if ((kind === 'qp' || rowMode || photo || named) && !bundle) {
             const what = photo ? 'Counting copies and making the photocopy file' : 'Stamping question papers on the cloud';
             say(what + '… (big rooms take up to a minute)', 5);
             const tick = setInterval(() => say(what + '… (big rooms take up to a minute)', Math.min(70, pctNow + 1)), 1500);
@@ -4518,6 +4582,7 @@ async function runPrintRoom(kind, checked) {
             f.dl();                                                        // saved to Downloads (for Adobe Reader)
             document.getElementById('pr-title').textContent = `✅ ${NAMES[kind]} ready`;
             document.getElementById('pr-hint').textContent = `Saved in your Downloads as "${f.name}".`;
+            if (bundle) document.getElementById('pr-hint').insertAdjacentHTML('beforebegin', `<div class="mt-4 p-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50 text-xs font-bold text-indigo-900">${notes.map(prEsc).join('<br>')}<br><b>Print once from Adobe Acrobat Reader:</b> both sides, flip on long edge · Choose paper source by PDF page size · Actual size. The A3 booklets come out last, on top of the stack: take them off and fold.</div>`);
             done.innerHTML = `<button type="button" id="pr-open-0" class="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-sm">📄 Open PDF</button>
             <div class="grid grid-cols-3 gap-2"><button type="button" id="pr-dl-0" class="${btn}">⬇ Download again</button>
             <button type="button" id="pr-more" class="${btn}">🖨️ Print another</button>
