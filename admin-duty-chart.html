@@ -12,6 +12,7 @@
     <script src="staff-session-guard.js?v=1"></script>
     <script src="staff-cache.js?v=1"></script>
     <script src="teacher-match.js?v=1"></script>
+    <script src="shift-combine.js?v=1"></script>
 
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
@@ -167,6 +168,7 @@
                 </div>
 
              <div id="main-content-panel" class="xl:col-span-3 flex flex-col min-h-[60vh] sm:min-h-[900px] transition-all duration-300">
+                    <div id="duty-combo-panel" class="hidden no-print mb-4"></div>
                     <div id="results-placeholder" class="flex-1 border-2 border-dashed border-slate-200 rounded-[3rem] flex flex-col items-center justify-center text-slate-400 p-8 text-center bg-white/50 no-print">
                         <div class="text-6xl sm:text-7xl mb-4">🤖</div>
                         <p class="font-bold uppercase tracking-widest text-sm leading-relaxed">Configure parameters and click generate.<br>The AI will map the assignments.</p>
@@ -470,6 +472,9 @@
        let activeShifts = [];
         let currentShift = "STANDARD";
         let shortShiftCode = "";
+        // 🔗 combined view: [outer shift, inner shift(s)] when one shift lies inside another (9-10 inside 9-12); else null.
+        // The chart shown and saved is the outer (longer) shift's chart; the other shift's chart is only read for the checks.
+        let dutyCombo = null;
 
         function getShiftedRoomName(baseName) {
             if (!currentShift || currentShift === "STANDARD") return baseName;
@@ -625,7 +630,8 @@ let examSectionsMap = {};
                 shortShiftCode = "";
                 shiftCont.classList.add('hidden');
             } else {
-                shiftSel.innerHTML = activeShifts.map(s => `<option value="${s}">${s}</option>`).join('');
+                shiftSel.innerHTML = activeShifts.map(s => `<option value="${s}">${s}</option>`).join('')
+                    + (window.MinervaShifts ? MinervaShifts.groups(activeShifts).map(g => `<option value="${g.key}">${g.label}</option>`).join('') : '');
                 currentShift = activeShifts[0];
                 shiftCont.classList.remove('hidden');
             }
@@ -634,6 +640,11 @@ let examSectionsMap = {};
     async function onDutyShiftChange() {
             const shiftSel = document.getElementById('duty-shift-select');
             currentShift = shiftSel ? shiftSel.value : "STANDARD";
+            dutyCombo = null;
+            if (window.MinervaShifts && MinervaShifts.isCombo(currentShift)) {
+                dutyCombo = MinervaShifts.membersOf(currentShift);
+                currentShift = dutyCombo[0];         // the longer shift: its chart is shown, made and saved
+            }
             shortShiftCode = currentShift !== "STANDARD" ? currentShift.replace(/ AM| PM/g, '') : "";
             
             const eDate = document.getElementById('dutyTargetDate').value;
@@ -641,7 +652,81 @@ let examSectionsMap = {};
                 await checkSavedRoster(eDate, shortShiftCode);
                 await renderRoomSelectors();
                 renderStaffSelectors();
+                renderDutyComboPanel(eDate);
             }
+        }
+
+
+        // ---------- 🔗 COMBINED SHIFTS: duty check (read only) ----------
+        // Rooms that hold two shifts at once (9-10 inside 9-12): which chart covers them, and where two teams were put.
+        function dcShort(sh) { return MinervaShifts.short(sh).replace('–', '-'); }
+        function dcEsc(v) { return String(v == null ? '' : v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+        // the saved chart of one shift (same names the chart is saved under), read only
+        async function dcReadRoster(eDate, shift) {
+            const code = MinervaShifts.tagOf(shift);
+            let snap = await getCollection("duty_rosters").doc(`exam_duty_${eDate}_${code}`).get();
+            if (!snap.exists) snap = await getCollection("duty_rosters").doc(`exam_duty_${eDate}_${code.replace(/\s+/g, '').replace(/:/g, '')}`).get();
+            return snap.exists ? (snap.data().rosterData || {}) : null;
+        }
+        // duties of a room in one chart: [{ from, to, name }]
+        function dcDuties(roster, base) {
+            const out = [];
+            Object.keys(roster || {}).forEach(k => {
+                if (k.split(' [')[0].toUpperCase() !== base.toUpperCase()) return;
+                Object.values((roster[k] || {}).columns || {}).forEach(c => {
+                    if (!c || c.status !== 'ASSIGNED' || !c.staff) return;
+                    out.push({ from: +c.rawStart, to: +c.rawEnd, name: c.staff.name || c.staff.email || '?' });
+                });
+            });
+            return out;
+        }
+        const dcTime = (m) => isFinite(m) ? format12Hour(minsTo24(m)).replace(/\s?([AP]M)/i, '') : '?';
+        // the panel shows for the combined option and for a single shift that is part of a combined pair
+        async function renderDutyComboPanel(eDate) {
+            const el = document.getElementById('duty-combo-panel'); if (!el) return;
+            el.className = 'hidden no-print mb-4'; el.innerHTML = '';
+            if (currentMode !== 'EXAM' || !eDate || !window.MinervaShifts) return;
+            const group = dutyCombo ? { members: dutyCombo } : MinervaShifts.groupOf(currentShift, activeShifts);
+            if (!group) return;
+            try {
+                const roomSnap = await db.collection("exam_seating_rooms").where("date", "==", eDate).where("center", "==", activeCenter).get();
+                const roomsOf = {};                    // base room -> shifts seated in it
+                roomSnap.forEach(d => {
+                    const x = d.data(), m = /^(.*) \[([^\]]+)\]$/.exec(x.roomName || '');
+                    if (!m || !Object.keys(x.allocations || {}).length) return;
+                    const sh = group.members.find(g => MinervaShifts.tagOf(g) === m[2]); if (!sh) return;
+                    (roomsOf[m[1]] = roomsOf[m[1]] || new Set()).add(sh);
+                });
+                const shared = Object.keys(roomsOf).filter(b => roomsOf[b].size > 1).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+                if (!shared.length) return;
+                const rosters = {};
+                for (const sh of group.members) rosters[sh] = await dcReadRoster(eDate, sh);
+                const outer = group.members[0];
+                const lines = shared.map(base => {
+                    const per = group.members.filter(sh => roomsOf[base].has(sh)).map(sh => ({ sh, list: dcDuties(rosters[sh], base) }));
+                    const withDuty = per.filter(p => p.list.length);
+                    const who = (p) => p.list.map(d => `${dcEsc(d.name)} ${dcTime(d.from)}-${dcTime(d.to)}`).join(', ');
+                    // two teams: duties of different charts whose times overlap
+                    const clash = [];
+                    for (let i = 0; i < withDuty.length; i++) for (let j = i + 1; j < withDuty.length; j++)
+                        withDuty[i].list.forEach(a => withDuty[j].list.forEach(b => {
+                            const f = Math.max(a.from, b.from), t = Math.min(a.to, b.to);
+                            if (t > f) clash.push(`${dcTime(f)}-${dcTime(t)}: ${dcEsc(a.name)} (${dcShort(withDuty[i].sh)} chart) and ${dcEsc(b.name)} (${dcShort(withDuty[j].sh)} chart)`);
+                        }));
+                    if (clash.length) return `<div class="p-2.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-800"><b>⚠️ ${dcEsc(base)}: two teams</b> · ${clash.join(' · ')}<div class="text-[10px] text-rose-600 mt-0.5">Both groups sit together: keep one team. Remove the extra duty from one chart.</div></div>`;
+                    const outerP = per.find(p => p.sh === outer);
+                    if (outerP && outerP.list.length) return `<div class="p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800"><b>✅ ${dcEsc(base)}</b>: ${per.filter(p => p.sh !== outer).map(p => dcShort(p.sh)).join(' + ')} group covered by the ${dcShort(outer)} duty · ${who(outerP)}</div>`;
+                    if (withDuty.length) return `<div class="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900"><b>ℹ️ ${dcEsc(base)}</b>: only the ${withDuty.map(p => dcShort(p.sh)).join(' + ')} chart has a duty here (${withDuty.map(who).join(', ')}). The ${dcShort(outer)} group stays longer: make its duty in the ${dcShort(outer)} chart or the 🔗 combined view.</div>`;
+                    return `<div class="p-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-700"><b>${dcEsc(base)}</b>: no duty yet in any chart. Make it in the 🔗 combined view (saved in the ${dcShort(outer)} chart).</div>`;
+                });
+                const head = dutyCombo
+                    ? `🔗 Combined view ${group.members.map(dcShort).join(' + ')}: this is the ${dcShort(outer)} chart. Duties made here are saved in it and cover both groups in the shared rooms.`
+                    : `🔗 This shift shares ${shared.length} room(s) with ${group.members.filter(m => m !== currentShift).map(dcShort).join(' + ')}: both groups sit together there.`;
+                el.className = 'no-print mb-4 bg-white border-2 border-sky-300 rounded-2xl p-3 sm:p-4 shadow-sm';
+                el.innerHTML = `<div class="text-[11px] font-black uppercase tracking-widest text-sky-800 mb-2">${head}</div>
+                    <div class="grid gap-1.5 text-[11px] font-bold">${lines.join('')}</div>
+                    <div class="text-[10px] font-bold text-slate-500 mt-2">Only a check: nothing is changed here. Saved charts stay as they are.</div>`;
+            } catch (e) { console.warn('combined duty check failed', e); }
         }
 
 async function checkSavedRoster(eDate, shiftCode) {
@@ -1197,6 +1282,7 @@ if (currentMode === 'EXAM' && eDate) {
         // --- NAVIGATION & MODE SWITCHING ---
         function initLunchDuty() {
             currentMode = 'LUNCH';
+            { const cp = document.getElementById('duty-combo-panel'); if (cp) { cp.className = 'hidden no-print mb-4'; cp.innerHTML = ''; } }
             document.getElementById('module-selection').classList.add('hidden');
             document.getElementById('free-staff-view').classList.add('hidden');
             
@@ -2655,6 +2741,7 @@ async function populateEditStaff() {
 
                 dutyPushNotify(dutyPushBefore, generatedRoster, currentMode, targetDateStr, currentStaff ? currentStaff.email : "");
                 dutyPushRememberSaved(docId, generatedRoster);
+                if (currentMode === 'EXAM') renderDutyComboPanel(targetDateStr);     // 🔗 refresh the combined-room check
 
                 let teachersToNotifyMap = new Map();
                 
