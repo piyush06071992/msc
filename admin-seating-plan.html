@@ -4034,7 +4034,7 @@ function openPrintRoomModal() {
     const m = document.createElement('div');
     m.id = 'pr-modal';
     m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[100000] flex items-center justify-center p-4';
-    const item = (k, label, sub) => `<button type="button" onclick="runPrintRoom('${k}')" class="w-full text-left flex items-center gap-3 p-3.5 rounded-2xl border-2 border-slate-200 hover:border-indigo-500 hover:bg-indigo-50 transition"><span class="flex-1"><b class="block text-sm text-slate-800">${label}</b><span class="text-[11px] font-semibold text-slate-500">${sub}</span></span><span class="text-indigo-600 font-black text-lg">›</span></button>`;
+    const item = (k, label, sub) => `<button type="button" onclick="${k === 'bundle' ? 'prBundleAsk()' : `runPrintRoom('${k}')`}" class="w-full text-left flex items-center gap-3 p-3.5 rounded-2xl border-2 border-slate-200 hover:border-indigo-500 hover:bg-indigo-50 transition"><span class="flex-1"><b class="block text-sm text-slate-800">${label}</b><span class="text-[11px] font-semibold text-slate-500">${sub}</span></span><span class="text-indigo-600 font-black text-lg">›</span></button>`;
     m.innerHTML = `
       <div class="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto">
         <div class="flex items-start justify-between gap-3">
@@ -4064,6 +4064,27 @@ function openPrintRoomModal() {
             ${bad.map(({ b, g, id }) => `<div class="text-[11px] font-bold text-amber-900 mt-1"><span class="font-mono">${prEsc(g.combinedCode || b.combinedCode || id)}</span> · ${prEsc(b.status === 'error' ? 'joining failed' : ((b.missing || []).length ? 'missing ' + b.missing.join(', ') : (b.outdated || []).length ? 'upload again: ' + b.outdated.join(', ') : (b.reason || 'waiting')))}</div>`).join('')}
             <div class="text-[10px] font-bold text-amber-700 mt-1">Students of these papers get no question paper in the print. Check Exam Mapping → 📦 parts.</div></div>`;
     }).catch(() => {});
+}
+// 🗂️ whole-room file: which OMR sheets go in it (asked every time, like the OMR print)
+function prBundleAsk() {
+    const old = document.getElementById('pr-bundle-ask'); if (old) { old.remove(); return; }
+    const named = !!(document.getElementById('pr-omr-named') || {}).checked;
+    const b = (v, label, sub, on) => `<button type="button" data-omr="${v}" class="text-left p-2.5 rounded-xl border-2 ${on ? 'border-indigo-500 bg-indigo-50' : 'border-slate-200'} hover:border-indigo-500"><b class="block text-[12px] text-slate-900">${label}</b><span class="text-[10px] font-semibold text-slate-500">${sub}</span></button>`;
+    const box = document.createElement('div');
+    box.id = 'pr-bundle-ask';
+    box.className = 'p-3 rounded-2xl border-2 border-indigo-300 bg-white grid gap-2';
+    box.innerHTML = `<div class="text-[11px] font-black uppercase tracking-widest text-indigo-800">OMR sheets in this file?</div>
+        ${b('named', '📝 OMR with names', 'One sheet per student, seat order: name · roll no · seat printed, QR code', named)}
+        ${b('plain', '📝 Plain OMR', 'By class and section (Copy 1 / N), students fill their roll no', !named)}
+        ${b('none', '🚫 No OMR', 'OMR sheets are printed separately / already printed', false)}`;
+    const btn = [...document.querySelectorAll('#pr-modal button')].find(x => /prBundleAsk/.test(x.getAttribute('onclick') || ''));
+    btn.insertAdjacentElement('afterend', box);
+    box.querySelectorAll('[data-omr]').forEach(x => x.onclick = () => {
+        const v = x.dataset.omr, cb = document.getElementById('pr-omr-named');
+        if (cb && v !== 'none') cb.checked = v === 'named';
+        window.__prBundleOmr = v;
+        runPrintRoom('bundle');
+    });
 }
 // rooms with A3 booklets and A4 papers: 'split' = one file per paper size, 'one' = one continuous file (tray by page size)
 function prMixedMode() { return 'one'; }       // the printer picks the tray by page size: A3 + A4 of a row in one file, seat order
@@ -4363,6 +4384,7 @@ async function runPrintRoom(kind, checked) {
                 if (omrRes.warnings && omrRes.warnings.length) notes.push(`${omrRes.warnings.length} student(s) have no optional subject set: only the common OMR sheet.`);
                 if (omrRes.skippedOnline) notes.push(`${omrRes.skippedOnline} online-exam student(s): no OMR sheet.`);
                 if (!omrRes.sheets.length) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no OMR sheets are needed (marks are typed in the Evaluator). Change it in admin-exam → Exam Mapping → ⚙️ Paper settings if this is wrong.' : 'No OMR sheets to print for this room.');
+                omrBytes.sheets = omrRes.sheets.map(x => x && x.data || {});
                 return MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`, from + 5 + span * d / t));   // saved as "one side"
             }
         };
@@ -4378,17 +4400,30 @@ async function runPrintRoom(kind, checked) {
             const evenUp = (from) => { const n = out.getPageCount() - from; if (n % 2) { const last = out.getPage(out.getPageCount() - 1); blank(last.getWidth(), last.getHeight()).setRotation(last.getRotation()); } };
             const add = async (src, idx) => { if (idx.length) (await out.copyPages(src, idx)).forEach(pg => out.addPage(pg)); };
             const parts = [];
+            // restart list: where each paper starts in the file (a jam or power cut: print again from the next one)
+            const marks = [], mark = (label, from) => { if (out.getPageCount() > from) marks.push({ label, from, to: out.getPageCount() - 1 }); };
+            const seatTxt = (id) => { const m = /-R(\d+)-S(\d+)\s*$/i.exec(String(id || '')), st = currentAllocations[id] || {};
+                return (m ? `Row ${+m[1]} · Seat ${+m[2]}` : String(id || '')) + (st.name ? ` · ${st.name}` : '') + (st.rollNo ? ` (${st.rollNo})` : ''); };
+            const omrFronts = new Set();
+            const omrLabel = (i, n) => {
+                const d = (omrBytes.sheets || [])[i];
+                if (!d) return `📝 OMR sheet ${i + 1} of ${n}`;
+                if (d.copy) return `📝 OMR · ${d.className || ''} ${d.section || ''}${d.paperType ? ' · ' + d.paperType : ''} · COPY ${d.copy}`;
+                return `📝 OMR · ${d.seat ? 'Seat ' + d.seat + ' · ' : ''}${d.name || ''}${d.rollNo ? ' (' + d.rollNo + ')' : ''}`;
+            };
             say('Making the attendance sheet…', 3);
             let at = out.getPageCount();
             const att = await prAttendancePdf(room, date, seats);
-            await add(att, att.getPageIndices()); evenUp(at);
+            await add(att, att.getPageIndices()); evenUp(at); mark('📋 Attendance sheet', at);
             parts.push(`attendance ${(out.getPageCount() - at) / 2} sheet(s)`);
             // OMR: one side only, so every sheet gets an empty back
             let omr = null;
-            try { omr = await PDFDocument.load(await omrBytes(6, 20)); }
+            const omrPick = window.__prBundleOmr || 'named';
+            if (omrPick === 'none') notes.push('No OMR sheets in this file (chosen).');
+            else try { omrBytes.sheets = null; omr = await PDFDocument.load(await omrBytes(6, 20)); }
             catch (e) { if (/written papers|No OMR sheets/i.test(e.message)) notes.push('No OMR sheets: ' + e.message); else throw e; }
             if (omr) {
-                for (const i of omr.getPageIndices()) { const [pg] = await out.copyPages(omr, [i]); out.addPage(pg); blank(pg.getWidth(), pg.getHeight()); }
+                for (const i of omr.getPageIndices()) { const c = out.getPageCount(); const [pg] = await out.copyPages(omr, [i]); out.addPage(pg); blank(pg.getWidth(), pg.getHeight()); mark(omrLabel(i, omr.getPageCount()), c); omrFronts.add(c); }
                 parts.push(`OMR ${omr.getPageCount()} sheet(s), back empty`);
             }
             // question papers with names (the check list was shown first)
@@ -4408,24 +4443,38 @@ async function runPrintRoom(kind, checked) {
             const pagesOf = (x, a3) => { const l = []; for (let p = x.from; p < x.from + x.count && p < qpPages.length; p++) if (isA3(qpPages[p]) === a3) l.push(p); return l; };
             say('Putting the room file together…', 86);
             at = out.getPageCount();
-            for (const x of half) await add(qp, pagesOf(x, false));
-            evenUp(at);
+            for (const [k, x] of half.entries()) { const c = out.getPageCount(); await add(qp, pagesOf(x, false)); evenUp(c); mark(`✂️ Half-sheet paper, copy ${k + 1} of ${half.length}`, c); }
             if (out.getPageCount() > at) parts.push(`half-sheet papers ${(out.getPageCount() - at) / 2} sheet(s), cut in two`);
             const sizes4 = { a4: 0, a3: 0 };
             for (const a3 of [false, true]) {
                 at = out.getPageCount();
-                for (const x of own) { const c = out.getPageCount(); await add(qp, pagesOf(x, a3)); evenUp(c); }   // each copy starts on a new sheet
+                for (const x of own) { const c = out.getPageCount(); await add(qp, pagesOf(x, a3)); evenUp(c); mark(`${a3 ? '📖 A3 booklet' : '📄 A4 paper'} · ${x.seatId === 'all' ? 'all seats' : seatTxt(x.seatId)}`, c); }   // each copy starts on a new sheet
                 const n = (out.getPageCount() - at) / 2;
                 if (n) parts.push(a3 ? `A3 booklets ${n} sheet(s)` : `A4 papers ${n} sheet(s)`);
                 if (a3) sizes4.a3 = out.getPageCount() - at;
             }
             if (!out.getPageCount()) throw new Error('Nothing to print for this room.');
             out.getPages().forEach(pg => { if (!isA3(pg)) sizes4.a4++; });
+            {
+                const f = await out.embedFont(PDFLib.StandardFonts.HelveticaBold), size = 8, grey = PDFLib.rgb(0.25, 0.25, 0.25);
+                const sheets = out.getPageCount() / 2;
+                for (let p = 0; p < out.getPageCount(); p += 2) {
+                    if (omrFronts.has(p)) continue;
+                    const pg = out.getPage(p), t = `SHEET ${p / 2 + 1} / ${sheets} · ${room.name}`, tw = f.widthOfTextAtSize(t, size);
+                    const w = pg.getWidth(), h = pg.getHeight(), a = ((pg.getRotation().angle || 0) % 360 + 360) % 360;
+                    // top edge as the page is seen; A3 spreads: over the right half (the booklet cover)
+                    const cx = isA3(pg) && a % 180 === 0 ? w * 0.75 : null, cy = isA3(pg) && a % 180 ? h * 0.75 : null;
+                    const at0 = a === 0 ? { x: (cx || w / 2) - tw / 2, y: h - 13 } : a === 180 ? { x: (cx ? w - cx : w / 2) + tw / 2, y: 13 }
+                        : a === 90 ? { x: 13, y: (cy ? h - cy : h / 2) - tw / 2 } : { x: w - 13, y: (cy || h / 2) + tw / 2 };
+                    pg.drawText(t, { ...at0, size, font: f, color: grey, rotate: PDFLib.degrees(a) });
+                }
+            }
             MinervaPrintGuide.setPrefs(out, { duplex: true });
-            notes.unshift(`In this file: ${parts.join(' → ')}. ${out.getPageCount() / 2} sheet(s) in all.`);
+            notes.unshift(`Every sheet has its number at the top (SHEET n), except OMR sheets. In this file: ${parts.join(' → ')}. ${out.getPageCount() / 2} sheet(s) in all.`);
             say('Saving the PDF…', 94);
             bytes = await out.save({ objectsPerTick: Infinity });
             guideKind = 'room'; sizes = sizes4;
+            window.__prBundle = { bytes, marks, room: room.name, date };
         }
 
         if ((kind === 'qp' || rowMode || photo || named) && !bundle) {
@@ -4602,12 +4651,81 @@ async function runPrintRoom(kind, checked) {
             document.getElementById('pr-open-' + i).onclick = () => window.open(f.url, '_blank');
             document.getElementById('pr-dl-' + i).onclick = f.dl;
         });
+        if (bundle) prBundleRestartPanel(done);
         document.getElementById('pr-more').onclick = () => { pv.remove(); openPrintRoomModal(); };
         document.getElementById('pr-close').onclick = () => pv.remove();
     } catch (e) {
         console.error(e); pv.remove();
         alert(`🚨 Could not make: ${NAMES[kind]}\n\n` + e.message);
     }
+}
+
+// 🧯 whole-room file: paper stuck or power cut → find the last paper that came out complete, print again from the next one.
+// Every paper starts on a new sheet (front = odd PDF page), so a restart never splits a sheet.
+function prBundleRestartPanel(host) {
+    const B = window.__prBundle; if (!B || !B.marks.length) return;
+    const total = B.marks[B.marks.length - 1].to + 1, sheets = Math.ceil(total / 2);
+    const sheetOf = (p) => Math.floor(p / 2) + 1;
+    const box = document.createElement('details');
+    box.className = 'p-3 rounded-2xl border-2 border-rose-300 bg-rose-50';
+    box.innerHTML = `<summary class="cursor-pointer text-sm font-black text-rose-800">🧯 Paper stuck or power cut? Print again from where it stopped</summary>
+        <div class="text-[11px] font-bold text-rose-900 mt-2">Take out the stuck / half-printed paper. Pick up the <b>last paper that came out complete</b> (both sides) and read <b>SHEET n</b> at its top.</div>
+        <div class="mt-2 flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-white border-2 border-rose-200">
+            <label class="text-[12px] font-black text-slate-800">Last good sheet no.</label>
+            <input type="number" min="0" max="${sheets}" inputmode="numeric" class="w-24 p-2 rounded-lg border-2 border-rose-300 text-base font-black text-center outline-none focus:border-rose-500" data-sheet>
+            <span class="text-[11px] font-bold text-slate-500">of ${sheets}</span>
+            <button type="button" data-go class="ml-auto px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black uppercase">▶ Print the rest</button>
+            <div class="w-full text-[11px] font-bold text-slate-600" data-what>Type the number: the new file starts with the next sheet.</div>
+        </div>
+        <div class="text-[11px] font-bold text-rose-900 mt-3">OMR sheets have no sheet number: find the last good OMR below (name / class · copy as printed on it) and press <b>✔ Last good</b>.</div>
+        <input type="search" placeholder="Search: name, roll no, row, seat, copy…" class="mt-2 w-full p-2 rounded-xl border-2 border-rose-200 text-xs font-bold outline-none focus:border-rose-400" data-q>
+        <div class="mt-2 grid gap-1 max-h-72 overflow-y-auto" data-list></div>`;
+    host.appendChild(box);
+    const list = box.querySelector('[data-list]');
+    list.innerHTML = B.marks.map((m, i) => `<div class="flex items-center gap-2 p-1.5 rounded-lg bg-white border border-rose-100" data-t="${prEsc(m.label.toLowerCase())}">
+        <span class="text-[10px] font-black text-slate-500 w-20 shrink-0">${sheetOf(m.from) === sheetOf(m.to) ? 'Sheet ' + sheetOf(m.from) : 'Sheets ' + sheetOf(m.from) + '–' + sheetOf(m.to)}</span>
+        <span class="flex-1 min-w-0 text-[11px] font-bold text-slate-800 truncate">${prEsc(m.label)}</span>
+        <button type="button" data-i="${i}" class="shrink-0 px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-900 text-white text-[10px] font-black uppercase">✔ Last good</button></div>`).join('');
+    box.querySelector('[data-q]').oninput = (e) => { const q = e.target.value.trim().toLowerCase(); list.querySelectorAll('[data-t]').forEach(r => r.classList.toggle('hidden', !!q && !r.dataset.t.includes(q))); };
+    // the paper that starts at a page (a page inside a paper: that paper, printed again whole)
+    const markAt = (p) => B.marks.find(m => p >= m.from && p <= m.to);
+    const sheetIn = box.querySelector('[data-sheet]'), what = box.querySelector('[data-what]');
+    const startFromSheet = () => { const n = parseInt(sheetIn.value, 10); return isFinite(n) && n >= 0 && n < sheets ? n * 2 : null; };
+    sheetIn.oninput = () => {
+        const p = startFromSheet(), n = parseInt(sheetIn.value, 10);
+        if (p == null) { what.textContent = isFinite(n) && n >= sheets ? '✅ That is the last sheet: everything is printed.' : 'Type the number: the new file starts with the next sheet.'; return; }
+        const m = markAt(p);
+        what.textContent = `Starts with sheet ${p / 2 + 1}: ${m ? m.label : ''} · ${sheets - p / 2} sheet(s) to print`;
+    };
+    const make = async (from, b) => {
+        const m = markAt(from), old = b.textContent;
+        b.textContent = '⏳'; b.disabled = true;
+        try {
+            const { PDFDocument } = window.PDFLib;
+            const src = await PDFDocument.load(B.bytes), d = await PDFDocument.create();
+            const idx = []; for (let p = from; p < total; p++) idx.push(p);
+            (await d.copyPages(src, idx)).forEach(pg => d.addPage(pg));
+            MinervaPrintGuide.setPrefs(d, { duplex: true });
+            const url = URL.createObjectURL(new Blob([await d.save({ objectsPerTick: Infinity })], { type: 'application/pdf' }));
+            const a = document.createElement('a'); a.href = url;
+            a.download = `Whole room ${B.room} ${B.date} from sheet ${sheetOf(from)}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 30 * 60 * 1000);
+            b.textContent = '✅ Saved';
+            alert(`Saved: "${a.download}"\n\nIt starts with sheet ${sheetOf(from)}: ${m ? m.label : ''}\n${Math.ceil((total - from) / 2)} sheet(s) to print (of ${sheets}).\n\nOpen it from Downloads in Adobe Acrobat Reader and print with the same settings.`);
+        } catch (e) { b.textContent = old; alert('Could not make the file: ' + e.message); }
+        finally { b.disabled = false; }
+    };
+    box.querySelector('[data-go]').onclick = (e) => {
+        const p = startFromSheet();
+        if (p == null) return alert(parseInt(sheetIn.value, 10) >= sheets ? 'That is the last sheet: everything is printed.' : `Type the SHEET number printed at the top of the last good paper (0 to ${sheets - 1}).`);
+        make(p, e.currentTarget);
+    };
+    list.querySelectorAll('button[data-i]').forEach(b => b.onclick = () => {
+        const next = B.marks[+b.dataset.i + 1];
+        if (!next) return alert('That is the last paper: everything is printed.');
+        make(next.from, b);
+    });
 }
 
 // returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
