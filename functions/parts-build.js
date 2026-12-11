@@ -407,7 +407,24 @@ async function buildGroup(admin, date, groupKey) {
     const parts = {}, serParts = {};    // serParts: { B: { SUBJECT: part } } (Series B / C / D uploads)
     partsSnap.forEach((d) => { const x = d.data(); if (!x.storagePath) return;    // an "unlock only" / deleted record has no file
         const L = seriesOf(x.series); if (L === "A") parts[up(x.subject)] = { id: d.id, ...x }; else (serParts[L] = serParts[L] || {})[up(x.subject)] = { id: d.id, ...x }; });
-    if (!pg || !pg.combinedCode) return status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) });
+    const unpublish = async () => {
+        if (!pg) return;
+        for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
+            const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
+            const batch = fs.batch();
+            old.forEach((d) => {
+                batch.delete(d.ref);
+                const kid = Buffer.from(encodeURIComponent((d.data().storagePath || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
+                batch.delete(fs.collection(prefixOf(b) + "answer_keys").doc(kid));   // its key copy goes with it
+            });
+            if (!old.empty) await batch.commit();
+        }
+    };
+    // a paper that uses no parts (subjective, practical, IT, PE, a paper uploaded whole) needs no joining: no build status for it
+    const drop = async () => { await unpublish(); await buildRef.delete(); return null; };
+    const hasOwn = () => Object.keys(parts).length > 0 || Object.keys(serParts).length > 0;
+    if (pg && up(pg.paperType) === "SUBJECTIVE") return drop();
+    if (!pg || !pg.combinedCode) return hasOwn() ? status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) }) : drop();
 
     // order: the newest one saved for one of this paper's sections; else the class's; else another class's
     let pk = patternKey(pg.className, pg.subjects);
@@ -422,7 +439,7 @@ async function buildGroup(admin, date, groupKey) {
         const same = await fs.collection("paper_patterns").where("subjectsKey", "==", pk.split("__")[1]).get();
         pattern = same.docs.map((d) => d.data()).filter((d) => !d.section).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     }
-    if (!pattern) return status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) });
+    if (!pattern) return hasOwn() ? status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) }) : drop();
     // a subject without the teacher's own upload here uses: the same HOD paper's upload in another live paper,
     // else the part uploaded for an older clubbing of these sections. A copy follows its source (new version / delete).
     const order = (pattern.order || []).map(up);
@@ -445,32 +462,14 @@ async function buildGroup(admin, date, groupKey) {
         await fs.collection("paper_parts").doc(cid).set(copy);
         parts[sub] = { id: cid, ...copy };
     }
+    if (!hasOwn()) return drop();                       // no part uploaded here or in a shared paper: nothing to join
     // question numbers: each part keeps the numbers the teacher gave it
     const rows = ownRanges(order, parts);
     const missing = rows.filter((r) => !r.uploaded).map((r) => r.subject);
     const clash = clashes(rows), gaps = gapsOf(rows);
     const sig = rows.map((r) => `${r.subject}:${parts[r.subject] ? parts[r.subject].version + "@" + parts[r.subject].storagePath + (parts[r.subject].keyEditedAt ? "@k" + parts[r.subject].keyEditedAt : "") : "-"}`).join("|") + `#${pattern.updatedAt || 0}#${pg.combinedCode}#${BUILD_TAG}`
         + Object.keys(serParts).sort().map((L) => `#S${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}:${serParts[L][k].version}@${serParts[L][k].storagePath}`).join(",")).join("");
-    const unpublish = async () => {
-        for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
-            const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
-            const batch = fs.batch();
-            old.forEach((d) => {
-                batch.delete(d.ref);
-                const kid = Buffer.from(encodeURIComponent((d.data().storagePath || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
-                batch.delete(fs.collection(prefixOf(b) + "answer_keys").doc(kid));   // its key copy goes with it
-            });
-            if (!old.empty) await batch.commit();
-        }
-    };
     const base = { patternKey: patternKey(pg.className, pg.subjects), combinedCode: pg.combinedCode, className: pg.className || "", gaps, order: rows.map((r) => ({ subject: r.subject, start: r.start, end: r.end, uploaded: r.uploaded, by: parts[r.subject] ? parts[r.subject].uploadedBy || "" : "", version: parts[r.subject] ? parts[r.subject].version || 1 : 0 })) };
-    if (missing.length || clash.length) {
-        await unpublish();
-        return status({ ...base, status: "waiting", missing, clash, reason: clash.length ? "Question numbers clash: " + clash.join("; ") : "Parts missing" });
-    }
-    const prev = await buildRef.get();
-    if (prev.exists && prev.data().sig === sig && prev.data().status === "ready") return null;   // nothing changed
-
     // a paper uploaded by hand (coordinator / admin) for this group wins: do not publish a second paper
     const branches = [...new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))];
     // (also an admin upload that has no paper group on it: same date + section, FULL PAPER or one of the group's subjects)
@@ -487,6 +486,13 @@ async function buildGroup(admin, date, groupKey) {
             return status({ ...base, status: "manual", sig, reason: "A full paper was uploaded by hand for this group; the parts are not published" });
         }
     }
+
+    if (missing.length || clash.length) {
+        await unpublish();
+        return status({ ...base, status: "waiting", missing, clash, reason: clash.length ? "Question numbers clash: " + clash.join("; ") : "Parts missing" });
+    }
+    const prev = await buildRef.get();
+    if (prev.exists && prev.data().sig === sig && prev.data().status === "ready") return null;   // nothing changed
 
     const ordered = rows.map((r) => parts[r.subject]);
     const loaded = [];

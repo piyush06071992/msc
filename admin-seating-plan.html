@@ -4015,12 +4015,13 @@ function openPrintRoomModal() {
         <div id="pr-parts-warn"></div>
       </div>`;
     document.body.appendChild(m);
-    // papers joined from the teachers' parts: warn when one of this date is not ready (still waiting for a part, or failed)
-    db.collection('paper_builds').where('date', '==', date).get().then(sn => {
-        const bad = sn.docs.map(d => d.data()).filter(b => b.status === 'waiting' || b.status === 'error');
+    // papers joined from the teachers' parts, seated in this room: warn when one is not ready (still waiting for a part, or failed).
+    // Papers that use no parts (subjective, IT, PE, a paper uploaded whole) need no joining and are not listed.
+    prPartsBuilds(date, prRoomSeats(room)).then(list => {
+        const bad = list.filter(({ b }) => b.status === 'waiting' || b.status === 'error');
         const el = document.getElementById('pr-parts-warn'); if (!el || !bad.length) return;
-        el.innerHTML = `<div class="mt-3 bg-amber-50 border-2 border-amber-300 rounded-2xl p-3"><div class="text-[11px] font-black uppercase tracking-widest text-amber-800">⚠️ Not ready: these papers have no joined paper yet</div>
-            ${bad.map(b => `<div class="text-[11px] font-bold text-amber-900 mt-1"><span class="font-mono">${prEsc(b.combinedCode || b.groupKey)}</span> · ${prEsc(b.status === 'error' ? 'joining failed' : ((b.missing || []).length ? 'missing ' + b.missing.join(', ') : (b.outdated || []).length ? 'upload again: ' + b.outdated.join(', ') : (b.reason || 'waiting')))}</div>`).join('')}
+        el.innerHTML = `<div class="mt-3 bg-amber-50 border-2 border-amber-300 rounded-2xl p-3"><div class="text-[11px] font-black uppercase tracking-widest text-amber-800">⚠️ Not ready: these papers made from teacher parts are not joined yet</div>
+            ${bad.map(({ b, g, id }) => `<div class="text-[11px] font-bold text-amber-900 mt-1"><span class="font-mono">${prEsc(g.combinedCode || b.combinedCode || id)}</span> · ${prEsc(b.status === 'error' ? 'joining failed' : ((b.missing || []).length ? 'missing ' + b.missing.join(', ') : (b.outdated || []).length ? 'upload again: ' + b.outdated.join(', ') : (b.reason || 'waiting')))}</div>`).join('')}
             <div class="text-[10px] font-bold text-amber-700 mt-1">Students of these papers get no question paper in the print. Check Exam Mapping → 📦 parts.</div></div>`;
     }).catch(() => {});
 }
@@ -4174,22 +4175,33 @@ async function prAttendancePdf(room, date, seats) {
     return doc;
 }
 
+// paper groups seated in these seats that really use teacher parts (a part uploaded for it, or copied from a shared paper),
+// with their join state. Subjective / optional / online papers and papers that use no parts are left out.
+async function prPartsBuilds(date, seats) {
+    const norm = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const C = norm(activeCenter), want = new Set(seats.map(({ stu }) => `${C}|${norm(stu.className)}|${norm(stu.section)}`));
+    const [bs, gs, ps] = await Promise.all([db.collection('paper_builds').where('date', '==', date).get(), db.collection('admin_paper_groups').where('date', '==', date).get(),
+        db.collection('paper_parts').where('date', '==', date).get()]);
+    const groups = {}; gs.forEach(d => { groups[d.id] = d.data(); });
+    const withParts = new Set(); ps.forEach(d => { const x = d.data(); if (x.storagePath && !x.deletedAt) withParts.add(x.paperGroupId || ('pg_' + date + '_' + x.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80)); });
+    const out = [];
+    bs.forEach(d => {
+        const b = d.data(), g = groups[d.id];
+        if (!g || g.superseded || g.isExtra || g.optionalSubject || g.isOptionalPaper || String(g.mode || '').toUpperCase() === 'ONLINE' || String(g.paperType || '').toUpperCase() === 'SUBJECTIVE') return;
+        if (b.status === 'manual' || !withParts.has(d.id)) return;          // uploaded whole by hand / no parts: nothing to join
+        if (!(g.sectionKeys || []).some(k => want.has(String(k).split('|').map(norm).join('|')))) return;
+        out.push({ id: d.id, b, g });
+    });
+    return out;
+}
 // papers joined from teacher parts that are being joined (again) or whose join failed, for these seats:
 // printing now would print the old copy (or none), so the room print waits for them
 async function prPartsNotReady(date, seats) {
     try {
-        const C = norm(activeCenter), want = new Set(seats.map(({ stu }) => `${C}|${norm(stu.className)}|${norm(stu.section)}`));
-        const [bs, gs] = await Promise.all([db.collection('paper_builds').where('date', '==', date).get(), db.collection('admin_paper_groups').where('date', '==', date).get()]);
-        const groups = {}; gs.forEach(d => { groups[d.id] = d.data(); });
-        const out = [];
-        bs.forEach(d => {
-            const b = d.data(), g = groups[d.id];
-            if (!g || g.superseded || g.isExtra || g.optionalSubject || g.isOptionalPaper || String(g.mode || '').toUpperCase() === 'ONLINE') return;
-            if (!(g.sectionKeys || []).some(k => want.has(String(k).split('|').map(norm).join('|')))) return;
+        return (await prPartsBuilds(date, seats)).map(({ id, b, g }) => {
             const why = b.buildingAt ? 'being joined right now' : b.status === 'error' ? 'joining failed' + (b.reason ? ' (' + b.reason + ')' : '') : '';
-            if (why) out.push(`${g.combinedCode || d.id} — ${why}`);
-        });
-        return out;
+            return why ? `${g.combinedCode || id} — ${why}` : '';
+        }).filter(Boolean);
     } catch (e) { console.warn('paper join state not read', e); return []; }
 }
 async function runPrintRoom(kind, checked) {
