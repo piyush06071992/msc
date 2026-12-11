@@ -736,38 +736,64 @@
             const U = (x) => String(x || '').trim().toUpperCase();
             const R = window.OptPaperRule;
             const all = [...new Set((exam.subjects || []).map(U))];
-            if (!R) return { subjects: all, note: '' };
+            const secMode = exam.mode || 'Offline';
+            const plain = (subs, mode) => ({ subjects: subs, note: '', type: exam.type, modeOf: () => mode || secMode });
+            if (!R) return plain(all);
             const me = { optionalSubject: activeStudent.optionalSubject || '', optionalPaper: activeStudent.optionalPaper === true };
             const secKey = `${activeCenter}|${exam.className}|${exam.section}`;
             const day = (groupDocs || []).map(d => ({ id: d.id, ...d.data() }))
                 .filter(g => g.date === exam.date && !g.superseded && (g.sectionKeys || []).some(k => R.sameKey(k, secKey)));
+            const subsOf = (x) => [...new Set((x.subjects || []).map(U))];
+            const optPaper = (subs, label, mode, type) => ({ subjects: subs, note: label ? `Optional paper · ${label}` : 'Optional paper', type: type || exam.type, modeOf: () => mode || secMode });
+
+            // 1. listed by name on an optional paper
             const digits = (x) => String(x || '').replace(/\D/g, '').replace(/^0+/, '');
             const myRoll = digits(activeStudent.rollNo);
             const extra = day.find(g => g.isExtra && ((activeStudent.id && (g.onlyStudentIds || []).includes(activeStudent.id))
                 || (g.onlyRolls || []).some(r => { const [b, n] = String(r).split('|'); return n !== undefined ? (U(b) === U(activeCenter) && digits(n) === myRoll) : digits(r) === myRoll; })));
-            if (extra) return { subjects: [...new Set((extra.subjects || []).map(U))], note: 'Optional paper' };
-            const full = day.find(g => g.optionalSubject && !g.isExtra && R.replaces(g, day, secKey) && R.writesFullOptional(me, g));
-            if (full) return { subjects: [...new Set((full.subjects || []).map(U))], note: 'Optional paper' };
+            if (extra) return optPaper(subsOf(extra), '', extra.mode, extra.examType);
 
-            // optional subjects of the day and their subjects: from the schedule, else from the paper groups
-            const opt = [];
-            if (Array.isArray(exam.optionalPapers)) exam.optionalPapers.forEach(p => p && p.optionalSubject && opt.push({ o: U(p.optionalSubject), subs: (p.subjects || [p.optionalSubject]).map(U) }));
-            (exam.optionalStaged || []).forEach(x => opt.push({ o: U(x), subs: [U(x)] }));
-            day.filter(g => g.optionalSubject && !g.isExtra && !R.replaces(g, day, secKey)).forEach(g => opt.push({ o: U(g.optionalSubject), subs: (g.subjects || []).map(U) }));
+            // the day's optional papers: from the schedule (optionalPapers / older optionalStaged) and the paper groups
+            // full = has subjects besides its optional subject (e.g. Chem + Eng + IT + Maths + Phy) -> replaces the
+            //        main paper, ONLY for students ticked 📝 Optional paper with that optional subject
+            // add-on = just the optional subject itself -> written by everyone with that optional subject
+            const papers = [];
+            (Array.isArray(exam.optionalPapers) ? exam.optionalPapers : []).forEach(p => p && p.optionalSubject && papers.push({ o: U(p.optionalSubject), subs: [...new Set((p.subjects || [p.optionalSubject]).map(U))], mode: p.mode, type: p.type }));
+            (exam.optionalStaged || []).forEach(x => papers.push({ o: U(x), subs: [U(x)] }));
+            day.filter(g => g.optionalSubject && !g.isExtra).forEach(g => {
+                const o = U(g.optionalSubject), have = papers.find(p => R.optSubMatch(p.o, o));
+                const full = R.isFull(g) || R.replaces(g, day, secKey);
+                if (have) { have.groupFull = have.groupFull || full; have.mode = g.mode || have.mode; have.type = g.examType || have.type; }
+                else papers.push({ o, subs: subsOf(g), mode: g.mode, type: g.examType, groupFull: full });
+            });
+            papers.forEach(p => { p.full = !!p.groupFull || p.subs.some(x => !R.optSubMatch(x, p.o)); });
+
+            // 2. ticked + a full optional paper of my optional subject -> that paper only
+            const mineFull = me.optionalPaper && papers.find(p => p.full && R.optSubMatch(p.o, me.optionalSubject));
+            if (mineFull) return optPaper(mineFull.subs, `${mineFull.o} students`, mineFull.mode, mineFull.type);
+
+            // 3. main paper + my own add-on optional subject
+            const mainGroups = day.filter(g => !g.optionalSubject && !g.isExtra && !g.isOptionalPaper);
             const mainSet = new Set(Array.isArray(exam.mainSubjects) ? exam.mainSubjects.map(U) : []);
-            day.filter(g => !g.optionalSubject && !g.isExtra && !g.isOptionalPaper).forEach(g => (g.subjects || []).forEach(x => mainSet.add(U(x))));
-            const mine = new Set(), notMine = new Set();
-            opt.forEach(({ o, subs }) => { const to = R.optSubMatch(o, me.optionalSubject) ? mine : notMine; subs.forEach(x => to.add(x)); });
-            // a full optional paper I do not write (not ticked / other subject): its own subjects are not mine
-            day.filter(g => g.optionalSubject && !g.isExtra && R.replaces(g, day, secKey)).forEach(g => (g.subjects || []).forEach(x => notMine.add(U(x))));
-            // a subject that is also in the main paper stays
-            const hide = [...notMine].filter(x => !mine.has(x) && !mainSet.has(x));
-            const optOnly = (x) => opt.some(p => p.subs.includes(x)) && !mainSet.has(x);
-            if (!me.optionalSubject && opt.length) {
-                // optional subject not set: show them, marked, so nothing is missed
-                return { subjects: all, note: '', unsure: new Set(all.filter(optOnly)) };
+            mainGroups.forEach(g => subsOf(g).forEach(x => mainSet.add(x)));
+            if (!mainSet.size) all.filter(x => !papers.some(p => p.subs.includes(x))).forEach(x => mainSet.add(x));
+            const addOns = papers.filter(p => !p.full);
+            const myAddOn = addOns.filter(p => R.optSubMatch(p.o, me.optionalSubject));
+            const subjects = all.filter(x => mainSet.has(x) || myAddOn.some(p => p.subs.includes(x)));
+            const modeOf = (x) => {
+                const ao = !mainSet.has(x) && myAddOn.find(p => p.subs.includes(x));
+                if (ao && ao.mode) return ao.mode;
+                const g = mainGroups.find(m => subsOf(m).includes(x));
+                return (g && g.mode) || secMode;
+            };
+            const out = { subjects, note: '', type: exam.type, modeOf };
+            // optional subject not set: show the add-on optional subjects too, marked, so nothing is missed
+            if (!me.optionalSubject && addOns.length) {
+                const extraSubs = all.filter(x => !subjects.includes(x) && addOns.some(p => p.subs.includes(x)));
+                out.subjects = subjects.concat(extraSubs);
+                out.unsure = new Set(extraSubs);
             }
-            return { subjects: all.filter(x => !hide.includes(x)), note: '' };
+            return out;
         }
 
         // one exam's papers + answer sheets: read once, then reused by My Score and Leaderboard
@@ -1299,13 +1325,15 @@
                     const mySubs = hubMySubjects(exam, myGroups);
                     exam.mySubjects = mySubs.subjects;
                     exam.myNote = mySubs.note;
+                    const shownType = mySubs.type || exam.type;
+                    if (shownType !== exam.type) typeColor = shownType === 'UT' ? "bg-blue-600 text-white" : shownType === 'OT' ? "bg-amber-500 text-white" : "bg-rose-600 text-white";
                     const origSubs = Object.fromEntries((exam.subjects || []).map(x => [String(x).trim().toUpperCase(), x]));
                     let subsHtml = mySubs.subjects.map(up => {
                         const sub = origSubs[up] || up;
                         const unsureTag = mySubs.unsure && mySubs.unsure.has(up) ? `<span class="block text-[11px] font-bold text-amber-700 normal-case tracking-normal mt-0.5">Only if this is your optional subject</span>` : '';
                         const cleanSub = sub.trim().toUpperCase();
                         const mapKey = `${exam.date}_${secKey}_${cleanSub}`;
-                        const examMode = paperGroupsMap[mapKey] || 'Offline';
+                        const examMode = mySubs.modeOf(up) || paperGroupsMap[mapKey] || 'Offline';
                         const modeBadge = examMode === 'Online' 
                             ? `<span class="bg-blue-100 text-blue-700 border border-blue-200 px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-widest ml-2">🌐 Online</span>`
                             : `<span class="bg-amber-100 text-amber-800 border border-amber-200 px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-widest ml-2">📍 Offline</span>`;
@@ -1363,12 +1391,12 @@
                                     <h3 class="font-black text-indigo-900 text-lg sm:text-xl uppercase tracking-tighter flex items-center gap-2">
                                         ${prettyDate}
                                     </h3>
-                                    ${exam.myNote ? `<span class="inline-block mt-1 bg-teal-600 text-white text-xs font-black uppercase px-2.5 py-1 rounded-lg">📝 ${hubEsc(exam.myNote)}</span>` : ''}
+                                    ${exam.myNote ? `<span class="inline-block mt-2 bg-teal-600 text-white text-sm font-black uppercase px-3 py-1.5 rounded-lg">📝 ${hubEsc(exam.myNote)}</span>` : ''}
                                 </div>
                                 <div class="flex flex-col items-end gap-3 w-full sm:w-auto">
                                     <!-- Primary Action Buttons -->
                                     <div class="flex items-center gap-2 flex-wrap justify-end">
-                                        <span class="${typeColor} text-[10px] font-black uppercase px-4 py-2 rounded-xl tracking-widest shadow-sm mr-2">${exam.type}</span>
+                                        <span class="${typeColor} text-[10px] font-black uppercase px-4 py-2 rounded-xl tracking-widest shadow-sm mr-2">${shownType}</span>
                                         <button onclick="openAdmitCard('${exam.date}', '${exam.type}', decodeURIComponent('${subjectsJsonStr}'))" class="bg-amber-600 hover:bg-amber-500 text-white px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest shadow-md transition-all active:scale-95 flex items-center gap-1.5">
                                             🎟️ Admit Card
                                         </button>
