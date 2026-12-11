@@ -24,6 +24,13 @@
         if (msg) try { alert(msg); } catch (e) { }
         location.replace('admin-login.html');
     }
+    // a teacher with delegated access (no admin role) may open only the screens of that access, never the admin dashboard
+    //   exam access ('exam', teacher-exam.html): the exam manager + seating plan;  attendance access ('true'): no admin page
+    const DELEGATED_PAGES = get('minervaDelegatedAdmin') === 'exam' ? ['admin-exam.html', 'admin-seating-plan.html'] : [];
+    if (adminSession && delegated && !role && !DELEGATED_PAGES.includes(page)) {
+        location.replace(get('minervaDelegatedAdmin') === 'exam' ? 'teacher-exam.html' : 'teacher-portal.html');
+        return;
+    }
     // old admin session (no owner / sub admin role)
     if (adminSession && !role && !delegated) { toLogin(''); return; }
 
