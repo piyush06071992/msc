@@ -220,6 +220,10 @@
         try { const d = await DOC().get(); const v = (d.exists && d.data()) || {}; all = Object.keys(v.patterns || {}).map(id => ({ id, ...v.patterns[id] })).sort((a, b) => String(a.name).localeCompare(String(b.name))); log = v.log || []; }
         catch (e) { m.querySelector('#xp-body').innerHTML = `<div class="text-rose-700">Could not read the patterns: ${esc(e.message)}</div>`; return; }
         const live = all.filter(p => !p.archived), old = all.filter(p => p.archived);
+        // subjects come from the live list (staff form Departments ticked for a section in Manage Classes);
+        // a saved subject that is no longer in it is shown in red so the admin picks it again
+        const inList = (n) => !subjectList || subjectList.some(x => String(x).trim().toUpperCase() === String(n || '').trim().toUpperCase());
+        const stale = live.filter(p => !isOpen(p) && (p.subjects || []).some(s => !inList(s.name)));
         const card = (p) => {
             const t = totals(p);
             return `<div class="border-2 ${p.archived ? 'border-slate-200 bg-slate-50 opacity-70' : 'border-indigo-100'} rounded-2xl p-4">
@@ -233,12 +237,13 @@
                     <button type="button" data-copy="${p.id}" class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-[11px] font-black">⧉ Copy</button>
                     <button type="button" data-arch="${p.id}" class="px-3 py-1.5 rounded-xl ${p.archived ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'} text-[11px] font-black">${p.archived ? '↩ Restore' : '🗄 Archive'}</button>` : ''}
                   </div></div>
-                <div class="mt-2 flex flex-wrap gap-1.5">${(p.subjects || []).map(s => `<span class="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-lg text-[11px] font-black">${isOpen(p) ? 'Every subject' : esc(s.name)}: ${(s.sections || []).map(x => x.count + ' ' + TYPES[x.type].short).join(' + ')}</span>`).join('')}</div>
+                <div class="mt-2 flex flex-wrap gap-1.5">${(p.subjects || []).map(s => { const gone = !isOpen(p) && !inList(s.name); return `<span class="${gone ? 'bg-rose-50 text-rose-700 border border-rose-300' : 'bg-slate-100 text-slate-700'} px-2 py-0.5 rounded-lg text-[11px] font-black" ${gone ? 'title="Not in the subject list now (Departments ticked in Manage Classes): open Edit and choose it again"' : ''}>${gone ? '⚠️ ' : ''}${isOpen(p) ? 'Every subject' : esc(s.name)}: ${(s.sections || []).map(x => x.count + ' ' + TYPES[x.type].short).join(' + ')}${gone ? ' · not in the subject list' : ''}</span>`; }).join('')}</div>
                 <div class="mt-1.5 text-[10px] font-bold text-slate-400">Last saved ${fdt(p.updatedAt)} by ${esc(p.updatedBy || '')}</div></div>`;
         };
         const body = m.querySelector('#xp-body');
         body.innerHTML = `
             ${opts.canEdit ? `<button type="button" data-new class="mb-4 w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-black uppercase tracking-widest">➕ New pattern</button>` : ''}
+            ${stale.length ? `<div class="mb-3 bg-rose-50 border-2 border-rose-200 rounded-2xl p-3 text-[12px] font-black text-rose-800">⚠️ ${stale.map(p => esc(p.name)).join(', ')}: a subject is not in the subject list now (renamed or removed in Departments / Manage Classes). Open ✏️ Edit and choose it again from the list.</div>` : ''}
             <div class="grid gap-3">${live.map(card).join('') || '<div class="text-slate-400 font-bold">No patterns yet.</div>'}</div>
             ${old.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🗄 Archived (${old.length})</summary><div class="grid gap-3 mt-2">${old.map(card).join('')}</div></details>` : ''}
             ${log.length ? `<details class="mt-4"><summary class="cursor-pointer text-xs font-black text-slate-500 uppercase tracking-widest">🕘 Change history (${log.length})</summary>
