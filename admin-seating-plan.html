@@ -2080,7 +2080,7 @@ seatsHtml += `
                             </div>
                             <span class="text-[10px] font-black uppercase tracking-tight text-center leading-tight truncate w-full my-0.5">${assignedStu.name}</span>
                             <span class="text-[8px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate ${secTheme.badge}">#${assignedStu.rollNo || '—'} • ${assignedStu.className}-${assignedStu.section}</span>
-                            ${seatWritesOptPaper(assignedStu) ? `<span class="mt-0.5 text-[7px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-teal-600 text-white" title="Writes the optional paper">📝 Optional paper</span>` : ''}
+                            ${seatPaperTagHtml(assignedStu) || (seatWritesOptPaper(assignedStu) ? `<span class="mt-0.5 text-[7px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-teal-600 text-white" title="Writes the optional paper">📝 Optional paper</span>` : '')}
                         </div>`;
                     } else {
                        seatsHtml += `
@@ -2175,7 +2175,7 @@ seatsHtml += `
                 return `<div class="seat-badge ${th.card} border rounded-lg p-1.5 shadow-sm flex flex-col justify-between w-full min-h-[68px]" title="${comboEsc(e.seatId)} | ${comboEsc(e.stu.name)} (Roll #${comboEsc(e.stu.rollNo || '—')})">
                         <div class="flex items-center justify-between w-full"><span class="text-[8px] font-mono font-black opacity-50">${seat.split('-').pop()}</span><span class="text-[7px] font-black px-1 rounded ${th.chip}">🕒 ${comboEsc(S.short(e.shift))}</span></div>
                         <span class="text-[10px] font-black uppercase tracking-tight text-center leading-tight truncate w-full my-0.5">${comboEsc(e.stu.name)}</span>
-                        <span class="text-[8px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-white/70">#${comboEsc(e.stu.rollNo || '—')} • ${comboEsc(e.stu.className)}-${comboEsc(e.stu.section)}</span></div>`;
+                        <span class="text-[8px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-white/70">#${comboEsc(e.stu.rollNo || '—')} • ${comboEsc(e.stu.className)}-${comboEsc(e.stu.section)}</span>${seatPaperTagHtml(e.stu)}</div>`;
             };
 
             const rows = room.rows || [];
@@ -3691,6 +3691,30 @@ function seatAllOptionalOk(seats) {
     return confirm(bad.map(key => `All ${per[key].n} students of ${per[key].label} in this room get an optional paper and none the normal paper.`).join('\n')
         + '\n\nOnly students ticked in Students Manager → 📝 Optional paper should get it. Continue?');
 }
+// which paper this student writes, in words, for the attendance sheet and the seat cards.
+// '' when the section has no optional paper / optional subject today (everyone writes the same paper).
+function seatPaperTagHtml(stu) {
+    let t = ''; try { t = seatPaperTag(stu); } catch (e) { return ''; }
+    if (!t || t === 'NORMAL') return '';
+    const c = /^NOT SET/.test(t) ? 'bg-rose-600' : /^OPTIONAL PAPER/.test(t) ? 'bg-teal-600' : 'bg-violet-600';
+    const show = /^OPTIONAL PAPER/.test(t) ? '📝 ' + t.replace('OPTIONAL PAPER: ', 'Opt paper: ') : /^NOT SET/.test(t) ? '⚠️ Optional ' + t.toLowerCase() : '+ ' + t.replace('NORMAL + ', '');
+    return `<span class="mt-0.5 text-[7px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate ${c} text-white" title="${t.replace(/"/g, '')}">${show.replace(/[<>&]/g, '')}</span>`;
+}
+function seatPaperTag(stu) {
+    if (!stu) return '';
+    const sk = `${norm(stu.className)}|${norm(stu.section)}`;
+    const all = sectionPaperMap[sk] || [];
+    const ex = omrOptionalPaperOf(stu);
+    if (!all.some(x => x.optionalSubject) && !(window._extraPapers || []).some(e => e.secs && e.secs.has(sk))) return '';
+    const clean = (t) => String(t || '').replace(/\s*·\s*Optional paper$/i, '').replace(/\s*·\s*OPTIONAL PAPER$/i, '').trim().toUpperCase();
+    if (ex) return 'OPTIONAL PAPER: ' + clean(ex.subject);
+    const own = seatOwnPaper(stu);
+    if (own) return own.paper && own.paper.fullOptional ? 'OPTIONAL PAPER: ' + clean(own.paper.optionalSubject || own.paper.subject) : 'NORMAL';
+    const r = omrPapersForStudent(stu);
+    if (r.missingOptional) return 'NOT SET (' + String(r.missingOptional).toUpperCase() + ')';
+    const mine = (r.papers || []).find(x => x && x.optionalSubject);
+    return mine ? 'NORMAL + ' + clean(mine.optionalSubject) : 'NORMAL';
+}
 function seatOwnPaper(stu) {
     const all = sectionPaperMap[`${norm(stu.className)}|${norm(stu.section)}`] || [];
     const full = all.filter(x => x.fullOptional);
@@ -4124,12 +4148,16 @@ async function prAttendancePdf(room, date, seats) {
     const wClass = widest(font, seats.map(x => String(x.stu.className || '')), 'CLASS');
     const wSec = widest(font, seats.map(x => String(x.stu.section || '')), 'SECTION');
     const comboAtt = seats.some(x => x.shift), tLabel = (x) => x.shift ? prShort(x.shift) : '';     // combined shifts: a TIME column
+    // sections with an optional paper / optional subject today: a PAPER column (what each student writes)
+    const tags = seats.map(x => seatPaperTag(x.stu)), paperAtt = tags.some(Boolean);
+    const wPaper = paperAtt ? Math.min(150, widest(font, tags, 'PAPER')) : 0;
+    const tagCounts = {}; tags.forEach(t => { const k = t || 'NORMAL'; tagCounts[k] = (tagCounts[k] || 0) + 1; });
     const wTime = comboAtt ? widest(font, seats.map(tLabel), 'TIME') : 0;
     let wSign = 120;
-    const fixedW = 22 + 46 + wRoll + wClass + wSec + wTime;
+    const fixedW = 22 + 46 + wRoll + wClass + wSec + wTime + wPaper;
     let wName = (R - L) - fixedW - wSign;
     if (wName < 130) { wSign = Math.max(90, wSign - (130 - wName)); wName = (R - L) - fixedW - wSign; }
-    const cols = [['#', 22], ['SEAT', 46], ['ROLL NO', wRoll], ['NAME', wName], ['CLASS', wClass], ['SECTION', wSec], ...(comboAtt ? [['TIME', wTime]] : []), ['SIGNATURE', wSign]];
+    const cols = [['#', 22], ['SEAT', 46], ['ROLL NO', wRoll], ['NAME', wName], ['CLASS', wClass], ['SECTION', wSec], ...(comboAtt ? [['TIME', wTime]] : []), ...(paperAtt ? [['PAPER', wPaper]] : []), ['SIGNATURE', wSign]];
     const rowH = 22, top = H - 140, bottomLimit = 90;
     const perPage = Math.floor((top - rowH - bottomLimit) / rowH);
     const pages = Math.max(1, Math.ceil(seats.length / perPage));
@@ -4147,7 +4175,7 @@ async function prAttendancePdf(room, date, seats) {
         pg.drawText(safe(font, `Page ${p + 1} of ${pages}`), { x: R - font.widthOfTextAtSize(`Page ${p + 1} of ${pages}`, 10), y: H - 70, size: 10, font, color: grey });
         pg.drawText(fit(font, timing.replace(/^🕒\s*/, ''), 10, R - L), { x: L, y: H - 88, size: 10, font, color: grey });
         pg.drawText(safe(font, `Students in this room: ${seats.length}` + (comboAtt ? '  (' + MinervaShifts.byTime(comboShifts).map(sh => `${prShort(sh)}: ${seats.filter(x => x.shift === sh).length}`).join(' · ') + ')' : '')), { x: L, y: H - 104, size: 10, font, color: grey });
-        pg.drawText('Every student signs in his / her row.', { x: L, y: H - 120, size: 9, font, color: grey });
+        pg.drawText(fit(font, paperAtt ? 'Papers: ' + Object.keys(tagCounts).sort().map(k => `${k}: ${tagCounts[k]}`).join(' · ') + '.  Every student signs in his / her row.' : 'Every student signs in his / her row.', 9, R - L), { x: L, y: H - 120, size: 9, font, color: paperAtt ? ink : grey });
         // header row
         let x = L, y = top;
         pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, color: rgb(0.9, 0.9, 0.9), borderColor: line, borderWidth: 0.7 });
@@ -4156,7 +4184,7 @@ async function prAttendancePdf(room, date, seats) {
         const chunk = seats.slice(p * perPage, (p + 1) * perPage);
         chunk.forEach((s, i) => {
             const stu = s.stu, seatM = s.seatId.match(/(R\d+-S\d+)$/);
-            const cells = [String(p * perPage + i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), String(stu.className || ''), String(stu.section || ''), ...(comboAtt ? [tLabel(s)] : []), ''];
+            const cells = [String(p * perPage + i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), String(stu.className || ''), String(stu.section || ''), ...(comboAtt ? [tLabel(s)] : []), ...(paperAtt ? [tags[p * perPage + i] || 'NORMAL'] : []), ''];
             pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, borderColor: line, borderWidth: 0.5 });
             let cx = L;
             cols.forEach(([, w], c) => {
