@@ -12,6 +12,7 @@
     <script src="minerva-context.js?v=1"></script>
     <script src="exam-context.js?v=1"></script>
     <script src="exam-score.js?v=3"></script>
+    <script src="optional-paper-rule.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -687,8 +688,11 @@
                 // only this student's paper groups (not the whole collection)
                 pgOf(db.collection("admin_paper_groups").where("sectionKeys", "array-contains-any", keyVariants).get()),
                 // older groups saved with className + sections only
-                pgOf(db.collection("admin_paper_groups").where("sections", "array-contains-any", secs.slice(0, 10)).get())
-            ]).then(([sch, pg1, pg2]) => {
+                pgOf(db.collection("admin_paper_groups").where("sections", "array-contains-any", secs.slice(0, 10)).get()),
+                // my own record as it is now (optional subject / 📝 optional paper tick may change after login)
+                db.collection(spPrefix(activeCenter) + "students").where("rollNo", "==", activeStudent.rollNo).limit(1).get().then(sn => sn.docs[0] || null).catch(() => null)
+            ]).then(([sch, pg1, pg2, meDoc]) => {
+                if (meDoc) { const m = meDoc.data(); activeStudent.id = meDoc.id; activeStudent.optionalSubject = m.optionalSubject || ''; activeStudent.optionalPaper = m.optionalPaper === true; }
                 const seen = new Set();
                 const pg = pg1.concat(pg2.filter(d => String(d.data().className || '').toUpperCase() === String(activeStudent.className).toUpperCase()))
                     .filter(d => !seen.has(d.id) && seen.add(d.id));
@@ -721,6 +725,51 @@
             }
             return out;
         }
+        // ---------- MY SUBJECTS ON AN EXAM DAY ----------
+        // A section's schedule lists every subject of the day, also the optional subjects (IT, Physical Education ...)
+        // and optional papers. A student sees only what THEY write — same rule as seating / room print
+        // (optional-paper-rule.js):
+        //   1. listed on an optional paper (Optional paper list) -> that paper only
+        //   2. 📝 ticked + a full optional paper of their optional subject -> that paper only
+        //   3. otherwise the main paper + the paper of their own optional subject (other optional subjects hidden)
+        function hubMySubjects(exam, groupDocs) {
+            const U = (x) => String(x || '').trim().toUpperCase();
+            const R = window.OptPaperRule;
+            const all = [...new Set((exam.subjects || []).map(U))];
+            if (!R) return { subjects: all, note: '' };
+            const me = { optionalSubject: activeStudent.optionalSubject || '', optionalPaper: activeStudent.optionalPaper === true };
+            const secKey = `${activeCenter}|${exam.className}|${exam.section}`;
+            const day = (groupDocs || []).map(d => ({ id: d.id, ...d.data() }))
+                .filter(g => g.date === exam.date && !g.superseded && (g.sectionKeys || []).some(k => R.sameKey(k, secKey)));
+            const digits = (x) => String(x || '').replace(/\D/g, '').replace(/^0+/, '');
+            const myRoll = digits(activeStudent.rollNo);
+            const extra = day.find(g => g.isExtra && ((activeStudent.id && (g.onlyStudentIds || []).includes(activeStudent.id))
+                || (g.onlyRolls || []).some(r => { const [b, n] = String(r).split('|'); return n !== undefined ? (U(b) === U(activeCenter) && digits(n) === myRoll) : digits(r) === myRoll; })));
+            if (extra) return { subjects: [...new Set((extra.subjects || []).map(U))], note: 'Optional paper' };
+            const full = day.find(g => g.optionalSubject && !g.isExtra && R.replaces(g, day, secKey) && R.writesFullOptional(me, g));
+            if (full) return { subjects: [...new Set((full.subjects || []).map(U))], note: 'Optional paper' };
+
+            // optional subjects of the day and their subjects: from the schedule, else from the paper groups
+            const opt = [];
+            if (Array.isArray(exam.optionalPapers)) exam.optionalPapers.forEach(p => p && p.optionalSubject && opt.push({ o: U(p.optionalSubject), subs: (p.subjects || [p.optionalSubject]).map(U) }));
+            (exam.optionalStaged || []).forEach(x => opt.push({ o: U(x), subs: [U(x)] }));
+            day.filter(g => g.optionalSubject && !g.isExtra && !R.replaces(g, day, secKey)).forEach(g => opt.push({ o: U(g.optionalSubject), subs: (g.subjects || []).map(U) }));
+            const mainSet = new Set(Array.isArray(exam.mainSubjects) ? exam.mainSubjects.map(U) : []);
+            day.filter(g => !g.optionalSubject && !g.isExtra && !g.isOptionalPaper).forEach(g => (g.subjects || []).forEach(x => mainSet.add(U(x))));
+            const mine = new Set(), notMine = new Set();
+            opt.forEach(({ o, subs }) => { const to = R.optSubMatch(o, me.optionalSubject) ? mine : notMine; subs.forEach(x => to.add(x)); });
+            // a full optional paper I do not write (not ticked / other subject): its own subjects are not mine
+            day.filter(g => g.optionalSubject && !g.isExtra && R.replaces(g, day, secKey)).forEach(g => (g.subjects || []).forEach(x => notMine.add(U(x))));
+            // a subject that is also in the main paper stays
+            const hide = [...notMine].filter(x => !mine.has(x) && !mainSet.has(x));
+            const optOnly = (x) => opt.some(p => p.subs.includes(x)) && !mainSet.has(x);
+            if (!me.optionalSubject && opt.length) {
+                // optional subject not set: show them, marked, so nothing is missed
+                return { subjects: all, note: '', unsure: new Set(all.filter(optOnly)) };
+            }
+            return { subjects: all.filter(x => !hide.includes(x)), note: '' };
+        }
+
         // one exam's papers + answer sheets: read once, then reused by My Score and Leaderboard
         const hubExamDayMem = {};
         async function hubExamDay(date, adminGroupId, sectionKeys) {
@@ -1147,6 +1196,7 @@
                 }
 
                 const { sch: snap, pg: pgSnap } = await hubExamDocs();
+                const myGroups = pgSnap.docs;
             
             let paperGroupsMap = {};
             pgSnap.forEach(doc => {
@@ -1246,7 +1296,13 @@
                     if (['Terminal Exams', 'Preboard', 'Board Exam'].includes(exam.type)) typeColor = "bg-rose-600 text-white";
 
                     const secKey = `${activeCenter}|${exam.className}|${exam.section}`.toUpperCase();
-                    let subsHtml = (exam.subjects || []).map(sub => {
+                    const mySubs = hubMySubjects(exam, myGroups);
+                    exam.mySubjects = mySubs.subjects;
+                    exam.myNote = mySubs.note;
+                    const origSubs = Object.fromEntries((exam.subjects || []).map(x => [String(x).trim().toUpperCase(), x]));
+                    let subsHtml = mySubs.subjects.map(up => {
+                        const sub = origSubs[up] || up;
+                        const unsureTag = mySubs.unsure && mySubs.unsure.has(up) ? `<span class="block text-[11px] font-bold text-amber-700 normal-case tracking-normal mt-0.5">Only if this is your optional subject</span>` : '';
                         const cleanSub = sub.trim().toUpperCase();
                         const mapKey = `${exam.date}_${secKey}_${cleanSub}`;
                         const examMode = paperGroupsMap[mapKey] || 'Offline';
@@ -1276,7 +1332,7 @@
                                 <div class="flex items-center justify-between">
                                     <div class="flex items-center gap-3">
                                         <span class="bg-indigo-50 text-indigo-700 w-10 h-10 flex items-center justify-center rounded-xl text-lg font-black shadow-inner shrink-0">📘</span>
-                                        <h4 class="font-black text-slate-800 uppercase text-sm tracking-widest leading-tight">${sub}</h4>
+                                        <h4 class="font-black text-slate-800 uppercase text-sm tracking-widest leading-tight">${sub}${unsureTag}</h4>
                                     </div>
                                     ${modeBadge}
                                 </div>
@@ -1285,7 +1341,7 @@
                         `;
                     }).join('');
 
-                    const subjectsJsonStr = encodeURIComponent(JSON.stringify(exam.subjects || [])).replace(/'/g, "%27");
+                    const subjectsJsonStr = encodeURIComponent(JSON.stringify(exam.mySubjects || exam.subjects || [])).replace(/'/g, "%27");
 
                     let sebDirectLaunchUrl = sebFileUrl.startsWith('https://') ? sebFileUrl.replace('https://', 'sebs://') : sebFileUrl;
 
@@ -1307,6 +1363,7 @@
                                     <h3 class="font-black text-indigo-900 text-lg sm:text-xl uppercase tracking-tighter flex items-center gap-2">
                                         ${prettyDate}
                                     </h3>
+                                    ${exam.myNote ? `<span class="inline-block mt-1 bg-teal-600 text-white text-xs font-black uppercase px-2.5 py-1 rounded-lg">📝 ${hubEsc(exam.myNote)}</span>` : ''}
                                 </div>
                                 <div class="flex flex-col items-end gap-3 w-full sm:w-auto">
                                     <!-- Primary Action Buttons -->
