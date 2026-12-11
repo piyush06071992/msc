@@ -26,6 +26,7 @@
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="print-guide.js?v=4"></script>
+    <script src="shift-combine.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -116,7 +117,7 @@
                     <option value="">-- Loading --</option>
                 </select>
                 <label class="text-[10px] font-black uppercase tracking-widest text-sky-300 sm:border-l border-white/20 sm:pl-2">🕒 Shift</label>
-                <select id="seating-exam-shift" onchange="onExamShiftChange()" class="bg-slate-900 text-white text-xs font-black px-2 py-1.5 rounded-lg outline-none cursor-pointer border border-slate-700 shadow-inner uppercase w-32">
+                <select id="seating-exam-shift" onchange="onExamShiftChange()" class="bg-slate-900 text-white text-xs font-black px-2 py-1.5 rounded-lg outline-none cursor-pointer border border-slate-700 shadow-inner uppercase w-32 sm:w-44" title="A 🔗 Combined option appears when one shift lies inside another (e.g. 9–10 inside 9–12)">
                     <option value="">--</option>
                 </select>
                 <button id="btn-missing-tt" onclick="showMissingTimetableSections()" class="hidden bg-rose-600 hover:bg-rose-500 text-white px-2.5 py-1.5 rounded-lg text-xs font-black shadow-md" title="View Missing Timetable Sections">⚠️</button>
@@ -946,6 +947,10 @@
         
         let activeShifts = [];
         let currentShift = "STANDARD";
+        // 🔗 Combined view: when one shift lies inside another (9–10 inside 9–12), the same room holds both groups for a while.
+        // comboShifts = [outer shift, inner shift(s)] while that option is picked; null otherwise. View & read only:
+        // currentShift is set to the outer shift, and nothing saved is changed by this view.
+        let comboShifts = null;
 
         // Shift Helper: Isolates room IDs by the active time shift so a room can be used twice a day
       function getShiftedRoomName(baseName) {
@@ -1108,6 +1113,8 @@ async function onExamDateChange() {
                 // the shifts that are known are shown; sections with no exam slot yet are listed under ⚠️
                 shiftSel.innerHTML = activeShifts.map(s => `<option value="${s}">${s}</option>`).join('');
                 shiftSel.innerHTML += '<option value="STANDARD">Standard (Legacy)</option>';
+                const combos = (window.MinervaShifts ? MinervaShifts.groups(activeShifts) : []);
+                if (combos.length) shiftSel.innerHTML += combos.map(g => `<option value="${g.key}">${g.label}</option>`).join('');
                 if (missingTimetable) shiftSel.innerHTML += `<option value="" disabled>⚠️ ${globalMissingSections.length} section(s): timetable awaited</option>`;
                 currentShift = activeShifts[0];
                 if (btnMissing) btnMissing.classList.toggle('hidden', !missingTimetable);
@@ -1134,6 +1141,12 @@ async function onExamDateChange() {
             const date = document.getElementById('seating-exam-date').value;
             const shiftSel = document.getElementById('seating-exam-shift');
             currentShift = shiftSel ? shiftSel.value : "STANDARD";
+            comboShifts = null;
+            if (window.MinervaShifts && MinervaShifts.isCombo(currentShift)) {
+                comboShifts = MinervaShifts.membersOf(currentShift);
+                currentShift = comboShifts[0];      // the outer (longest) shift: room busy-check covers the whole time
+            }
+            document.body.classList.toggle('sp-combo', !!comboShifts);
             
             if (!currentShift) {
                 currentAllocations = {};
@@ -1696,7 +1709,8 @@ function renderRoomSidebarList() {
 
             Object.keys(currentAllocations).forEach(seatId => {
                 const rawRoomName = seatId.split('-R')[0];
-                const isCurrentShiftSeat = activeShiftTag ? rawRoomName.endsWith(`[${activeShiftTag}]`) : !rawRoomName.includes('[');
+                const isCurrentShiftSeat = comboShifts ? comboShifts.some(sh => rawRoomName.endsWith(`[${MinervaShifts.tagOf(sh)}]`))
+                    : activeShiftTag ? rawRoomName.endsWith(`[${activeShiftTag}]`) : !rawRoomName.includes('[');
                 if (!isCurrentShiftSeat) return;
 
                 const baseRoomName = rawRoomName.split(' [')[0].toUpperCase();
@@ -1769,8 +1783,12 @@ const filteredRooms = roomsDatabase.filter(r => {
 
                 // Calculate occupied seats dynamically for this specific room and shift
                 const shiftedRoomName = getShiftedRoomName(room.name);
-                let occupiedSeats = 0;
-                Object.keys(currentAllocations).forEach(seatId => {
+                let occupiedSeats = 0, clashBadge = '';
+                if (comboShifts) {
+                    const cm = MinervaShifts.roomSeats(currentAllocations, room.name, comboShifts);
+                    occupiedSeats = new Set(cm.seats.map(x => x.seat)).size;
+                    if (cm.clashes.length) clashBadge = `<div class="text-[9px] font-black bg-rose-600 text-white px-2 py-0.5 rounded shadow-sm mt-1 w-max">⛔ ${cm.clashes.length} seat clash</div>`;
+                } else Object.keys(currentAllocations).forEach(seatId => {
                     if (seatId.startsWith(`${shiftedRoomName}-`)) {
                         occupiedSeats++;
                     }
@@ -1789,7 +1807,7 @@ const filteredRooms = roomsDatabase.filter(r => {
                         <div>
                             <h4 class="font-black uppercase tracking-tighter text-sm ${isActive ? 'text-amber-900' : 'text-slate-700'}">${room.name}</h4>
                             <div class="text-[8px] font-bold text-slate-400 uppercase tracking-widest mt-0.5">${room.rows ? room.rows.length : 0} Rows Mapped</div>
-                            ${highlightBadge}
+                            ${highlightBadge}${clashBadge}
                         </div>
                     </div>
                     <div class="${badgeClass} px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0">${occupiedSeats}/${cap} Seats</div>
@@ -1995,6 +2013,7 @@ async function loadSectionTimingsCache(dateStr) {
             // Check if pre-compiled room print package exists in Firebase Storage
             checkRoomPrintPackageAvailability(room.name);
 
+      if (comboShifts) { renderComboRoom(room); return; }
       const resolvedTiming = resolveRoomTimings(room.name);
             document.getElementById('active-room-timing').innerText = resolvedTiming.text;
 
@@ -2109,6 +2128,94 @@ seatsHtml += `
 
             matrixArea.innerHTML = rowsHtml;
         }
+
+
+        // ---------- 🔗 COMBINED SHIFTS VIEW (read only) ----------
+        const COMBO_THEMES = [
+            { card: 'bg-indigo-50 border-indigo-300 text-indigo-950', chip: 'bg-indigo-600 text-white' },
+            { card: 'bg-amber-50 border-amber-300 text-amber-950', chip: 'bg-amber-600 text-white' },
+            { card: 'bg-teal-50 border-teal-300 text-teal-950', chip: 'bg-teal-600 text-white' },
+            { card: 'bg-fuchsia-50 border-fuchsia-300 text-fuchsia-950', chip: 'bg-fuchsia-600 text-white' }
+        ];
+        const comboEsc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        function comboTheme(shift) { return COMBO_THEMES[Math.max(0, (comboShifts || []).indexOf(shift)) % COMBO_THEMES.length]; }
+
+        function renderComboRoom(room) {
+            const S = MinervaShifts, merged = S.roomSeats(currentAllocations, room.name, comboShifts);
+            const at = new Map();
+            merged.seats.forEach(e => { if (!at.has(e.seat)) at.set(e.seat, []); at.get(e.seat).push(e); });
+            document.getElementById('active-room-timing').innerText = `🔗 Combined: ${comboShifts.map(S.short).join(' + ')} (view only)`;
+
+            // banner: counts per shift, seat clashes, how to edit
+            const perShift = comboShifts.map(sh => {
+                const n = merged.seats.filter(e => e.shift === sh).length, th = comboTheme(sh);
+                return `<span class="${th.chip} px-2 py-0.5 rounded-md">${comboEsc(S.short(sh))}: ${n}</span>`;
+            }).join(' ');
+            const inLayout = new Set();
+            (room.rows || []).forEach((row, r) => { for (let i = 0; i < row.seats; i++) inLayout.add(`R${r + 1}-S${String(i + 1).padStart(2, '0')}`); });
+            const outside = [...at.keys()].filter(k => !inLayout.has(k));
+            const el = document.getElementById('room-cheat-banner');
+            const clashHtml = merged.clashes.length ? `<div class="mt-2 bg-rose-600 text-white rounded-xl p-2.5 text-[11px] font-bold">
+                    <div class="font-black uppercase tracking-widest text-xs">⛔ ${merged.clashes.length} seat clash${merged.clashes.length > 1 ? 'es' : ''}: one seat given in two shifts that sit together</div>
+                    ${merged.clashes.map(c => `<div>• ${c.seat.replace('-', ' ')}: ${c.list.map(e => `${comboEsc(e.stu.name)} (${comboEsc(e.stu.className)}-${comboEsc(e.stu.section)}, ${comboEsc(S.short(e.shift))})`).join(' &amp; ')}</div>`).join('')}
+                    <div class="mt-1 text-rose-100">Move one of each pair: pick that student's own shift above, then change the seat. Combined printing stays off until this is fixed.</div></div>` : '';
+            el.className = 'mx-4 sm:mx-6 mt-3 bg-sky-50 border-2 border-sky-300 rounded-2xl p-3 text-sky-900 shrink-0';
+            el.innerHTML = `<div class="flex flex-wrap items-center gap-2 text-[11px] font-black uppercase tracking-widest">🔗 Combined view <span class="normal-case tracking-normal font-bold">${perShift}</span>
+                    <span class="normal-case tracking-normal">· ${merged.seats.length} student(s) on ${at.size} seat(s)</span></div>
+                <div class="text-[10px] font-bold text-sky-700 mt-1">View only. Nothing saved is changed here. To move or add a student, pick that student's own shift above.</div>
+                ${outside.length ? `<div class="text-[10px] font-bold text-amber-700 mt-1">⚠️ Seats outside this room's rows: ${outside.join(', ')}</div>` : ''}${clashHtml}`;
+
+            const card = (seat, list) => {
+                if (!list || !list.length) return `<div class="seat-badge bg-white border border-dashed border-slate-300 text-slate-400 rounded-lg p-1.5 flex flex-col items-center justify-center w-full min-h-[50px]" title="${seat} (vacant in every shift)">
+                        <span class="text-[8px] font-mono font-black">${seat.split('-').pop()}</span><span class="text-[8px] font-black uppercase bg-slate-100 px-1.5 py-0.5 rounded mt-0.5">Vacant</span></div>`;
+                if (list.length > 1) return `<div class="seat-badge bg-rose-100 border-2 border-rose-600 text-rose-900 rounded-lg p-1.5 flex flex-col gap-0.5 w-full min-h-[68px] ring-2 ring-rose-300" title="Seat clash: ${seat}">
+                        <div class="flex justify-between items-center"><span class="text-[8px] font-mono font-black opacity-60">${seat.split('-').pop()}</span><span class="text-[7px] font-black bg-rose-600 text-white px-1 rounded">⛔ CLASH</span></div>
+                        ${list.map(e => `<div class="text-[9px] font-black uppercase leading-tight truncate">${comboEsc(e.stu.name)} <span class="opacity-60">${comboEsc(S.short(e.shift))}</span></div>`).join('')}</div>`;
+                const e = list[0], th = comboTheme(e.shift);
+                return `<div class="seat-badge ${th.card} border rounded-lg p-1.5 shadow-sm flex flex-col justify-between w-full min-h-[68px]" title="${comboEsc(e.seatId)} | ${comboEsc(e.stu.name)} (Roll #${comboEsc(e.stu.rollNo || '—')})">
+                        <div class="flex items-center justify-between w-full"><span class="text-[8px] font-mono font-black opacity-50">${seat.split('-').pop()}</span><span class="text-[7px] font-black px-1 rounded ${th.chip}">🕒 ${comboEsc(S.short(e.shift))}</span></div>
+                        <span class="text-[10px] font-black uppercase tracking-tight text-center leading-tight truncate w-full my-0.5">${comboEsc(e.stu.name)}</span>
+                        <span class="text-[8px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-white/70">#${comboEsc(e.stu.rollNo || '—')} • ${comboEsc(e.stu.className)}-${comboEsc(e.stu.section)}</span></div>`;
+            };
+
+            const rows = room.rows || [];
+            let html = '';
+            if (!rows.length) html = `<div class="text-slate-400 font-bold text-xs uppercase italic py-12 text-center bg-white rounded-2xl border border-slate-200">No seating rows configured for this room yet.</div>`;
+            rows.forEach((row, rIdx) => {
+                let seats = '', filled = 0;
+                for (let i = 0; i < row.seats; i++) {
+                    const seat = `R${rIdx + 1}-S${String(i + 1).padStart(2, '0')}`;
+                    if (at.has(seat)) filled++;
+                    seats += card(seat, at.get(seat));
+                }
+                html += `<div class="bg-white p-2 rounded-xl border border-slate-200 shadow-sm flex flex-col min-w-[120px] shrink-0">
+                    <div class="flex flex-col items-center gap-1 border-b border-slate-100 pb-2 mb-2">
+                        <span class="text-[10px] font-black text-sky-900 bg-sky-100 px-2 py-1 rounded uppercase tracking-widest border border-sky-200 w-full text-center leading-tight">Row ${rIdx + 1} ${rIdx === 0 ? '<span class="text-[7px] text-rose-600 block">(Door)</span>' : ''}</span>
+                        <span class="text-[8px] font-bold text-slate-500 uppercase tracking-widest">${filled}/${row.seats} Filled</span></div>
+                    <div class="flex flex-col gap-2 items-center flex-1">${seats}</div></div>`;
+                if (row.hasAisleAfter) html += `<div class="flex flex-col items-center justify-center opacity-75 shrink-0 w-8 mx-1"><div class="bg-slate-100 py-4 px-1 my-2 text-[9px] font-black text-sky-700 uppercase tracking-widest rounded-full border border-sky-200 whitespace-nowrap" style="writing-mode: vertical-rl; transform: rotate(180deg);">🚶 Walking Aisle</div></div>`;
+            });
+            document.getElementById('active-room-matrix').innerHTML = html;
+        }
+
+        // While the combined view is open, anything that changes seats (or prints one shift) asks to pick a single shift.
+        // Combined prints come in the next update.
+        document.addEventListener('DOMContentLoaded', () => {
+            ['openSeatEditModal', 'openRowAssignmentModal', 'openRowSwapModal', 'clearActiveRoomAllocations', 'openAutoGenerateModal',
+             'openClonePlanModal', 'handleExcelUpload', 'saveExcelAllocations', 'downloadSeatingTemplate', 'openPrintReportsModal',
+             'openPrintRoomModal', 'openRoomCountsModal', 'printSingleStudentQP', 'printSingleStudentOMR'].forEach(name => {
+                const fn = window[name];
+                if (typeof fn !== 'function') return;
+                window[name] = function (...args) {
+                    if (comboShifts) {
+                        if (name === 'handleExcelUpload' && args[0] && args[0].target) args[0].target.value = '';
+                        alert('🔗 This is the combined view (view only).\n\nTo change seats or print, pick a single shift in the 🕒 Shift box.');
+                        return;
+                    }
+                    return fn.apply(this, args);
+                };
+            });
+        });
 
    // --- MANUAL ROW ASSIGNMENT MODAL ENGINE ---
  function openRowAssignmentModal(roomName, rIdx, rowSeats) {
