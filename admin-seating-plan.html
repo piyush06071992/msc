@@ -2158,7 +2158,7 @@ seatsHtml += `
             const clashHtml = merged.clashes.length ? `<div class="mt-2 bg-rose-600 text-white rounded-xl p-2.5 text-[11px] font-bold">
                     <div class="font-black uppercase tracking-widest text-xs">⛔ ${merged.clashes.length} seat clash${merged.clashes.length > 1 ? 'es' : ''}: one seat given in two shifts that sit together</div>
                     ${merged.clashes.map(c => `<div>• ${c.seat.replace('-', ' ')}: ${c.list.map(e => `${comboEsc(e.stu.name)} (${comboEsc(e.stu.className)}-${comboEsc(e.stu.section)}, ${comboEsc(S.short(e.shift))})`).join(' &amp; ')}</div>`).join('')}
-                    <div class="mt-1 text-rose-100">Move one of each pair: pick that student's own shift above, then change the seat. Combined printing stays off until this is fixed.</div></div>` : '';
+                    <div class="mt-1 text-rose-100">Move one of each pair: pick that student's own shift above, then change the seat. Combined printing is stopped until this is fixed.</div></div>` : '';
             el.className = 'mx-4 sm:mx-6 mt-3 bg-sky-50 border-2 border-sky-300 rounded-2xl p-3 text-sky-900 shrink-0';
             el.innerHTML = `<div class="flex flex-wrap items-center gap-2 text-[11px] font-black uppercase tracking-widest">🔗 Combined view <span class="normal-case tracking-normal font-bold">${perShift}</span>
                     <span class="normal-case tracking-normal">· ${merged.seats.length} student(s) on ${at.size} seat(s)</span></div>
@@ -2199,11 +2199,12 @@ seatsHtml += `
         }
 
         // While the combined view is open, anything that changes seats (or prints one shift) asks to pick a single shift.
-        // Combined prints come in the next update.
+        // 🖨️ Print Room works in the combined view too (attendance, OMR, papers of both shifts in seat order).
         document.addEventListener('DOMContentLoaded', () => {
             ['openSeatEditModal', 'openRowAssignmentModal', 'openRowSwapModal', 'clearActiveRoomAllocations', 'openAutoGenerateModal',
              'openClonePlanModal', 'handleExcelUpload', 'saveExcelAllocations', 'downloadSeatingTemplate', 'openPrintReportsModal',
-             'openPrintRoomModal', 'openRoomCountsModal', 'printSingleStudentQP', 'printSingleStudentOMR'].forEach(name => {
+             'openRoomCountsModal', 'printSingleStudentQP', 'printSingleStudentOMR',
+             'executeRoomOMRPrint', 'printRoomAnswerKeys', 'printRoomOMRsSeatWise'].forEach(name => {
                 const fn = window[name];
                 if (typeof fn !== 'function') return;
                 window[name] = function (...args) {
@@ -3954,10 +3955,43 @@ async function printRoomOMRsSeatWise() {
 //   🔑 answer key chits  A4 portrait, one side (they are cut)
 // The settings are saved inside each PDF (Adobe Acrobat Reader fills them in) and shown on screen.
 // =====================================================================================
+// ---- 🔗 combined shifts in room prints (read only: the seats of every shift of the combined view) ----
+// the seats a room print covers, in seat order: one shift, or every shift of the combined view
+function prRoomSeats(room) {
+    if (comboShifts) return MinervaShifts.roomSeats(currentAllocations, room.name, comboShifts).seats.map(e => ({ seatId: e.seatId, stu: e.stu, shift: e.shift }));
+    const shifted = getShiftedRoomName(room.name);
+    return Object.keys(currentAllocations)
+        .filter(id => id.startsWith(`${shifted}-`) && currentAllocations[id] && currentAllocations[id].className)
+        .sort(omrSeatOrder).map(seatId => ({ seatId, stu: currentAllocations[seatId] }));
+}
+const prShort = (sh) => MinervaShifts.short(sh).replace('–', '-');
+function prComboLabel(room) { return `${room.name} (${comboShifts.map(prShort).join(' + ')})`; }
+// what the print server is told: one shifted room, or every shift copy of the room plus the printed label
+function prRoomArgs(room) {
+    if (!comboShifts) return { roomName: getShiftedRoomName(room.name) };
+    const names = comboShifts.map(sh => `${room.name} [${MinervaShifts.tagOf(sh)}]`);
+    return { roomName: names[0], roomNames: names, roomLabel: prComboLabel(room) };
+}
+// an older print server would print one shift only: stop instead
+function prCombinedOk(r) {
+    if (comboShifts && r && !r.combined) throw new Error('The print server is not updated for combined shifts yet. For now pick a single shift and print each shift on its own.');
+    return r;
+}
+// the shift of a seat id "ROOM [9:00 - 10:00]-R1-S01" -> "9-10" (combined view only)
+function prShiftOfSeat(id) { const m = /\[([^\]]+)\]-R\d+-S\d+$/i.exec(String(id || '')); return comboShifts && m ? prShort(m[1]) : ''; }
+function prComboClashStop(room) {
+    if (!comboShifts) return false;
+    const cl = MinervaShifts.roomSeats(currentAllocations, room.name, comboShifts).clashes;
+    if (!cl.length) return false;
+    alert(`⛔ Combined printing is stopped: ${cl.length} seat clash(es) in ${room.name}\n\n- ${cl.map(c => c.seat + ': ' + c.list.map(e => `${e.stu.name} (${prShort(e.shift)})`).join(' & ')).join('\n- ')}\n\nPick one student's own shift and move them to a free seat, then print again.`);
+    return true;
+}
+
 function openPrintRoomModal() {
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
+    if (prComboClashStop(room)) return;
     const old = document.getElementById('pr-modal'); if (old) old.remove();
     const m = document.createElement('div');
     m.id = 'pr-modal';
@@ -3967,7 +4001,8 @@ function openPrintRoomModal() {
       <div class="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-5 sm:p-6 max-h-[92vh] overflow-y-auto">
         <div class="flex items-start justify-between gap-3">
           <div><div class="text-[10px] font-black uppercase tracking-widest text-slate-400">${prEsc(date)}</div>
-          <h3 class="text-xl font-black text-slate-900">🖨️ Print Room ${prEsc(room.name)}</h3></div>
+          <h3 class="text-xl font-black text-slate-900">🖨️ Print Room ${prEsc(room.name)}</h3>
+          ${comboShifts ? `<div class="mt-1 inline-block bg-sky-100 text-sky-800 border border-sky-300 px-2 py-0.5 rounded-lg text-[11px] font-black">🔗 Combined: ${comboShifts.map(sh => prEsc(prShort(sh))).join(' + ')} · ${prRoomSeats(room).length} students, seat order</div>` : ''}</div>
           <button type="button" onclick="document.getElementById('pr-modal').remove()" class="w-9 h-9 rounded-xl bg-slate-100 font-black">✕</button>
         </div>
         <div class="mt-4 grid gap-2">
@@ -4012,7 +4047,6 @@ async function prNamesCheck(kind) {
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
-    const shifted = getShiftedRoomName(room.name);
     const md = document.getElementById('pr-modal'); if (md) md.remove();
     const old = document.getElementById('pr-check'); if (old) old.remove();
     const box = document.createElement('div');
@@ -4029,7 +4063,7 @@ async function prNamesCheck(kind) {
     document.body.appendChild(box);
     const body = document.getElementById('pr-check-body'), foot = document.getElementById('pr-check-foot');
     let r;
-    try { r = await prCloud({ center: activeCenter, date, roomName: shifted, mode: 'counts', seats: true }); }
+    try { r = prCombinedOk(await prCloud({ center: activeCenter, date, ...prRoomArgs(room), mode: 'counts', seats: true })); }
     catch (e) { body.innerHTML = `<div class="text-rose-700">Could not read the room: ${prEsc(e.message)}</div>`; return; }
     const seats = (r.seats || []).slice().sort((a, b) => (a.row - b.row) || (a.seat - b.seat) || String(a.seatId).localeCompare(String(b.seatId), undefined, { numeric: true }));
     if (!seats.length) { body.innerHTML = '<div>No students are seated in this room.</div>'; return; }
@@ -4052,7 +4086,7 @@ async function prNamesCheck(kind) {
             <td class="py-1 pr-2 font-mono font-black text-slate-800">${x.seat ? 'S' + x.seat : prEsc(x.seatId)}</td>
             <td class="pr-2 font-mono text-slate-700">${prEsc(x.rollNo || '-')}</td>
             <td class="pr-2 font-black text-slate-900">${prEsc(x.name || '-')}</td>
-            <td class="pr-2 text-slate-700">${prEsc(x.className)}-${prEsc(x.section)}</td>
+            <td class="pr-2 text-slate-700">${prEsc(x.className)}-${prEsc(x.section)}${prShiftOfSeat(x.seatId) ? ` <span class="text-[10px] font-black text-sky-700">🕒 ${prEsc(prShiftOfSeat(x.seatId))}</span>` : ''}</td>
             <td class="pr-2 text-slate-700">${x.papers.map(prEsc).join('<br>') || '—'}</td>
             <td class="font-black"><span class="text-rose-700">${x.problems.map(prEsc).join('<br>')}</span>${(x.warnings || []).length ? `<span class="text-amber-700">${x.problems.length ? '<br>' : ''}${x.warnings.map(prEsc).join('<br>')}</span>` : ''}</td></tr>`).join('')}`).join('')}
         </tbody></table>`;
@@ -4088,16 +4122,19 @@ async function prAttendancePdf(room, date, seats) {
     const wRoll = widest(font, seats.map(x => String(x.stu.rollNo || '')), 'ROLL NO');
     const wClass = widest(font, seats.map(x => String(x.stu.className || '')), 'CLASS');
     const wSec = widest(font, seats.map(x => String(x.stu.section || '')), 'SECTION');
+    const comboAtt = seats.some(x => x.shift), tLabel = (x) => x.shift ? prShort(x.shift) : '';     // combined shifts: a TIME column
+    const wTime = comboAtt ? widest(font, seats.map(tLabel), 'TIME') : 0;
     let wSign = 120;
-    const fixedW = 22 + 46 + wRoll + wClass + wSec;
+    const fixedW = 22 + 46 + wRoll + wClass + wSec + wTime;
     let wName = (R - L) - fixedW - wSign;
     if (wName < 130) { wSign = Math.max(90, wSign - (130 - wName)); wName = (R - L) - fixedW - wSign; }
-    const cols = [['#', 22], ['SEAT', 46], ['ROLL NO', wRoll], ['NAME', wName], ['CLASS', wClass], ['SECTION', wSec], ['SIGNATURE', wSign]];
+    const cols = [['#', 22], ['SEAT', 46], ['ROLL NO', wRoll], ['NAME', wName], ['CLASS', wClass], ['SECTION', wSec], ...(comboAtt ? [['TIME', wTime]] : []), ['SIGNATURE', wSign]];
     const rowH = 22, top = H - 140, bottomLimit = 90;
     const perPage = Math.floor((top - rowH - bottomLimit) / rowH);
     const pages = Math.max(1, Math.ceil(seats.length / perPage));
     const branch = (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter;
-    const timing = (typeof resolveRoomTimings === 'function' ? (resolveRoomTimings(room.name) || {}).text : '') || '';
+    const timing = comboAtt ? 'Combined shifts: ' + comboShifts.map(prShort).join(' + ') + ' (both groups sit together; see TIME)'
+        : (typeof resolveRoomTimings === 'function' ? (resolveRoomTimings(room.name) || {}).text : '') || '';
     const pretty = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
     const ink = rgb(0, 0, 0), grey = rgb(0.45, 0.45, 0.45), line = rgb(0.6, 0.6, 0.6);
     for (let p = 0; p < pages; p++) {
@@ -4108,7 +4145,7 @@ async function prAttendancePdf(room, date, seats) {
         pg.drawText(safe(font, `DATE: ${pretty}`), { x: L + 200, y: H - 70, size: 11, font, color: ink });
         pg.drawText(safe(font, `Page ${p + 1} of ${pages}`), { x: R - font.widthOfTextAtSize(`Page ${p + 1} of ${pages}`, 10), y: H - 70, size: 10, font, color: grey });
         pg.drawText(fit(font, timing.replace(/^🕒\s*/, ''), 10, R - L), { x: L, y: H - 88, size: 10, font, color: grey });
-        pg.drawText(safe(font, `Students in this room: ${seats.length}`), { x: L, y: H - 104, size: 10, font, color: grey });
+        pg.drawText(safe(font, `Students in this room: ${seats.length}` + (comboAtt ? '  (' + comboShifts.map(sh => `${prShort(sh)}: ${seats.filter(x => x.shift === sh).length}`).join(' · ') + ')' : '')), { x: L, y: H - 104, size: 10, font, color: grey });
         pg.drawText('Every student signs in his / her row.', { x: L, y: H - 120, size: 9, font, color: grey });
         // header row
         let x = L, y = top;
@@ -4118,7 +4155,7 @@ async function prAttendancePdf(room, date, seats) {
         const chunk = seats.slice(p * perPage, (p + 1) * perPage);
         chunk.forEach((s, i) => {
             const stu = s.stu, seatM = s.seatId.match(/(R\d+-S\d+)$/);
-            const cells = [String(p * perPage + i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), String(stu.className || ''), String(stu.section || ''), ''];
+            const cells = [String(p * perPage + i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), String(stu.className || ''), String(stu.section || ''), ...(comboAtt ? [tLabel(s)] : []), ''];
             pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, borderColor: line, borderWidth: 0.5 });
             let cx = L;
             cols.forEach(([, w], c) => {
@@ -4166,10 +4203,9 @@ async function runPrintRoom(kind, checked) {
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
+    if (prComboClashStop(room)) return;
     const shifted = getShiftedRoomName(room.name);
-    const seats = Object.keys(currentAllocations)
-        .filter(id => id.startsWith(`${shifted}-`) && currentAllocations[id] && currentAllocations[id].className)
-        .sort(omrSeatOrder).map(seatId => ({ seatId, stu: currentAllocations[seatId] }));
+    const seats = prRoomSeats(room);        // combined view: both shifts, seat order
     if (!seats.length) return alert(`No students are seated in ${room.name}.`);
 
     // papers missing? (same check as before)
@@ -4227,7 +4263,7 @@ async function runPrintRoom(kind, checked) {
             if (omrRes.useOld) {
                 say('Making OMR sheets on the cloud…', 20);
                 const online = seats.filter(({ stu }) => seatPapersToCheck(stu).some(p => p.mode === 'Online')).map(s => s.seatId);
-                const r = await prCloud({ center: activeCenter, date, roomName: shifted, type: 'omr', ...(online.length ? { skipSeatIds: online } : {}) });
+                const r = prCombinedOk(await prCloud({ center: activeCenter, date, ...prRoomArgs(room), type: 'omr', ...(online.length ? { skipSeatIds: online } : {}) }));
                 say('Downloading the OMR sheets…', 80);
                 bytes = await prFetchBytes(r.url);                       // the cloud file already says "one side"
             } else {
@@ -4245,7 +4281,8 @@ async function runPrintRoom(kind, checked) {
             const tick = setInterval(() => say(what + '… (big rooms take up to a minute)', Math.min(70, pctNow + 1)), 1500);
             // every copy: class / section / copy n of N, no name or roll no; grouped by class + section (row-wise: seat order)
             // with names: normal and optional papers together in seat order, so each student's copies come one after the other
-            let r; try { r = await prCloud(named ? { center: activeCenter, date, roomName: shifted, mode: 'copies', names: true } : photo ? { center: activeCenter, date, roomName: shifted, mode: 'photocopy' } : { center: activeCenter, date, roomName: shifted, part: 'normal', mode: 'copies', order: rowMode ? 'seat' : 'group' }); } finally { clearInterval(tick); }
+            const ra = prRoomArgs(room);
+            let r; try { r = prCombinedOk(await prCloud(named ? { center: activeCenter, date, ...ra, mode: 'copies', names: true } : photo ? { center: activeCenter, date, ...ra, mode: 'photocopy' } : { center: activeCenter, date, ...ra, part: 'normal', mode: 'copies', order: rowMode ? 'seat' : 'group' })); } finally { clearInterval(tick); }
             if (r.notes && r.notes.length) notes.push(...r.notes);
             if (photo) {
                 if (r.missingOptional && r.missingOptional.length) notes.push(`Optional paper not uploaded: ${r.missingOptional.join(', ')}`);
@@ -4256,7 +4293,7 @@ async function runPrintRoom(kind, checked) {
             if (named && r.missingOptional && r.missingOptional.length) notes.push(`Optional paper not uploaded: ${r.missingOptional.join(', ')}`);
             if (r.optionalSeats && !photo && !named) {
                 say('Stamping optional papers…', 72);
-                r2 = await prCloud({ center: activeCenter, date, roomName: shifted, part: 'optional', mode: 'copies', order: rowMode ? 'seat' : 'group' });
+                r2 = prCombinedOk(await prCloud({ center: activeCenter, date, ...ra, part: 'optional', mode: 'copies', order: rowMode ? 'seat' : 'group' }));
                 if (r2.missingOptional && r2.missingOptional.length) notes.push(`Optional paper not uploaded: ${r2.missingOptional.join(', ')}`);
                 if (!r2.url) r2 = null;
             }
@@ -4282,7 +4319,7 @@ async function runPrintRoom(kind, checked) {
                 if (rowMode && segs.length) {
                     // one print per row (seat ids are "<room>-R<row>-S<seat>"), and per paper size inside a row
                     const pages = all.getPages();
-                    const rowOf = (id) => { const m = /-R(\d+)-/i.exec(String(id || '').slice(shifted.length)); return m ? parseInt(m[1], 10) : null; };
+                    const rowOf = (id) => { const m = /-R(\d+)-S\d+\s*$/i.exec(String(id || '')); return m ? parseInt(m[1], 10) : null; };   // any shift of a combined room
                     const seatOf = (id) => { const m = /-S(\d+)\s*$/i.exec(String(id || '')); return m ? 'S' + m[1] : String(id || '').slice(shifted.length + 1); };
                     const groups = new Map();
                     const keyOf = (x) => x.seatId == null ? 'shared' : (rowOf(x.seatId) == null ? 'other' : rowOf(x.seatId));
@@ -4357,7 +4394,7 @@ async function runPrintRoom(kind, checked) {
             ${note ? `<div class="mt-1.5 text-[11px] font-semibold text-slate-600">${prEsc(note)}</div>` : ''}</div>`;
         };
         files.forEach(f => {
-            f.name = `${f.row ? 'Question papers ' + f.label : multi ? (photo ? NAMES[kind] : 'Question papers') + ' ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+            f.name = `${f.row ? 'Question papers ' + f.label : multi ? (photo ? NAMES[kind] : 'Question papers') + ' ' + f.label.split(' ')[0] : NAMES[kind]} ${room.name}${comboShifts ? ' combined' : ''} ${date}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
             f.url = URL.createObjectURL(new Blob([f.bytes], { type: 'application/pdf' }));
             f.dl = () => { const a = document.createElement('a'); a.href = f.url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); };
             setTimeout(() => URL.revokeObjectURL(f.url), 30 * 60 * 1000);
@@ -4366,7 +4403,7 @@ async function runPrintRoom(kind, checked) {
         done.classList.remove('hidden');
         if (rowMode && files.some(f => f.row)) {
             // one print per row: open, print, tick; fold-check the first booklet before the rest
-            const tickKey = (f) => 'prRowDone|' + date + '|' + room.name + '|' + f.label;
+            const tickKey = (f) => 'prRowDone|' + date + '|' + room.name + (comboShifts ? ' combined' : '') + '|' + f.label;
             const isDone = (f) => { try { return localStorage.getItem(tickKey(f)) === '1'; } catch (e) { return false; } };
             const kinds = [...new Map(files.map(f => [f.st.title, f.st])).values()];
             document.getElementById('pr-title').textContent = `✅ Question papers ready: ${files.length} print(s), row by row`;

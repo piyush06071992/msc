@@ -121,14 +121,18 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const norm = (str) => String(str || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
     let roomOccupants = [];
+    const prefixes = (opts.roomNames && opts.roomNames.length ? opts.roomNames : [roomName]).map(n => `${n}-`.toUpperCase());
     Object.keys(allocations).forEach(seatId => {
-        if (seatId.toUpperCase().startsWith(`${roomName}-`.toUpperCase())) {
+        if (prefixes.some(p => seatId.toUpperCase().startsWith(p))) {
             roomOccupants.push({ seatId, student: allocations[seatId] });
         }
     });
 
     if (roomOccupants.length === 0) return false;
-    roomOccupants.sort((a, b) => a.seatId.localeCompare(b.seatId, undefined, { numeric: true }));
+    if (opts.roomNames && opts.roomNames.length) {        // combined shifts: seat order across the shifts (row, then seat)
+        const rs = (id) => { const m = /-R(\d+)-S(\d+)$/i.exec(id); return m ? [+m[1], +m[2]] : [9999, 9999]; };
+        roomOccupants.sort((a, b) => { const x = rs(a.seatId), y = rs(b.seatId); return x[0] - y[0] || x[1] - y[1] || a.seatId.localeCompare(b.seatId); });
+    } else roomOccupants.sort((a, b) => a.seatId.localeCompare(b.seatId, undefined, { numeric: true }));
 
     const prefix = center === "DHARAMSHALA" ? "dharamshala_" : "";
     
@@ -714,44 +718,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     return { bytes: null, ...extra };
 }
 
-exports.compileSingleRoomOnDemand = onRequest({
-    region: "asia-south1",
-    memory: "4GiB", // ⬆️ Increased to handle massive rooms like LH 13 without crashing
-    timeoutSeconds: 300,
-    cors: true
-}, async (req, res) => {
-    const { center, date, roomName, type, seatId, skipSeatIds, part, mode, order, names, seats } = req.body;
-    const qpMode = ['copies', 'photocopy', 'counts'].includes(mode) ? mode : 'copies';
-    if (center && date && !roomName && mode === 'counts') {
-        // Manage Uploads counter: every room of the date, the same papers and counts the room print makes
-        try {
-            const all = {};
-            const snap = await admin.firestore().collection("exam_seating_rooms").where("date", "==", date).where("center", "==", center).get();
-            snap.docs.forEach(d => Object.assign(all, d.data().allocations || {}));
-            if (!Object.keys(all).length) {
-                const oldDoc = await admin.firestore().collection("exam_seating_allocations").doc(`${center}_${date}`).get();
-                if (oldDoc.exists) { const a = oldDoc.data().allocations; Object.assign(all, typeof a === 'string' ? JSON.parse(a) : (a || {})); }
-            }
-            const byRoom = {};
-            Object.keys(all).forEach(k => { const m = /^(.*)-R\d+-S\d+$/i.exec(k); if (!m || !all[k] || !all[k].className) return; (byRoom[m[1]] = byRoom[m[1]] || {})[k] = all[k]; });
-            const rooms = [];
-            for (const room of Object.keys(byRoom).sort((x, y) => x.localeCompare(y, undefined, { numeric: true }))) {
-                const pkg = await compileSingleRoomPackage(center, date, room, byRoom[room], 'qp', undefined, { mode: 'counts' });
-                if (pkg) rooms.push({ room, plan: pkg.plan || [], notes: pkg.notes || [], missingOptional: pkg.missingOptional || [] });
-            }
-            res.status(200).send({ success: true, rooms });
-        } catch (err) {
-            console.error('[counts]', err);
-            res.status(500).send({ error: err.message });
-        }
-        return;
-    }
-    if (!center || !date || !roomName) {
-        res.status(400).send({ error: "Missing required parameters: center, date, roomName" });
-        return;
-    }
-
-  try {
+// the saved seats of one (shifted) room: its own document, else a name match, else the old one-document plan
+async function loadRoomAllocations(center, date, roomName) {
         const safeRoomName = roomName.replace(/[^a-zA-Z0-9]/g, '_');
         const docId = `${center}_${date}_${safeRoomName}`;
 
@@ -815,6 +783,66 @@ exports.compileSingleRoomOnDemand = onRequest({
                     }
                 }
 
+        return { allocations, docId };
+}
+
+exports.compileSingleRoomOnDemand = onRequest({
+    region: "asia-south1",
+    memory: "4GiB", // ⬆️ Increased to handle massive rooms like LH 13 without crashing
+    timeoutSeconds: 300,
+    cors: true
+}, async (req, res) => {
+    const { center, date, type, seatId, skipSeatIds, part, mode, order, names, seats, roomNames } = req.body;
+    // combined room: the printed room name is the label ("ROOM 101 (9-12 + 9-10)"); seats come from every shift in roomNames
+    const roomName = Array.isArray(roomNames) && roomNames.length > 1 && req.body.roomLabel ? String(req.body.roomLabel) : req.body.roomName;
+    const qpMode = ['copies', 'photocopy', 'counts'].includes(mode) ? mode : 'copies';
+    if (center && date && !roomName && mode === 'counts') {
+        // Manage Uploads counter: every room of the date, the same papers and counts the room print makes
+        try {
+            const all = {};
+            const snap = await admin.firestore().collection("exam_seating_rooms").where("date", "==", date).where("center", "==", center).get();
+            snap.docs.forEach(d => Object.assign(all, d.data().allocations || {}));
+            if (!Object.keys(all).length) {
+                const oldDoc = await admin.firestore().collection("exam_seating_allocations").doc(`${center}_${date}`).get();
+                if (oldDoc.exists) { const a = oldDoc.data().allocations; Object.assign(all, typeof a === 'string' ? JSON.parse(a) : (a || {})); }
+            }
+            const byRoom = {};
+            Object.keys(all).forEach(k => { const m = /^(.*)-R\d+-S\d+$/i.exec(k); if (!m || !all[k] || !all[k].className) return; (byRoom[m[1]] = byRoom[m[1]] || {})[k] = all[k]; });
+            const rooms = [];
+            for (const room of Object.keys(byRoom).sort((x, y) => x.localeCompare(y, undefined, { numeric: true }))) {
+                const pkg = await compileSingleRoomPackage(center, date, room, byRoom[room], 'qp', undefined, { mode: 'counts' });
+                if (pkg) rooms.push({ room, plan: pkg.plan || [], notes: pkg.notes || [], missingOptional: pkg.missingOptional || [] });
+            }
+            res.status(200).send({ success: true, rooms });
+        } catch (err) {
+            console.error('[counts]', err);
+            res.status(500).send({ error: err.message });
+        }
+        return;
+    }
+    if (!center || !date || !roomName) {
+        res.status(400).send({ error: "Missing required parameters: center, date, roomName" });
+        return;
+    }
+
+  try {
+        // 🔗 combined shifts (e.g. 9-10 inside 9-12): roomNames lists every shift copy of the room; read only, merged here
+        const combo = Array.isArray(roomNames) && roomNames.length > 1 ? roomNames.map(String) : null;
+        let allocations = {}, docId = '';
+        for (const nm of (combo || [roomName])) {
+            const got = await loadRoomAllocations(center, date, nm);
+            Object.assign(allocations, got.allocations); docId = docId || got.docId;
+        }
+        if (combo) {     // a seat given in two shifts that sit together: no combined print until it is fixed
+            const seen = {}, clash = [];
+            Object.keys(allocations).forEach(k => {
+                if (!combo.some(nm => k.toUpperCase().startsWith(`${nm}-`.toUpperCase())) || !allocations[k] || !allocations[k].className) return;
+                const m = /-R(\d+)-S(\d+)$/i.exec(k); if (!m) return;
+                const pos = `R${+m[1]}-S${m[2]}`; if (seen[pos]) clash.push(pos); seen[pos] = 1;
+            });
+            if (clash.length) { res.status(409).send({ error: `Seat clash in the combined room: ${clash.join(', ')} is given in two shifts. Fix the seating first.` }); return; }
+        }
+
    if (Object.keys(allocations).length === 0) {
             console.warn(`[404 Lookup Miss] center=${center}, date=${date}, requestedRoom=${roomName}, triedDocId=${docId}`);
             res.status(404).send({ error: `Seating allocations not found for room: ${roomName} on ${date}.` });
@@ -835,10 +863,10 @@ exports.compileSingleRoomOnDemand = onRequest({
 
         const docType = type === 'omr' ? 'omr' : 'qp';
         
-        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts' });
-        if (qpMode === 'counts' && docType === 'qp') { res.status(200).send({ success: true, plan: (pkg && pkg.plan) || [], notes: (pkg && pkg.notes) || [], missingOptional: (pkg && pkg.missingOptional) || [], seats: (pkg && pkg.seats) || [] }); return; }
+        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { roomNames: combo, mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts' });
+        if (qpMode === 'counts' && docType === 'qp') { res.status(200).send({ success: true, combined: !!combo, plan: (pkg && pkg.plan) || [], notes: (pkg && pkg.notes) || [], missingOptional: (pkg && pkg.missingOptional) || [], seats: (pkg && pkg.seats) || [] }); return; }
         const mergedPdfBytes = pkg && pkg.bytes;
-        const pkgInfo = { optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], notes: (pkg && pkg.notes) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], plan: (pkg && pkg.plan) || [], docType };
+        const pkgInfo = { combined: !!combo, optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], notes: (pkg && pkg.notes) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], plan: (pkg && pkg.plan) || [], docType };
 
         if (!mergedPdfBytes) {
             if (pkgInfo.optionalSeats && part === 'optional') { res.status(200).send({ success: true, url: null, ...pkgInfo }); return; }   // optional paper(s) not uploaded: listed, nothing to print
