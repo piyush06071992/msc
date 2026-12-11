@@ -498,7 +498,8 @@
         }
         if (b && b.status === 'manual') return { tone: 'manual', text: '✋ Full paper uploaded by hand (parts not used)' };
         if (b && b.status === 'error') return { tone: 'error', text: '⚠️ Joining failed' + (b.reason ? ': ' + b.reason : '') + ((b.buildTries || 0) < 3 && !/Press Rebuild/.test(b.reason || '') ? ' · the server tries again by itself in a few minutes' : '') };
-        if (b && b.status === 'waiting') {
+        // a paper with no part uploaded anywhere (subjective, IT, PE, uploaded whole) has nothing to join yet: no "missing" list
+        if (b && b.status === 'waiting' && (uploaded || (b.uploaded || []).length || (b.order || []).some(o => o.uploaded) || (b.clash || []).length)) {
             const n = (b.order || []).length;
             if ((b.clash || []).length) return { tone: 'error', text: '⚠️ Question numbers clash: ' + b.clash.join('; ') };
             return { tone: 'waiting', text: `⏳ ${uploaded}/${n || '?'} parts${(b.missing || []).length ? ' · missing ' + b.missing.join(', ') : ''}${!n && b.reason ? ' · ' + b.reason : ''}` };
