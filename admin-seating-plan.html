@@ -4161,22 +4161,58 @@ async function prAttendancePdf(room, date, seats) {
     const wRoll = widest(font, seats.map(x => String(x.stu.rollNo || '')), 'ROLL NO');
     const wClass = widest(font, seats.map(x => String(x.stu.className || '')), 'CLASS');
     const wSec = widest(font, seats.map(x => String(x.stu.section || '')), 'SECTION');
-    const comboAtt = seats.some(x => x.shift), tLabel = (x) => x.shift ? prShort(x.shift) : '';     // combined shifts: a TIME column
+    // combined shifts: a TIME column, only when the room really holds students of more than one shift
+    const tLabel = (x) => x.shift ? prShort(x.shift) : '';
+    const shiftsHere = comboShifts ? MinervaShifts.byTime(comboShifts).filter(sh => seats.some(x => x.shift === sh)) : [];
+    const comboAtt = shiftsHere.length > 1;
     // sections with an optional paper / optional subject today: a PAPER column (what each student writes)
     const tags = seats.map(x => seatPaperTag(x.stu)), paperAtt = tags.some(Boolean);
-    const wPaper = paperAtt ? Math.min(150, widest(font, tags, 'PAPER')) : 0;
     const tagCounts = {}; tags.forEach(t => { const k = t || 'NORMAL'; tagCounts[k] = (tagCounts[k] || 0) + 1; });
     const wTime = comboAtt ? widest(font, seats.map(tLabel), 'TIME') : 0;
-    let wSign = 120;
-    const fixedW = 22 + 46 + wRoll + wClass + wSec + wTime + wPaper;
-    let wName = (R - L) - fixedW - wSign;
-    if (wName < 130) { wSign = Math.max(90, wSign - (130 - wName)); wName = (R - L) - fixedW - wSign; }
-    const cols = [['#', 22], ['SEAT', 46], ['ROLL NO', wRoll], ['NAME', wName], ['CLASS', wClass], ['SECTION', wSec], ...(comboAtt ? [['TIME', wTime]] : []), ...(paperAtt ? [['PAPER', wPaper]] : []), ['SIGNATURE', wSign]];
-    const rowH = 22, top = H - 140, bottomLimit = 90;
-    const perPage = Math.floor((top - rowH - bottomLimit) / rowH);
-    const pages = Math.max(1, Math.ceil(seats.length / perPage));
+    // widths: NAME keeps at least 125pt; long text (paper, section, name) wraps onto more lines instead of shrinking
+    let wPaper = paperAtt ? Math.min(110, widest(font, tags, 'PAPER')) : 0;
+    let wSign = 105, wSecW = Math.min(wSec, 95);
+    const NAME_MIN = 125;
+    const nameW = () => (R - L) - (22 + 44 + wRoll + wClass + wSecW + wTime + wPaper) - wSign;
+    if (nameW() < NAME_MIN) wSign = Math.max(70, wSign - (NAME_MIN - nameW()));
+    if (nameW() < NAME_MIN && paperAtt) wPaper = Math.max(72, wPaper - (NAME_MIN - nameW()));
+    if (nameW() < NAME_MIN) wSecW = Math.max(55, wSecW - (NAME_MIN - nameW()));
+    const wName = nameW();
+    const cols = [['#', 22], ['SEAT', 44], ['ROLL NO', wRoll], ['NAME', wName], ['CLASS', wClass], ['SECTION', wSecW], ...(comboAtt ? [['TIME', wTime]] : []), ...(paperAtt ? [['PAPER', wPaper]] : []), ['SIGNATURE', wSign]];
+    // a cell's text in lines that fit its width (at most 4 lines; a word too long for one line is shrunk a little, then cut)
+    const wrap = (f, text, w, size, maxL) => {
+        maxL = maxL || 4;
+        const words = safe(f, text).split(/\s+/).filter(Boolean), out = [];
+        let cur = '';
+        words.forEach(wd => {
+            const t = cur ? cur + ' ' + wd : wd;
+            if (!cur || f.widthOfTextAtSize(t, size) <= w) cur = t; else { out.push(cur); cur = wd; }
+        });
+        if (cur) out.push(cur);
+        if (out.length > maxL) { out.length = maxL; out[maxL - 1] = out[maxL - 1] + '…'; }
+        return out.map(l => fit(f, l, size, w));
+    };
+    const summary = wrap(font, paperAtt ? 'Papers: ' + Object.keys(tagCounts).sort().map(k => `${k}: ${tagCounts[k]}`).join(' · ') + '.  Every student signs in his / her row.' : 'Every student signs in his / her row.', R - L, 9, 3);
+    const LH = 9.6, hdrH = 22, top = H - 140 - (summary.length - 1) * 11, bottomLimit = 90;
+    const rowsData = seats.map((s, i) => {
+        const stu = s.stu, seatM = s.seatId.match(/(R\d+-S\d+)$/);
+        const cells = [String(i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), String(stu.className || ''), String(stu.section || ''), ...(comboAtt ? [tLabel(s)] : []), ...(paperAtt ? [tags[i] || 'NORMAL'] : []), ''];
+        const lines = cells.map((c, k) => {
+            if (!c) return [];
+            const f = k === 3 ? bold : font, w = cols[k][1] - 6;
+            let size = FS; while (size > 7 && f.widthOfTextAtSize(safe(f, c), size) > w && !/\s/.test(c)) size -= 0.25;   // one long word: shrink a little first
+            return { size, f, lines: wrap(f, c, w, size) };
+        });
+        const n = Math.max(1, ...lines.map(x => x.lines ? x.lines.length : 0));
+        return { lines, h: Math.max(22, n * LH + 10) };
+    });
+    // pages: as many rows as fit (rows can be taller when text wraps)
+    const pageRows = [[]]; let used = 0;
+    rowsData.forEach(r => { if (used + r.h > top - hdrH - bottomLimit && pageRows[pageRows.length - 1].length) { pageRows.push([]); used = 0; } pageRows[pageRows.length - 1].push(r); used += r.h; });
+    const pages = pageRows.length;
     const branch = (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter;
-    const timing = comboAtt ? 'Combined shifts: ' + MinervaShifts.byTime(comboShifts).map(prShort).join(' + ') + ' (both groups sit together; see TIME)'
+    const timing = comboAtt ? 'Combined shifts: ' + shiftsHere.map(prShort).join(' + ') + ' (both groups sit together; see TIME)'
+        : shiftsHere.length === 1 ? 'Timing: ' + shiftsHere[0]
         : (typeof resolveRoomTimings === 'function' ? (resolveRoomTimings(room.name) || {}).text : '') || '';
     const pretty = new Date(date + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
     const ink = rgb(0, 0, 0), grey = rgb(0.45, 0.45, 0.45), line = rgb(0.6, 0.6, 0.6);
@@ -4184,31 +4220,30 @@ async function prAttendancePdf(room, date, seats) {
         const pg = doc.addPage([W, H]);
         pg.drawText(safe(bold, 'MINERVA STUDY CIRCLE, ' + String(branch).toUpperCase()), { x: L, y: H - 44, size: 14, font: bold, color: ink });
         pg.drawText('ATTENDANCE SHEET', { x: R - bold.widthOfTextAtSize('ATTENDANCE SHEET', 14), y: H - 44, size: 14, font: bold, color: ink });
-        pg.drawText(safe(bold, `ROOM: ${room.name}`), { x: L, y: H - 70, size: 11, font: bold, color: ink });
+        pg.drawText(fit(bold, `ROOM: ${room.name}`, 11, 190), { x: L, y: H - 70, size: 11, font: bold, color: ink });
         pg.drawText(safe(font, `DATE: ${pretty}`), { x: L + 200, y: H - 70, size: 11, font, color: ink });
         pg.drawText(safe(font, `Page ${p + 1} of ${pages}`), { x: R - font.widthOfTextAtSize(`Page ${p + 1} of ${pages}`, 10), y: H - 70, size: 10, font, color: grey });
         pg.drawText(fit(font, timing.replace(/^🕒\s*/, ''), 10, R - L), { x: L, y: H - 88, size: 10, font, color: grey });
-        pg.drawText(safe(font, `Students in this room: ${seats.length}` + (comboAtt ? '  (' + MinervaShifts.byTime(comboShifts).map(sh => `${prShort(sh)}: ${seats.filter(x => x.shift === sh).length}`).join(' · ') + ')' : '')), { x: L, y: H - 104, size: 10, font, color: grey });
-        pg.drawText(fit(font, paperAtt ? 'Papers: ' + Object.keys(tagCounts).sort().map(k => `${k}: ${tagCounts[k]}`).join(' · ') + '.  Every student signs in his / her row.' : 'Every student signs in his / her row.', 9, R - L), { x: L, y: H - 120, size: 9, font, color: paperAtt ? ink : grey });
+        pg.drawText(fit(font, `Students in this room: ${seats.length}` + (comboAtt ? '  (' + shiftsHere.map(sh => `${prShort(sh)}: ${seats.filter(x => x.shift === sh).length}`).join(' · ') + ')' : ''), 10, R - L), { x: L, y: H - 104, size: 10, font, color: grey });
+        summary.forEach((t, li) => pg.drawText(t, { x: L, y: H - 120 - li * 11, size: 9, font, color: paperAtt ? ink : grey }));
         // header row
         let x = L, y = top;
-        pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, color: rgb(0.9, 0.9, 0.9), borderColor: line, borderWidth: 0.7 });
-        cols.forEach(([t, w]) => { pg.drawText(t, { x: x + 4, y: y - 15, size: 8, font: bold, color: ink }); x += w; });
-        y -= rowH;
-        const chunk = seats.slice(p * perPage, (p + 1) * perPage);
-        chunk.forEach((s, i) => {
-            const stu = s.stu, seatM = s.seatId.match(/(R\d+-S\d+)$/);
-            const cells = [String(p * perPage + i + 1), seatM ? seatM[1] : s.seatId, stu.rollNo || '', String(stu.name || '').toUpperCase(), String(stu.className || ''), String(stu.section || ''), ...(comboAtt ? [tLabel(s)] : []), ...(paperAtt ? [tags[p * perPage + i] || 'NORMAL'] : []), ''];
-            pg.drawRectangle({ x: L, y: y - rowH, width: R - L, height: rowH, borderColor: line, borderWidth: 0.5 });
+        pg.drawRectangle({ x: L, y: y - hdrH, width: R - L, height: hdrH, color: rgb(0.9, 0.9, 0.9), borderColor: line, borderWidth: 0.7 });
+        cols.forEach(([t, w]) => { pg.drawText(fit(bold, t, 8, w - 6), { x: x + 4, y: y - 15, size: 8, font: bold, color: ink }); x += w; });
+        y -= hdrH;
+        pageRows[p].forEach(r => {
+            pg.drawRectangle({ x: L, y: y - r.h, width: R - L, height: r.h, borderColor: line, borderWidth: 0.5 });
             let cx = L;
             cols.forEach(([, w], c) => {
-                if (c) pg.drawLine({ start: { x: cx, y }, end: { x: cx, y: y - rowH }, thickness: 0.5, color: line });
-                const f = c === 3 ? bold : font;
-                let size = FS; while (size > 6 && cells[c] && f.widthOfTextAtSize(safe(f, cells[c]), size) > w - 6) size -= 0.25;   // shrink before cutting
-                if (cells[c]) pg.drawText(fit(f, cells[c], size, w - 6), { x: cx + 3, y: y - 14.5, size, font: f, color: ink });
+                if (c) pg.drawLine({ start: { x: cx, y }, end: { x: cx, y: y - r.h }, thickness: 0.5, color: line });
+                const cell = r.lines[c];
+                if (cell && cell.lines) {
+                    const blockH = cell.lines.length * LH, y0 = y - (r.h - blockH) / 2 - LH + 2.2;   // text centred in the row
+                    cell.lines.forEach((t, li) => pg.drawText(t, { x: cx + 3, y: y0 - li * LH, size: cell.size, font: cell.f, color: ink }));
+                }
                 cx += w;
             });
-            y -= rowH;
+            y -= r.h;
         });
         // footer
         pg.drawText("Invigilator's name: ______________________________", { x: L, y: 52, size: 10, font, color: ink });
