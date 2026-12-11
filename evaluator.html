@@ -3713,6 +3713,15 @@ function getGroupForStudent(stu, dateStr) {
                 const prefix = evPrefix(activeCenter);
                 const snap = await db.collection(prefix + "exam_schedules").get();
                 let dates = new Set();
+                // OT days with a paper set to ✍️ Written (its own setting, or OT's default in admin-exam → OMR or written)
+                const ptBy = window.MinervaPaperType ? await MinervaPaperType.load(true).catch(() => ({})) : {};
+                const otWritten = window.MinervaPaperType && MinervaPaperType.ofType('OT', ptBy) === 'SUBJECTIVE';
+                const writtenDates = new Set();
+                try {
+                    const wq = await db.collection("admin_paper_groups").where("paperType", "==", "SUBJECTIVE").get();
+                    const cn = String(activeCenter || '').toUpperCase();
+                    wq.forEach(d => { const g = d.data(); if (!g.superseded && (g.sectionKeys || []).some(k => String(k).split('|')[0].toUpperCase() === cn)) writtenDates.add(g.date); });
+                } catch (e) { console.warn('written papers not read', e); }
                 
                 // Smarter Matcher: Strips out brackets e.g. "S-29 (+2-JEE)" becomes "s29" to perfectly match the timetable
                 const smartMatch = (val) => String(val || "").split('(')[0].replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
@@ -3724,7 +3733,7 @@ function getGroupForStudent(stu, dateStr) {
 
                     // ONLY exclude OT (Objective Tests). Allow UT, Terminal, Preboard, etc.
                     const type = String(data.type || '').trim().toUpperCase();
-                    if (type === 'OT' && !data.isClassTest) return; 
+                    if (type === 'OT' && !data.isClassTest && !otWritten && !writtenDates.has(data.date)) return; 
 
                     let teachesHere = false;
                     if (isAdmin) {
@@ -3775,13 +3784,14 @@ function getGroupForStudent(stu, dateStr) {
                 const prefix = evPrefix(activeCenter);
                 const [grpSnap, pgSnap] = await Promise.all([
                     db.collection(prefix + "exam_schedules").where("date", "==", date).get(),
-                    db.collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] }))
+                    db.collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] })),
+                    window.MinervaPaperType ? MinervaPaperType.load(true).catch(() => ({})) : null      // OMR or written defaults
                 ]);
                 const pgAll = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded);
                 // a full optional paper (several subjects, e.g. PCM + P.ED for P.ED students) is entered per subject like the main paper
                 const evOneSubOpt = (g) => g.optionalSubject && !g.isExtra && (g.subjects || []).length <= 1;
-                manualOptPapers = pgAll.filter(g => (g.isOptionalPaper && g.paperType === 'SUBJECTIVE' && String(g.examType || 'UT').toUpperCase() !== 'OT')
-                    || (evOneSubOpt(g) && g.paperType === 'SUBJECTIVE'));      // optional subject (IT / P.ED ...) written paper
+                manualOptPapers = pgAll.filter(g => (g.isOptionalPaper && evWritten(g) && String(g.examType || 'UT').toUpperCase() !== 'OT')
+                    || (evOneSubOpt(g) && evWritten(g)));      // optional subject (IT / P.ED ...) written paper
                 manualOptSubAll = pgAll.filter(evOneSubOpt);          // every optional-subject paper (OMR or written)
                 manualPgAll = pgAll;                                  // every paper group of the date (does an optional paper replace the main one?)
                 
@@ -3791,7 +3801,9 @@ function getGroupForStudent(stu, dateStr) {
                 activeDateGroups = grpSnap.docs.map(d => ({id: d.id, ...d.data()})).filter(data => {
                     const type = String(data.type || '').trim().toUpperCase();
                     const myOpt = evOptPapersFor(data.className, data.section).filter(p => isAdmin || evMayGradeOptional(p, data.className, data.section));
-                    if (type === 'OT' && !data.isClassTest) { if (!myOpt.length) return false; data.__onlyOptional = true; return true; }   // OT day: only its subjective optional paper
+                    // an OT day's normal paper set to ✍️ Written (admin-exam → Paper settings / OMR or written): marks are typed here
+                    const mainWritten = type === 'OT' && evMainWritten(pgAll, data.className, data.section);
+                    if (type === 'OT' && !data.isClassTest && !mainWritten) { if (!myOpt.length) return false; data.__onlyOptional = true; return true; }   // OT day: only its subjective optional paper
                     if (myOpt.length) return true;
                     
                     if (isAdmin) return true;
@@ -3927,6 +3939,14 @@ let manualPgAll = [];
 // written only by students ticked in Students Manager → 📝 Optional paper with that optional subject; the rest write the main paper.
 const evSecKey = (stu) => [activeCenter, stu && stu.className, stu && stu.section].join('|');
 // optional papers (subjective) of the selected date that include this class + section
+// OMR or written (paper-type.js): the paper's own setting, else the admin's default for its exam type
+function evWritten(g) { return !!g && (window.MinervaPaperType ? MinervaPaperType.written(g, window.__paperTypes || {}) : g.paperType === 'SUBJECTIVE'); }
+// this section's normal (not optional) paper of the date is a written paper
+function evMainWritten(pgAll, cls, sec) {
+    const n = (v) => String(v || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    return (pgAll || []).some(g => !g.optionalSubject && !g.isOptionalPaper && !g.isExtra && evWritten(g)
+        && (g.sectionKeys || []).some(k => { const x = String(k).split('|'); return n(x[0]) === n(activeCenter) && n(x[1]) === n(cls) && n(x[2]) === n(sec); }));
+}
 function evOptPapersFor(cls, sec) {
     const n = (v) => String(v || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
     return (manualOptPapers || []).filter(p => (p.sectionKeys || []).some(k => { const x = String(k).split('|'); return n(x[0]) === n(activeCenter) && n(x[1]) === n(cls) && n(x[2]) === n(sec); }));
@@ -4797,7 +4817,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
             }
             const keyData = cached.keyData;
             // subjective optional paper: max marks from its setup until marks are saved with their own max
-            if (currentMatchedPG && (currentMatchedPG.isOptionalPaper || currentMatchedPG.optionalSubject) && currentMatchedPG.paperType === 'SUBJECTIVE' && currentMatchedPG.maxMarks && !Object.keys(keyData.directMaxMarks || {}).length && !(keyData.structure || []).length)
+            if (currentMatchedPG && (currentMatchedPG.isOptionalPaper || currentMatchedPG.optionalSubject) && evWritten(currentMatchedPG) && currentMatchedPG.maxMarks && !Object.keys(keyData.directMaxMarks || {}).length && !(keyData.structure || []).length)
                 keyData.directMaxMarks = { [String((currentMatchedPG.subjects || [])[0] || 'PAPER').toUpperCase()]: Number(currentMatchedPG.maxMarks) };
             const submissionsMap = cached.submissionsMap;
             // a student's saved result: same branch + roll; a result saved without its branch matches by roll
@@ -6958,6 +6978,7 @@ alert(`✅ Action successful. Student exam ${decision}.`);
         }
     </script>
     <script src="paper-publish.js?v=5"></script>
+    <script src="paper-type.js?v=1"></script>
     <script src="optional-paper-rule.js?v=2"></script>
     <script src="omr-check.js?v=29"></script>
 </body>
