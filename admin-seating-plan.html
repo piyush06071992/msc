@@ -4378,17 +4378,21 @@ async function runPrintRoom(kind, checked) {
             const evenUp = (from) => { const n = out.getPageCount() - from; if (n % 2) { const last = out.getPage(out.getPageCount() - 1); blank(last.getWidth(), last.getHeight()).setRotation(last.getRotation()); } };
             const add = async (src, idx) => { if (idx.length) (await out.copyPages(src, idx)).forEach(pg => out.addPage(pg)); };
             const parts = [];
+            // restart list: where each paper starts in the file (a jam or power cut: print again from the next one)
+            const marks = [], mark = (label, from) => { if (out.getPageCount() > from) marks.push({ label, from, to: out.getPageCount() - 1 }); };
+            const seatTxt = (id) => { const m = /-R(\d+)-S(\d+)\s*$/i.exec(String(id || '')), st = currentAllocations[id] || {};
+                return (m ? `Row ${+m[1]} · Seat ${+m[2]}` : String(id || '')) + (st.name ? ` · ${st.name}` : '') + (st.rollNo ? ` (${st.rollNo})` : ''); };
             say('Making the attendance sheet…', 3);
             let at = out.getPageCount();
             const att = await prAttendancePdf(room, date, seats);
-            await add(att, att.getPageIndices()); evenUp(at);
+            await add(att, att.getPageIndices()); evenUp(at); mark('📋 Attendance sheet', at);
             parts.push(`attendance ${(out.getPageCount() - at) / 2} sheet(s)`);
             // OMR: one side only, so every sheet gets an empty back
             let omr = null;
             try { omr = await PDFDocument.load(await omrBytes(6, 20)); }
             catch (e) { if (/written papers|No OMR sheets/i.test(e.message)) notes.push('No OMR sheets: ' + e.message); else throw e; }
             if (omr) {
-                for (const i of omr.getPageIndices()) { const [pg] = await out.copyPages(omr, [i]); out.addPage(pg); blank(pg.getWidth(), pg.getHeight()); }
+                for (const i of omr.getPageIndices()) { const c = out.getPageCount(); const [pg] = await out.copyPages(omr, [i]); out.addPage(pg); blank(pg.getWidth(), pg.getHeight()); mark(`📝 OMR sheet ${i + 1} of ${omr.getPageCount()}`, c); }
                 parts.push(`OMR ${omr.getPageCount()} sheet(s), back empty`);
             }
             // question papers with names (the check list was shown first)
@@ -4408,13 +4412,12 @@ async function runPrintRoom(kind, checked) {
             const pagesOf = (x, a3) => { const l = []; for (let p = x.from; p < x.from + x.count && p < qpPages.length; p++) if (isA3(qpPages[p]) === a3) l.push(p); return l; };
             say('Putting the room file together…', 86);
             at = out.getPageCount();
-            for (const x of half) await add(qp, pagesOf(x, false));
-            evenUp(at);
+            for (const [k, x] of half.entries()) { const c = out.getPageCount(); await add(qp, pagesOf(x, false)); evenUp(c); mark(`✂️ Half-sheet paper, copy ${k + 1} of ${half.length}`, c); }
             if (out.getPageCount() > at) parts.push(`half-sheet papers ${(out.getPageCount() - at) / 2} sheet(s), cut in two`);
             const sizes4 = { a4: 0, a3: 0 };
             for (const a3 of [false, true]) {
                 at = out.getPageCount();
-                for (const x of own) { const c = out.getPageCount(); await add(qp, pagesOf(x, a3)); evenUp(c); }   // each copy starts on a new sheet
+                for (const x of own) { const c = out.getPageCount(); await add(qp, pagesOf(x, a3)); evenUp(c); mark(`${a3 ? '📖 A3 booklet' : '📄 A4 paper'} · ${x.seatId === 'all' ? 'all seats' : seatTxt(x.seatId)}`, c); }   // each copy starts on a new sheet
                 const n = (out.getPageCount() - at) / 2;
                 if (n) parts.push(a3 ? `A3 booklets ${n} sheet(s)` : `A4 papers ${n} sheet(s)`);
                 if (a3) sizes4.a3 = out.getPageCount() - at;
@@ -4426,6 +4429,7 @@ async function runPrintRoom(kind, checked) {
             say('Saving the PDF…', 94);
             bytes = await out.save({ objectsPerTick: Infinity });
             guideKind = 'room'; sizes = sizes4;
+            window.__prBundle = { bytes, marks, room: room.name, date };
         }
 
         if ((kind === 'qp' || rowMode || photo || named) && !bundle) {
@@ -4602,12 +4606,54 @@ async function runPrintRoom(kind, checked) {
             document.getElementById('pr-open-' + i).onclick = () => window.open(f.url, '_blank');
             document.getElementById('pr-dl-' + i).onclick = f.dl;
         });
+        if (bundle) prBundleRestartPanel(done);
         document.getElementById('pr-more').onclick = () => { pv.remove(); openPrintRoomModal(); };
         document.getElementById('pr-close').onclick = () => pv.remove();
     } catch (e) {
         console.error(e); pv.remove();
         alert(`🚨 Could not make: ${NAMES[kind]}\n\n` + e.message);
     }
+}
+
+// 🧯 whole-room file: paper stuck or power cut → find the last paper that came out complete, print again from the next one.
+// Every paper starts on a new sheet (front = odd PDF page), so a restart never splits a sheet.
+function prBundleRestartPanel(host) {
+    const B = window.__prBundle; if (!B || !B.marks.length) return;
+    const total = B.marks[B.marks.length - 1].to + 1;
+    const sheetOf = (p) => Math.floor(p / 2) + 1;
+    const box = document.createElement('details');
+    box.className = 'p-3 rounded-2xl border-2 border-rose-300 bg-rose-50';
+    box.innerHTML = `<summary class="cursor-pointer text-sm font-black text-rose-800">🧯 Paper stuck or power cut? Print again from where it stopped</summary>
+        <div class="text-[11px] font-bold text-rose-900 mt-2">1. Take out the stuck / half-printed paper. 2. Look at the <b>last paper that came out complete</b> (both sides). 3. Find it below and press <b>▶ From here</b> on the <b>next</b> line. A new file starts from that paper to the end. The list is in print order.</div>
+        <input type="search" placeholder="Search: name, roll no, row, seat, OMR…" class="mt-2 w-full p-2 rounded-xl border-2 border-rose-200 text-xs font-bold outline-none focus:border-rose-400">
+        <div class="mt-2 grid gap-1 max-h-72 overflow-y-auto" data-list></div>`;
+    host.appendChild(box);
+    const list = box.querySelector('[data-list]');
+    list.innerHTML = B.marks.map((m, i) => `<div class="flex items-center gap-2 p-1.5 rounded-lg bg-white border border-rose-100" data-t="${prEsc(m.label.toLowerCase())}">
+        <span class="text-[10px] font-black text-slate-400 w-16 shrink-0">Sheet ${sheetOf(m.from)}</span>
+        <span class="flex-1 min-w-0 text-[11px] font-bold text-slate-800 truncate">${prEsc(m.label)}</span>
+        <span class="text-[10px] font-bold text-slate-400 shrink-0">p. ${m.from + 1}–${m.to + 1}</span>
+        <button type="button" data-i="${i}" class="shrink-0 px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black uppercase">▶ From here</button></div>`).join('');
+    box.querySelector('input').oninput = (e) => { const q = e.target.value.trim().toLowerCase(); list.querySelectorAll('[data-t]').forEach(r => r.classList.toggle('hidden', !!q && !r.dataset.t.includes(q))); };
+    list.querySelectorAll('button[data-i]').forEach(b => b.onclick = async () => {
+        const m = B.marks[+b.dataset.i], old = b.textContent;
+        b.textContent = '⏳'; b.disabled = true;
+        try {
+            const { PDFDocument } = window.PDFLib;
+            const src = await PDFDocument.load(B.bytes), d = await PDFDocument.create();
+            const idx = []; for (let p = m.from; p < total; p++) idx.push(p);
+            (await d.copyPages(src, idx)).forEach(pg => d.addPage(pg));
+            MinervaPrintGuide.setPrefs(d, { duplex: true });
+            const url = URL.createObjectURL(new Blob([await d.save({ objectsPerTick: Infinity })], { type: 'application/pdf' }));
+            const a = document.createElement('a'); a.href = url;
+            a.download = `Whole room ${B.room} ${B.date} from sheet ${sheetOf(m.from)}.pdf`.replace(/[^a-zA-Z0-9_\-. ]+/g, '_');
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 30 * 60 * 1000);
+            b.textContent = '✅ Saved';
+            alert(`Saved: "${a.download}"\n\nIt starts with: ${m.label}\n${Math.ceil((total - m.from) / 2)} sheet(s) left (of ${Math.ceil(total / 2)}).\n\nOpen it from Downloads in Adobe Acrobat Reader and print with the same settings.`);
+        } catch (e) { b.textContent = old; alert('Could not make the file: ' + e.message); }
+        finally { b.disabled = false; }
+    });
 }
 
 // returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
