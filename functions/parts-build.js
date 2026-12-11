@@ -393,6 +393,18 @@ async function siblingGroups(admin, date, groupKey, subject) {
     return snap.docs.map((d) => d.data()).filter((g) => !g.superseded && g.groupKey && g.groupKey !== groupKey && codeOf(g, subject) === code).map((g) => g.groupKey);
 }
 
+// OMR or written (same rule as paper-type.js on the pages): the paper's own setting, else the admin's default for its
+// exam type (exam_settings/paper_types.byType), else OMR. A written paper is never joined from parts.
+async function isWritten(fs, pg) {
+    const own = up(pg.paperType);
+    if (own === "SUBJECTIVE" || own === "OBJECTIVE") return own === "SUBJECTIVE";
+    try {
+        const d = await fs.collection("exam_settings").doc("paper_types").get();
+        const by = (d.exists && d.data().byType) || {};
+        const hit = Object.keys(by).find((k) => up(k) === up(pg.examType));
+        return hit ? up(by[hit]) === "SUBJECTIVE" : false;
+    } catch (e) { return false; }
+}
 // ---------- one paper group ----------
 async function buildGroup(admin, date, groupKey) {
     const fs = admin.firestore(), bucket = admin.storage().bucket();
@@ -423,7 +435,7 @@ async function buildGroup(admin, date, groupKey) {
     // a paper that uses no parts (subjective, practical, IT, PE, a paper uploaded whole) needs no joining: no build status for it
     const drop = async () => { await unpublish(); await buildRef.delete(); return null; };
     const hasOwn = () => Object.keys(parts).length > 0 || Object.keys(serParts).length > 0;
-    if (pg && up(pg.paperType) === "SUBJECTIVE") return drop();
+    if (pg && await isWritten(fs, pg)) return drop();
     if (!pg || !pg.combinedCode) return hasOwn() ? status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) }) : drop();
 
     // order: the newest one saved for one of this paper's sections; else the class's; else another class's

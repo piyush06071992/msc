@@ -12,6 +12,7 @@
     <script src="minerva-context.js?v=1"></script>
     <script src="exam-context.js?v=1"></script>
     <script src="paper-publish.js?v=5"></script>
+    <script src="paper-type.js?v=1"></script>
     <script src="optional-paper-rule.js?v=2"></script>
     <script src="staff-session-guard.js?v=1"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-storage-compat.js"></script>
@@ -1167,11 +1168,14 @@ async function onExamDateChange() {
             sectionPaperMap = {};
             try {
               // (old "permanent master OMR" templates are no longer used: OMR sheets come from the answer key)
-              const [examSnap, groupSnap, qpSnap] = await Promise.all([
+              const [examSnap, groupSnap, qpSnap, ptypes] = await Promise.all([
                     getCollection("exam_schedules").where("date", "==", dateStr).get(),
                     db.collection("admin_paper_groups").where("date", "==", dateStr).get(),
-                    getCollection("question_papers").where("date", "==", dateStr).get()
+                    getCollection("question_papers").where("date", "==", dateStr).get(),
+                    // OMR or written (paper-type.js): the paper's own setting, else the admin's default for its exam type
+                    window.MinervaPaperType ? MinervaPaperType.load(true) : Promise.resolve({})
                 ]);
+                const isWritten = (x) => window.MinervaPaperType ? MinervaPaperType.written(x, ptypes || {}) : false;
                 const omrTemplatesSnap = null;
 
                 let permanentOmrMap = {};
@@ -1191,7 +1195,7 @@ async function onExamDateChange() {
                     const g = doc.data(); if (!g.isExtra || g.superseded) return;
                     const e = { id: doc.id, code: g.combinedCode || '', subject: String((g.subjects || [])[0] || 'FULL PAPER').toUpperCase(), mode: g.mode || 'Offline', groupKey: null,
                         ids: new Set(g.onlyStudentIds || []), rolls: new Set((g.onlyRolls || []).map(r => String(r).toUpperCase())),
-                        secs: new Set((g.sectionKeys || []).map(k => { const p = String(k).split('|'); return `${norm(p[1])}|${norm(p[2])}`; })), label: g.onlyLabel || '', paperType: g.paperType || 'OBJECTIVE' };
+                        secs: new Set((g.sectionKeys || []).map(k => { const p = String(k).split('|'); return `${norm(p[1])}|${norm(p[2])}`; })), label: g.onlyLabel || '', paperType: window.MinervaPaperType ? MinervaPaperType.of(g, ptypes || {}) : (g.paperType || 'OBJECTIVE') };
                     window._extraPapers.push(e); extraByCode[norm(e.code)] = e;
                 });
 
@@ -1199,7 +1203,7 @@ async function onExamDateChange() {
                 const optSubById = {}, optSubByCode = {};
                 groupSnap.forEach(doc => {
                     const g = doc.data(); if (g.isExtra || !g.optionalSubject || g.superseded) return;
-                    const o = { id: doc.id, optionalSubject: String(g.optionalSubject).toUpperCase(), paperType: g.paperType || 'OBJECTIVE', upload: null };
+                    const o = { id: doc.id, optionalSubject: String(g.optionalSubject).toUpperCase(), paperType: window.MinervaPaperType ? MinervaPaperType.of(g, ptypes || {}) : (g.paperType || 'OBJECTIVE'), upload: null };
                     optSubById[doc.id] = o; if (g.combinedCode) optSubByCode[norm(g.combinedCode)] = o;
                 });
 
@@ -1243,6 +1247,7 @@ async function onExamDateChange() {
                 examSnap.forEach(doc => {
                     const data = doc.data();
                     if (data.isLegacyImport) return;   // made by the Evaluator's old-marks import: no seating needed
+                    const schedWritten = isWritten({ examType: data.type });   // until a paper group says otherwise
                     const proc = (cName, sName, subs, optPapers) => {
                         rawPairs.set(`${cName}|${sName}`, [cName, sName]);
                         const key = `${norm(cName)}|${norm(sName)}`;
@@ -1251,7 +1256,7 @@ async function onExamDateChange() {
                         (optPapers || []).forEach(op => {
                             if (sectionPaperMap[key].some(e => e.fullOptional && e.optionalSubject === op.optionalSubject)) return;
                             sectionPaperMap[key].push({ subject: op.subjects.length === 1 ? op.subjects[0] : `${op.optionalSubject} STUDENTS PAPER (${op.subjects.join(' + ')})`,
-                                subjects: op.subjects, optionalSubject: op.optionalSubject, fullOptional: true, code: 'UNMAPPED', hasQp: false, hasOmr: !!permanentOmrMap[key], groupKey: null });
+                                subjects: op.subjects, optionalSubject: op.optionalSubject, fullOptional: true, code: 'UNMAPPED', hasQp: false, hasOmr: !!permanentOmrMap[key], groupKey: null, subjective: schedWritten });
                         });
                         subs.forEach(sub => {
                             const subUpper = sub.toUpperCase();
@@ -1262,7 +1267,8 @@ async function onExamDateChange() {
                                 hasQp: upData ? upData.hasQp : false,
                                 hasOmr: (upData && upData.hasOmr) ? true : !!permanentOmrMap[key],
                                 groupKey: upData ? upData.groupKey : null,
-                                uploadedAt: upData ? upData.uploadedAt : 0
+                                uploadedAt: upData ? upData.uploadedAt : 0,
+                                subjective: schedWritten
                             });
                         });
                     };
@@ -1292,7 +1298,8 @@ async function onExamDateChange() {
                    if (fullOpt) {          // a full optional paper: its code / upload / key belong to that one entry
                         const os = optSubById[doc.id];
                         fullOpt.code = g.combinedCode || 'UNMAPPED'; fullOpt.mode = g.mode || 'Offline'; fullOpt.pgId = doc.id;
-                        if (os) { fullOpt.subjective = os.paperType === 'SUBJECTIVE'; if (os.upload) Object.assign(fullOpt, os.upload); }
+                        fullOpt.subjective = isWritten(g);
+                        if (os && os.upload) Object.assign(fullOpt, os.upload);
                         return;
                    }
                    if (sectionPaperMap[key]) {
@@ -1301,10 +1308,10 @@ async function onExamDateChange() {
                                 const code = detail.shortCode || 'UNMAPPED';
                               const mode = detail.mode || g.mode || 'Offline';
                         const entry = sectionPaperMap[key].find(e => e.subject === sub.toUpperCase() && !e.fullOptional);
-                        if (entry) { entry.code = code; entry.mode = mode; }
+                        if (entry) { entry.code = code; entry.mode = mode; entry.subjective = isWritten(g); }
                         const os = g.optionalSubject && !g.isExtra && optSubById[doc.id];
                         if (entry && os) {
-                            entry.optionalSubject = os.optionalSubject; entry.subjective = os.paperType === 'SUBJECTIVE'; entry.pgId = doc.id;
+                            entry.optionalSubject = os.optionalSubject; entry.subjective = isWritten(g); entry.pgId = doc.id;
                             if (os.upload) Object.assign(entry, os.upload);
                         }
                             });
@@ -3552,7 +3559,7 @@ async function printSingleStudentOMR(seatId) {
     if (papers.length === 0) {
         missing = true; missingSub = "No subjects mapped";
     } else {
-        papers.forEach(p => { if (!p.hasOmr && p.mode !== 'Online') { missing = true; missingSub = p.subject; } });
+        papers.forEach(p => { if (!p.subjective && !p.hasOmr && p.mode !== 'Online') { missing = true; missingSub = p.subject; } });
     }
 
     if (missing) {
@@ -3937,7 +3944,7 @@ async function printRoomOMRsSeatWise() {
                     missingUploads.add(`Class ${stu.className} Sec ${stu.section} (No subjects mapped)`);
                 } else {
                     papers.forEach(p => {
-                        if (!p.hasOmr && p.mode !== 'Online') {
+                        if (!p.subjective && !p.hasOmr && p.mode !== 'Online') {
                             missingUploads.add(`Class ${stu.className} Sec ${stu.section} (${p.subject})`);
                         }
                     });
@@ -4215,7 +4222,7 @@ async function prPartsBuilds(date, seats) {
     const out = [];
     bs.forEach(d => {
         const b = d.data(), g = groups[d.id];
-        if (!g || g.superseded || g.isExtra || g.optionalSubject || g.isOptionalPaper || String(g.mode || '').toUpperCase() === 'ONLINE' || String(g.paperType || '').toUpperCase() === 'SUBJECTIVE') return;
+        if (!g || g.superseded || g.isExtra || g.optionalSubject || g.isOptionalPaper || String(g.mode || '').toUpperCase() === 'ONLINE' || (window.MinervaPaperType ? MinervaPaperType.written(g, window.__paperTypes || {}) : String(g.paperType || '').toUpperCase() === 'SUBJECTIVE')) return;
         if (b.status === 'manual' || !withParts.has(d.id)) return;          // uploaded whole by hand / no parts: nothing to join
         if (!(g.sectionKeys || []).some(k => want.has(String(k).split('|').map(norm).join('|')))) return;
         out.push({ id: d.id, b, g });
@@ -4310,7 +4317,7 @@ async function runPrintRoom(kind, checked) {
                 if (omrRes.problems.length) throw new Error(`OMR sheets:\n- ${omrRes.problems.slice(0, 12).join('\n- ')}`);
                 if (omrRes.warnings && omrRes.warnings.length) notes.push(`${omrRes.warnings.length} student(s) have no optional subject set: only the common OMR sheet.`);
                 if (omrRes.skippedOnline) notes.push(`${omrRes.skippedOnline} online-exam student(s): no OMR sheet.`);
-                if (!omrRes.sheets.length) throw new Error('No OMR sheets to print for this room.');
+                if (!omrRes.sheets.length) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no OMR sheets are needed (marks are typed in the Evaluator). Change it in admin-exam → Exam Mapping → ⚙️ Paper settings if this is wrong.' : 'No OMR sheets to print for this room.');
                 bytes = await MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`, 10 + 85 * d / t));   // saved as "one side"
             }
         }
@@ -4415,7 +4422,7 @@ async function runPrintRoom(kind, checked) {
         if (kind === 'ak') {
             say('Making answer key chits…', 30);
             const doc = await printRoomAnswerKeys(true);
-            if (!doc) throw new Error('No uploaded answer key for the subjects in this room.');
+            if (!doc) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no answer key is needed.' : 'No uploaded answer key for the subjects in this room.');
             say('Saving the PDF…', 85);
             bytes = await doc.save({ objectsPerTick: Infinity });
         }
@@ -4540,7 +4547,7 @@ async function printRoomAnswerKeys(returnDoc) {
                         subjectCountPerSection[secKey].add(matchedSubKey);
 
                         const matchedPaper = papers.find(p => p.subject === matchedSubKey);
-                        if (matchedPaper && matchedPaper.groupKey) {
+                        if (matchedPaper && matchedPaper.groupKey && !matchedPaper.subjective) {   // written paper: no answer key
                             const printKey = `${secKey}|${matchedPaper.groupKey}`;
                             if (!printGroups[printKey]) {
                                 printGroups[printKey] = {

@@ -1,0 +1,87 @@
+// Paper type: OMR (objective: answer key + OMR sheet) or WRITTEN (subjective: no key, no OMR, marks typed in the Evaluator).
+// One rule for every page and the server:
+//   1. the paper's own setting (admin_paper_groups.paperType = 'OBJECTIVE' | 'SUBJECTIVE', Exam Mapping → Paper settings)
+//   2. else the admin's default for its exam type (exam_settings/paper_types.byType, e.g. { UT: 'SUBJECTIVE', OT: 'OBJECTIVE' })
+//   3. else OMR (nothing set: as before)
+// Nothing here is fixed per exam type: the admin sets the defaults in admin-exam → Settings → ✍️ OMR or written.
+(function (g) {
+    'use strict';
+    const U = (x) => String(x || '').trim().toUpperCase();
+    const TYPES = ['OBJECTIVE', 'SUBJECTIVE'];
+    const clean = (map) => { const o = {}; Object.keys(map || {}).forEach(k => { const t = U(map[k]); if (U(k) && TYPES.includes(t)) o[U(k)] = t; }); return o; };
+
+    // byType: the saved defaults; examType: 'UT' / 'OT' / … (paper group examType or exam_schedules type)
+    function ofType(examType, byType) { return clean(byType)[U(examType)] || 'OBJECTIVE'; }
+    // g: a paper group (or anything with paperType / examType)
+    function of(grp, byType) {
+        const own = U(grp && grp.paperType);
+        if (TYPES.includes(own)) return own;
+        return ofType(grp && (grp.examType || grp.type), byType);
+    }
+    const written = (grp, byType) => of(grp, byType) === 'SUBJECTIVE';
+    // where the answer came from, in words (for badges / tool tips)
+    function why(grp, byType) {
+        const own = U(grp && grp.paperType);
+        if (TYPES.includes(own)) return 'set on this paper';
+        const t = U(grp && (grp.examType || grp.type));
+        return t && clean(byType)[t] ? `default for ${t} exams` : 'no setting: OMR';
+    }
+
+    // ---------- browser: read / save the defaults ----------
+    let cache = null;
+    const DOC = () => g.firebase.firestore().collection('exam_settings').doc('paper_types');
+    async function load(force) {
+        if (cache && !force) return cache;
+        try { const d = await DOC().get(); cache = clean(d.exists ? d.data().byType : {}); } catch (e) { console.warn('paper types not read', e); cache = cache || {}; }
+        g.__paperTypes = cache;
+        return cache;
+    }
+    async function save(byType, who) {
+        const m = clean(byType);
+        await DOC().set({ byType: m, updatedAt: Date.now(), updatedBy: who || '' });
+        cache = m; g.__paperTypes = m;
+        return m;
+    }
+    const esc = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    // settings window. opts: { canEdit, who, types: [exam types seen on recent papers], onSave }
+    async function openSettings(opts) {
+        opts = opts || {};
+        const cur = await load(true);
+        const list = [...new Set([...(opts.types || []).map(U), ...Object.keys(cur)].filter(Boolean))].sort();
+        const old = document.getElementById('pt-modal'); if (old) old.remove();
+        const m = document.createElement('div'); m.id = 'pt-modal';
+        m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[500] flex items-center justify-center p-4';
+        const row = (t) => `<div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100" data-t="${esc(t)}">
+            <b class="text-sm font-black text-slate-800">${esc(t)}</b>
+            <select class="pt-sel p-2 border-2 border-slate-200 rounded-xl text-xs font-black" ${opts.canEdit ? '' : 'disabled'}>
+              <option value="OBJECTIVE" ${cur[t] !== 'SUBJECTIVE' ? 'selected' : ''}>⭕ OMR (answer key + OMR sheet)</option>
+              <option value="SUBJECTIVE" ${cur[t] === 'SUBJECTIVE' ? 'selected' : ''}>✍️ Written (no key, no OMR)</option></select></div>`;
+        m.innerHTML = `<div class="bg-white w-full max-w-md rounded-3xl shadow-2xl p-5 space-y-3 max-h-[92vh] overflow-y-auto">
+            <div class="flex items-start justify-between gap-2"><div><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600">All exams · all branches</div>
+              <h3 class="text-lg font-black text-slate-900">✍️ OMR or written</h3></div>
+              <button type="button" id="pt-x" class="w-9 h-9 rounded-xl bg-slate-100 font-black">✕</button></div>
+            <p class="text-[11px] font-bold text-slate-500">The default for every paper of an exam type. Written papers need no answer key and get no OMR sheet; marks are typed in the Evaluator. One paper can be different: Exam Mapping → ⚙️ Paper settings.</p>
+            <div id="pt-rows">${list.map(row).join('') || '<p class="text-xs font-bold text-slate-400">No exam types yet.</p>'}</div>
+            ${opts.canEdit ? `<div class="flex gap-2"><input id="pt-new" placeholder="Another exam type, e.g. TERMINAL" class="flex-1 p-2 border-2 border-slate-200 rounded-xl text-xs font-bold uppercase">
+              <button type="button" id="pt-add" class="px-3 rounded-xl bg-slate-800 text-white text-xs font-black">+ Add</button></div>
+            <button type="button" id="pt-save" class="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-widest text-sm">💾 Save</button>` : ''}</div>`;
+        document.body.appendChild(m);
+        m.querySelector('#pt-x').onclick = () => m.remove();
+        if (!opts.canEdit) return;
+        m.querySelector('#pt-add').onclick = () => {
+            const t = U(m.querySelector('#pt-new').value).replace(/[^A-Z0-9_ -]/g, '');
+            if (!t || m.querySelector(`[data-t="${t}"]`)) return;
+            const box = m.querySelector('#pt-rows'); if (!box.querySelector('[data-t]')) box.innerHTML = '';
+            box.insertAdjacentHTML('beforeend', row(t)); m.querySelector('#pt-new').value = '';
+        };
+        m.querySelector('#pt-save').onclick = async () => {
+            const map = {}; m.querySelectorAll('[data-t]').forEach(r => { map[r.dataset.t] = r.querySelector('.pt-sel').value; });
+            try { await save(map, opts.who); m.remove(); if (opts.onSave) opts.onSave(map); }
+            catch (e) { alert('Could not save: ' + e.message); }
+        };
+    }
+
+    const api = { of, ofType, written, why, load, save, openSettings, clean };
+    if (typeof module !== 'undefined' && module.exports) module.exports = api;
+    else g.MinervaPaperType = api;
+})(typeof window !== 'undefined' ? window : globalThis);
