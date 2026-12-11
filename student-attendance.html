@@ -14,6 +14,7 @@
     <script src="staff-cache.js?v=2"></script>
     <script src="teacher-match.js?v=1"></script>
     <script src="teacher-flow.js?v=2"></script>
+    <script src="shift-combine.js?v=1"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; }
@@ -2061,6 +2062,58 @@ function switchMainTab(tab) {
             }
         }
 
+        // 🔗 Combined exam rooms: two shifts that sit together in one room (9-10 inside 9-12) can be marked as one room.
+        // A combined room is named "ROOM 101 [09:00 - 12:00 + 09:00 - 10:00]"; its students come from each shift's
+        // saved seating (read only). Attendance is still saved per student in the student's own section register.
+        function examRoomParts(roomName) {
+            const m = /^(.*) \[([^\]]+)\]$/.exec(String(roomName || ''));
+            if (!m || !m[2].includes(' + ')) return [roomName];
+            return m[2].split(' + ').map(t => `${m[1]} [${t.trim()}]`);
+        }
+        const isCombinedExamRoom = (roomName) => examRoomParts(roomName).length > 1;
+        // the seated students of a room (every part of a combined room), sorted by seat: [{ seatId, ...student }]
+        async function loadExamRoomSeats(roomName, dateStr) {
+            const out = [], seen = new Set();
+            for (const part of examRoomParts(roomName)) {
+                // 1. the exact room name (with the shift tag from the seating plan)
+                const exactDocId = `${activeCenter}_${dateStr}_${part.replace(/[^a-zA-Z0-9]/g, '_')}`;
+                let roomSnap = await db.collection("exam_seating_rooms").doc(exactDocId).get();
+                // 2. else the room name without the shift tag
+                const baseRoomName = part.split(' [')[0];
+                if (!roomSnap.exists || Object.keys(roomSnap.data()?.allocations || {}).length === 0) {
+                    roomSnap = await db.collection("exam_seating_rooms").doc(`${activeCenter}_${dateStr}_${baseRoomName.replace(/[^a-zA-Z0-9]/g, '_')}`).get();
+                }
+                let allocs = {}, prefix = null;
+                if (roomSnap.exists && Object.keys(roomSnap.data()?.allocations || {}).length > 0) allocs = roomSnap.data().allocations || {};
+                else {
+                    // 3. the old one-document seating plan
+                    const allocSnap = await db.collection("exam_seating_allocations").doc(`${activeCenter}_${dateStr}`).get();
+                    if (allocSnap.exists) { const a = allocSnap.data().allocations || {}; allocs = typeof a === 'string' ? JSON.parse(a) : a; prefix = `${baseRoomName}-`; }
+                }
+                Object.keys(allocs).forEach(seatId => {
+                    const stu = allocs[seatId];
+                    if (!stu || seen.has(seatId) || (prefix && !seatId.startsWith(prefix))) return;
+                    seen.add(seatId); out.push({ seatId, ...stu });
+                });
+            }
+            if (out.length > 1 && isCombinedExamRoom(roomName)) {     // seat order across the shifts
+                const rs = (id) => { const m = /-R(\d+)-S(\d+)$/.exec(id); return m ? [+m[1], +m[2]] : [9999, 9999]; };
+                out.sort((a, b) => { const x = rs(a.seatId), y = rs(b.seatId); return x[0] - y[0] || x[1] - y[1] || String(a.seatId).localeCompare(String(b.seatId)); });
+            } else out.sort((a, b) => String(a.seatId).localeCompare(String(b.seatId)));
+            return out;
+        }
+        // the shift of a seat id "ROOM [09:00 - 10:00]-R1-S01" -> "9-10" (shown in a combined room)
+        function examSeatShift(seatId) { const m = /\[([^\]]+)\]-R\d+-S\d+$/.exec(String(seatId || '')); return m && window.MinervaShifts ? MinervaShifts.short(m[1]).replace('–', '-') : ''; }
+        // combined rooms of a date: per room, the shifts where one lies inside another
+        function combinedExamRooms(roomNames) {
+            if (!window.MinervaShifts) return [];
+            const byBase = {};
+            roomNames.forEach(n => { const m = /^(.*) \[([^\]]+)\]$/.exec(n); if (m && !m[2].includes(' + ')) (byBase[m[1]] = byBase[m[1]] || []).push(m[2]); });
+            const out = [];
+            Object.keys(byBase).forEach(base => MinervaShifts.groups(byBase[base]).forEach(g => out.push({ name: `${base} [${g.members.join(' + ')}]`, base, short: g.members.map(t => MinervaShifts.short(t).replace('–', '-')) })));
+            return out;
+        }
+
         async function loadExamRoomsForDate() {
             const dateStr = document.getElementById('exam-room-date-filter').value;
             const container = document.getElementById('examrooms-bookshelf');
@@ -2107,7 +2160,27 @@ function switchMainTab(tab) {
                     return;
                 }
 
+                const combos = combinedExamRooms(sortedRooms);
                 let html = `<div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6">`;
+                combos.forEach(cb => {
+                    const safeArgs = `'${String(cb.name).replace(/'/g, "\\'")}', '${dateStr}'`;
+                    html += `
+                    <div onclick="openExamRoomRegister(${safeArgs})" class="cursor-pointer group relative transition-transform hover:-translate-y-2 hover:rotate-1 duration-300" title="Both groups sit together: mark them in one list">
+                        <div class="relative w-full aspect-[3/4] rounded-r-2xl rounded-l-md shadow-[4px_4px_15px_rgba(0,0,0,0.1)] overflow-hidden flex ring-4 ring-sky-300">
+                            <div class="w-6 h-full bg-sky-900 book-spine shrink-0 z-10 relative"></div>
+                            <div class="flex-1 h-full bg-sky-600 p-4 flex flex-col justify-between relative">
+                                <div class="relative z-10">
+                                    <div class="text-[10px] font-black text-sky-100 uppercase tracking-widest mb-1 border-b border-white/20 pb-1 inline-block">🔗 Combined room</div>
+                                    <h3 class="text-xl font-black text-white uppercase tracking-tighter leading-none break-words">${cb.base}</h3>
+                                    <p class="text-sm font-bold text-white/90 uppercase mt-1">${cb.short.join(' + ')}</p>
+                                </div>
+                                <div class="relative z-10 bg-white/15 backdrop-blur-sm border border-white/20 p-2 rounded-lg text-center mt-4">
+                                    <span class="text-[10px] font-black text-white uppercase tracking-widest line-clamp-2">Mark both groups</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>`;
+                });
                 const colors = [ { spine: 'bg-amber-800', cover: 'bg-amber-600', text: 'text-amber-200' }, { spine: 'bg-orange-800', cover: 'bg-orange-600', text: 'text-orange-200' }, { spine: 'bg-red-800', cover: 'bg-red-600', text: 'text-red-200' } ];
 
                 sortedRooms.forEach((roomName, i) => {
@@ -3490,9 +3563,11 @@ function updateAuditSectionFilter() {
 async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) {
             const targetDate = dateStr || todayISO;
             currentReg = { c: 'EXAM_ROOM', s: roomName, sub: 'Exam Invigilation', canEdit: true, isExamRoom: true };
-            document.getElementById('reg-title').innerText = `Exam Room | ${roomName}`;
+            const comboParts = examRoomParts(roomName);
+            document.getElementById('reg-title').innerText = comboParts.length > 1
+                ? `Exam Room | ${roomName.split(' [')[0]} 🔗 ${comboParts.map(pt => { const m = /\[([^\]]+)\]$/.exec(pt); return m && window.MinervaShifts ? MinervaShifts.short(m[1]).replace('–', '-') : pt; }).join(' + ')}` : `Exam Room | ${roomName}`;
             
-            let subtitle = `Mixed Seating Attendance`;
+            let subtitle = comboParts.length > 1 ? `Combined room: both groups sit together (each student shows their time)` : `Mixed Seating Attendance`;
             if (timingStr && timingStr !== "undefined") subtitle += ` • Duty: ${timingStr}`;
             document.getElementById('reg-subtitle').innerText = subtitle;
             
@@ -3525,42 +3600,8 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
             listContainer.innerHTML = `<div class="text-center py-10"><span class="loader"></span></div>`;
 
        try {
-              // 1. Try fetching the exact room name (including tags if they came from seating plan)
-                const exactSafeName = roomName.replace(/[^a-zA-Z0-9]/g, '_');
-                const exactDocId = `${activeCenter}_${dateStr}_${exactSafeName}`;
-                let roomSnap = await db.collection("exam_seating_rooms").doc(exactDocId).get();
-                
-                // 2. If exact match is missing or empty, fallback to the stripped base room name
-                const baseRoomName = roomName.split(' [')[0]; 
-                if (!roomSnap.exists || Object.keys(roomSnap.data()?.allocations || {}).length === 0) {
-                    const baseSafeName = baseRoomName.replace(/[^a-zA-Z0-9]/g, '_');
-                    const baseDocId = `${activeCenter}_${dateStr}_${baseSafeName}`;
-                    roomSnap = await db.collection("exam_seating_rooms").doc(baseDocId).get();
-                }
-
-                let seatedStudents = [];
-                if (roomSnap.exists && Object.keys(roomSnap.data()?.allocations || {}).length > 0) {
-                    const allocs = roomSnap.data().allocations || {};
-                    Object.keys(allocs).forEach(seatId => {
-                        const stu = allocs[seatId];
-                        if (stu) seatedStudents.push({ seatId, ...stu });
-                    });
-                } else {
-                    // 3. Legacy Fallback to exam_seating_allocations
-                    const allocDocRef = db.collection("exam_seating_allocations").doc(`${activeCenter}_${dateStr}`);
-                    const allocSnap = await allocDocRef.get();
-                    if (allocSnap.exists) {
-                        const allocs = allocSnap.data().allocations || {};
-                        Object.keys(allocs).forEach(seatId => {
-                            if (seatId.startsWith(`${baseRoomName}-`)) {
-                                const stu = allocs[seatId];
-                                if (stu) seatedStudents.push({ seatId, ...stu });
-                            }
-                        });
-                    }
-                }
-
-                seatedStudents.sort((a,b) => String(a.seatId).localeCompare(String(b.seatId)));
+                // every shift of a combined room, read only
+                let seatedStudents = await loadExamRoomSeats(roomName, dateStr);
 
                 if (seatedStudents.length === 0) {
                     listContainer.innerHTML = `<div class="text-center py-10 text-slate-400 font-bold uppercase tracking-widest text-xs border-2 border-dashed border-slate-300 rounded-2xl">No students allocated to this room for ${dateStr}.</div>`;
@@ -3762,6 +3803,7 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                         <div class="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3 flex-1 min-w-0">
                           <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
                             <span class="bg-amber-100 text-amber-800 font-mono text-[9px] sm:text-[10px] font-black px-2 py-1 rounded border border-amber-200 shrink-0">${stu.seatId}</span>
+                            ${isCombinedExamRoom(roomName) && examSeatShift(stu.seatId) ? `<span class="bg-sky-600 text-white text-[9px] sm:text-[10px] font-black px-2 py-1 rounded shrink-0" title="This student's exam time">🕒 ${examSeatShift(stu.seatId)}</span>` : ''}
                             <span class="bg-purple-100 text-purple-700 font-mono text-[9px] sm:text-[10px] font-black px-2 py-1 rounded border border-purple-200 uppercase shrink-0">${stu.className}-${stu.section}</span>
                             <span class="bg-slate-100 text-slate-500 font-mono text-[10px] sm:text-xs font-black px-2 py-1 rounded border border-slate-200 shrink-0 break-all" title="Roll No">#${stu.rollNo || 'N/A'}</span>
                           </div>
@@ -4688,40 +4730,8 @@ function getActiveTeacherName() {
       if (currentReg.isExamRoom) {
                 try {
                     const roomName = currentReg.s;
-                    
-                    // 1. Try exact match first (handles multi-shift rooms with tags like [08:15 - 09:20])
-                    const exactSafeName = roomName.replace(/[^a-zA-Z0-9]/g, '_');
-                    const exactDocId = `${activeCenter}_${dateStr}_${exactSafeName}`;
-                    let roomSnap = await db.collection("exam_seating_rooms").doc(exactDocId).get();
-                    
-                    // 2. Fallback to base room name if exact match fails
-                    const baseRoomName = roomName.split(' [')[0];
-                    if (!roomSnap.exists || Object.keys(roomSnap.data()?.allocations || {}).length === 0) {
-                        const baseSafeName = baseRoomName.replace(/[^a-zA-Z0-9]/g, '_');
-                        const baseDocId = `${activeCenter}_${dateStr}_${baseSafeName}`;
-                        roomSnap = await db.collection("exam_seating_rooms").doc(baseDocId).get();
-                    }
-                    
-                    let seatedStudents = [];
-                    if (roomSnap.exists && Object.keys(roomSnap.data()?.allocations || {}).length > 0) {
-                        const allocs = roomSnap.data().allocations || {};
-                        Object.values(allocs).forEach(stu => {
-                            if (stu) seatedStudents.push(stu);
-                        });
-                    } else {
-                        // 3. Legacy Fallback
-                        const allocDocRef = db.collection("exam_seating_allocations").doc(`${activeCenter}_${dateStr}`);
-                        const allocSnap = await allocDocRef.get();
-                        if (allocSnap.exists) {
-                            const allocs = allocSnap.data().allocations || {};
-                            Object.keys(allocs).forEach(seatId => {
-                                if (seatId.startsWith(`${baseRoomName}-`)) {
-                                    const stu = allocs[seatId];
-                                    if (stu) seatedStudents.push(stu);
-                                }
-                            });
-                        }
-                    }
+                    // every shift of a combined room (read only)
+                    let seatedStudents = await loadExamRoomSeats(roomName, dateStr);
                     if (seatedStudents.length === 0) {
                         optionsHtml = `<option value="">-- No students allocated --</option>`;
                     } else {
