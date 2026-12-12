@@ -19,6 +19,7 @@
 //   migrate {}                     -> creates accounts with the CURRENT passwords (silent move)
 //   cleanup {}                     -> deletes the readable passwords of staff who have an account
 //   reset   { staffId }            -> { tempPassword } one-time (only for staff who cannot use their email)
+//   forceAll { off? }              -> every staff member must set a NEW password (not the current one) at next login
 //
 // Staff accounts carry the custom claim { staff: true, staffId } so the admin login can refuse them.
 // The Firebase account uses a private internal address (not the real email), so one real email / mobile
@@ -116,6 +117,13 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
     // once the admin has deleted the readable passwords (step 2), people moved later lose theirs at once
     const flagDoc = () => db.collection("system_metadata").doc("staff_auth");
     async function cleanupDone() { try { return !!((await flagDoc().get()).data() || {}).cleanupDone; } catch (e) { return false; } }
+    // "everyone sets a new password": staff whose password was last set before this time must choose a new one
+    async function forceAfter() { try { return Number(((await flagDoc().get()).data() || {}).forceChangeAfter) || 0; } catch (e) { return 0; } }
+    const mustRenew = (d, after) => after > 0 && (Number(d.passwordChangedAt) || 0) < after;
+    const SECURITY = (id, token) => fail("SET_NEW", "For security reasons, please set a new password.", 200, { staffId: id, setupToken: token, reason: "SECURITY" });
+    // the new password may not be the one the account has now
+    async function sameAsNow(d, newPassword) { return !!(d.authEmail && (await passwordOk(d.authEmail, newPassword)).ok); }
+    const SAME = () => fail("SAME", "The new password must be different from your old password.");
 
     async function giveSetupToken(id) {
         const token = crypto.randomBytes(24).toString("hex");
@@ -145,6 +153,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                     if (d.staffLoginFails) await doc.ref.update({ staffLoginFails: 0 });
                     const authEmail = await fixEmail(doc);
                     if (d.mustChangePassword) return fail("SET_NEW", "Please set your new password.", 200, { staffId: doc.id, setupToken: await giveSetupToken(doc.id), reason: "ONE_TIME" });
+                    if (mustRenew(d, await forceAfter())) return SECURITY(doc.id, await giveSetupToken(doc.id));
                     return ok({ authEmail, staffId: doc.id });
                 }
                 await noteFail(doc);
@@ -155,6 +164,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 if (password.length < MIN_LEN) return fail("SET_NEW", "Please set a new password (at least 6 characters).", 200, { staffId: doc.id, setupToken: await giveSetupToken(doc.id), reason: "SHORT" });
                 const r = await ensureAccount(doc.id, d, password);
                 if (await cleanupDone()) await doc.ref.update({ password: FV.delete() });
+                if (mustRenew(d, await forceAfter())) return SECURITY(doc.id, await giveSetupToken(doc.id));
                 return ok({ authEmail: r.email, staffId: doc.id });
             }
             if (d.password != null) await noteFail(doc);
@@ -194,6 +204,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
             const rc = doc.data().resetCode;
             if (rc.exp < clock() || rc.tries >= CODE_TRIES) continue;
             if (!sameText(rc.hash, sha(doc.id + ":" + code))) { await doc.ref.update({ "resetCode.tries": (rc.tries || 0) + 1 }); continue; }
+            if (await sameAsNow(doc.data(), newPassword)) return SAME();
             const r = await ensureAccount(doc.id, doc.data(), newPassword);
             await doc.ref.update({ resetCode: FV.delete(), password: FV.delete(), mustChangePassword: FV.delete(), staffLoginFails: 0, staffLockUntil: 0, passwordChangedAt: clock() });
             return ok({ authEmail: r.email, staffId: doc.id });
@@ -209,6 +220,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         if (!doc.exists || doc.data().status !== "approved") return fail("BAD_REQUEST", "Please log in again.");
         const d = doc.data(), st = d.authSetup || {};
         if (!st.hash || (st.exp || 0) < clock() || !sameText(st.hash, sha(id + ":" + clean(b.setupToken, 100)))) return fail("EXPIRED", "This step has expired. Please log in again.", 401);
+        if (await sameAsNow(d, newPassword)) return SAME();
         let email;
         email = (await ensureAccount(id, d, newPassword)).email;
         await apps().doc(id).update({ authSetup: FV.delete(), mustChangePassword: FV.delete(), password: FV.delete(), staffLoginFails: 0, passwordChangedAt: clock() });
@@ -233,7 +245,8 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
 
     async function status() {
         const s = await apps().where("status", "==", "approved").get();
-        const c = { approved: s.size, withLogin: 0, oldPasswordLeft: 0, notMovedYet: 0, shortPassword: 0, noPassword: 0, oneTimePending: 0, oldAddress: 0 };
+        const after = await forceAfter();
+        const c = { approved: s.size, withLogin: 0, oldPasswordLeft: 0, notMovedYet: 0, shortPassword: 0, noPassword: 0, oneTimePending: 0, oldAddress: 0, forceOn: after > 0, forceAt: after, renewPending: 0, renewDone: 0 };
         s.docs.forEach(x => {
             const d = x.data(), has = d.password != null && d.password !== "";
             if (d.authUid) c.withLogin++;
@@ -242,6 +255,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
             if (!d.authUid && has) { c.notMovedYet++; if (String(d.password).length < MIN_LEN) c.shortPassword++; }
             if (!d.authUid && !has) c.noPassword++;
             if (d.mustChangePassword) c.oneTimePending++;
+            if (after > 0 && (d.authUid || has)) { if (mustRenew(d, after)) c.renewPending++; else c.renewDone++; }
         });
         return ok({ counts: c });
     }
@@ -291,6 +305,13 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         }
         await flagDoc().set({ cleanupDone: true, cleanupAt: clock() }, { merge: true });
         return ok({ deleted, keptNotMovedYet: kept });
+    }
+
+    // admin: from now on every staff member must set a new password (different from the old one) at their next login
+    async function forceAll(b) {
+        const on = b.off !== true;
+        await flagDoc().set({ forceChangeAfter: on ? clock() : 0, forceChangeSetAt: clock() }, { merge: true });
+        return ok({ on });
     }
 
     async function reset(b) {
@@ -363,11 +384,12 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 case "forgot": return await forgot(b);
                 case "resetWithCode": return await resetWithCode(b);
                 case "google": return await google(idToken);
-                case "status": case "migrate": case "cleanup": case "reset": {
+                case "status": case "migrate": case "cleanup": case "reset": case "forceAll": {
                     if (!(await adminCaller(idToken))) return fail("NOT_ADMIN", "Please log in again as admin in this browser (Admin login page), then try again.", 403);
                     if (b.action === "status") return await status();
                     if (b.action === "migrate") return await migrate(b, deadline || (clock() + 400000));
                     if (b.action === "cleanup") return await cleanup();
+                    if (b.action === "forceAll") return await forceAll(b);
                     return await reset(b);
                 }
                 default: return fail("BAD_REQUEST", "Unknown action.");
