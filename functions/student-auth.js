@@ -13,6 +13,9 @@
 // Actions (POST JSON { action, ... }). `collection` is the student collection name the page
 // already resolved (e.g. "students", "dharamshala_students"); the server only accepts a name
 // that ends in "students".
+//   identify        { collection, roll } -> { ok, student:{ id, rollNo, name, hasPassword, isActive,
+//                                           statusChangeDate, statusRemark } }   (first step, before
+//                                           the student is signed in; nothing private is returned)
 //   login           { collection, roll, password }  -> { ok, customToken }  or { ok:false, code:"SET_NEW" }
 //                                                       (no password yet: the page shows "set password")
 //   setup           { collection, roll, mobile, newPassword } -> { ok, customToken }   (first password)
@@ -123,6 +126,18 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
         return fail("SET_NEW", "Please set your password.", 200);
     }
 
+    // ---------- identify (first step of the login page) ----------
+    async function identify(b) {
+        const doc = await findStudent(b.collection, b.roll);
+        if (!doc) return fail("NOT_FOUND", "Record not found. Please check your branch and roll number.", 404);
+        const d = doc.data();
+        return ok({ student: {
+            id: doc.id, rollNo: clean(d.rollNo, 40), name: clean(d.name, 120),
+            hasPassword: !!(d.pwHash || (d.password != null && d.password !== "")),
+            isActive: d.isActive !== false, statusChangeDate: clean(d.statusChangeDate, 20), statusRemark: clean(d.statusRemark, 200),
+        } });
+    }
+
     // ---------- set first password / forgot (verify a registered mobile number) ----------
     async function setWithMobile(b, which) {
         const newPassword = String(b.newPassword || "");
@@ -141,6 +156,7 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
         const b = body || {};
         try {
             switch (b.action) {
+                case "identify": return await identify(b);
                 case "login": return await login(b);
                 case "setup": return await setWithMobile(b, "setup");
                 case "resetWithMobile": return await setWithMobile(b, "reset");

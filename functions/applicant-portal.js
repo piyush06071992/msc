@@ -15,6 +15,7 @@
 //   respondOffer { token, kind, comment, agree, signName, signImage, signedCopyUrl }
 //   changePassword { token, oldPassword, newPassword }
 //   logout       { token }
+//   checkDuplicate { type: email|mobile|aadhaar, value } -> { exists, staff }   (registration form)
 // Data: staff_applications (existing), applicant_sessions/{sha256(token)} (new).
 // Passwords stay in the existing `password` field so staff login keeps working
 // (moving every page to scrambled passwords is a separate step).
@@ -139,6 +140,17 @@ function createPortal({ db, FieldValue, sendEmail, now }) {
     const entry = (app, text, kind) => ({ at: new Date(clock()).toISOString(), by: nameOf(app) + " (candidate)", byEmail: app.email || "", kind, text });
 
     const actions = {
+        // registration form: is this email / mobile / Aadhaar already used? Only yes/no and whether it is a
+        // staff member comes back (the form used to read the staff list itself, which needs it open to everyone)
+        async checkDuplicate(b) {
+            const type = String(b.type || ""), v = clean(b.value, 120);
+            if (!v || !["email", "mobile", "aadhaar"].includes(type)) return fail("BAD_REQUEST", "Nothing to check.");
+            const q = type === "email" ? apps().where("email", "==", v.toLowerCase())
+                : type === "mobile" ? apps().where("mobile", "==", v)
+                : apps().where("details.Aadhaar Number", "==", v);
+            const statuses = (await q.limit(20).get()).docs.map(d => String(d.data().status || "")).filter(st => st !== "rejected");
+            return ok({ exists: statuses.length > 0, staff: statuses.includes("approved") });
+        },
         async login(b) {
             const list = await findApplications(b.identifier);
             const pass = String(b.password || "");

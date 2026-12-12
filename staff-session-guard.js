@@ -72,7 +72,13 @@
             if ((tries || 0) < 50) setTimeout(() => startSignIn((tries || 0) + 1), 200);
             return;
         }
-        moveOldSignIn(me);
+        moveOldSignIn(me).then(() => {
+            if (firebase.auth().currentUser) return;
+            // still not signed in (a very old login): the database will not answer, so log in once more
+            try { localStorage.removeItem("minervaActiveStaff"); } catch (e) {}
+            try { alert("For security, please log in again once."); } catch (e) {}
+            window.location.replace("staff-login.html");
+        });
     }
 
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { startSignIn(0); });

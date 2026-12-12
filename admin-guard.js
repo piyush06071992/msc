@@ -120,6 +120,18 @@
             }
         } catch (e) { /* offline: try again next time */ }
     }
+    // the database answers this page only while the admin is still signed in on this browser
+    // (a staff / student login in the same browser replaces it): check once when the page opens
+    if (role) {
+        g.addEventListener('load', async () => {
+            try {
+                await loadAuth();
+                const u = await currentUser();
+                const claims = u ? ((await u.getIdTokenResult()).claims || {}) : {};
+                if (!u || claims.staff || claims.student) toLogin('Your admin login on this browser has ended (another login was used here). Please log in again.');
+            } catch (e) { /* offline: the 10-minute check covers it */ }
+        });
+    }
     if (role) {
         const last = +get('minervaAdminCheckedAt') || 0;
         if (Date.now() - last > 10 * 60 * 1000) g.addEventListener('load', () => setTimeout(recheck, 500));
