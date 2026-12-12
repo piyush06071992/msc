@@ -256,6 +256,20 @@
 
         let activeStudentDocRef = null;
         let activeStudentData = null;
+        let activeStudentCollection = null;          // the resolved student collection name (for the server)
+        let forgotMobile = "";                        // mobile typed on the "forgot password" step
+
+        // Student login is checked on the server (Cloud Function studentAuth): the password is a
+        // salted hash and the mobile numbers are verified on the server, so neither is read in the browser.
+        const STUDENT_AUTH_URL = window.STUDENT_AUTH_URL || 'https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/studentAuth';
+        async function callStudentAuth(body) {
+            let res;
+            try { res = await fetch(STUDENT_AUTH_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+            catch (e) { throw new Error("Cannot reach the server. Please check your internet and try again."); }
+            let j = null; try { j = await res.json(); } catch (e) { }
+            if (!j) throw new Error("Server error. Please try again in a minute.");
+            return j;
+        }
         let nativeFCMToken = null;
 
         document.addEventListener('DOMContentLoaded', async () => {
@@ -356,6 +370,7 @@
 
                 activeStudentDocRef = result.docRef;
                 activeStudentData = result.data;
+                activeStudentCollection = result.center;
 
                 // INACTIVE LOCKOUT CHECK
                 if (activeStudentData.isActive === false) {
@@ -370,8 +385,8 @@
                     }
                 }
 
-                // Check if they already have a custom password
-                if (activeStudentData.password) {
+                // Check if they already have a password set (hashed, or an old readable one not yet moved)
+                if (activeStudentData.pwHash || activeStudentData.password) {
                     document.getElementById('login-student-name').innerText = activeStudentData.name || "Student";
                     const sv = MinervaApp.recall('student');
                     if (sv && sv.pw && sv.branch === branchInput && String(sv.roll).toUpperCase() === rollInput.toUpperCase()) document.getElementById('login-password').value = sv.pw;
@@ -402,14 +417,18 @@
             btn.disabled = true;
 
             try {
-                if (password === activeStudentData.password) {
+                const r = await callStudentAuth({ action: 'login', collection: activeStudentCollection, roll: activeStudentData.rollNo, password });
+                if (r.ok) {
                     if (document.getElementById('remember-me').checked) MinervaApp.remember('student', { branch: document.getElementById('identify-branch').value, roll: document.getElementById('identify-roll').value.trim(), pw: password });
                     else MinervaApp.forget('student');
                     await completeLoginSession();
+                } else if (r.code === 'SET_NEW') {
+                    switchView('setup');
+                    btn.innerText = "Login ➔"; btn.disabled = false;
                 } else {
                     const sv = MinervaApp.recall('student');
                     if (sv && sv.pw === password) { MinervaApp.forget('student'); document.getElementById('login-password').value = ''; }
-                    errorBlock.innerText = "🚨 Invalid password.";
+                    errorBlock.innerText = "🚨 " + (r.message || "Invalid password.");
                     errorBlock.classList.remove('hidden');
                     btn.innerText = "Login ➔";
                     btn.disabled = false;
@@ -439,20 +458,6 @@
                 return;
             }
 
-            const cleanPhone = (num) => num ? num.replace(/\D/g, '').slice(-10) : "";
-            const registeredPhones = [
-                cleanPhone(activeStudentData.fMobile),
-                cleanPhone(activeStudentData.mMobile),
-                cleanPhone(activeStudentData.whatsapp1),
-                cleanPhone(activeStudentData.whatsapp2)
-            ];
-
-            if (!registeredPhones.includes(mobileInput)) {
-                errorBlock.innerText = "🚨 Mobile number does not match registered records for this roll number.";
-                errorBlock.classList.remove('hidden');
-                return;
-            }
-
             if (newPass.length < 6) {
                 errorBlock.innerText = "🚨 Password must be at least 6 characters long.";
                 errorBlock.classList.remove('hidden');
@@ -469,12 +474,18 @@
             btn.disabled = true;
 
             try {
-                await activeStudentDocRef.update({ password: newPass });
-                activeStudentData.password = newPass;
+                const r = await callStudentAuth({ action: 'setup', collection: activeStudentCollection, roll: activeStudentData.rollNo, mobile: mobileInput, newPassword: newPass });
+                if (!r.ok) {
+                    errorBlock.innerText = "🚨 " + (r.message || "Could not set the password.");
+                    errorBlock.classList.remove('hidden');
+                    btn.innerText = "Verify & Update ➔";
+                    btn.disabled = false;
+                    return;
+                }
                 await completeLoginSession();
             } catch (err) {
                 console.error(err);
-                errorBlock.innerText = "🚨 Failed to update password. Try again.";
+                errorBlock.innerText = "🚨 " + (err.message || "Failed to update password. Try again.");
                 errorBlock.classList.remove('hidden');
                 btn.innerText = "Verify & Update ➔";
                 btn.disabled = false;
@@ -516,21 +527,9 @@
 
                 activeStudentDocRef = result.docRef;
                 activeStudentData = result.data;
-
-                const cleanPhone = (num) => num ? num.replace(/\D/g, '').slice(-10) : "";
-                const registeredPhones = [
-                    cleanPhone(activeStudentData.fMobile),
-                    cleanPhone(activeStudentData.mMobile),
-                    cleanPhone(activeStudentData.whatsapp1),
-                    cleanPhone(activeStudentData.whatsapp2)
-                ];
-
-                if (registeredPhones.includes(mobileInput)) {
-                    switchView('reset');
-                } else {
-                    errorBlock.innerText = "🚨 Mobile number does not match records for this roll number.";
-                    errorBlock.classList.remove('hidden');
-                }
+                activeStudentCollection = result.center;
+                forgotMobile = mobileInput;              // the server checks it against the records when the new password is saved
+                switchView('reset');
             } catch (err) {
                 console.error(err);
                 errorBlock.innerText = "🚨 Verification error. Please try again.";
@@ -566,16 +565,21 @@
             btn.disabled = true;
 
             try {
-                await activeStudentDocRef.update({ password: newPass });
+                const r = await callStudentAuth({ action: 'resetWithMobile', collection: activeStudentCollection, roll: activeStudentData.rollNo, mobile: forgotMobile, newPassword: newPass });
+                if (!r.ok) {
+                    errorBlock.innerText = "🚨 " + (r.message || "Failed to reset password.");
+                    errorBlock.classList.remove('hidden');
+                    btn.innerText = "Save New Password ➔";
+                    btn.disabled = false;
+                    return;
+                }
                 alert("✅ Password reset successful! You can now log in with your new password.");
-                
-                // Keep the active student loaded and just switch to normal login
                 document.getElementById('login-student-name').innerText = activeStudentData.name || "Student";
                 document.getElementById('login-password').value = "";
                 switchView('login');
             } catch (err) {
                 console.error(err);
-                errorBlock.innerText = "🚨 Failed to reset password. Try again.";
+                errorBlock.innerText = "🚨 " + (err.message || "Failed to reset password. Try again.");
                 errorBlock.classList.remove('hidden');
             } finally {
                 btn.innerText = "Save New Password ➔";

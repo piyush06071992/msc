@@ -1026,6 +1026,23 @@ exports.staffAuth = onRequest({
 });
 
 // ============================================================================
+// STUDENT LOGINS on the server (see student-auth.js): roll + password checked on the
+// server, password stored as a salted scrypt hash, mobile numbers verified on the server.
+// ============================================================================
+const { createStudentAuth } = require("./student-auth");
+exports.studentAuth = onRequest({
+    region: "asia-south1",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 10,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    const r = await createStudentAuth({ admin })(req.body || {});
+    res.status(r.status).send(r.json);
+});
+
+// ============================================================================
 // ADMIN ACCESS (see admin-access.js): owner + sub admins. Only the owner (owners/{uid},
 // added in the Firebase console) can create, change or revoke sub admins.
 // ============================================================================
