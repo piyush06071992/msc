@@ -330,16 +330,12 @@
             const cleanRoll = rollNo.trim().toUpperCase();
             await MinervaStaffCtx.ready();          // branch + current session from Manage Branches
             const colName = MinervaStaffCtx.coll("students", branch);
-            
-            const snap = await db.collection(colName).where("rollNo", "==", cleanRoll).get();
-            if (!snap.empty) {
-                const doc = snap.docs[0];
-                let data = doc.data();
-                data.id = doc.id;
-                data.center = branch;
-                return { docRef: doc.ref, data: data, center: colName };
-            }
-            return null;
+            // found on the server: the student list cannot be read before the student is signed in
+            const r = await callStudentAuth({ action: 'identify', collection: colName, roll: cleanRoll });
+            if (!r.ok) { if (r.code === 'NOT_FOUND') return null; throw new Error(r.message || 'Server error'); }
+            const data = { ...r.student, center: branch };
+            if (data.isActive) delete data.isActive; else data.isActive = false;   // same meaning as on the record
+            return { docRef: db.collection(colName).doc(r.student.id), data: data, center: colName };
         }
 
         async function handleIdentify(e) {
@@ -388,7 +384,7 @@
                 }
 
                 // Check if they already have a password set (hashed, or an old readable one not yet moved)
-                if (activeStudentData.pwHash || activeStudentData.password) {
+                if (activeStudentData.hasPassword) {
                     document.getElementById('login-student-name').innerText = activeStudentData.name || "Student";
                     const sv = MinervaApp.recall('student');
                     if (sv && sv.pw && sv.branch === branchInput && String(sv.roll).toUpperCase() === rollInput.toUpperCase()) document.getElementById('login-password').value = sv.pw;
@@ -594,19 +590,30 @@
         async function completeLoginSession() {
             // Sign in to the database as this student (only for this tab, like the rest of the student session),
             // so every request from the student pages says which student is asking.
-            if (studentPass) {
-                try {
-                    await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.SESSION);
-                    await firebase.auth().signInWithCustomToken(studentPass);
-                } catch (e) { console.warn('Student database sign-in skipped:', e && e.code); }
-                studentPass = null;
-            }
+            // (the database only answers signed-in students, so a login without it cannot continue)
+            if (!studentPass) throw new Error("Could not sign you in right now. Please try again in a minute.");
+            try {
+                await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.SESSION);
+                await firebase.auth().signInWithCustomToken(studentPass);
+            } catch (e) {
+                console.warn('Student database sign-in failed:', e && e.code);
+                throw new Error("Could not sign you in. Please check your internet and try again.");
+            } finally { studentPass = null; }
             // notifications must be on (app or browser); this device's address is saved below
             let push = { ok: false };
             try { push = await MinervaNotify.gate(); } catch (err) { console.error('Push check failed:', err); }
 
             // Generate a static token for the demo account so multiple devices share the same session, 
             // otherwise generate a unique dynamic token for normal students to enforce single-device login.
+            // signed in now: load this student's full record (the identify step only had the basics)
+            try {
+                const full = await activeStudentDocRef.get();
+                if (full.exists) {
+                    const d = full.data(); delete d.pwHash; delete d.password; delete d.pwFails; delete d.pwLockUntil;
+                    activeStudentData = { ...d, id: full.id, center: activeStudentData.center };
+                }
+            } catch (e) { console.warn('Student record load:', e && e.code); }
+
             const isDemoAccount = (String(activeStudentData.rollNo).trim() === '2391' && activeStudentData.center === 'GHUMARWIN');
             const sessionToken = isDemoAccount ? "DEMO_SHARED_SESSION_2391" : "token_" + Date.now() + "_" + Math.random().toString(36).substr(2, 9);
             

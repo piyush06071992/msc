@@ -1,0 +1,111 @@
+rules_version = '2';
+
+// =====================================================================================
+// Firestore rules: kept in the repo, deployed only with the "Deploy database rules"
+// workflow (Actions tab -> Run workflow). A normal merge does NOT change these rules.
+//
+// Stage S4a: only our own logins may use the database.
+//   • admin   = owner (owners/{uid}) or active sub admin (sub_admins/{uid}), password login
+//   • staff   = staff login (custom claim staff: true, from staffAuth)
+//   • student = student login (custom claim student: true, from studentAuth)
+// The public pages keep only what they need:
+//   • branches list (read)
+//   • staff registration: create one new "pending" application
+//   • admission form (phone sign-in): class list + create one "PENDING" admission
+//   • interview room: the room whose secret link you have, + the relay settings
+// The ERP blocks (owner(), target2027, syncInternal and the protected collections) are the
+// senior developer's rules, copied unchanged.
+// =====================================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function owner() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && exists(/databases/$(database)/documents/owners/$(request.auth.uid));
+    }
+
+    function target2027(c) {
+      return c.matches('(ghumarwin|dharamshala)_2027_28_.*');
+    }
+
+    function syncInternal(c) {
+      return c.matches('_msp2.*');
+    }
+
+    // ---------- who is asking (S4a) ----------
+    function isStaff() {
+      return request.auth != null && request.auth.token.staff == true;
+    }
+    function isStudent() {
+      return request.auth != null && request.auth.token.student == true;
+    }
+    function subAdmin() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && get(/databases/$(database)/documents/sub_admins/$(request.auth.uid)).data.get('active', false) == true;
+    }
+    // cheapest checks first: the claims cost nothing, owner / sub admin each read one document
+    function member() {
+      return isStaff() || isStudent() || owner() || subAdmin();
+    }
+
+    match /{c}/{doc=**} {
+
+      // ERP synchronized session: owner read only
+      allow read: if target2027(c) && owner();
+
+      // Branch and session settings
+      allow read: if c == 'branches';
+      allow write: if c == 'branches' && owner();
+
+      // Our own logins only (was: everyone)
+      allow read, write: if !(c in [
+        'owners',
+        'sub_admins',
+        'admin_access_log',
+        'branches'
+      ])
+      && !target2027(c)
+      && !syncInternal(c)
+      && member();
+    }
+
+    // ---------- public: staff registration (staff-registration.html) ----------
+    // one new application, always "pending"; nothing else (no approval, no login fields)
+    match /staff_applications/{id} {
+      allow create: if id.matches('CV-[0-9]{6}')
+        && request.resource.data.keys().hasOnly(['cvId', 'email', 'mobile', 'password', 'status', 'appliedOn', 'details'])
+        && request.resource.data.cvId == id
+        && request.resource.data.status == 'pending';
+    }
+
+    // ---------- public: admission form (admission-form.html, phone sign-in) ----------
+    function phoneUser() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider == 'phone';
+    }
+    match /{c}/{id} {
+      allow read: if phoneUser() && c.matches('([a-z]+_)?institute_structure');
+      allow create: if phoneUser()
+        && c.matches('([a-z]+_)?students')
+        && id.matches('[A-Z]+_PENDING_[a-z0-9]+')
+        && request.resource.data.admissionStatus == 'PENDING'
+        && !request.resource.data.keys().hasAny(['password', 'pwHash', 'rollNo', 'currentSessionToken', 'isActive']);
+    }
+
+    // ---------- public: interview room (interview-room.html) ----------
+    // the room id contains the secret key from the invitation link: only people with the link can
+    // open it. Rooms cannot be listed, created or deleted from outside (the host is staff).
+    match /interview_rooms/{room} {
+      allow get, update: if true;
+    }
+    // (inside the room only: {sub}/{rest=**} needs at least one more level, so the rooms themselves
+    //  cannot be listed or deleted by this rule)
+    match /interview_rooms/{room}/{sub}/{rest=**} {
+      allow read, write: if true;
+    }
+    match /configs/interview_relay {
+      allow get: if true;
+    }
+  }
+}
