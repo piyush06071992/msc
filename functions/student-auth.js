@@ -13,10 +13,15 @@
 // Actions (POST JSON { action, ... }). `collection` is the student collection name the page
 // already resolved (e.g. "students", "dharamshala_students"); the server only accepts a name
 // that ends in "students".
-//   login           { collection, roll, password }  -> { ok }  or { ok:false, code:"SET_NEW" }
+//   login           { collection, roll, password }  -> { ok, customToken }  or { ok:false, code:"SET_NEW" }
 //                                                       (no password yet: the page shows "set password")
-//   setup           { collection, roll, mobile, newPassword } -> { ok }   (first password)
+//   setup           { collection, roll, mobile, newPassword } -> { ok, customToken }   (first password)
 //   resetWithMobile { collection, roll, mobile, newPassword } -> { ok }   (forgot password)
+//
+// customToken: a Firebase sign-in pass for this one student (uid "stu_<collection>_<docId>",
+// claims { student:true, coll, sid }). The page signs in with it, so every database request
+// from the student pages carries who the student is; the database rules use this to show a
+// student only their own records. If the pass cannot be made the login still works (as before).
 //
 // pwHash format:  scrypt$<saltHex>$<hashHex>  (one-way; safe even in an open collection).
 // A readable `password` left from before is checked once at the next login and then replaced
@@ -74,6 +79,16 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
         return null;
     }
 
+    // ---------- Firebase sign-in pass ----------
+    async function passFor(doc) {
+        const coll = doc.ref.parent.id, sid = doc.id;
+        let uid = `stu_${coll}_${sid}`;
+        if (uid.length > 120) uid = "stu_" + crypto.createHash("sha256").update(coll + "/" + sid).digest("hex");
+        try { return await admin.auth().createCustomToken(uid, { student: true, coll, sid }); }
+        catch (e) { console.warn("studentAuth: sign-in pass", e.message); return null; }
+    }
+    const okIn = async (doc, extra) => ok({ ...(extra || {}), customToken: await passFor(doc) });
+
     async function noteFail(doc) {
         const d = doc.data(), n = (d.pwFails || 0) + 1;
         await doc.ref.update(n >= MAX_FAILS ? { pwFails: 0, pwLockUntil: clock() + LOCK_MIN * 60000 } : { pwFails: n });
@@ -92,7 +107,7 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
 
         // already hashed
         if (d.pwHash) {
-            if (hashOk(password, d.pwHash)) { if (d.pwFails) await doc.ref.update({ pwFails: 0 }); return ok(); }
+            if (hashOk(password, d.pwHash)) { if (d.pwFails) await doc.ref.update({ pwFails: 0 }); return okIn(doc); }
             await noteFail(doc); return BAD;
         }
         // old readable password: check once, then replace with a hash and delete it
@@ -100,7 +115,7 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
             if (sameBuf(d.password, password)) {
                 if (password.length < MIN_LEN) return fail("SET_NEW", "Please set a new password (at least 6 characters).", 200);
                 await doc.ref.update({ pwHash: makeHash(password), password: FV.delete(), pwFails: 0 });
-                return ok();
+                return okIn(doc);
             }
             await noteFail(doc); return BAD;
         }
@@ -118,7 +133,8 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
         if (!mobileMatches(d, b.mobile)) return fail("BAD_MOBILE", "Mobile number does not match the records for this roll number.", 401);
         if (newPassword.length < MIN_LEN) return fail("WEAK", "The password must have at least 6 characters.");
         await doc.ref.update({ pwHash: makeHash(newPassword), password: FV.delete(), pwFails: 0, pwLockUntil: 0, pwChangedAt: clock() });
-        return ok({ set: which });
+        // setup logs the student straight in; after "forgot" the page asks them to log in again
+        return which === "setup" ? okIn(doc, { set: which }) : ok({ set: which });
     }
 
     return async function handle(body) {
