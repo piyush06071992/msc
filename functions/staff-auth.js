@@ -13,6 +13,7 @@
 //   setup   { staffId, setupToken, newPassword } -> { ok, authEmail, staffId }
 //   forgot  { identifier }                    -> emails a 6-digit code to the staff member's real email { sentTo (masked) }
 //   resetWithCode { identifier, code, newPassword } -> { ok, authEmail, staffId }
+//   session (Bearer = ID token of an older staff sign-in) -> { ok, customToken }  (move it to the main app)
 //   google  {} + header Authorization: Bearer <ID token of a Google sign-in> -> { ok, staffId, customToken|null }
 // Admin only (header Authorization: Bearer <Firebase ID token of an admin login>):
 //   status  {}                     -> counts
@@ -370,9 +371,39 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
         if (d.authUid) {
             try { const u = await auth.getUser(d.authUid); if (u.disabled) return fail("DISABLED", "This login is switched off. Please contact the office.", 403); } catch (er) { }
         }
+        // every staff login must end signed in to the database as this staff member: a record without a
+        // Firebase account yet gets one now. An old readable password (if any) becomes the account's
+        // password, so the email / mobile + password login keeps working; with none, a random one
+        // (they keep using Google, or use "Forgot password"). A too-short old password: left as it is,
+        // the next password login moves it (and asks for a new one).
+        let uid = d.authUid || null;
+        const oldPw = d.password == null ? "" : String(d.password);
+        if (!uid && (!oldPw || oldPw.length >= MIN_LEN)) try {
+            uid = (await ensureAccount(doc.id, d, oldPw || null)).uid;
+            if (oldPw && await cleanupDone()) await doc.ref.update({ password: FV.delete() });
+        } catch (er) { console.warn("staffAuth google: account", er.message); }
         let customToken = null;
-        if (d.authUid) try { customToken = await auth.createCustomToken(d.authUid, { staff: true, staffId: doc.id }); } catch (er) { console.warn("staffAuth google: custom token", er.message); }
+        if (uid) try { customToken = await auth.createCustomToken(uid, { staff: true, staffId: doc.id }); } catch (er) { console.warn("staffAuth google: custom token", er.message); }
         return ok({ staffId: doc.id, customToken });
+    }
+
+    // ---------- move an older login to the main app ----------
+    // Staff who logged in before every page signed in to the database are signed in on a separate
+    // 'staff' app in their browser. The page sends that sign-in (ID token); if it is still a valid
+    // staff login for an approved record, a sign-in pass for the main app comes back. Nothing new
+    // is unlocked: it is the same person with the same staff claims.
+    async function session(idToken) {
+        let t;
+        if (!idToken) return fail("BAD_TOKEN", "Please log in again.", 401);
+        try { t = await auth.verifyIdToken(String(idToken), true); } catch (e) { return fail("BAD_TOKEN", "Please log in again.", 401); }
+        if (!t.staff || !t.staffId) return fail("BAD_TOKEN", "Please log in again.", 401);
+        const snap = await apps().doc(String(t.staffId)).get();
+        if (!snap.exists) return fail("NOT_FOUND", "Account not found.", 404);
+        const d = snap.data();
+        if (d.authUid !== t.uid) return fail("BAD_TOKEN", "Please log in again.", 401);
+        if (String(d.status || "").trim().toLowerCase() !== "approved") return fail("NOT_APPROVED", "Your staff record is not approved.", 403);
+        if ((d.staffLockUntil || 0) > clock()) return fail("LOCKED", "Please try again later.", 429);
+        return ok({ staffId: snap.id, customToken: await auth.createCustomToken(t.uid, { staff: true, staffId: snap.id }) });
     }
 
     return async function handle(body, idToken, deadline) {
@@ -384,6 +415,7 @@ function createStaffAuth({ admin, idtBase = "https://identitytoolkit.googleapis.
                 case "forgot": return await forgot(b);
                 case "resetWithCode": return await resetWithCode(b);
                 case "google": return await google(idToken);
+                case "session": return await session(idToken);
                 case "status": case "migrate": case "cleanup": case "reset": case "forceAll": {
                     if (!(await adminCaller(idToken))) return fail("NOT_ADMIN", "Please log in again as admin in this browser (Admin login page), then try again.", 403);
                     if (b.action === "status") return await status();

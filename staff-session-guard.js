@@ -14,6 +14,7 @@
     function logoutHere() {
         if (done) return; done = true;
         try { localStorage.removeItem("minervaActiveStaff"); } catch (e) {}
+        try { if (firebase.auth) firebase.auth().signOut(); } catch (e) {}   // leave the database too
         try { alert("⚠️ Your account was just logged in on another device.\n\nYou have been logged out here. Only one device can use an account at a time.\nIf this was not you, log in again and change your password."); } catch (e) {}
         window.location.replace("staff-login.html");
     }
@@ -38,6 +39,44 @@
         }, err => console.warn("Session check skipped:", err && err.message));
     }
 
+    // ---------- database sign-in ----------
+    // Every staff page talks to the database signed in as this staff member (main Firebase app).
+    // Logins made before this change were signed in on a separate 'staff' app: move them once,
+    // quietly (the server checks that older sign-in and hands back a pass for the main app).
+    const STAFF_AUTH_URL = window.STAFF_AUTH_URL || "https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/staffAuth";
+    const firstUser = (a) => new Promise(res => { const off = a.onAuthStateChanged(u => { off(); res(u); }); });
+    async function moveOldSignIn(me) {
+        const main = firebase.auth();
+        if (await firstUser(main)) return;                  // already signed in (this staff member, or someone else: left as it is)
+        let old = null;
+        try {
+            old = firebase.apps.find(x => x.name === "staff") || firebase.initializeApp(firebase.app().options, "staff");
+            const u = await firstUser(old.auth());
+            if (!u) return;                                 // no older sign-in: the next login signs in properly
+            const claims = (await u.getIdTokenResult()).claims || {};
+            if (!claims.staff || claims.staffId !== me.uid) return;
+            const res = await fetch(STAFF_AUTH_URL, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + await u.getIdToken() }, body: JSON.stringify({ action: "session" }) });
+            const j = await res.json().catch(() => null);
+            if (!j || !j.ok || !j.customToken) return;
+            if (main.currentUser) return;                   // signed in meanwhile (another tab)
+            await main.signInWithCustomToken(j.customToken);
+            await old.auth().signOut();                     // the older sign-in is no longer needed
+        } catch (e) { console.warn("Database sign-in move skipped:", e && (e.code || e.message)); }
+    }
+    function startSignIn(tries) {
+        let delegated = false; try { delegated = !!sessionStorage.getItem("minervaDelegatedAdmin"); } catch (e) {}
+        if (isAdminSession() && !delegated) return;        // a real admin login: nothing to move
+        const me = localStaff();
+        if (!me || !me.uid) return;
+        if (!window.firebase || !firebase.apps || !firebase.apps.length || !firebase.auth) {
+            if ((tries || 0) < 50) setTimeout(() => startSignIn((tries || 0) + 1), 200);
+            return;
+        }
+        moveOldSignIn(me);
+    }
+
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { startSignIn(0); });
+    else startSignIn(0);
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => start(0));
     else start(0);
 })();
