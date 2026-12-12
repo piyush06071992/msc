@@ -890,6 +890,12 @@ const offset = new Date().getTimezoneOffset() * 60000;
                     scanStartDate.setDate(scanStartDate.getDate() - 14); // Fallback for brand new subjects
                 }
 
+                // The planner is shared by everyone who teaches this class + subject. A day when the CLASS's teacher
+                // was on leave (pending or approved, any teacher) is not a day to log, whoever opens the planner.
+                // Leaves are read only from the start of the catch-up window.
+                const scanStartIso = plannerLocalIso(scanStartDate);
+                window.classLeaveDates = await loadClassLeaveDates(scanStartIso, cName, sName, subName);
+
                 window.catchUpDates = [];
                 let iterDate = new Date(scanStartDate); 
                 const endD = new Date(todayISO);
@@ -905,11 +911,11 @@ const offset = new Date().getTimezoneOffset() * 60000;
                     
                     const exclusion = checkDateExclusion(iterDate, cName, sName, subName);
                     
-                    let wasOnLeaveScan = window.myAbsences && window.myAbsences.some(a => {
+                    let wasOnLeaveScan = (window.classLeaveDates && window.classLeaveDates.has(curStr)) || (window.myAbsences && window.myAbsences.some(a => {
                         if (a.date !== curStr) return false;
                         if (a.isFullDay) return true;
                         return normStr(a.className) === normStr(cName) && normStr(a.section) === normStr(sName) && normStr(a.subject) === normStr(subName);
-                    });
+                    }));
 
                     let isWorkingDay = false;
                     let reason = "";
@@ -1039,6 +1045,32 @@ const offset = new Date().getTimezoneOffset() * 60000;
         });
         function getScheduleSnapshotForDate(dateIso) { return plannerDateRules.scheduleFor(dateIso); }
         function checkDateExclusion(dateObj, className, sectionName, subjectName) { return plannerDateRules.exclusion(dateObj, className, sectionName, subjectName); }
+        // Dates (from fromIso on) when this class + section + subject had a leave substitution: a pending or approved
+        // leave of ANY teacher whose adjustments list this class. Cached per start date for the page visit.
+        const classLeaveCache = new Map();
+        async function loadClassLeaveDates(fromIso, cName, sName, subName) {
+            const n = (x) => (x || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+            if (isDemoMode || !fromIso) return new Set();
+            if (!classLeaveCache.has(fromIso)) {
+                classLeaveCache.set(fromIso, getCollection("leave_requests").where("endDate", ">=", fromIso).get()
+                    .then(snap => snap.docs.map(d => d.data()))
+                    .catch(e => { console.warn("Class leave lookup skipped:", e); classLeaveCache.delete(fromIso); return []; }));
+            }
+            const leaves = await classLeaveCache.get(fromIso);
+            const out = new Set();
+            leaves.forEach(l => {
+                if (l.status !== "APPROVED" && l.status !== "PENDING") return;
+                (l.adjustments || []).forEach(adj => {
+                    if (!adj.date || adj.date < fromIso) return;
+                    const parts = (adj.sub || "").split('|');
+                    const c = adj.className || parts[0] || "";
+                    const sec = adj.section || (parts[1] ? parts[1].replace('Sec', '') : "");
+                    if (n(c) === n(cName) && n(sec) === n(sName) && n(adj.title) === n(subName)) out.add(adj.date);
+                });
+            });
+            return out;
+        }
+
         function isTimetableWorkingDay(dateObj, className, sectionName, subjectName) { return plannerDateRules.workingDay(dateObj, className, sectionName, subjectName); }
 
         function formatDateString(iso) {
@@ -1401,11 +1433,11 @@ const offset = new Date().getTimezoneOffset() * 60000;
                                 }
                             } else {
                                 const normStr2 = (str) => (str || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-                                let wasOnLeaveScan = window.myAbsences && window.myAbsences.some(a => {
+                                let wasOnLeaveScan = (window.classLeaveDates && window.classLeaveDates.has(scanIso)) || (window.myAbsences && window.myAbsences.some(a => {
                                     if (a.date !== scanIso) return false;
                                     if (a.isFullDay) return true;
                                     return normStr2(a.className) === normStr2(cName) && normStr2(a.section) === normStr2(sName) && normStr2(a.subject) === normStr2(subName);
-                                });
+                                }));
 
                                 if (wasOnLeaveScan) {
                                     timelineEvents.push({
