@@ -444,7 +444,9 @@
                 leaveSnap.forEach(doc => {
                     const leaveData = doc.data();
                     
-                    if (leaveData.status === "APPROVED" && leaveData.teacherEmail === activeStaff.email) {
+                    // Pending leave counts too: the timetable already puts the substitutes in for it, so the teacher
+                    // must not be locked for that day (a rejected / cancelled leave is not counted)
+                    if ((leaveData.status === "APPROVED" || leaveData.status === "PENDING") && (leaveData.teacherEmail || "").toLowerCase() === (activeStaff.email || "").toLowerCase()) {
                         if (leaveData.type === 'FULL') {
                             let currDate = new Date(leaveData.startDate + "T00:00:00");
                             let endObj = new Date((leaveData.endDate || leaveData.startDate) + "T00:00:00");
@@ -843,6 +845,7 @@ const offset = new Date().getTimezoneOffset() * 60000;
                 }
                 window.unlockRequested = docData.unlockRequested === true;
                 window.lockedDateStr = docData.lockedDate || null;
+                window.lockReasonStr = docData.lockReason || "";
 
                 // READ OPTIMIZATION: load timetable history + holidays only now, and only from the
                 // earliest date this subject's tracker uses (cached for the rest of the page visit).
@@ -964,6 +967,23 @@ const offset = new Date().getTimezoneOffset() * 60000;
                 // ONLY lock if they missed MORE THAN 1 valid working day. (1 Day = Soft Grace Period)
                 window.complianceLocked = enableDailyBlock ? (unloggedPastDays.length > 1) : false;
                 window.lwdDateStr = unloggedPastDays.length > 0 ? unloggedPastDays[0].date : todayISO;
+
+                // An automatic lock whose date is no longer a day to log (leave, holiday, no class) and with nothing
+                // else missing is released by itself, so the teacher does not wait for an admin.
+                if (window.unlockRequested && !window.isSubjectUnlocked && !window.complianceLocked && !isDemoMode &&
+                    window.lockReasonStr === "Missed Compliance Grace Period" && window.lockedDateStr &&
+                    /^\d{4}-\d{2}-\d{2}$/.test(window.lockedDateStr) && window.lockedDateStr < todayISO &&
+                    !window.catchUpDates.some(d => d.date === window.lockedDateStr)) {
+                    const releasedDate = window.lockedDateStr;
+                    window.unlockRequested = false;
+                    window.lockedDateStr = null;
+                    getCollection("lesson_planners").doc(activeSubjectId).update({
+                        unlockRequested: false,
+                        lockedDate: firebase.firestore.FieldValue.delete(),
+                        lockReason: firebase.firestore.FieldValue.delete(),
+                        lockHistory: firebase.firestore.FieldValue.arrayUnion(`Released on ${new Date().toLocaleDateString('en-GB')}: ${releasedDate} is not a day to log (leave / holiday / no class)`)
+                    }).then(() => bumpPlannerVersion()).catch(e => console.warn("Auto-release skipped:", e));
+                }
 
                 const reqBtn = document.getElementById('request-unlock-btn');
                 const confBtn = document.getElementById('confirm-day-btn');
