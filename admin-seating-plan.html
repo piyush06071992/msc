@@ -4728,17 +4728,17 @@ function prPrintBat(files, room, date) {
         'pause',
         ...files.flatMap((f, i) => {
             const set = `paper=${f.paper},${f.duplex ? 'duplexlong' : 'simplex'},noscale`;
-            if (!f.jobs) return [
+            if (!f.folder) return [
                 `echo [${i + 1}/${files.length}] ${prBatSafe(f.name)}`,
                 `"%S%" -print-to-default -print-settings "${set}" "${f.name}"`,
                 `if errorlevel 1 echo    !! This file did not go to the printer. Print it by hand: ${prBatSafe(f.name)}`,
             ];
-            // one print job per student (pages from-to of this file), so each student's set comes out separate
-            return [`echo [${i + 1}/${files.length}] ${prBatSafe(f.name)}: ${f.jobs.length} students, one print job each`,
-                ...f.jobs.flatMap((j, k) => [
-                    `echo    ${k + 1}/${f.jobs.length}  ${prBatSafe(j.label.replace(/ · /g, ' - '))}`,
-                    `"%S%" -print-to-default -print-settings "${j.from}-${j.to},${set}" "${f.name}"`,
-                    `if errorlevel 1 echo    !! Not sent: ${prBatSafe(j.label.replace(/ · /g, ' - '))} - pages ${j.from}-${j.to} of ${prBatSafe(f.name)}`,
+            // folder: one file per student, each its own print job, so each student's set comes out separate
+            return [`echo [${i + 1}/${files.length}] Folder ${prBatSafe(f.name)}: ${f.items.length} students, one print job each`,
+                ...f.items.flatMap((j, k) => [
+                    `echo    ${k + 1}/${f.items.length}  ${prBatSafe(j.label.replace(/ · /g, ' - '))}`,
+                    `"%S%" -print-to-default -print-settings "${set}" "${f.name}\\${j.fn}"`,
+                    `if errorlevel 1 echo    !! Not sent: ${prBatSafe(j.label.replace(/ · /g, ' - '))} - print by hand: ${f.name}\\${j.fn}`,
                 ])];
         }),
         'echo.', 'echo All files were sent to the printer, in order. Check the printer queue.', 'pause', ''
@@ -4749,11 +4749,11 @@ function prZipReadme(files, room, date) {
     return [
         `MINERVA PRINT SET - Room ${room} - ${date}`, '',
         'Print in this order (each file has its own paper size and sides):',
-        ...files.map((f, i) => `  ${i + 1}. ${f.name}   ->  ${f.how}  (${f.sheets} sheet(s))${f.jobs ? `, ${f.jobs.length} students` : ''}`), '',
-        'Question papers go to the printer as ONE PRINT JOB PER STUDENT, so each student\'s set comes out separate.',
-        '  Tip: in the printer preferences turn on "Offset" (each job shifted) and, if you like, "Staple".', '',
-        ...files.filter(f => f.jobs).flatMap(f => [`Pages of each student in ${f.name} (to reprint one student):`,
-            ...f.jobs.map(j => `  pages ${j.from}-${j.to}   ${j.label.replace(/ · /g, ' - ')}`), '']),
+        ...files.map((f, i) => `  ${i + 1}. ${f.name}${f.folder ? '  (FOLDER: one file per student)' : ''}   ->  ${f.how}  (${f.sheets} sheet(s))${f.folder ? `, ${f.items.length} students` : ''}`), '',
+        'Question papers are in a folder with ONE FILE PER STUDENT, in seat order (001, 002 ...).',
+        'PRINT-ALL prints each student as its own print job, so each student\'s set comes out separate.',
+        '  Tip: in the printer preferences turn on "Offset" (each job shifted) and, if you like, "Staple".',
+        '  To reprint one student: open the folder and print only that student\'s file.', '',
         'EASY WAY (one double-click):',
         '  1. Right-click the ZIP -> Extract All.',
         '  2. Open the new folder and double-click PRINT-ALL.',
@@ -4776,10 +4776,27 @@ async function prZipFinish(list, o) {
         say(`Saving ${x.name}…`, 89 + Math.round(8 * i / list.length));
         if (!x.omr) await prStampSheets(x.doc, null, `${room.name} · ${x.name}`, isA3);
         MinervaPrintGuide.setPrefs(x.doc, { duplex: x.duplex });
-        const name = `${i + 1}_${prBatSafe(x.name).replace(/ /g, '_')}_${x.paper}_${x.duplex ? 'both-sides' : 'one-side'}.pdf`;
+        const base = `${i + 1}_${prBatSafe(x.name).replace(/ /g, '_')}_${x.paper}_${x.duplex ? 'both-sides' : 'one-side'}`;
         const sheets = x.duplex ? Math.ceil(x.doc.getPageCount() / 2) : x.doc.getPageCount();
+        if ((x.jobs || []).length > 1) {
+            // question papers: a folder with ONE PDF PER STUDENT (seat order), each printed as its own job
+            const items = [];
+            for (const [k, j] of x.jobs.entries()) {
+                say(`Saving ${x.name}: student ${k + 1} / ${x.jobs.length}…`, 89 + Math.round(8 * (i + k / x.jobs.length) / list.length));
+                const d = await PDFLib.PDFDocument.create(), idx = [];
+                for (let p = j.from - 1; p < j.to; p++) idx.push(p);
+                (await d.copyPages(x.doc, idx)).forEach(pg => d.addPage(pg));
+                MinervaPrintGuide.setPrefs(d, { duplex: x.duplex });
+                const fn = `${String(k + 1).padStart(3, '0')}_${prBatSafe(j.label.replace(/ · /g, ' ')).replace(/ +/g, '_')}.pdf`;
+                z.file(`${base}/${fn}`, await d.save({ objectsPerTick: Infinity }));
+                items.push({ fn, label: j.label, sheets: Math.ceil(idx.length / 2) });
+            }
+            files.push({ name: base, folder: true, items, sheets, paper: x.paper, duplex: x.duplex, how: x.how });
+            continue;
+        }
+        const name = base + '.pdf';
         z.file(name, await x.doc.save({ objectsPerTick: Infinity }));
-        files.push({ name, sheets, paper: x.paper, duplex: x.duplex, how: x.how, jobs: (x.jobs || []).length > 1 ? x.jobs : null });
+        files.push({ name, sheets, paper: x.paper, duplex: x.duplex, how: x.how });
     }
     z.file('PRINT-ALL.bat', prPrintBat(files, room.name, date));
     z.file('READ-ME.txt', prZipReadme(files, room.name, date));
@@ -4798,9 +4815,9 @@ async function prZipFinish(list, o) {
     done.classList.remove('hidden');
     done.innerHTML = `<div class="grid gap-1.5">${files.map((f, i) => `<div class="flex items-center justify-between gap-2 p-2.5 rounded-xl border-2 border-slate-200">
             <span class="text-[12px] font-black text-slate-900">${i + 1}. ${prEsc(f.name.replace(/^\d+_/, '').replace(/_/g, ' ').replace(/\.pdf$/, ''))}</span>
-            <span class="text-[11px] font-bold text-slate-500 shrink-0">${f.sheets} sheet(s)</span></div>`).join('')}</div>
+            <span class="text-[11px] font-bold text-slate-500 shrink-0">${f.folder ? `📁 ${f.items.length} student files · ` : ''}${f.sheets} sheet(s)</span></div>`).join('')}</div>
         <div class="p-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50 text-xs font-bold text-indigo-900">
-            <b>To print:</b> right-click the ZIP → <b>Extract All</b> → open the folder → double-click <b>PRINT-ALL</b>. It sends every file to the default printer in order, each with its own paper size and sides. Question papers go as <b>one print job per student</b>, so each student's set comes out separate (turn on Offset / Staple in the printer preferences).
+            <b>To print:</b> right-click the ZIP → <b>Extract All</b> → open the folder → double-click <b>PRINT-ALL</b>. It sends every file to the default printer in order, each with its own paper size and sides. Question papers are a folder with <b>one file per student</b>, each printed as its own job, so each student's set comes out separate (turn on Offset / Staple in the printer preferences).
             First time only: install the free <b>SumatraPDF</b> on the print computer. Or open the files one by one and print them by hand (READ-ME has the settings).</div>
         ${notes.length ? `<div class="p-3 rounded-2xl bg-slate-50 text-[11px] font-semibold text-slate-600">${notes.map(prEsc).join('<br>')}<br>${prEsc(parts.join(' → '))}</div>` : ''}
         <div class="grid grid-cols-3 gap-2"><button type="button" id="pr-dl-z" class="${btn}">⬇ Download again</button>
