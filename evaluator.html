@@ -414,6 +414,9 @@
                         <button onclick="evPublishOpen()" id="btn-publish-results" class="bg-amber-500 hover:bg-amber-400 text-slate-900 px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-md transition-all active:scale-95 flex items-center gap-2" title="Copy these results to the student app">
                             <span>📢</span> Publish to students
                         </button>
+                        <button onclick="evPublishWholeDate()" id="btn-publish-date" class="bg-amber-600 hover:bg-amber-500 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-md transition-all active:scale-95 flex items-center gap-2" title="Send every paper of this date and branch to the student app">
+                            <span>📢</span> Whole date to students
+                        </button>
                         <button onclick="evExportWholeDate()" id="btn-whole-date" class="bg-teal-700 hover:bg-teal-600 text-white px-4 py-2.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center gap-2" title="Every paper of the chosen date, every branch">
                             <span>🗂️</span> Whole date Excel
                         </button>
@@ -5095,7 +5098,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                 document.getElementById('stat-bonus-count').innerText = Object.keys(bonuses).length;
 
                 renderResultsTable(currentExamResults, structure);
-                evAutoPublish();      // past exams: students' copy kept up to date (no button needed)
+                evAutoPubP = evAutoPublish(evForcePub);      // past exams: students' copy kept up to date (no button needed)
             } catch(e) {
                 console.error(e);
                 tableContainer.innerHTML = `<div class="text-center py-10 text-rose-500 font-bold uppercase text-xs">Error evaluating results: ${e.message}</div>`;
@@ -5724,12 +5727,12 @@ const promises = subSnap.docs.map(async (doc) => {
         // AUTO PUBLISH: whenever a results view of a PAST exam is opened (or reopened after a correction), the
         // student copy is brought up to date in the background. Same day / future exams: never automatic.
         // Costs 1 read when nothing changed; writes only when marks, ranks or the roster changed.
-        let evAutoPubBusy = false;
-        async function evAutoPublish() {
+        let evAutoPubBusy = false, evAutoPubP = null, evForcePub = false, evAutoPubCount = 0;
+        async function evAutoPublish(force) {
             const P = evPub, results = currentExamResults || [];
             const date = P && P.gData && P.gData.date;
             const off = new Date().getTimezoneOffset() * 60000, today = new Date(Date.now() - off).toISOString().split('T')[0];
-            if (!P || !date || date >= today || evAutoPubBusy || !results.some(r => r.hasSubmission)) return;
+            if (!P || !date || (date >= today && !force) || evAutoPubBusy || !results.some(r => r.hasSubmission)) return;
             evAutoPubBusy = true;
             const badge = document.getElementById('btn-publish-results');
             try {
@@ -5742,10 +5745,48 @@ const promises = subSnap.docs.map(async (doc) => {
                 if (o.fp === fp) { if (badge) badge.title = 'Students already see these results'; return; }
                 if (evPub !== P) return;                                   // another view was opened meanwhile
                 const r = await evPublishWrite(P, results, opt);
+                evAutoPubCount += r.count;
                 if (badge) badge.title = `Students see these results (updated ${new Date().toLocaleTimeString()})`;
                 console.log('Auto publish:', r.count, 'students', r.boardId);
             } catch (e) { console.warn('Auto publish skipped:', e && (e.code || e.message)); }
             finally { evAutoPubBusy = false; }
+        }
+
+        // ONE CLICK FOR A WHOLE DATE: every paper of the chosen date in the chosen branch is opened in turn
+        // (exactly as by hand) and sent to the student app. Clubbed papers: once for all their sections.
+        // Unchanged papers cost 1 read each and write nothing.
+        async function evPublishWholeDate() {
+            const date = document.getElementById('res-date-select').value;
+            if (!date) return alert('Choose the branch and the exam date first.');
+            const B = String(activeCenter).toUpperCase();
+            const mine = (pg) => (pg.sectionKeys || []).some(k => String(k).toUpperCase().startsWith(B + '|'));
+            const pgs = (activeAdminPaperGroups || []).filter(pg => pg.date === date && !pg.superseded && mine(pg));
+            const mainPGs = pgs.filter(pg => !pg.isExtra && !pg.optionalSubject);
+            const covered = (sc) => mainPGs.some(pg => (pg.sectionKeys || []).some(k => String(k).toUpperCase() === `${B}|${sc.className}|${sc.section}`.toUpperCase()));
+            const loose = (activeDateGroups || []).filter(sc => sc.date === date && !sc.superseded && !covered(sc));
+            const jobs = [
+                ...pgs.map(pg => ({ pg, id: pg.id, sec: null, full: true, label: pg.combinedCode || (pg.subjects || []).join('+') })),
+                ...loose.map(sc => ({ pg: null, id: sc.id, sec: `${String(sc.className).trim().toUpperCase()}|${String(sc.section).trim().toUpperCase()}`, full: false, label: `${sc.className} ${sc.section}` }))
+            ];
+            if (!jobs.length) return alert('No papers of this branch on this date.');
+            if (!confirm(`Send ${jobs.length} paper(s) of ${B} on ${date} to the student app?\n\nEach paper is opened in turn (takes a little while). Students see only their own marks and rank.`)) return;
+            const btn = document.getElementById('btn-publish-date'), label = btn.innerHTML;
+            btn.disabled = true; evForcePub = true; evAutoPubCount = 0;
+            let done = 0, failed = 0;
+            try {
+                for (const j of jobs) {
+                    btn.innerHTML = `<span>⏳</span> ${++done} / ${jobs.length}`;
+                    try {
+                        currentMatchedPG = j.pg; activeSelectedGroupId = j.id; activeFilterSectionKey = j.sec;
+                        evPub = null; evAutoPubP = null;
+                        await loadResultsForGroupAndSection(j.id, j.sec, j.full);
+                        if (evAutoPubP) await evAutoPubP;
+                    } catch (e) { failed++; console.warn('Whole date publish:', j.label, e); }
+                }
+            } finally {
+                evForcePub = false; btn.disabled = false; btn.innerHTML = label;
+            }
+            alert(`✅ Done: ${jobs.length} paper(s) checked, ${evAutoPubCount} student result(s) sent or updated${failed ? `, ${failed} paper(s) could not be opened` : ''}.\n(Papers already up to date are not sent again.)`);
         }
 
         async function evEditPic(path) {
