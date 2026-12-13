@@ -5095,6 +5095,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                 document.getElementById('stat-bonus-count').innerText = Object.keys(bonuses).length;
 
                 renderResultsTable(currentExamResults, structure);
+                evAutoPublish();      // past exams: students' copy kept up to date (no button needed)
             } catch(e) {
                 console.error(e);
                 tableContainer.innerHTML = `<div class="text-center py-10 text-rose-500 font-bold uppercase text-xs">Error evaluating results: ${e.message}</div>`;
@@ -5667,43 +5668,51 @@ const promises = subSnap.docs.map(async (doc) => {
             });
             return { scopeKey, boardId, board, docs };
         }
+        // one publish: the documents of this view -> database. say(text) shows progress (manual button only)
+        function evPubHash(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + '.' + str.length; }
+        async function evPublishWrite(P, results, opt, say) {
+            say = say || (() => {});
+            const { scopeKey, boardId, board, docs } = evPublishDocs(P, results, opt);
+            // fingerprint of what students would see: unchanged -> nothing is written (auto publish)
+            const fp = evPubHash(JSON.stringify({ opt, board, docs: docs.map(d => [d.id, d.result, d.myRank, d.details, d.scanPath]) }));
+            // own OMR picture: a download link made here (the student app cannot open the scans folder)
+            const withPic = docs.filter(d => d.scanPath && d.details);
+            for (let i = 0; i < withPic.length; i += 10) {
+                say(`Getting OMR pictures ${Math.min(i + 10, withPic.length)} / ${withPic.length} ...`);
+                await Promise.all(withPic.slice(i, i + 10).map(async d => {
+                    try { d.details.scanUrl = await firebase.storage().ref(d.scanPath).getDownloadURL(); } catch (e) { d.details.scanUrl = ''; }
+                }));
+            }
+            const me = firebase.auth().currentUser;
+            const by = (me && (me.email || me.uid)) || '';
+            const ts = firebase.firestore.FieldValue.serverTimestamp();
+            const FP = firebase.firestore.FieldPath;
+            const ops = [];
+            docs.forEach(d => {
+                const data = { ...d.result, publishedAt: ts, publishedBy: by };
+                const fields = Object.keys(data);
+                // only this view's rank is replaced; a rank published from another view (section / whole paper) stays
+                data.ranks = { [scopeKey]: d.myRank || firebase.firestore.FieldValue.delete() };
+                fields.push(new FP('ranks', scopeKey));
+                ops.push(b => b.set(db.collection('published_results').doc(d.id), data, { mergeFields: fields }));
+                const dref = db.collection('published_details').doc(d.id);
+                ops.push(b => d.details ? b.set(dref, { ...d.details, publishedAt: ts }) : b.delete(dref));
+            });
+            ops.push(b => b.set(db.collection('published_boards').doc(boardId), { ...board, opt, fp, publishedAt: ts, publishedBy: by }));
+            for (let i = 0; i < ops.length; i += 400) {
+                say(`Saving ${Math.min(i + 400, ops.length)} / ${ops.length} ...`);
+                const b = db.batch(); ops.slice(i, i + 400).forEach(f => f(b)); await b.commit();
+            }
+            return { count: docs.length, boardId, fp };
+        }
         async function evPublishRun() {
             const st = document.getElementById('ev-pub-status'), go = document.getElementById('ev-pub-go'), cancel = document.getElementById('ev-pub-cancel');
             const say = (t) => { if (st) st.textContent = t; };
             const opt = { showKey: !!(document.getElementById('ev-pub-key') || {}).checked, showPic: !!(document.getElementById('ev-pub-pic') || {}).checked };
             if (go) go.disabled = true; if (cancel) cancel.disabled = true;
             try {
-                const P = evPub;
-                const { scopeKey, boardId, board, docs } = evPublishDocs(P, currentExamResults || [], opt);
-                // own OMR picture: a download link made here (the student app cannot open the scans folder)
-                const withPic = docs.filter(d => d.scanPath && d.details);
-                for (let i = 0; i < withPic.length; i += 10) {
-                    say(`Getting OMR pictures ${Math.min(i + 10, withPic.length)} / ${withPic.length} ...`);
-                    await Promise.all(withPic.slice(i, i + 10).map(async d => {
-                        try { d.details.scanUrl = await firebase.storage().ref(d.scanPath).getDownloadURL(); } catch (e) { d.details.scanUrl = ''; }
-                    }));
-                }
-                const me = firebase.auth().currentUser;
-                const by = (me && (me.email || me.uid)) || '';
-                const ts = firebase.firestore.FieldValue.serverTimestamp();
-                const FP = firebase.firestore.FieldPath;
-                const ops = [];
-                docs.forEach(d => {
-                    const data = { ...d.result, publishedAt: ts, publishedBy: by };
-                    const fields = Object.keys(data);
-                    // only this view's rank is replaced; a rank published from another view (section / whole paper) stays
-                    data.ranks = { [scopeKey]: d.myRank || firebase.firestore.FieldValue.delete() };
-                    fields.push(new FP('ranks', scopeKey));
-                    ops.push(b => b.set(db.collection('published_results').doc(d.id), data, { mergeFields: fields }));
-                    const dref = db.collection('published_details').doc(d.id);
-                    ops.push(b => d.details ? b.set(dref, { ...d.details, publishedAt: ts }) : b.delete(dref));
-                });
-                ops.push(b => b.set(db.collection('published_boards').doc(boardId), { ...board, publishedAt: ts, publishedBy: by }));
-                for (let i = 0; i < ops.length; i += 400) {
-                    say(`Saving ${Math.min(i + 400, ops.length)} / ${ops.length} ...`);
-                    const b = db.batch(); ops.slice(i, i + 400).forEach(f => f(b)); await b.commit();
-                }
-                say(`✅ Published ${docs.length} students. They see it in the student app (Report cards & rank).`);
+                const r = await evPublishWrite(evPub, currentExamResults || [], opt, say);
+                say(`✅ Published ${r.count} students. They see it in the student app (Report cards & rank).`);
                 if (go) go.classList.add('hidden');
                 if (cancel) { cancel.disabled = false; cancel.textContent = 'Close'; }
             } catch (e) {
@@ -5711,6 +5720,32 @@ const promises = subSnap.docs.map(async (doc) => {
                 say('❌ Not published: ' + (e.code || e.message || e));
                 if (go) go.disabled = false; if (cancel) cancel.disabled = false;
             }
+        }
+        // AUTO PUBLISH: whenever a results view of a PAST exam is opened (or reopened after a correction), the
+        // student copy is brought up to date in the background. Same day / future exams: never automatic.
+        // Costs 1 read when nothing changed; writes only when marks, ranks or the roster changed.
+        let evAutoPubBusy = false;
+        async function evAutoPublish() {
+            const P = evPub, results = currentExamResults || [];
+            const date = P && P.gData && P.gData.date;
+            const off = new Date().getTimezoneOffset() * 60000, today = new Date(Date.now() - off).toISOString().split('T')[0];
+            if (!P || !date || date >= today || evAutoPubBusy || !results.some(r => r.hasSubmission)) return;
+            evAutoPubBusy = true;
+            const badge = document.getElementById('btn-publish-results');
+            try {
+                const { boardId } = evPublishDocs(P, results, {});
+                const old = await db.collection('published_boards').doc(boardId).get();
+                const o = old.exists ? old.data() : {};
+                const opt = o.opt || { showKey: true, showPic: true };      // keeps the choice made with the button
+                const { board, docs } = evPublishDocs(P, results, opt);
+                const fp = evPubHash(JSON.stringify({ opt, board, docs: docs.map(d => [d.id, d.result, d.myRank, d.details, d.scanPath]) }));
+                if (o.fp === fp) { if (badge) badge.title = 'Students already see these results'; return; }
+                if (evPub !== P) return;                                   // another view was opened meanwhile
+                const r = await evPublishWrite(P, results, opt);
+                if (badge) badge.title = `Students see these results (updated ${new Date().toLocaleTimeString()})`;
+                console.log('Auto publish:', r.count, 'students', r.boardId);
+            } catch (e) { console.warn('Auto publish skipped:', e && (e.code || e.message)); }
+            finally { evAutoPubBusy = false; }
         }
 
         async function evEditPic(path) {
