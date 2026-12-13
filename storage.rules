@@ -1,0 +1,54 @@
+rules_version = '2';
+
+// =====================================================================================
+// File storage rules (papers, answer keys, OMR scans, staff documents ...).
+// Before this, every file could be listed and downloaded by anyone on the internet.
+//
+//   • admin  (owner / active sub admin, password login) and staff: all files
+//   • student: only their own upload folders (doubts, topic files)
+//   • public pages: staff registration / signed offer / interview room may UPLOAD one file
+//     into staff_documents and open that file's link; listing the folder is never allowed
+// Existing download links (with ?token=...) saved inside the database keep working: the
+// database itself is locked, so only signed-in users can read those links.
+// =====================================================================================
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isStaff() {
+      return request.auth != null && request.auth.token.staff == true;
+    }
+    function isStudent() {
+      return request.auth != null && request.auth.token.student == true;
+    }
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && (firestore.exists(/databases/(default)/documents/owners/$(request.auth.uid))
+            || (firestore.exists(/databases/(default)/documents/sub_admins/$(request.auth.uid))
+                && firestore.get(/databases/(default)/documents/sub_admins/$(request.auth.uid)).data.get('active', false) == true));
+    }
+
+    // staff and admins: everything (staff first: costs nothing)
+    match /{all=**} {
+      allow read, write: if isStaff() || isAdmin();
+    }
+
+    // students: their doubt photos and topic files (student-syllabus.html)
+    match /doubts/{file} {
+      allow get: if isStudent();     // open a file's link; listing the folder is not allowed
+      allow create: if isStudent() && resource == null && request.resource.size < 15 * 1024 * 1024;
+    }
+    match /student_topic_files/{file} {
+      allow get: if isStudent();     // open a file's link; listing the folder is not allowed
+      allow create: if isStudent() && resource == null && request.resource.size < 15 * 1024 * 1024;
+    }
+
+    // public pages: upload one document (resume, signed offer, interview file), then open its link
+    match /staff_documents/{file} {
+      allow get: if true;
+      allow create: if resource == null                    // a new file only, never replace one
+        && request.resource.size < 12 * 1024 * 1024
+        && (request.resource.contentType.matches('image/.*') || request.resource.contentType == 'application/pdf');
+    }
+  }
+}
