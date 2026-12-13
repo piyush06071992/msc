@@ -17,7 +17,6 @@
         const off = firebase.auth().onAuthStateChanged(u => {
             off();
             if (u) return;                                   // signed in: all good
-            if (!window.MINERVA_REQUIRE_STUDENT_SIGNIN) return;   // switched on together with the database lock
             try {
                 sessionStorage.removeItem("minervaStudentAuth");
                 sessionStorage.removeItem("minervaStudentData");
