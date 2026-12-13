@@ -1229,3 +1229,42 @@ exports.meetingReminder = onSchedule({ schedule: "every 5 minutes", timeZone: "A
     try { const r = await meetingReminder.remindMeetings(admin, pushSrv.sendOutbox); if (r.reminded.length) console.log("[meeting-reminder]", JSON.stringify(r)); }
     catch (e) { console.error("[meeting-reminder]", e); }
 });
+
+// ============================================================================
+// STUDENT RESULTS (see student-results.js): marks, ranks, leaderboard and the own
+// question-wise report are worked out here when a student taps. Keys and other
+// students' answer sheets never reach the student app. Saved copies are dropped
+// whenever their answer sheets, key or paper group change (always live).
+// ============================================================================
+const studentResultsSrv = require("./student-results");
+let studentResultsHandle = null;
+exports.studentResults = onRequest({
+    region: "asia-south1",
+    memory: "512MiB",
+    timeoutSeconds: 60,
+    maxInstances: 10,
+    concurrency: 80,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    if (!studentResultsHandle) studentResultsHandle = studentResultsSrv.createStudentResults({ admin });
+    const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+    const r = await studentResultsHandle(tok, req.body || {});
+    res.status(r.status).send(r.json);
+});
+const resultsForgetOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: false });
+const resultsForget = async (ids) => {
+    for (const g of [...new Set(ids.filter(Boolean))]) {
+        try { await studentResultsSrv.forgetGroup(admin, g); } catch (e) { console.warn("[results-cache]", g, e.message); }
+    }
+};
+exports.resultsCacheSheet = onDocumentWritten(resultsForgetOpts("omr_submissions/{id}"), async (event) => {
+    const b = event.data.before.exists ? event.data.before.data() : {}, a = event.data.after.exists ? event.data.after.data() : {};
+    await resultsForget([b.groupId, a.groupId]);
+});
+exports.resultsCacheKey = onDocumentWritten(resultsForgetOpts("exam_answer_keys/{id}"), async (event) => {
+    await resultsForget([String(event.params.id).replace(/__S[A-Z]$/, "")]);
+});
+exports.resultsCachePaperGroup = onDocumentWritten(resultsForgetOpts("admin_paper_groups/{id}"), async (event) => {
+    await resultsForget([event.params.id]);
+});

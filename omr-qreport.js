@@ -112,4 +112,4 @@
     }
 
     global.MinervaQ = { score, stats, table };
-})(window);
+})(typeof window !== 'undefined' ? window : globalThis);
