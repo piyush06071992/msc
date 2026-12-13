@@ -56,7 +56,7 @@ self.addEventListener('notificationclick', function(event) {
 //                                 and the new one is saved for the next open. No internet + nothing saved -> "No internet" screen.
 //   files with ?v=..., pinned CDN libraries (Firebase 10.7.1, xlsx 0.18.5 ...): saved once, never change
 //   other own files (tailwind-engine.js, style.css, logo ...): the saved copy opens, the new one is fetched in the background
-const SHELL = "minerva-shell-v1";
+const SHELL = "minerva-shell-v2";   // raise to make every phone / computer drop its saved copies once
 const OFFLINE_URL = "/offline.html";
 const PAGE_WAIT_MS = 3000;
 
