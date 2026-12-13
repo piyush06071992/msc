@@ -703,41 +703,37 @@
             hubExamDocsP.catch(() => { hubExamDocsP = null; });
             return hubExamDocsP;
         }
-        // ---------- PUBLISHED RESULTS ----------
-        // Marks come only from what the office published (Evaluator -> "Publish to students"): this page never
-        // reads answer keys or other students' answer sheets. Reads: 1 query for all my exams; the leaderboard
-        // and the question-wise report are read only when tapped.
-        function hubWho() {
+        // ---------- RESULTS (worked out on the server) ----------
+        // Marks, ranks and the leaderboard come from the studentResults server function: it reads the keys and
+        // answer sheets itself and sends back only MY result. This page never gets answer keys or other students'
+        // answer sheets. Live: a correction shows on the next open. Leaderboard / question-wise: only when tapped.
+        const RESULTS_URL = window.STUDENT_RESULTS_URL || 'https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/studentResults';
+        function hubAuthUser() {
             return new Promise(res => {
-                const done = (u) => u ? u.getIdTokenResult().then(t => res(t.claims || {}), () => res({})) : res({});
                 try {
                     const u = firebase.auth().currentUser;
-                    if (u) return done(u);
-                    const off = firebase.auth().onAuthStateChanged(x => { off(); done(x); });
-                } catch (e) { res({}); }
+                    if (u) return res(u);
+                    const off = firebase.auth().onAuthStateChanged(x => { off(); res(x); });
+                } catch (e) { res(null); }
             });
+        }
+        async function hubCall(action, extra) {
+            const u = await hubAuthUser();
+            if (!u) throw new Error('Please log in again.');
+            const r = await fetch(RESULTS_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + await u.getIdToken() }, body: JSON.stringify({ action, ...(extra || {}) }) });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok || !j.ok) { const e = new Error(j.message || 'Could not load results.'); e.status = r.status; throw e; }
+            return j;
         }
         let hubPubP = null;
         function hubPublished() {
             if (hubPubP) return hubPubP;
-            hubPubP = (async () => {
-                const c = await hubWho();
-                if (!c.coll || !c.sid) return [];
-                const sn = await db.collection('published_results').where('coll', '==', c.coll).where('sid', '==', c.sid).get();
-                const ms = (x) => x && x.toMillis ? x.toMillis() : 0;
-                // the same exam published twice (e.g. from two views): keep the newest
-                const best = {};
-                sn.docs.map(d => ({ id: d.id, ...d.data() })).forEach(p => {
-                    const k = (p.date || '') + '|' + (p.subjects || []).map(s => String(s).toUpperCase()).sort().join('+') + '|' + (p.examType || '');
-                    if (!best[k] || ms(p.publishedAt) > ms(best[k].publishedAt)) best[k] = p;
-                });
-                return Object.values(best).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
-            })();
+            hubPubP = hubCall('list').then(j => j.exams || []);
             hubPubP.catch(() => { hubPubP = null; });
             return hubPubP;
         }
         const hubPubById = (id) => hubPublished().then(list => list.find(p => p.id === id) || null);
-        // a published result -> the marks per subject shown everywhere on this page
+        // my result -> the marks per subject shown everywhere on this page
         function hubPubSubjects(p) {
             const out = {};
             Object.entries(p.subjectScores || {}).forEach(([sub, v]) => {
@@ -748,10 +744,10 @@
             });
             return out;
         }
-        // best rank to show: the whole paper (all sections together) first, then the section
+        // my ranks: own section first, then the whole paper (clubbed papers: all sections and branches)
         function hubPubRanks(p) {
             const r = p.ranks || {};
-            return Object.keys(r).sort((a, b) => (b === 'ALL') - (a === 'ALL')).map(k => ({ scope: k, ...r[k] })).filter(x => x && x.board);
+            return ['SEC', 'ALL'].filter(k => r[k]).map(k => ({ scope: k, ...r[k] }));
         }
         // ---------- MY SUBJECTS ON AN EXAM DAY ----------
         // A section's schedule lists every subject of the day, also the optional subjects (IT, Physical Education ...)
@@ -1527,7 +1523,7 @@ function startExam(examDate, examType) {
             try {
                 const pubs = await hubPublished();
                 if (pubs.length === 0) {
-                    listCont.innerHTML = `<div class="col-span-full text-center py-10"><p class="text-slate-400 font-bold uppercase tracking-widest text-xs">No results published yet.</p></div>`;
+                    listCont.innerHTML = `<div class="col-span-full text-center py-10"><p class="text-slate-400 font-bold uppercase tracking-widest text-xs">No results yet.</p></div>`;
                     return;
                 }
                 listCont.innerHTML = pubs.map(p => {
@@ -1572,7 +1568,7 @@ function startExam(examDate, examType) {
             document.getElementById('ind-meta').innerText = "";
             try {
                 const p = await hubPubById(pubId);
-                if (!p) { alert("This result is not published."); modal.classList.replace('flex', 'hidden'); return; }
+                if (!p) { alert("This result is not available."); modal.classList.replace('flex', 'hidden'); return; }
                 if (p.isCancelled) { alert("This result was cancelled: " + (p.cancelReason || "by the office")); modal.classList.replace('flex', 'hidden'); return; }
                 const ranks = hubPubRanks(p);
                 const rankTxt = ranks.map(r => `${r.label || (r.scope === 'ALL' ? 'Paper' : 'Section')} rank #${r.rank} of ${r.outOf}`).join(' | ');
@@ -1631,16 +1627,16 @@ function startExam(examDate, examType) {
             if (!box) return;
             box.innerHTML = '<div class="text-center py-6"><span class="loader border-t-indigo-600"></span></div>';
             try {
-                const d = await db.collection('published_details').doc(pubId).get();
-                if (!d.exists) { box.innerHTML = '<div class="text-sm font-bold text-slate-500 py-4 text-center">Question-wise report is not published for this exam.</div>'; return; }
-                const x = d.data(), rows = x.rows || [];
-                const hasKey = rows.some(r => r.k !== undefined);
+                let x;
+                try { x = (await hubCall('detail', { id: pubId })).detail || {}; }
+                catch (e) { if (e.status === 404) { box.innerHTML = '<div class="text-sm font-bold text-slate-500 py-4 text-center">Question-wise report is not available for this exam.</div>'; return; } throw e; }
+                const rows = x.rows || [];
                 const pic = x.scanUrl ? `<div class="mb-4"><div class="font-black text-slate-800 uppercase tracking-widest text-xs mb-2">My OMR sheet</div><img src="${hubEsc(x.scanUrl)}" alt="My OMR sheet" class="w-full max-w-xl mx-auto border rounded-lg" onerror="this.outerHTML='<div class=&quot;text-sm font-bold text-slate-400&quot;>Picture no longer kept (pictures are kept 7 days).</div>'"></div>` : '';
                 const tbl = rows.length ? `<div class="font-black text-slate-800 uppercase tracking-widest text-xs mb-2">Question-wise report</div>
                     <div class="bg-white rounded-2xl border border-slate-200 overflow-x-auto"><table class="w-full text-sm">
-                    <thead class="bg-slate-100 text-[10px] uppercase font-black text-slate-600"><tr><th class="p-2">Q</th><th class="p-2 text-left">Subject</th><th class="p-2">My answer</th>${hasKey ? '<th class="p-2">Correct</th>' : ''}<th class="p-2">Result</th><th class="p-2">Marks</th></tr></thead>
+                    <thead class="bg-slate-100 text-[10px] uppercase font-black text-slate-600"><tr><th class="p-2">Q</th><th class="p-2 text-left">Subject</th><th class="p-2">My answer</th><th class="p-2">Correct</th><th class="p-2">Result</th><th class="p-2">Marks</th></tr></thead>
                     <tbody class="divide-y divide-slate-100 font-bold">${rows.map(r => { const s = HUB_ST[r.st] || [r.st || '', 'text-slate-500'];
-                        return `<tr><td class="p-2 text-center font-mono">${hubEsc(r.q)}</td><td class="p-2 text-xs">${hubEsc(r.s)}</td><td class="p-2 text-center font-mono">${hubEsc(r.r === '' ? '—' : r.r)}</td>${hasKey ? `<td class="p-2 text-center font-mono">${hubEsc(r.k)}</td>` : ''}<td class="p-2 text-center ${s[1]}">${hubEsc(s[0])}</td><td class="p-2 text-center font-mono">${hubEsc(r.m)}</td></tr>`; }).join('')}</tbody></table></div>` : '';
+                        return `<tr><td class="p-2 text-center font-mono">${hubEsc(r.q)}</td><td class="p-2 text-xs">${hubEsc(r.s)}</td><td class="p-2 text-center font-mono">${hubEsc(r.r === '' ? '—' : r.r)}</td><td class="p-2 text-center font-mono">${hubEsc(r.k)}</td><td class="p-2 text-center ${s[1]}">${hubEsc(s[0])}</td><td class="p-2 text-center font-mono">${hubEsc(r.m)}</td></tr>`; }).join('')}</tbody></table></div>` : '';
                 box.innerHTML = pic + tbl || '<div class="text-sm font-bold text-slate-500 py-4 text-center">Nothing to show.</div>';
             } catch (e) {
                 console.error(e);
@@ -1651,32 +1647,28 @@ function startExam(examDate, examType) {
         let activeLeaderboardRecords = [];
         let activeLeaderboardStructure = [];
         const hubBoardMem = {};
-        // leaderboard: read only when tapped (1 read), kept for this visit
-        async function openSectionLeaderboard(pubId) {
+        // leaderboard: worked out on the server only when tapped; own section first, whole paper on tap
+        async function openSectionLeaderboard(pubId, scope) {
+            scope = scope === 'ALL' ? 'ALL' : 'SEC';
             const modal = document.getElementById('section-leaderboard-modal');
             const container = document.getElementById('lb-table-container');
             modal.classList.replace('hidden', 'flex');
             container.innerHTML = `<div class="text-center py-20"><span class="loader border-t-indigo-600"></span></div>`;
             try {
                 const p = await hubPubById(pubId);
-                const rk = p && hubPubRanks(p)[0];
-                if (!rk) { container.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase text-xs">Leaderboard not published.</div>`; return; }
-                let b = hubBoardMem[rk.board];
-                if (!b) {
-                    const d = await db.collection('published_boards').doc(rk.board).get();
-                    b = hubBoardMem[rk.board] = d.exists ? d.data() : null;
-                }
-                if (!b) { container.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase text-xs">Leaderboard not published.</div>`; return; }
+                if (!p || p.isCancelled) { container.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase text-xs">Leaderboard not available.</div>`; return; }
+                const k = pubId + '|' + scope;
+                const b = hubBoardMem[k] || (hubBoardMem[k] = (await hubCall('board', { id: pubId, scope })).board);
                 document.getElementById('lb-title').innerText = `${b.examType || 'EXAM'} (${(b.subjects || []).join(' + ')})`;
-                document.getElementById('lb-meta').innerText = `Date: ${b.date ? new Date(b.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : ''} • ${b.label || ''}`;
+                const tab = (sc, txt) => `<button type="button" onclick="openSectionLeaderboard('${hubEsc(pubId)}', '${sc}')" class="ml-2 px-3 py-1 rounded-lg text-[10px] font-black uppercase ${b.scope === sc ? 'bg-amber-400 text-slate-900' : 'bg-white/15 text-white hover:bg-white/25'}">${txt}</button>`;
+                document.getElementById('lb-meta').innerHTML = `Date: ${hubEsc(b.date ? new Date(b.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '')} • ${hubEsc(b.label || '')}`
+                    + (b.clubbed ? `<span class="block sm:inline mt-1 sm:mt-0">${tab('SEC', 'My section')}${tab('ALL', 'Whole paper')}</span>` : '');
                 activeLeaderboardStructure = (b.subjects || []).map(s => ({ subject: s }));
-                const myRoll = String(activeStudent.rollNo || '').toUpperCase();
                 activeLeaderboardRecords = (b.rows || []).map(r => {
                     const subjects = {};
-                    Object.entries(r.subjectScores || {}).forEach(([k, v]) => { subjects[String(k).toUpperCase()] = v; });
+                    Object.entries(r.subjectScores || {}).forEach(([k2, v]) => { subjects[String(k2).toUpperCase()] = v; });
                     return { rollNo: String(r.rollNo || '').toUpperCase(), name: r.name, className: r.className, section: r.section, center: r.center || '',
-                        attendanceStatus: r.att || 'U', subjects, totalScore: r.total, maxMarks: r.max, percentage: r.pct, hasSubmission: true,
-                        isMe: String(r.rollNo || '').toUpperCase() === myRoll && String(r.className || '').toUpperCase() === String(activeStudent.className || '').toUpperCase() && (!r.center || String(r.center).toUpperCase() === String(activeCenter).toUpperCase()) };
+                        attendanceStatus: 'U', subjects, totalScore: r.total, maxMarks: r.max, percentage: r.pct, hasSubmission: true, isMe: !!r.me };
                 });
                 const sortSelect = document.getElementById('lb-sort-select');
                 if (sortSelect) sortSelect.innerHTML = `<option value="total">Total Score (Descending)</option>` + (b.subjects || []).map(sub => `<option value="sub_${hubEsc(sub)}">${hubEsc(sub)} Marks (Descending)</option>`).join('');
