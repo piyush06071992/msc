@@ -4052,7 +4052,7 @@ function openPrintRoomModal() {
           ${item('ak', '🔑 Answer key chits', 'Answer keys of the papers in this room, A4, one side (cut into chits)')}
           ${item('qpnamesrows', '🪪 Question papers with names, row by row', 'One print per row (Row 1, Row 2 …) in seat order. Each copy shows Row · Seat · Roll no and the name. Half-sheet papers come first as one file for the whole room (no names, cut in two); then each row is one file with the A3 booklet and A4 pages of every student together. A check list comes first')}
           <div class="mt-2 text-[10px] font-black uppercase tracking-widest text-slate-400">Ready print set for the whole room</div>
-          ${item('zip', '📦 Whole room as a ZIP: ready print set', 'One ZIP with separate files in print order: 1 attendance sheet → 2 OMR sheets → 3 half-sheet papers → 4 A4 papers → 5 A3 booklets (A5 papers get their own file). Each file has its own paper size and sides. Inside: PRINT-ALL, a double-click file that sends every file to the printer in order with the right settings (needs the free SumatraPDF on the print computer). A check list comes first')}
+          ${item('zip', '📦 Whole room as a ZIP: ready print set', 'One ZIP with separate files in print order: 1 attendance sheet → 2 OMR sheets → 3 half-sheet papers → 4 A4 papers → 5 A3 booklets (A5 papers get their own file). Each file has its own paper size and sides. Inside: PRINT-ALL, a double-click print window that sends every file to the printer in order with the right settings (needs the free SumatraPDF on the print computer). A check list comes first')}
         </div>
         <div id="pr-parts-warn"></div>
       </div>`;
@@ -4708,7 +4708,230 @@ function prLoadZip() {
     });
 }
 const prBatSafe = (t) => String(t == null ? '' : t).replace(/[^a-zA-Z0-9 _\-.]+/g, '_').trim();
+// PRINT-ALL: a small launcher; the window itself is print-set.ps1 (Windows' own PowerShell draws it)
 function prPrintBat(files, room, date) {
+    return [
+        '@echo off', 'cd /d "%~dp0"',
+        'if not exist "print-set.ps1" (',
+        '  echo Please EXTRACT the ZIP first: right-click the ZIP, Extract All, then double-click PRINT-ALL inside the new folder.',
+        '  pause', '  exit /b 1', ')',
+        'start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "%~dp0print-set.ps1"',
+        'if errorlevel 1 (',
+        '  echo The print window could not open. Double-click "PRINT-ALL (simple).bat" instead.',
+        '  pause', ')', ''
+    ].join('\r\n');
+}
+// one print job per line: the window lists these, in order
+function prPrintJobs(files) {
+    const jobs = [];
+    files.forEach(f => {
+        const group = f.name.replace(/^\d+_/, '').replace(/\.pdf$/, '').replace(/_(A3|A4|A5)_(both|one)-sides?$/, '').replace(/_/g, ' ');
+        if (f.folder) f.items.forEach(j => jobs.push({ file: `${f.name}\\${j.fn}`, label: `${group}: ${j.label.replace(/ · /g, ' - ')}`, paper: f.paper, duplex: f.duplex, sheets: j.sheets }));
+        else jobs.push({ file: f.name, label: group, paper: f.paper, duplex: f.duplex, sheets: f.sheets });
+    });
+    return jobs;
+}
+function prPrintPs1(files, room, date) {
+    const q = (s) => "'" + String(s == null ? '' : s).replace(/[\r\n]+/g, ' ').replace(/'/g, "''") + "'";
+    const jobs = prPrintJobs(files);
+    const papers = [...new Set(files.map(f => f.paper))].join(' + ');
+    const data = jobs.map((j, i) => `  @{ n=${i + 1}; file=${q(j.file)}; label=${q(j.label)}; paper=${q(j.paper)}; duplex=$${j.duplex ? 'true' : 'false'}; sheets=${Number(j.sheets) || 1} }`).join(",\r\n");
+    return `# Minerva print set - made by the website (room print). Double-click PRINT-ALL to open this window.
+# Sends each file to the printer in order, each with its own paper size and sides, using SumatraPDF.
+$ErrorActionPreference = 'Continue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName Microsoft.VisualBasic
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location -LiteralPath $here
+$Room = ${q(room)}
+$Date = ${q(date)}
+$Papers = ${q(papers)}
+$Jobs = @(
+${data}
+)
+$Title = "Minerva print set - Room $Room - $Date"
+function Say($text, $icon) { [void][System.Windows.Forms.MessageBox]::Show($text, $Title, 'OK', $icon) }
+
+# ---------- checks before the window ----------
+$S = $null
+foreach ($p in @("$env:LOCALAPPDATA\\SumatraPDF\\SumatraPDF.exe", "$env:ProgramFiles\\SumatraPDF\\SumatraPDF.exe", "\${env:ProgramFiles(x86)}\\SumatraPDF\\SumatraPDF.exe")) {
+  if ($p -and (Test-Path -LiteralPath $p)) { $S = $p }
+}
+if (-not $S) { Say "SumatraPDF is not installed on this computer.\`n\`nInstall it once (free) from sumatrapdfreader.org, then double-click PRINT-ALL again." 'Warning'; exit }
+if (-not (Test-Path -LiteralPath (Join-Path $here $Jobs[0].file))) { Say "Please EXTRACT the ZIP first:\`n\`nright-click the ZIP - Extract All - open the new folder - double-click PRINT-ALL." 'Warning'; exit }
+
+$printers = @()
+try { $printers = @(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.Name -notmatch 'PDF|XPS|OneNote|Fax' }) } catch { }
+if (-not $printers.Count) {
+  try { $printers = @([System.Drawing.Printing.PrinterSettings]::InstalledPrinters | Where-Object { $_ -notmatch 'PDF|XPS|OneNote|Fax' } | ForEach-Object { [pscustomobject]@{ Name = $_; Default = $false; WorkOffline = $false; PrinterStatus = 0 } }) } catch { }
+}
+if (-not $printers.Count) { Say "No printer is installed on this computer.\`n\`nAdd the office printer in Windows Settings - Printers and scanners, then double-click PRINT-ALL again." 'Warning'; exit }
+
+# ---------- what was already sent (kept next to the files: survives a restart / power cut) ----------
+$progressFile = Join-Path $here 'print-progress.txt'
+$sentBefore = @{}
+if (Test-Path -LiteralPath $progressFile) { Get-Content -LiteralPath $progressFile | ForEach-Object { $k = ($_ -split "\`t")[0]; if ($k) { $sentBefore[$k] = $true } } }
+
+# ---------- the window ----------
+$big = New-Object System.Drawing.Font('Segoe UI', 11)
+$bold = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+$head = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
+$form = New-Object System.Windows.Forms.Form
+$form.Text = $Title; $form.StartPosition = 'CenterScreen'; $form.Font = $big; $form.AutoScaleMode = 'Dpi'
+$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$form.Width = [Math]::Min(1100, $wa.Width); $form.Height = [Math]::Min(800, $wa.Height); $form.WindowState = 'Maximized'
+$form.MinimumSize = New-Object System.Drawing.Size(700, 480)
+
+$list = New-Object System.Windows.Forms.ListView
+$list.View = 'Details'; $list.CheckBoxes = $true; $list.FullRowSelect = $true; $list.GridLines = $true; $list.Dock = 'Fill'; $list.HideSelection = $false
+[void]$list.Columns.Add('#', 55); [void]$list.Columns.Add('What', 470); [void]$list.Columns.Add('Paper', 70); [void]$list.Columns.Add('Sides', 80); [void]$list.Columns.Add('Sheets', 70); [void]$list.Columns.Add('Status', 180)
+$want = @{}
+foreach ($j in $Jobs) {
+  $it = New-Object System.Windows.Forms.ListViewItem([string]$j.n)
+  [void]$it.SubItems.Add($j.label); [void]$it.SubItems.Add($j.paper)
+  if ($j.duplex) { [void]$it.SubItems.Add('Both') } else { [void]$it.SubItems.Add('One') }
+  [void]$it.SubItems.Add([string]$j.sheets)
+  if ($sentBefore.ContainsKey($j.file)) { [void]$it.SubItems.Add('Sent earlier'); $want[$j.n] = $false; $it.ForeColor = [System.Drawing.Color]::SeaGreen }
+  else { [void]$it.SubItems.Add(''); $want[$j.n] = $true }
+  $it.Tag = $j
+  [void]$list.Items.Add($it)
+}
+$form.Controls.Add($list)
+
+# top and bottom lay themselves out (works with any Windows text size / display scaling)
+function Flow($dir) { $f = New-Object System.Windows.Forms.FlowLayoutPanel; $f.FlowDirection = $dir; $f.WrapContents = $false; $f.AutoSize = $true; $f.AutoSizeMode = 'GrowAndShrink'; return $f }
+function Lbl($text, $font) { $l = New-Object System.Windows.Forms.Label; $l.Text = $text; $l.Font = $font; $l.AutoSize = $true; $l.Margin = New-Object System.Windows.Forms.Padding(3, 8, 10, 4); return $l }
+$top = Flow 'TopDown'; $top.Dock = 'Top'; $top.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 6)
+$lblTitle = Lbl "Room $Room  -  $Date" $head
+$rowP = Flow 'LeftToRight'
+$lblP = Lbl 'Printer:' $bold
+$cmb = New-Object System.Windows.Forms.ComboBox; $cmb.DropDownStyle = 'DropDownList'; $cmb.Width = 420; $cmb.Margin = New-Object System.Windows.Forms.Padding(3, 4, 10, 4)
+foreach ($pr in $printers) { [void]$cmb.Items.Add($pr.Name) }
+$def = $printers | Where-Object { $_.Default } | Select-Object -First 1
+if ($def) { $cmb.SelectedItem = $def.Name } else { $cmb.SelectedIndex = 0 }
+$lblState = Lbl '' $bold
+$rowP.Controls.AddRange(@($lblP, $cmb, $lblState))
+$lblPaper = Lbl "Paper needed: $Papers. Load the trays before you press Start." $big
+$top.Controls.AddRange(@($lblTitle, $rowP, $lblPaper))
+$form.Controls.Add($top)
+
+$bottom = Flow 'TopDown'; $bottom.Dock = 'Bottom'; $bottom.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 10)
+$bar = New-Object System.Windows.Forms.ProgressBar; $bar.Height = 22; $bar.Width = 900
+$lblStatus = Lbl '' $bold
+$rowB = Flow 'LeftToRight'
+function Btn($text) { $b = New-Object System.Windows.Forms.Button; $b.Text = $text; $b.AutoSize = $true; $b.AutoSizeMode = 'GrowAndShrink'; $b.Padding = New-Object System.Windows.Forms.Padding(12, 6, 12, 6); $b.Margin = New-Object System.Windows.Forms.Padding(3, 3, 8, 3); $b.Font = $bold; return $b }
+$btnStart = Btn 'Start printing'; $btnStart.BackColor = [System.Drawing.Color]::FromArgb(5, 150, 105); $btnStart.ForeColor = [System.Drawing.Color]::White
+$btnPause = Btn 'Pause'; $btnPause.Enabled = $false
+$btnFrom = Btn 'Start from no. ...'
+$btnAll = Btn 'Tick all'
+$btnNone = Btn 'Untick all'
+$btnForget = Btn 'Clear "sent" marks'
+$rowB.Controls.AddRange(@($btnStart, $btnPause, $btnFrom, $btnAll, $btnNone, $btnForget))
+$bottom.Controls.AddRange(@($bar, $lblStatus, $rowB))
+$form.Controls.Add($bottom)
+$form.Add_Resize({ $bar.Width = [Math]::Max(200, $form.ClientSize.Width - 30) })
+
+# ---------- helpers ----------
+$state = @{ running = $false; paused = $false; proc = $null; cur = $null; sent = 0; failed = 0 }
+function PrinterCheck {
+  $pr = $printers | Where-Object { $_.Name -eq $cmb.SelectedItem } | Select-Object -First 1
+  if ($pr -and ($pr.WorkOffline -eq $true -or $pr.PrinterStatus -eq 7)) { $lblState.Text = 'OFFLINE: papers would wait in the queue'; $lblState.ForeColor = [System.Drawing.Color]::Crimson }
+  else { $lblState.Text = 'Ready'; $lblState.ForeColor = [System.Drawing.Color]::SeaGreen }
+}
+function Counts {
+  $t = 0; $done = 0
+  foreach ($it in $list.Items) { if ($it.Checked) { $t++ } }
+  foreach ($it in $list.Items) { if ($it.SubItems[5].Text -like 'Sent*') { $done++ } }
+  $bar.Maximum = [Math]::Max(1, $list.Items.Count); $bar.Value = [Math]::Min($bar.Maximum, $done)
+  if (-not $state.running) { $lblStatus.Text = "$done of $($list.Items.Count) sent.  $t ticked to print." }
+}
+function Buttons {
+  $r = $state.running
+  $btnStart.Enabled = -not $r; $btnPause.Enabled = $r; $btnFrom.Enabled = -not $r; $btnAll.Enabled = -not $r; $btnNone.Enabled = -not $r; $btnForget.Enabled = -not $r; $cmb.Enabled = -not $r
+}
+function NextItem { foreach ($it in $list.Items) { if ($it.Checked) { return $it } }; return $null }
+function Finish($why) {
+  $state.running = $false; $timer.Stop(); Buttons; Counts
+  if ($why -eq 'paused') { $lblStatus.Text = 'Paused. Fix the printer / add paper, then press Start printing to continue.' }
+  elseif ($state.failed -gt 0) { $lblStatus.Text = "Done, but $($state.failed) file(s) were NOT sent (marked in red). Tick them and press Start again." }
+  else { $lblStatus.Text = 'All ticked files were sent to the printer, in order. Check the printer queue.'; [System.Media.SystemSounds]::Asterisk.Play() }
+}
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 400
+$timer.Add_Tick({
+  if ($state.proc) {
+    if (-not $state.proc.HasExited) { return }
+    $it = $state.cur; $code = $state.proc.ExitCode; $state.proc = $null
+    if ($code -eq 0 -or $code -eq $null) {
+      $it.SubItems[5].Text = 'Sent'; $it.ForeColor = [System.Drawing.Color]::SeaGreen; $it.Checked = $false; $state.sent++
+      Add-Content -LiteralPath $progressFile -Value ("{0}\`t{1}" -f $it.Tag.file, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    } else {
+      $it.SubItems[5].Text = 'NOT sent'; $it.ForeColor = [System.Drawing.Color]::Crimson; $it.Checked = $false; $state.failed++
+    }
+    Counts
+  }
+  if ($state.paused) { Finish 'paused'; return }
+  $next = NextItem
+  if (-not $next) { Finish 'done'; return }
+  $j = $next.Tag
+  if ($j.duplex) { $sides = 'duplexlong' } else { $sides = 'simplex' }
+  $set = "paper=$($j.paper),$sides,noscale"
+  $path = Join-Path $here $j.file
+  $next.SubItems[5].Text = 'Sending...'; $next.EnsureVisible(); $state.cur = $next
+  $lblStatus.Text = "Sending $($j.n) of $($list.Items.Count): $($j.label)"
+  try {
+    $state.proc = Start-Process -FilePath $S -ArgumentList @('-print-to', ('"' + $cmb.SelectedItem + '"'), '-print-settings', ('"' + $set + '"'), '-silent', ('"' + $path + '"')) -WindowStyle Hidden -PassThru
+    $null = $state.proc.Handle
+  } catch {
+    $next.SubItems[5].Text = 'NOT sent'; $next.ForeColor = [System.Drawing.Color]::Crimson; $next.Checked = $false; $state.failed++; $state.proc = $null
+  }
+})
+
+# ---------- buttons ----------
+$cmb.Add_SelectedIndexChanged({ PrinterCheck })
+$list.Add_ItemChecked({ if (-not $state.running) { Counts } })
+$btnStart.Add_Click({
+  if (-not (NextItem)) { Say 'Nothing is ticked. Tick the files to print (or press Tick all).' 'Information'; return }
+  $ans = [System.Windows.Forms.MessageBox]::Show("Printer: $($cmb.SelectedItem)\`nPaper needed: $Papers\`n\`nTrays loaded? Start printing now?", $Title, 'YesNo', 'Question')
+  if ($ans -ne 'Yes') { return }
+  $state.running = $true; $state.paused = $false; $state.failed = 0; Buttons; $timer.Start()
+})
+$btnPause.Add_Click({ $state.paused = $true; $btnPause.Enabled = $false; $lblStatus.Text = 'Pausing after the file being sent now ...' })
+$btnFrom.Add_Click({
+  $v = [Microsoft.VisualBasic.Interaction]::InputBox("Paper stuck or power cut?\`n\`nLook at the last set that came out COMPLETE, find its number in the list (first column), and type the NEXT number here.\`nEverything from that number on will be ticked.", $Title, '1')
+  $n = 0; if (-not [int]::TryParse($v, [ref]$n) -or $n -lt 1 -or $n -gt $list.Items.Count) { return }
+  foreach ($it in $list.Items) { $it.Checked = ([int]$it.Text -ge $n); if ($it.Checked) { $it.SubItems[5].Text = ''; $it.ForeColor = [System.Drawing.Color]::Black } }
+  $list.Items[$n - 1].EnsureVisible(); Counts
+})
+$btnAll.Add_Click({ foreach ($it in $list.Items) { $it.Checked = $true }; Counts })
+$btnNone.Add_Click({ foreach ($it in $list.Items) { $it.Checked = $false }; Counts })
+$btnForget.Add_Click({
+  if ([System.Windows.Forms.MessageBox]::Show('Forget which files were already sent, and tick everything again?', $Title, 'YesNo', 'Question') -ne 'Yes') { return }
+  if (Test-Path -LiteralPath $progressFile) { Remove-Item -LiteralPath $progressFile -Force }
+  foreach ($it in $list.Items) { $it.SubItems[5].Text = ''; $it.ForeColor = [System.Drawing.Color]::Black; $it.Checked = $true }; Counts
+})
+$form.Add_FormClosing({
+  param($sender, $e)
+  if ($state.running -and [System.Windows.Forms.MessageBox]::Show('Printing is still going on. Close anyway? (Files not sent yet stay ticked for next time.)', $Title, 'YesNo', 'Warning') -ne 'Yes') { $e.Cancel = $true }
+})
+
+# ticks are set once the window is on screen (Windows drops ticks set before that)
+$form.Add_Shown({
+  foreach ($it in $list.Items) { $it.Checked = $want[$it.Tag.n] }
+  $bar.Width = [Math]::Max(200, $form.ClientSize.Width - 30)
+  $list.Refresh(); Counts
+  if ($sentBefore.Count -gt 0) { $lblStatus.Text = "$($sentBefore.Count) file(s) were already sent earlier (green). Press Start printing to print the rest." }
+})
+PrinterCheck; Counts; Buttons
+if ($sentBefore.Count -gt 0) { $lblStatus.Text = "$($sentBefore.Count) file(s) were already sent earlier (green). Press Start printing to print the rest." }
+[void]$form.ShowDialog()
+`;
+}
+
+// fallback: the plain black-window version (if the print window cannot open on a computer)
+function prPrintBatSimple(files, room, date) {
     const L = [
         '@echo off', 'setlocal', 'cd /d "%~dp0"', 'title Minerva print set: ' + prBatSafe(room) + ' ' + prBatSafe(date),
         'set "S="',
@@ -4773,8 +4996,12 @@ function prZipReadme(files, room, date) {
         '  1. Right-click the ZIP -> Extract All.',
         '  2. Open the new folder and double-click PRINT-ALL.',
         '     (Windows may say "Windows protected your PC": click More info -> Run anyway.)',
-        '  It prints every file on the DEFAULT printer with the right paper size and sides, in order.',
-        '  Needs the free SumatraPDF installed once on the print computer (sumatrapdfreader.org).', '',
+        '  3. A window opens: pick the printer, load the paper, press "Start printing".',
+        '     Each file is sent in order with the right paper size and sides; a tick shows it was sent.',
+        '     Paper stuck or power cut? Open PRINT-ALL again: files already sent show "Sent earlier".',
+        '     Or press "Start from no. ..." and type the number of the first set that did not come out.',
+        '  Needs the free SumatraPDF installed once on the print computer (sumatrapdfreader.org).',
+        '  If the window does not open, double-click "PRINT-ALL (simple)" instead (prints on the default printer).', '',
         'BY HAND: open each file in order and print with the settings above.',
         '  Always "Actual size" / 100% (never "Fit"), or the OMR sheets cannot be read.', '',
         'Every sheet has "SHEET n / N" at the top (except OMR sheets): if paper jams, print again from the next sheet.',
@@ -4814,6 +5041,8 @@ async function prZipFinish(list, o) {
         files.push({ name, sheets, paper: x.paper, duplex: x.duplex, how: x.how });
     }
     z.file('PRINT-ALL.bat', prPrintBat(files, room.name, date));
+    z.file('print-set.ps1', '\uFEFF' + prPrintPs1(files, room.name, date).replace(/\r?\n/g, '\r\n'));    // BOM: Windows PowerShell reads it as UTF-8
+    z.file('PRINT-ALL (simple).bat', prPrintBatSimple(files, room.name, date));
     z.file('READ-ME.txt', prZipReadme(files, room.name, date));
     say('Making the ZIP…', 98);
     const blob = await z.generateAsync({ type: 'blob', compression: 'STORE' });      // PDFs are already packed
@@ -4832,7 +5061,7 @@ async function prZipFinish(list, o) {
             <span class="text-[12px] font-black text-slate-900">${i + 1}. ${prEsc(f.name.replace(/^\d+_/, '').replace(/_/g, ' ').replace(/\.pdf$/, ''))}</span>
             <span class="text-[11px] font-bold text-slate-500 shrink-0">${f.folder ? `📁 ${f.items.length} student files · ` : ''}${f.sheets} sheet(s)</span></div>`).join('')}</div>
         <div class="p-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50 text-xs font-bold text-indigo-900">
-            <b>To print:</b> right-click the ZIP → <b>Extract All</b> → open the folder → double-click <b>PRINT-ALL</b>. It sends every file to the default printer in order, each with its own paper size and sides. Question papers are a folder with <b>one file per student</b>, each printed as its own job, so each student's set comes out separate (turn on Offset / Staple in the printer preferences).
+            <b>To print:</b> right-click the ZIP → <b>Extract All</b> → open the folder → double-click <b>PRINT-ALL</b>. A window opens: pick the printer, press <b>Start printing</b>. It sends every file in order, each with its own paper size and sides, ticks off what was sent, and can pause or start again from any number. Question papers are a folder with <b>one file per student</b>, each printed as its own job, so each student's set comes out separate (turn on Offset / Staple in the printer preferences).
             First time only: install the free <b>SumatraPDF</b> on the print computer. Or open the files one by one and print them by hand (READ-ME has the settings).</div>
         ${notes.length ? `<div class="p-3 rounded-2xl bg-slate-50 text-[11px] font-semibold text-slate-600">${notes.map(prEsc).join('<br>')}<br>${prEsc(parts.join(' → '))}</div>` : ''}
         <div class="grid grid-cols-3 gap-2"><button type="button" id="pr-dl-z" class="${btn}">⬇ Download again</button>
