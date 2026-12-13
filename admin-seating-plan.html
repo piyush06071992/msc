@@ -4388,6 +4388,7 @@ async function runPrintRoom(kind, checked) {
                 if (omrRes.skippedOnline) notes.push(`${omrRes.skippedOnline} online-exam student(s): no OMR sheet.`);
                 if (!omrRes.sheets.length) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no OMR sheets are needed (marks are typed in the Evaluator). Change it in admin-exam → Exam Mapping → ⚙️ Paper settings if this is wrong.' : 'No OMR sheets to print for this room.');
                 omrBytes.sheets = omrRes.sheets.map(x => x && x.data || {});
+                omrBytes.seatIds = omrRes.sheets.map(x => (x && x.seatId) || '');
                 return MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`, from + 5 + span * d / t));   // saved as "one side"
             }
         };
@@ -4439,8 +4440,17 @@ async function runPrintRoom(kind, checked) {
             let omr = null;
             const omrPick = window.__prBundleOmr || 'named';
             if (omrPick === 'none') notes.push('No OMR sheets in this file (chosen).');
-            else try { omrBytes.sheets = null; omr = await PDFDocument.load(await omrBytes(6, 20)); }
+            else try { omrBytes.sheets = null; omrBytes.seatIds = null; omr = await PDFDocument.load(await omrBytes(6, 20)); }
             catch (e) { if (/written papers|No OMR sheets/i.test(e.message)) notes.push('No OMR sheets: ' + e.message); else throw e; }
+            // ZIP + OMR with names: each student's OMR sheet is printed right after their own paper (the A4 sheet
+            // also marks where the next student starts); plain / cloud OMR sheets stay one file
+            const ids = omrBytes.seatIds || [];
+            if (zip && omr && omrPick === 'named' && ids.length === omr.getPageCount() && ids.every(Boolean)) {
+                const bySeat = new Map(); ids.forEach((id, i) => { if (!bySeat.has(id)) bySeat.set(id, []); bySeat.get(id).push(i); });
+                zipParts.omr = { doc: omr, bySeat };
+                parts.push(`OMR ${omr.getPageCount()} sheet(s), each after the student's paper`);
+                omr = null;
+            }
             if (omr) {
                 await newPart('OMR sheets', { paper: 'A4', duplex: false, how: 'A4, ONE side, actual size', omr: true });
                 for (const i of omr.getPageIndices()) { const c = out.getPageCount(); await add(omr, [i]); const pg = out.getPage(out.getPageCount() - 1); if (!zip) blank(pg.getWidth(), pg.getHeight()); mark(omrLabel(i, omr.getPageCount()), c); omrFronts.add(c); }
@@ -4475,7 +4485,7 @@ async function runPrintRoom(kind, checked) {
                 await newPart(sz === 'A3' ? 'A3 booklets' : sz + ' papers', { paper: sz, duplex: true, how: sz + ', both sides' + (sz === 'A3' ? ', fold into booklets' : '') });
                 zipParts.cur.jobs = [];       // one print job per student: the printer keeps each student's set apart (offset / staple)
                 for (const [x, l] of list) { const c = out.getPageCount(); await add(qp, l); evenUp(c); mark(`${sz} · ${x.seatId === 'all' ? 'all seats' : seatTxt(x.seatId)}`, c);
-                    zipParts.cur.jobs.push({ label: x.seatId === 'all' ? 'all seats' : seatTxt(x.seatId), from: c + 1, to: out.getPageCount() }); }
+                    zipParts.cur.jobs.push({ seatId: x.seatId, label: x.seatId === 'all' ? 'all seats' : seatTxt(x.seatId), from: c + 1, to: out.getPageCount() }); }
                 parts.push(`${sz} ${out.getPageCount() / 2} sheet(s)`);
             }
             else for (const a3 of [false, true]) {
@@ -4485,7 +4495,7 @@ async function runPrintRoom(kind, checked) {
                 if (n) parts.push(a3 ? `A3 booklets ${n} sheet(s)` : `A4 papers ${n} sheet(s)`);
                 if (a3) sizes4.a3 = out.getPageCount() - at;
             }
-            if (zip) { await newPart(''); return prZipFinish(zipParts, { room, date, notes, parts, pv, say, isA3 }); }
+            if (zip) { await newPart(''); return prZipFinish(zipParts, { room, date, notes, parts, pv, say, isA3, omr: zipParts.omr }); }
             if (!out.getPageCount()) throw new Error('Nothing to print for this room.');
             out.getPages().forEach(pg => { if (!isA3(pg)) sizes4.a4++; });
             await prStampSheets(out, omrFronts, room.name, isA3);
@@ -4749,10 +4759,10 @@ function prPrintBat(files, room, date) {
                 `if errorlevel 1 echo    !! This file did not go to the printer. Print it by hand: ${prBatSafe(f.name)}`,
             ];
             // folder: one file per student, each its own print job, so each student's set comes out separate
-            return [`echo [${i + 1}/${files.length}] Folder ${prBatSafe(f.name)}: ${f.items.length} students, one print job each`,
+            return [`echo [${i + 1}/${files.length}] Folder ${prBatSafe(f.name)}: ${f.items.filter(t => !t.omr).length} students, one print job each${f.items.some(t => t.omr) ? ' (paper, then OMR)' : ''}`,
                 ...f.items.flatMap((j, k) => [
                     `echo    ${k + 1}/${f.items.length}  ${prBatSafe(j.label.replace(/ · /g, ' - '))}`,
-                    `"%S%" -print-to-default -print-settings "${set}" "${f.name}\\${j.fn}"`,
+                    `"%S%" -print-to-default -print-settings "paper=${j.paper || f.paper},${(j.duplex ?? f.duplex) ? 'duplexlong' : 'simplex'},noscale" "${f.name}\\${j.fn}"`,
                     `if errorlevel 1 echo    !! Not sent: ${prBatSafe(j.label.replace(/ · /g, ' - '))} - print by hand: ${f.name}\\${j.fn}`,
                 ])];
         }),
@@ -4764,11 +4774,12 @@ function prZipReadme(files, room, date) {
     return [
         `MINERVA PRINT SET - Room ${room} - ${date}`, '',
         'Print in this order (each file has its own paper size and sides):',
-        ...files.map((f, i) => `  ${i + 1}. ${f.name}${f.folder ? '  (FOLDER: one file per student)' : ''}   ->  ${f.how}  (${f.sheets} sheet(s))${f.folder ? `, ${f.items.length} students` : ''}`), '',
+        ...files.map((f, i) => `  ${i + 1}. ${f.name}${f.folder ? '  (FOLDER: one file per student)' : ''}   ->  ${f.how}  (${f.sheets} sheet(s))${f.folder ? `, ${f.items.filter(t => !t.omr).length} students` : ''}`), '',
         'Question papers are in a folder with ONE FILE PER STUDENT, in seat order (001, 002 ...).',
         'PRINT-ALL prints each student as its own print job, so each student\'s set comes out separate.',
         '  Tip: in the printer preferences turn on "Offset" (each job shifted) and, if you like, "Staple".',
-        '  To reprint one student: open the folder and print only that student\'s file.', '',
+        '  To reprint one student: open the folder and print only that student\'s file.',,
+        ...(files.some(f => f.folder && f.items.some(t => t.omr)) ? ['Each student\'s OMR sheet (A4) prints right after their paper: the smaller A4 sheet shows where the next student starts,', '  and every set comes out ready to hand out (paper + OMR).'] : []), '',
         'EASY WAY (one double-click):',
         '  1. Right-click the ZIP -> Extract All.',
         '  2. Open the new folder and double-click PRINT-ALL.',
@@ -4782,7 +4793,16 @@ function prZipReadme(files, room, date) {
     ].join('\r\n');
 }
 async function prZipFinish(list, o) {
-    const { room, date, notes, parts, pv, say, isA3 } = o;
+    const { room, date, notes, parts, pv, say, isA3, omr } = o;
+    const omrDone = new Set();
+    const omrFile = async (seatId) => {           // this student's OMR sheet(s): A4, one side
+        const idx = omr && omr.bySeat.get(seatId); if (!idx || omrDone.has(seatId)) return null;
+        omrDone.add(seatId);
+        const d = await PDFLib.PDFDocument.create();
+        (await d.copyPages(omr.doc, idx)).forEach(pg => d.addPage(pg));
+        MinervaPrintGuide.setPrefs(d, { duplex: false });
+        return { bytes: await d.save({ objectsPerTick: Infinity }), sheets: idx.length };
+    };
     if (!list.length) throw new Error('Nothing to print for this room.');
     say('Loading the ZIP maker…', 88);
     await prLoadZip();
@@ -4802,16 +4822,35 @@ async function prZipFinish(list, o) {
                 for (let p = j.from - 1; p < j.to; p++) idx.push(p);
                 (await d.copyPages(x.doc, idx)).forEach(pg => d.addPage(pg));
                 MinervaPrintGuide.setPrefs(d, { duplex: x.duplex });
-                const fn = `${String(k + 1).padStart(3, '0')}_${prBatSafe(j.label.replace(/ · /g, ' ')).replace(/ +/g, '_')}.pdf`;
+                const stem = `${String(k + 1).padStart(3, '0')}_${prBatSafe(j.label.replace(/ · /g, ' ')).replace(/ +/g, '_')}`;
+                const om = await omrFile(j.seatId);
+                const fn = om ? `${stem}_1_paper_${x.paper}.pdf` : `${stem}.pdf`;
                 z.file(`${base}/${fn}`, await d.save({ objectsPerTick: Infinity }));
-                items.push({ fn, label: j.label, sheets: Math.ceil(idx.length / 2) });
+                items.push({ fn, label: j.label, sheets: Math.ceil(idx.length / 2), paper: x.paper, duplex: x.duplex });
+                if (om) {
+                    const ofn = `${stem}_2_OMR_A4.pdf`;
+                    z.file(`${base}/${ofn}`, om.bytes);
+                    items.push({ fn: ofn, label: j.label + ' · OMR', sheets: om.sheets, paper: 'A4', duplex: false, omr: true });
+                }
             }
-            files.push({ name: base, folder: true, items, sheets, paper: x.paper, duplex: x.duplex, how: x.how });
+            files.push({ name: base, folder: true, items, sheets, paper: x.paper, duplex: x.duplex, how: x.how + (items.some(t => t.omr) ? '; each student\'s OMR (A4, one side) right after their paper' : '') });
             continue;
         }
         const name = base + '.pdf';
         z.file(name, await x.doc.save({ objectsPerTick: Infinity }));
         files.push({ name, sheets, paper: x.paper, duplex: x.duplex, how: x.how });
+    }
+    // OMR sheets of students that got no paper file above (should not happen): one file at the end
+    if (omr) {
+        const rest = [...omr.bySeat.keys()].filter(id => !omrDone.has(id));
+        if (rest.length) {
+            const d = await PDFLib.PDFDocument.create();
+            (await d.copyPages(omr.doc, rest.flatMap(id => omr.bySeat.get(id)))).forEach(pg => d.addPage(pg));
+            MinervaPrintGuide.setPrefs(d, { duplex: false });
+            const name = `${files.length + 1}_OMR_sheets_other_students_A4_one-side.pdf`;
+            z.file(name, await d.save({ objectsPerTick: Infinity }));
+            files.push({ name, sheets: d.getPageCount(), paper: 'A4', duplex: false, how: 'A4, ONE side, actual size' });
+        }
     }
     z.file('PRINT-ALL.bat', prPrintBat(files, room.name, date));
     z.file('READ-ME.txt', prZipReadme(files, room.name, date));
@@ -4830,7 +4869,7 @@ async function prZipFinish(list, o) {
     done.classList.remove('hidden');
     done.innerHTML = `<div class="grid gap-1.5">${files.map((f, i) => `<div class="flex items-center justify-between gap-2 p-2.5 rounded-xl border-2 border-slate-200">
             <span class="text-[12px] font-black text-slate-900">${i + 1}. ${prEsc(f.name.replace(/^\d+_/, '').replace(/_/g, ' ').replace(/\.pdf$/, ''))}</span>
-            <span class="text-[11px] font-bold text-slate-500 shrink-0">${f.folder ? `📁 ${f.items.length} student files · ` : ''}${f.sheets} sheet(s)</span></div>`).join('')}</div>
+            <span class="text-[11px] font-bold text-slate-500 shrink-0">${f.folder ? `📁 ${f.items.filter(t => !t.omr).length} students${f.items.some(t => t.omr) ? ' (paper + OMR)' : ''} · ` : ''}${f.sheets} sheet(s)</span></div>`).join('')}</div>
         <div class="p-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50 text-xs font-bold text-indigo-900">
             <b>To print:</b> right-click the ZIP → <b>Extract All</b> → open the folder → double-click <b>PRINT-ALL</b>. It sends every file to the default printer in order, each with its own paper size and sides. Question papers are a folder with <b>one file per student</b>, each printed as its own job, so each student's set comes out separate (turn on Offset / Staple in the printer preferences).
             First time only: install the free <b>SumatraPDF</b> on the print computer. Or open the files one by one and print them by hand (READ-ME has the settings).</div>
