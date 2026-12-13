@@ -1268,3 +1268,28 @@ exports.resultsCacheKey = onDocumentWritten(resultsForgetOpts("exam_answer_keys/
 exports.resultsCachePaperGroup = onDocumentWritten(resultsForgetOpts("admin_paper_groups/{id}"), async (event) => {
     await resultsForget([event.params.id]);
 });
+
+// ============================================================================
+// ACTIVITY LOG (functions/activity-log.js): who changed marks, answer keys or attendance, and when.
+// The sign-in comes from the database event itself (not from the page). Entries go to activity_log
+// (owners / sub admins read it in admin-activity-log.html; nobody writes it from a page).
+// Attendance: current-session collections of each branch. A new session's prefix is added here.
+// ============================================================================
+const { onDocumentWrittenWithAuthContext } = require("firebase-functions/v2/firestore");
+const activityLogSrv = require("./activity-log");
+let activityLog = null;
+const ACTIVITY_WATCH = [
+    ["marks", "omr_submissions"],
+    ["key", "exam_answer_keys"],
+    ["attendance", "attendance_records"],
+    ["attendance", "dharamshala_attendance_records"],
+];
+ACTIVITY_WATCH.forEach(([kind, coll]) => {
+    exports["activityLog_" + coll] = onDocumentWrittenWithAuthContext({
+        document: `${coll}/{docId}`, region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: false
+    }, async (event) => {
+        if (!activityLog) activityLog = activityLogSrv.createActivityLog({ admin });
+        try { await activityLog.record(kind, event); }
+        catch (e) { console.error("[activity-log]", coll, event.params.docId, e.message); }
+    });
+});
