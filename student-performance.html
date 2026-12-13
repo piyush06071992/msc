@@ -354,7 +354,7 @@
                 <div id="report-content" class="hidden">
                     <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
                         <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 text-center">
-                            <div class="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Exams Attended</div>
+                            <div class="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Rank</div>
                             <div id="ind-exams" class="text-xl font-black text-indigo-700">0</div>
                         </div>
                         <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 text-center">
@@ -703,29 +703,55 @@
             hubExamDocsP.catch(() => { hubExamDocsP = null; });
             return hubExamDocsP;
         }
-        // Answer keys: read once per visit and kept for 20 minutes (opening the page again or the score windows costs no reads)
-        const HUB_KEY_TTL = 20 * 60 * 1000;
-        const hubKeyMem = {};
-        function hubKeyGet(id) {
-            if (hubKeyMem[id] !== undefined) return hubKeyMem[id];
-            try { const c = JSON.parse(sessionStorage.getItem('hubKey:' + id) || 'null'); if (c && Date.now() - c.t < HUB_KEY_TTL) return (hubKeyMem[id] = c.d); } catch (e) {}
-            return undefined;
+        // ---------- PUBLISHED RESULTS ----------
+        // Marks come only from what the office published (Evaluator -> "Publish to students"): this page never
+        // reads answer keys or other students' answer sheets. Reads: 1 query for all my exams; the leaderboard
+        // and the question-wise report are read only when tapped.
+        function hubWho() {
+            return new Promise(res => {
+                const done = (u) => u ? u.getIdTokenResult().then(t => res(t.claims || {}), () => res({})) : res({});
+                try {
+                    const u = firebase.auth().currentUser;
+                    if (u) return done(u);
+                    const off = firebase.auth().onAuthStateChanged(x => { off(); done(x); });
+                } catch (e) { res({}); }
+            });
         }
-        function hubKeyPut(id, data) {
-            hubKeyMem[id] = data;
-            try { sessionStorage.setItem('hubKey:' + id, JSON.stringify({ t: Date.now(), d: data })); } catch (e) {}
+        let hubPubP = null;
+        function hubPublished() {
+            if (hubPubP) return hubPubP;
+            hubPubP = (async () => {
+                const c = await hubWho();
+                if (!c.coll || !c.sid) return [];
+                const sn = await db.collection('published_results').where('coll', '==', c.coll).where('sid', '==', c.sid).get();
+                const ms = (x) => x && x.toMillis ? x.toMillis() : 0;
+                // the same exam published twice (e.g. from two views): keep the newest
+                const best = {};
+                sn.docs.map(d => ({ id: d.id, ...d.data() })).forEach(p => {
+                    const k = (p.date || '') + '|' + (p.subjects || []).map(s => String(s).toUpperCase()).sort().join('+') + '|' + (p.examType || '');
+                    if (!best[k] || ms(p.publishedAt) > ms(best[k].publishedAt)) best[k] = p;
+                });
+                return Object.values(best).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+            })();
+            hubPubP.catch(() => { hubPubP = null; });
+            return hubPubP;
         }
-        // ids -> { id: data | null }, reading only the ones not kept yet, 10 per query
-        async function hubKeys(ids) {
-            const out = {}, need = [];
-            [...new Set(ids.filter(Boolean))].forEach(id => { const c = hubKeyGet(id); if (c !== undefined) out[id] = c; else need.push(id); });
-            for (let i = 0; i < need.length; i += 10) {
-                const chunk = need.slice(i, i + 10);
-                const snap = await db.collection("exam_answer_keys").where(firebase.firestore.FieldPath.documentId(), "in", chunk).get();
-                const got = {}; snap.forEach(d => got[d.id] = d.data());
-                chunk.forEach(id => { out[id] = got[id] || null; hubKeyPut(id, out[id]); });
-            }
+        const hubPubById = (id) => hubPublished().then(list => list.find(p => p.id === id) || null);
+        // a published result -> the marks per subject shown everywhere on this page
+        function hubPubSubjects(p) {
+            const out = {};
+            Object.entries(p.subjectScores || {}).forEach(([sub, v]) => {
+                const max = Number((p.subjectMax || {})[sub]);
+                if (typeof v !== 'number' || !(max > 0)) return;      // '—' (not my optional subject), N/A (exempt)
+                const bd = (p.subjectBreakdown || {})[sub];
+                out[String(sub).toUpperCase()] = { obt: v, max, ...(bd ? { attempted: bd.attempted ?? '—', correct: bd.correct ?? '—', wrong: bd.incorrect ?? '—' } : {}) };
+            });
             return out;
+        }
+        // best rank to show: the whole paper (all sections together) first, then the section
+        function hubPubRanks(p) {
+            const r = p.ranks || {};
+            return Object.keys(r).sort((a, b) => (b === 'ALL') - (a === 'ALL')).map(k => ({ scope: k, ...r[k] })).filter(x => x && x.board);
         }
         // ---------- MY SUBJECTS ON AN EXAM DAY ----------
         // A section's schedule lists every subject of the day, also the optional subjects (IT, Physical Education ...)
@@ -798,49 +824,6 @@
             return out;
         }
 
-        // one exam's papers + answer sheets: read once, then reused by My Score and Leaderboard
-        const hubExamDayMem = {};
-        async function hubExamDay(date, adminGroupId, sectionKeys) {
-            const memKey = date + '|' + adminGroupId;
-            if (hubExamDayMem[memKey]) return hubExamDayMem[memKey];
-            const prefix = spPrefix(activeCenter);
-            const schSnap = await db.collection(prefix + "exam_schedules").where("date", "==", date).get();
-            let validGroupIds = [];
-            schSnap.forEach(doc => {
-                const d = doc.data();
-                const sKey = `${activeCenter}|${d.className}|${d.section}`.toUpperCase();
-                if (sectionKeys.includes(sKey) || doc.id === adminGroupId) validGroupIds.push(doc.id);
-            });
-            validGroupIds = [...new Set(validGroupIds)];
-            if (validGroupIds.length === 0) validGroupIds.push(adminGroupId);
-            const allSubmissions = [];
-            const keysCache = {};
-            const km = await hubKeys(validGroupIds);
-            Object.entries(km).forEach(([id, d]) => { if (d) keysCache[id] = d; });
-            for (let i = 0; i < validGroupIds.length; i += 10) {
-                const subSnap = await db.collection("omr_submissions").where("groupId", "in", validGroupIds.slice(i, i + 10)).get();
-                subSnap.forEach(d => allSubmissions.push(d.data()));
-            }
-            // series B / C / D keys: from the kept ones when possible
-            const sIds = [...new Set(allSubmissions.filter(x => x && x.groupId && ExamScore.seriesKeyId(x.groupId, x.series) !== x.groupId).map(x => ExamScore.seriesKeyId(x.groupId, x.series)))];
-            if (sIds.length) { const sm = await hubKeys(sIds); Object.entries(sm).forEach(([id, d]) => { keysCache[id] = d || null; }); }
-            await ExamScore.loadSeriesKeys(db, allSubmissions, keysCache);
-            return (hubExamDayMem[memKey] = { validGroupIds, allSubmissions, keysCache });
-        }
-        // a typed mark that is not a number (ABSENT, blank) is not added to the total
-        const hubMarkNum = (v) => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);
-
-        // students of a few classes only (not the whole branch list)
-        async function hubStudentsOf(classes) {
-            const list = [...new Set([...classes].filter(Boolean))];
-            try {
-                const snaps = await Promise.all(list.map(c => db.collection(spPrefix(activeCenter) + "students").where("className", "==", c).get()));
-                const docs = snaps.flatMap(sn => sn.docs);
-                if (docs.length) return hubDocs(docs);
-            } catch (e) { console.warn('students by class', e); }
-            return db.collection(spPrefix(activeCenter) + "students").get();    // fallback: old way
-        }
-
         // --- PAST EXAMS (kept for old links / buttons) ---
         function togglePastExamView() { showHubSection('past'); }
 
@@ -852,10 +835,9 @@
             if (!chartCont) return;
 
             try {
-                const roll = String(activeStudent.rollNo || '').trim().toUpperCase();
-                const subSnap = await db.collection("omr_submissions").where("rollNo", "==", roll).get();
-                
-                if (subSnap.empty) {
+                const pubs = await hubPublished();
+
+                if (!pubs.length) {
                     chartCont.innerHTML = hubEmptyHtml();
                     strongestEl.innerText = "No results yet";
                     weakestEl.innerText = "No results yet";
@@ -863,151 +845,27 @@
                     return;
                 }
 
-               let resultsData = [];
+                let resultsData = [];
                 let subjectSet = new Set();
                 let subjectTotals = {};
                 let subjectCounts = {};
 
-                const shared = await hubExamDocs().catch(() => ({ schById: {} }));
-                const keyMap = await hubKeys(subSnap.docs.filter(d => !d.data().isCancelled).map(d => ExamScore.seriesKeyId(d.data().groupId, d.data().series)));
-                const promises = subSnap.docs.map(async (doc) => {
-                    const subData = doc.data();
-                    const gId = subData.groupId;
-                    const prefix = spPrefix(activeCenter);
-                    // schedule: already read with the student's schedules; read alone only when it is not there
-                    const gDoc = shared.schById[gId] || await db.collection(prefix + "exam_schedules").doc(gId).get().catch(() => null);
-                    const kd = keyMap[ExamScore.seriesKeyId(gId, subData.series)];     // the student's series
-                    const kDoc = kd ? { exists: true, data: () => kd } : null;
-
-                    let examDate = "Unknown Date";
-                    let examType = "EXAM";
-                    let examTitle = "Assessment";
-
-                    if (gDoc && gDoc.exists) {
-                        const gd = gDoc.data();
-                        examDate = gd.date || "Unknown Date";
-                        examType = gd.type || "EXAM";
-                        examTitle = gd.title || gd.tag || `${gd.className} Assessment`;
-                    }
-
-                    if (subData.isCancelled) {
-                        resultsData.push({
-                            date: examDate,
-                            type: examType,
-                            title: examTitle,
-                            isCancelled: true,
-                            cancelReason: subData.cancelReason || "Cancelled by Admin",
-                            obt: 0,
-                            max: 0,
-                            overall: 0,
-                            subScores: {},
-                            subRawScores: {}
-                        });
+                pubs.forEach(p => {
+                    const base = { date: p.date || "Unknown Date", type: p.examType || "EXAM", title: p.title || "Assessment" };
+                    if (p.isCancelled) {
+                        resultsData.push({ ...base, isCancelled: true, cancelReason: p.cancelReason || "Cancelled by Admin", obt: 0, max: 0, overall: 0, subScores: {}, subRawScores: {} });
                         return;
                     }
-
-                    let kData = kDoc && kDoc.exists ? kDoc.data() : { answers: {}, structure: [], bonusConfig: {}, directMaxMarks: {} };
-                    const structure = kData.structure || [];
-                    const directMaxMarks = kData.directMaxMarks || {};
-                    let totalMax = 0;
-                    let totalObtained = 0;
-                    let subScores = {};
-                    let subRawScores = {};
-
-                    if (subData.isDirectImport) {
-                        const scores = subData.directScores || {};
-                        Object.keys(scores).forEach(sub => {
-                            const upperSub = sub.toUpperCase();
-                            const sMax = directMaxMarks[sub] || 100;
-                            const score = scores[sub];
-
-                            if (score === "ABSENT") {
-                                subRawScores[upperSub] = { obt: 'ABSENT', max: Number(sMax), isAbsent: true };
-                            } else {
-                                totalMax += sMax;
-                                totalObtained += Number(score);
-                                const pct = (Number(score) / sMax) * 100;
-                                subScores[upperSub] = pct;
-                                subRawScores[upperSub] = { obt: Number(score), max: Number(sMax) };
-                                // Attempted / Correct / Wrong typed in the Excel import (older imports have none)
-                                const dsm = subData.directStats || {};
-                                const ds = dsm[sub] || dsm[upperSub] || Object.entries(dsm).find(([k]) => String(k).toUpperCase() === upperSub)?.[1];
-                                if (ds) Object.assign(subRawScores[upperSub], { attempted: ds.attempted ?? '—', correct: ds.correct ?? '—', wrong: ds.wrong ?? '—' });
-                                subjectSet.add(upperSub);
-                                
-                                subjectTotals[upperSub] = (subjectTotals[upperSub] || 0) + pct;
-                                subjectCounts[upperSub] = (subjectCounts[upperSub] || 0) + 1;
-                            }
-                        });
-                    } else {
-                        const answers = kData.answers || {};
-                        const bonuses = kData.bonusConfig || {};
-                        const responses = subData.responses || {};
-                        const __ovr = subData.marksOverride || {};
-                        const __cm = window.ExamScore ? ExamScore.choiceMap(kData, responses, __ovr) : null;   // choice questions
-
-                        let currentStructure = structure;
-                        if (currentStructure.length === 0 && Object.keys(directMaxMarks).length > 0) {
-                            currentStructure = Object.keys(directMaxMarks).map(s => ({ subject: s, isDirect: true, maxMarks: directMaxMarks[s] }));
-                        }
-
-                        const perSub = {};   // a subject can have several ranges (MCQ + numeric): add them up first
-                        currentStructure.forEach(sec => {
-                            const upperSub = (sec.subject || "UNKNOWN").toUpperCase();
-                            let secScore = 0; let secMax = 0, att = 0, cor = 0, wr = 0;
-                            for (let q = sec.start; q <= sec.end; q++) {
-                                const pos = sec.correctMarks !== undefined ? sec.correctMarks : 4;
-                                const neg = sec.wrongMarks !== undefined ? sec.wrongMarks : -1;
-                                const unatt = sec.unattemptedMarks !== undefined ? sec.unattemptedMarks : 0;
-                                secMax += pos;
-
-                                const isAttempted = (responses[q] !== undefined && responses[q] !== null && String(responses[q]).trim() !== "");
-                                const isCorrect = isAttempted && (String(responses[q]).trim() === String(answers[q]).trim());
-                                const bRule = bonuses[q] || 'NONE';
-                                if (bRule === 'DROP') { secMax -= pos; continue; }                       // question removed from the paper
-                                if (isAttempted) { att++; if (isCorrect) cor++; else wr++; }
-                                if (__cm && __cm[q]) { if (!__cm[q].count) { secMax -= pos; continue; } if (__cm[q].mark !== undefined) { secScore += __cm[q].mark; continue; } }   // choice questions
-                                const __o = __ovr[q];
-                                if (__o !== undefined && __o !== null && String(__o).trim() !== '' && !isNaN(Number(__o))) { secScore += Number(__o); continue; }   // marks set by hand
-
-                                if (bRule === 'ALL') secScore += pos;
-                                else if (bRule === 'ATTEMPTED') { if (isAttempted) secScore += pos; else secScore += unatt; }
-                                else { if (!isAttempted) secScore += unatt; else if (isCorrect) secScore += pos; else secScore += neg; }
-                            }
-                            totalMax += secMax;
-                            totalObtained += secScore;
-                            const ps = perSub[upperSub] || (perSub[upperSub] = { obt: 0, max: 0, attempted: 0, correct: 0, wrong: 0 });
-                            ps.obt += secScore; ps.max += secMax; ps.attempted += att; ps.correct += cor; ps.wrong += wr;
-                        });
-                        Object.keys(perSub).forEach(upperSub => {
-                            const ps = perSub[upperSub];
-                            if (ps.max > 0) {
-                                const pct = (ps.obt / ps.max) * 100;
-                                subScores[upperSub] = pct;
-                                subRawScores[upperSub] = { obt: ps.obt, max: ps.max, attempted: ps.attempted, correct: ps.correct, wrong: ps.wrong };
-                                subjectSet.add(upperSub);
-                                
-                                subjectTotals[upperSub] = (subjectTotals[upperSub] || 0) + pct;
-                                subjectCounts[upperSub] = (subjectCounts[upperSub] || 0) + 1;
-                            }
-                        });
-                    }
-
-                    if (totalMax > 0) {
-                        resultsData.push({
-                            date: examDate,
-                            type: examType,
-                            title: examTitle,
-                            obt: totalObtained,
-                            max: totalMax,
-                            overall: (totalObtained / totalMax) * 100,
-                            subScores: subScores,
-                            subRawScores: subRawScores
-                        });
-                    }
+                    const subRawScores = hubPubSubjects(p), subScores = {};
+                    Object.entries(subRawScores).forEach(([sub, x]) => {
+                        const pct = (x.obt / x.max) * 100;
+                        subScores[sub] = pct;
+                        subjectSet.add(sub);
+                        subjectTotals[sub] = (subjectTotals[sub] || 0) + pct;
+                        subjectCounts[sub] = (subjectCounts[sub] || 0) + 1;
+                    });
+                    if (Number(p.max) > 0) resultsData.push({ ...base, obt: Number(p.total) || 0, max: Number(p.max), overall: ((Number(p.total) || 0) / Number(p.max)) * 100, subScores, subRawScores });
                 });
-
-                await Promise.all(promises);
 
                 if (resultsData.length === 0) {
                     chartCont.innerHTML = hubEmptyHtml();
@@ -1666,274 +1524,99 @@ function startExam(examDate, examType) {
         // --- PAST EXAMS & SCORECARDS ---
         async function fetchPastExams() {
             const listCont = document.getElementById('past-exams-list');
-            const offset = (new Date()).getTimezoneOffset() * 60000;
-            const todayIso = (new Date(Date.now() - offset)).toISOString().split('T')[0];
-
-          try {
-                // Fetch past schedules for Primary Section AND all Additional Sections
-                let targetSections = [activeStudent.section];
-                if (activeStudent.additionalSections && activeStudent.additionalSections.length > 0) {
-                    targetSections = targetSections.concat(activeStudent.additionalSections);
-                }
-
-                const { pg: pgSnap, sch: schSnap } = await hubExamDocs();
-
-                let pastExamsMap = {};
-                
-                // Build an array of valid target section keys to match against admin paper groups
-                const targetSecKeys = targetSections.map(s => `${activeCenter}|${activeStudent.className}|${s}`.toUpperCase());
-
-              pgSnap.forEach(doc => {
-                    const data = doc.data();
-                    if (data.date < todayIso && !data.superseded) {
-                        const matchesSec = (data.sectionKeys || []).some(k => targetSecKeys.includes(k.trim().toUpperCase())) ||
-                                           (String(data.className || '').toUpperCase() === activeStudent.className.toUpperCase() && 
-                                            (data.sections || []).some(s => targetSections.map(ts => ts.toUpperCase()).includes(String(s).toUpperCase())));
-                        if (matchesSec) {
-                            pastExamsMap[data.date + '_' + (data.subjects || []).sort().join('_')] = { id: doc.id, ...data };
-                        }
-                    }
-                });
-
-                schSnap.forEach(doc => {
-                    const data = doc.data();
-                    if (data.date < todayIso && !data.superseded) {
-                        const mapKey = data.date + '_' + (data.subjects || []).sort().join('_');
-                        if (!pastExamsMap[mapKey]) {
-                            pastExamsMap[mapKey] = { id: doc.id, ...data, examType: data.type || 'EXAM' };
-                        }
-                    }
-                });
-
-                let pastExams = Object.values(pastExamsMap);
-
-                if (pastExams.length === 0) {
-                    listCont.innerHTML = `<div class="col-span-full text-center py-10"><p class="text-slate-400 font-bold uppercase tracking-widest text-xs">No evaluated past exams found.</p></div>`;
+            try {
+                const pubs = await hubPublished();
+                if (pubs.length === 0) {
+                    listCont.innerHTML = `<div class="col-span-full text-center py-10"><p class="text-slate-400 font-bold uppercase tracking-widest text-xs">No results published yet.</p></div>`;
                     return;
                 }
-
-                pastExams.sort((a,b) => b.date.localeCompare(a.date));
-
-                let html = "";
-                pastExams.forEach(exam => {
-                    const prettyDate = new Date(exam.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-                    const subs = Array.from(exam.subjects || []).join(' + ');
-
-                    html += `
+                listCont.innerHTML = pubs.map(p => {
+                    const prettyDate = p.date ? new Date(p.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+                    const rk = hubPubRanks(p)[0];
+                    const id = hubEsc(p.id);
+                    return `
                         <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between hover:shadow-md transition-all">
                             <div class="flex justify-between items-start mb-4">
                                 <div>
-                                    <span class="bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-md mb-2 inline-block">${exam.examType || 'EXAM'}</span>
-                                    <h4 class="font-black text-slate-800 uppercase text-sm tracking-tight">${subs}</h4>
+                                    <span class="bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-md mb-2 inline-block">${hubEsc(p.examType || 'EXAM')}</span>
+                                    <h4 class="font-black text-slate-800 uppercase text-sm tracking-tight">${hubEsc((p.subjects || []).join(' + ') || p.title || '')}</h4>
+                                    <div class="text-xs font-bold text-slate-500 mt-1">${p.isCancelled ? 'Cancelled' : `${hubEsc(p.total)} / ${hubEsc(p.max)}${rk ? ` · Rank #${hubEsc(rk.rank)} of ${hubEsc(rk.outOf)}` : ''}`}</div>
                                 </div>
                                 <span class="text-[10px] font-bold text-slate-400 uppercase tracking-widest bg-slate-50 px-2 py-1 rounded border border-slate-100">${prettyDate}</span>
                             </div>
                             <div class="grid grid-cols-2 gap-2">
-                                <button onclick="generateStudentScorecard('${exam.date}', '${exam.id}')" class="bg-slate-900 hover:bg-slate-800 text-white py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-colors shadow-sm flex items-center justify-center gap-1.5">
+                                <button onclick="generateStudentScorecard('${id}')" class="bg-slate-900 hover:bg-slate-800 text-white py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-colors shadow-sm flex items-center justify-center gap-2">
                                     📊 My Score
                                 </button>
-                                <button onclick="openSectionLeaderboard('${exam.date}', '${exam.id}')" class="bg-indigo-600 hover:bg-indigo-500 text-white py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-colors shadow-sm flex items-center justify-center gap-1.5">
+                                ${rk ? `<button onclick="openSectionLeaderboard('${id}')" class="bg-indigo-600 hover:bg-indigo-500 text-white py-3 rounded-xl text-xs font-black uppercase tracking-widest transition-colors shadow-sm flex items-center justify-center gap-2">
                                     🏆 Leaderboard
-                                </button>
+                                </button>` : '<span></span>'}
                             </div>
-                        </div>
-                    `;
-                });
-
-                listCont.innerHTML = html;
-
+                        </div>`;
+                }).join('');
             } catch (e) {
                 console.error("Error fetching past exams:", e);
                 listCont.innerHTML = `<div class="col-span-full text-center py-10 text-rose-500 font-bold uppercase tracking-widest text-xs">Error loading results.</div>`;
             }
         }
 
-        async function generateStudentScorecard(date, adminGroupId) {
+        // my result of one exam: already read with the list (no new read)
+        async function generateStudentScorecard(pubId) {
             const modal = document.getElementById('ind-report-modal');
             const loader = document.getElementById('report-loader');
             const content = document.getElementById('report-content');
-            
             modal.classList.replace('hidden', 'flex');
             loader.classList.remove('hidden');
             content.classList.add('hidden');
             document.getElementById('ind-name').innerText = "Loading...";
-            document.getElementById('ind-meta').innerText = "Retrieving results data...";
-
+            document.getElementById('ind-meta').innerText = "";
             try {
-                const prefix = spPrefix(activeCenter);
+                const p = await hubPubById(pubId);
+                if (!p) { alert("This result is not published."); modal.classList.replace('flex', 'hidden'); return; }
+                if (p.isCancelled) { alert("This result was cancelled: " + (p.cancelReason || "by the office")); modal.classList.replace('flex', 'hidden'); return; }
+                const ranks = hubPubRanks(p);
+                const rankTxt = ranks.map(r => `${r.label || (r.scope === 'ALL' ? 'Paper' : 'Section')} rank #${r.rank} of ${r.outOf}`).join(' | ');
+                document.getElementById('ind-name').innerText = (activeStudent.name || p.name || '') + (ranks.some(r => r.rank <= 3) ? ' ⭐' : '');
+                document.getElementById('ind-meta').innerText = `#${p.rollNo} | Class ${p.className} | Sec ${p.section} | ${p.date || ''}${rankTxt ? ' | ' + rankTxt : ''}`;
+                document.getElementById('ind-exams').innerText = ranks.length ? '#' + ranks[0].rank : '—';
+                document.getElementById('ind-max').innerText = p.max;
+                document.getElementById('ind-obt').innerText = p.total;
+                document.getElementById('ind-pct').innerText = `${p.pct}%`;
 
-                const pgDoc = await db.collection("admin_paper_groups").doc(adminGroupId).get();
-                let sectionKeys = [];
-                if (pgDoc.exists) {
-                    sectionKeys = pgDoc.data().sectionKeys || [];
-                }
-                if (sectionKeys.length === 0) {
-                    sectionKeys.push(`${activeCenter}|${activeStudent.className}|${activeStudent.section}`.toUpperCase());
-                }
-
-                const { validGroupIds, allSubmissions, keysCache } = await hubExamDay(date, adminGroupId, sectionKeys);
-
-                let targetClasses = new Set();
-                let targetSections = new Set();
-                sectionKeys.forEach(sk => {
-                    const parts = sk.split('|');
-                    if (parts.length >= 3) {
-                        targetClasses.add(parts[1].toUpperCase());
-                        targetSections.add(parts[2].toUpperCase());
-                    }
-                });
-
-                const stuSnap = await hubStudentsOf([...new Set(sectionKeys.map(sk => String(sk).split('|')[1]).filter(Boolean).flatMap(c => [c, c.toUpperCase()]).concat([activeStudent.className]))].slice(0, 10));
-                let studentsMap = {};
-                stuSnap.forEach(doc => {
-                    const s = doc.data();
-                    const cNorm = String(s.className || '').trim().toUpperCase();
-                    const sNorm = String(s.section || '').trim().toUpperCase();
-                    if (s.admissionStatus !== 'PENDING' && targetClasses.has(cNorm) && targetSections.has(sNorm)) {
-                        if (s.isActive === false && s.statusChangeDate && date > s.statusChangeDate) return;
-                        studentsMap[String(s.rollNo).toUpperCase()] = {
-                            id: doc.id,
-                            rollNo: String(s.rollNo).toUpperCase(),
-                            name: s.name,
-                            className: s.className,
-                            section: s.section,
-                            subjects: {}, totalObt: 0, totalMax: 0, examsAttended: 0, hasSubmission: false
-                        };
-                    }
-                });
-
-                allSubmissions.forEach(sub => {
-                    const roll = String(sub.rollNo).toUpperCase();
-                    if (!studentsMap[roll]) return;
-
-                    studentsMap[roll].hasSubmission = true;
-                    const gId = sub.groupId;
-                    const keyMeta = ExamScore.keyFor(keysCache, gId, sub) || { answers, structure, bonusConfig: bonuses };
-                    const isDirect = sub.isDirectImport === true;
-                    
-                    let examTotalObt = 0; let examTotalMax = 0;
-                    let subjectScores = {};
-
-                  if (isDirect) {
-                        const directMax = keyMeta.directMaxMarks || directMaxMarks || {};
-                        Object.entries(sub.directScores || {}).forEach(([subj, raw]) => {
-                            const upperSub = subj.toUpperCase();
-                            const max = directMax[subj] || 100;
-                            const score = hubMarkNum(raw);
-                            if (score === null) return;     // ABSENT / blank: not counted
-                            subjectScores[upperSub] = score;
-                            studentsMap[roll].subjects[upperSub] = { obt: score, max: max };
-                            examTotalObt += score; examTotalMax += max;
-                        });
-                    } else {
-                        const ans = keyMeta.answers || answers;
-                        const bons = keyMeta.bonusConfig || bonuses;
-                        const struct = keyMeta.structure || structure;
-                        const responses = sub.responses || {};
-
-                        struct.forEach(st => {
-                            const upperSub = (st.subject || "UNKNOWN").toUpperCase();
-                            let secScore = 0; let secMax = 0;
-                            for (let q = st.start; q <= st.end; q++) {
-                                const pos = st.correctMarks !== undefined ? st.correctMarks : 4;
-                                const neg = st.wrongMarks !== undefined ? st.wrongMarks : -1;
-                                const unatt = st.unattemptedMarks !== undefined ? st.unattemptedMarks : 0;
-                                secMax += pos;
-
-                                const isAttempted = (responses[q] !== undefined && responses[q] !== "");
-                                const isCorrect = isAttempted && (String(responses[q]).trim() === String(ans[q]).trim());
-                                const bRule = bons[q] || 'NONE';
-
-                                if (bRule === 'ALL') secScore += pos;
-                                else if (bRule === 'ATTEMPTED') { if(isAttempted) secScore += pos; else secScore += unatt; }
-                                else { if(!isAttempted) secScore += unatt; else if(isCorrect) secScore += pos; else secScore += neg; }
-                            }
-                            subjectScores[upperSub] = (subjectScores[upperSub] || 0) + secScore;
-                            
-                            if (!studentsMap[roll].subjects[upperSub]) {
-                                studentsMap[roll].subjects[upperSub] = { obt: 0, max: 0 };
-                            }
-                            studentsMap[roll].subjects[upperSub].obt += secScore;
-                            studentsMap[roll].subjects[upperSub].max += secMax;
-
-                            examTotalObt += secScore; examTotalMax += secMax;
-                        });
-                    }
-
-                 if (examTotalMax > 0) {
-                        studentsMap[roll].totalObt += examTotalObt;
-                        studentsMap[roll].totalMax += examTotalMax;
-                        studentsMap[roll].examsAttended++;
-                        studentsMap[roll].totalScore = studentsMap[roll].totalObt;
-                        studentsMap[roll].maxMarks = studentsMap[roll].totalMax;
-                    }
-                });
-
-                let reportCardData = Object.values(studentsMap).map(s => {
-                    s.percentage = s.totalMax > 0 ? ((s.totalObt / s.totalMax) * 100).toFixed(2) : 0;
-                    return s;
-                });
-                reportCardData.forEach(s => { if (!(s.totalMax > 0)) s.hasSubmission = false; });
-                reportCardData = reportCardData.filter(s => s.hasSubmission);
-                reportCardData.sort((a, b) => b.totalObt - a.totalObt);
-                let currentRank = 1; let previousScore = null;
-                reportCardData.forEach(s => {
-                    if (previousScore !== null && s.totalObt < previousScore) currentRank++;
-                    s.rank = currentRank;
-                    s.isTop3 = s.rank <= 3;
-                    previousScore = s.totalObt;
-                });
-
-                const myData = reportCardData.find(s => s.rollNo === String(activeStudent.rollNo).toUpperCase());
-                
-                if (!myData || !myData.hasSubmission) {
-                    alert("Results are pending or you were marked absent for this exam.");
-                    modal.classList.replace('flex', 'hidden');
-                    return;
-                }
-
-                document.getElementById('ind-name').innerText = myData.name + (myData.isTop3 ? ' ⭐' : '');
-                document.getElementById('ind-meta').innerText = `#${myData.rollNo} | Class ${activeStudent.className} | Sec ${activeStudent.section} | Section Rank: #${myData.rank}`;
-                document.getElementById('ind-exams').innerText = myData.examsAttended;
-                document.getElementById('ind-max').innerText = myData.totalMax;
-                document.getElementById('ind-obt').innerText = myData.totalObt;
-                document.getElementById('ind-pct').innerText = `${myData.percentage}%`;
-
-                let subHtml = Object.keys(myData.subjects).sort().map(sub => {
-                    const sd = myData.subjects[sub];
+                const subs = hubPubSubjects(p);
+                let subHtml = Object.keys(subs).sort().map(sub => {
+                    const sd = subs[sub];
                     const pct = sd.max > 0 ? ((sd.obt / sd.max) * 100).toFixed(1) : 0;
-                    let colorClass = pct >= 75 ? 'text-emerald-600' : (pct >= 50 ? 'text-amber-500' : 'text-rose-600');
-                    let bgClass = pct >= 75 ? 'bg-emerald-50 border-emerald-200' : (pct >= 50 ? 'bg-amber-50 border-amber-200' : 'bg-rose-50 border-rose-200');
-
+                    const colorClass = pct >= 75 ? 'text-emerald-600' : (pct >= 50 ? 'text-amber-500' : 'text-rose-600');
+                    const bgClass = pct >= 75 ? 'bg-emerald-50 border-emerald-200' : (pct >= 50 ? 'bg-amber-50 border-amber-200' : 'bg-rose-50 border-rose-200');
+                    const acw = sd.attempted !== undefined ? `<div class="px-4 pb-3 text-[11px] font-bold text-slate-500">Attempted ${hubEsc(sd.attempted)} · Correct ${hubEsc(sd.correct)} · Wrong ${hubEsc(sd.wrong)}</div>` : '';
                     return `
                         <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
                             <div class="bg-slate-100 px-4 py-2 border-b border-slate-200 font-black text-slate-700 uppercase tracking-widest text-xs flex justify-between items-center">
-                                <div>${sub}</div>
+                                <div>${hubEsc(sub)}</div>
                                 <span class="text-[10px] bg-white px-2 py-0.5 rounded border border-slate-200 shadow-sm">${pct}%</span>
                             </div>
                             <div class="p-4 flex justify-between items-center bg-white flex-1">
                                 <div class="flex flex-col">
                                     <span class="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">Marks Obtained</span>
-                                    <span class="text-xl font-black ${colorClass}">${sd.obt}</span>
+                                    <span class="text-xl font-black ${colorClass}">${hubEsc(sd.obt)}</span>
                                 </div>
                                 <div class="h-8 w-px bg-slate-200 mx-2"></div>
                                 <div class="flex flex-col items-end">
                                     <span class="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">Maximum</span>
-                                    <span class="text-xl font-black text-slate-800">${sd.max}</span>
+                                    <span class="text-xl font-black text-slate-800">${hubEsc(sd.max)}</span>
                                 </div>
                             </div>
+                            ${acw}
                             <div class="${bgClass} h-1.5 w-full">
                                 <div class="h-full bg-current opacity-50" style="width: ${pct}%"></div>
                             </div>
-                        </div>
-                    `;
+                        </div>`;
                 }).join('');
-
+                if (p.hasDetails) subHtml += `<div class="col-span-full" id="ind-details"><button onclick="hubShowDetails('${hubEsc(p.id)}')" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-3 rounded-xl text-sm font-black transition-colors">🧾 Question-wise report & my OMR sheet</button></div>`;
                 document.getElementById('ind-subject-breakdown').innerHTML = subHtml;
-
                 loader.classList.add('hidden');
                 content.classList.remove('hidden');
-
             } catch (e) {
                 console.error(e);
                 alert("Failed to load scorecard: " + e.message);
@@ -1941,198 +1624,67 @@ function startExam(examDate, examType) {
             }
         }
 
+        // question-wise report + my own OMR picture: read only when tapped (1 read)
+        const HUB_ST = { right: ['✓', 'text-emerald-700'], wrong: ['✗', 'text-rose-600'], doubt: ['✗ unclear', 'text-rose-600'], blank: ['—', 'text-slate-400'], bonus: ['★ bonus', 'text-amber-600'], drop: ['dropped', 'text-slate-400'], manual: ['✎ marks set', 'text-indigo-600'], notcounted: ['not counted', 'text-slate-400'] };
+        async function hubShowDetails(pubId) {
+            const box = document.getElementById('ind-details');
+            if (!box) return;
+            box.innerHTML = '<div class="text-center py-6"><span class="loader border-t-indigo-600"></span></div>';
+            try {
+                const d = await db.collection('published_details').doc(pubId).get();
+                if (!d.exists) { box.innerHTML = '<div class="text-sm font-bold text-slate-500 py-4 text-center">Question-wise report is not published for this exam.</div>'; return; }
+                const x = d.data(), rows = x.rows || [];
+                const hasKey = rows.some(r => r.k !== undefined);
+                const pic = x.scanUrl ? `<div class="mb-4"><div class="font-black text-slate-800 uppercase tracking-widest text-xs mb-2">My OMR sheet</div><img src="${hubEsc(x.scanUrl)}" alt="My OMR sheet" class="w-full max-w-xl mx-auto border rounded-lg" onerror="this.outerHTML='<div class=&quot;text-sm font-bold text-slate-400&quot;>Picture no longer kept (pictures are kept 7 days).</div>'"></div>` : '';
+                const tbl = rows.length ? `<div class="font-black text-slate-800 uppercase tracking-widest text-xs mb-2">Question-wise report</div>
+                    <div class="bg-white rounded-2xl border border-slate-200 overflow-x-auto"><table class="w-full text-sm">
+                    <thead class="bg-slate-100 text-[10px] uppercase font-black text-slate-600"><tr><th class="p-2">Q</th><th class="p-2 text-left">Subject</th><th class="p-2">My answer</th>${hasKey ? '<th class="p-2">Correct</th>' : ''}<th class="p-2">Result</th><th class="p-2">Marks</th></tr></thead>
+                    <tbody class="divide-y divide-slate-100 font-bold">${rows.map(r => { const s = HUB_ST[r.st] || [r.st || '', 'text-slate-500'];
+                        return `<tr><td class="p-2 text-center font-mono">${hubEsc(r.q)}</td><td class="p-2 text-xs">${hubEsc(r.s)}</td><td class="p-2 text-center font-mono">${hubEsc(r.r === '' ? '—' : r.r)}</td>${hasKey ? `<td class="p-2 text-center font-mono">${hubEsc(r.k)}</td>` : ''}<td class="p-2 text-center ${s[1]}">${hubEsc(s[0])}</td><td class="p-2 text-center font-mono">${hubEsc(r.m)}</td></tr>`; }).join('')}</tbody></table></div>` : '';
+                box.innerHTML = pic + tbl || '<div class="text-sm font-bold text-slate-500 py-4 text-center">Nothing to show.</div>';
+            } catch (e) {
+                console.error(e);
+                box.innerHTML = '<div class="text-sm font-bold text-rose-600 py-4 text-center">Could not load. Please check the internet and try again.</div>';
+            }
+        }
+
         let activeLeaderboardRecords = [];
         let activeLeaderboardStructure = [];
-
-        async function openSectionLeaderboard(date, adminGroupId) {
+        const hubBoardMem = {};
+        // leaderboard: read only when tapped (1 read), kept for this visit
+        async function openSectionLeaderboard(pubId) {
             const modal = document.getElementById('section-leaderboard-modal');
             const container = document.getElementById('lb-table-container');
-            
             modal.classList.replace('hidden', 'flex');
-            container.innerHTML = `<div class="text-center py-20"><span class="loader border-t-indigo-600"></span><p class="text-xs font-bold text-slate-400 mt-2 uppercase tracking-widest">Aggregating Section Results...</p></div>`;
-
+            container.innerHTML = `<div class="text-center py-20"><span class="loader border-t-indigo-600"></span></div>`;
             try {
-                const prefix = spPrefix(activeCenter);
-
-                const pgDoc = await db.collection("admin_paper_groups").doc(adminGroupId).get();
-                let sectionKeys = [];
-                let examTitle = "Exam Leaderboard";
-
-                if (pgDoc.exists) {
-                    const pg = pgDoc.data();
-                    sectionKeys = pg.sectionKeys || [];
-                    examTitle = `${pg.examType || 'EXAM'} (${(pg.subjects || []).join(' + ')})`;
+                const p = await hubPubById(pubId);
+                const rk = p && hubPubRanks(p)[0];
+                if (!rk) { container.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase text-xs">Leaderboard not published.</div>`; return; }
+                let b = hubBoardMem[rk.board];
+                if (!b) {
+                    const d = await db.collection('published_boards').doc(rk.board).get();
+                    b = hubBoardMem[rk.board] = d.exists ? d.data() : null;
                 }
-
-                if (sectionKeys.length === 0) {
-                    sectionKeys.push(`${activeCenter}|${activeStudent.className}|${activeStudent.section}`);
-                }
-
-                document.getElementById('lb-title').innerText = examTitle;
-                document.getElementById('lb-meta').innerText = `Date: ${new Date(date).toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'})} • Combined Sections`;
-
-                const { validGroupIds, allSubmissions, keysCache } = await hubExamDay(date, adminGroupId, sectionKeys);
-
-                let structure = [];
-                let answers = {};
-                let bonuses = {};
-                let directMaxMarks = {};
-                for (const gId of validGroupIds) {
-                    if (keysCache[gId]) {
-                        const kd = keysCache[gId];
-                        if (kd.structure && kd.structure.length > 0) structure = kd.structure;
-                        if (kd.answers && Object.keys(kd.answers).length > 0) answers = { ...answers, ...kd.answers };
-                        if (kd.bonusConfig && Object.keys(kd.bonusConfig).length > 0) bonuses = { ...bonuses, ...kd.bonusConfig };
-                        if (kd.directMaxMarks && Object.keys(kd.directMaxMarks).length > 0) directMaxMarks = { ...directMaxMarks, ...kd.directMaxMarks };
-                    }
-                }
-                if (structure.length === 0 && Object.keys(directMaxMarks).length > 0) {
-                    structure = Object.keys(directMaxMarks).map(sub => ({ subject: sub, isDirect: true, maxMarks: directMaxMarks[sub] }));
-                }
-                activeLeaderboardStructure = structure;
-
-                let targetClasses = new Set();
-                let targetSections = new Set();
-                sectionKeys.forEach(sk => {
-                    const parts = sk.split('|');
-                    if (parts.length >= 3) {
-                        targetClasses.add(parts[1].toUpperCase());
-                        targetSections.add(parts[2].toUpperCase());
-                    }
+                if (!b) { container.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase text-xs">Leaderboard not published.</div>`; return; }
+                document.getElementById('lb-title').innerText = `${b.examType || 'EXAM'} (${(b.subjects || []).join(' + ')})`;
+                document.getElementById('lb-meta').innerText = `Date: ${b.date ? new Date(b.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : ''} • ${b.label || ''}`;
+                activeLeaderboardStructure = (b.subjects || []).map(s => ({ subject: s }));
+                const myRoll = String(activeStudent.rollNo || '').toUpperCase();
+                activeLeaderboardRecords = (b.rows || []).map(r => {
+                    const subjects = {};
+                    Object.entries(r.subjectScores || {}).forEach(([k, v]) => { subjects[String(k).toUpperCase()] = v; });
+                    return { rollNo: String(r.rollNo || '').toUpperCase(), name: r.name, className: r.className, section: r.section, center: r.center || '',
+                        attendanceStatus: r.att || 'U', subjects, totalScore: r.total, maxMarks: r.max, percentage: r.pct, hasSubmission: true,
+                        isMe: String(r.rollNo || '').toUpperCase() === myRoll && String(r.className || '').toUpperCase() === String(activeStudent.className || '').toUpperCase() && (!r.center || String(r.center).toUpperCase() === String(activeCenter).toUpperCase()) };
                 });
-
-                // Fetch Attendance
-                const [y, m] = date.split('-');
-                const attBranches = [...new Set(sectionKeys.map(sk => String(sk).split('|')[0].toUpperCase()).filter(b => spBranchCodes().includes(b)))];
-                const attClasses = [...new Set(sectionKeys.map(sk => String(sk).split('|')[1]).filter(Boolean).flatMap(c => [c, c.toUpperCase()]))];
-                const attSnapsAll = await Promise.all((attBranches.length ? attBranches : spBranchCodes()).map(async c => {
-                    const col = db.collection(spPrefix(c) + "attendance_records");
-                    if (!attClasses.length) return col.where("monthKey", "==", `${y}_${m}`).get();
-                    try {    // only the exam's classes (two "==" filters need no extra index)
-                        const parts = await Promise.all(attClasses.map(cl => col.where("monthKey", "==", `${y}_${m}`).where("className", "==", cl).get()));
-                        return hubDocs(parts.flatMap(p => p.docs));
-                    } catch (e) { return col.where("monthKey", "==", `${y}_${m}`).get(); }
-                }));
-                let lbAttendanceMap = {};
-                const processLbAttendance = (snap) => {
-                    snap.forEach(doc => {
-                        const data = doc.data();
-                        if (data.records && data.records[date]) {
-                            Object.entries(data.records[date]).forEach(([stuId, status]) => {
-                                if (status === 'P' || !lbAttendanceMap[stuId]) {
-                                    lbAttendanceMap[stuId] = status;
-                                }
-                            });
-                        }
-                    });
-                };
-                attSnapsAll.forEach(processLbAttendance);
-                // the exam room's register (OT / UT / EXAM ...) decides for the students it has marked
-                const lbExam = {};
-                attSnapsAll.forEach(snap => snap.forEach(doc => {
-                    const data = doc.data(), sub = String(data.subject || '').trim().toUpperCase();
-                    if (!sub || sub === 'CLASS INCHARGE' || !(['UT', 'OT', 'EXAM', 'PREBOARD', 'TERMINAL EXAMS', 'BOARD EXAM'].includes(sub) || sub.includes('EXAM'))) return;
-                    Object.entries((data.records || {})[date] || {}).forEach(([stuId, st]) => { if (st && (st === 'P' || !lbExam[stuId])) lbExam[stuId] = st; });
-                }));
-                Object.assign(lbAttendanceMap, lbExam);
-
-                const stuSnap = await hubStudentsOf([...new Set(sectionKeys.map(sk => String(sk).split('|')[1]).filter(Boolean).flatMap(c => [c, c.toUpperCase()]).concat([activeStudent.className]))].slice(0, 10));
-                let studentsMap = {};
-            stuSnap.forEach(doc => {
-                    const s = doc.data();
-                    const cNorm = String(s.className || '').trim().toUpperCase();
-                    const sNorm = String(s.section || '').trim().toUpperCase();
-                    if (s.admissionStatus !== 'PENDING' && targetClasses.has(cNorm) && targetSections.has(sNorm)) {
-                        studentsMap[String(s.rollNo).toUpperCase()] = {
-                            id: doc.id,
-                            rollNo: String(s.rollNo).toUpperCase(),
-                            name: s.name,
-                            className: s.className,
-                            section: s.section,
-                            attendanceStatus: lbAttendanceMap[doc.id] || 'U',
-                            subjects: {}, totalObt: 0, totalMax: 0, examsAttended: 0, percentage: 0, hasSubmission: false
-                        };
-                    }
-                });
-
-                allSubmissions.forEach(sub => {
-                    const roll = String(sub.rollNo).toUpperCase();
-                    if (!studentsMap[roll]) return;
-
-                    studentsMap[roll].hasSubmission = true;
-                    const gId = sub.groupId;
-                    const keyMeta = ExamScore.keyFor(keysCache, gId, sub) || { answers, structure, bonusConfig: bonuses };
-                    const isDirect = sub.isDirectImport === true;
-                    
-                    let examTotalObt = 0; let examTotalMax = 0;
-                    let subjectScores = {};
-
-                    if (isDirect) {
-                        const directMax = keyMeta.directMaxMarks || directMaxMarks || {};
-                        Object.entries(sub.directScores || {}).forEach(([subj, score]) => {
-                            const upperSub = subj.toUpperCase();
-                            const max = directMax[subj] || 100;
-                            const num = hubMarkNum(score);
-                            if (num === null) { studentsMap[roll].subjects[upperSub] = 'ABSENT'; return; }     // not counted
-                            subjectScores[upperSub] = num;
-                            studentsMap[roll].subjects[upperSub] = num;
-                            examTotalObt += num; examTotalMax += max;
-                        });
-                    } else {
-                        const ans = keyMeta.answers || answers;
-                        const bons = keyMeta.bonusConfig || bonuses;
-                        const struct = keyMeta.structure || structure;
-                        const responses = sub.responses || {};
-
-                        struct.forEach(st => {
-                            const upperSub = (st.subject || "UNKNOWN").toUpperCase();
-                            let secScore = 0; let secMax = 0;
-                            for (let q = st.start; q <= st.end; q++) {
-                                const pos = st.correctMarks !== undefined ? st.correctMarks : 4;
-                                const neg = st.wrongMarks !== undefined ? st.wrongMarks : -1;
-                                const unatt = st.unattemptedMarks !== undefined ? st.unattemptedMarks : 0;
-                                secMax += pos;
-
-                                const isAttempted = (responses[q] !== undefined && responses[q] !== "");
-                                const isCorrect = isAttempted && (String(responses[q]).trim() === String(ans[q]).trim());
-                                const bRule = bons[q] || 'NONE';
-
-                                if (bRule === 'ALL') secScore += pos;
-                                else if (bRule === 'ATTEMPTED') { if(isAttempted) secScore += pos; else secScore += unatt; }
-                                else { if(!isAttempted) secScore += unatt; else if(isCorrect) secScore += pos; else secScore += neg; }
-                            }
-                            subjectScores[upperSub] = (subjectScores[upperSub] || 0) + secScore;
-                            studentsMap[roll].subjects[upperSub] = subjectScores[upperSub];
-                            examTotalObt += secScore; examTotalMax += secMax;
-                        });
-                    }
-
-                    if (examTotalMax > 0) {
-                        studentsMap[roll].totalScore = examTotalObt;
-                        studentsMap[roll].maxMarks = examTotalMax;
-                        studentsMap[roll].percentage = ((examTotalObt / examTotalMax) * 100).toFixed(2);
-                    }
-                });
-
-                // ranked only when some marks counted (fully absent = no rank, shown last)
-                activeLeaderboardRecords = Object.values(studentsMap).map(x => { x.hasSubmission = x.totalScore !== undefined && x.maxMarks > 0; return x; });
-
-                const subjects = [...new Set((structure || []).map(s => s.subject))];
                 const sortSelect = document.getElementById('lb-sort-select');
-                if (sortSelect) {
-                    let sortOpts = `<option value="total">Total Score (Descending)</option>`;
-                    subjects.forEach(sub => {
-                        sortOpts += `<option value="sub_${sub}">${sub} Marks (Descending)</option>`;
-                    });
-                    sortSelect.innerHTML = sortOpts;
-                }
-
+                if (sortSelect) sortSelect.innerHTML = `<option value="total">Total Score (Descending)</option>` + (b.subjects || []).map(sub => `<option value="sub_${hubEsc(sub)}">${hubEsc(sub)} Marks (Descending)</option>`).join('');
                 document.getElementById('lb-stats').innerText = `${activeLeaderboardRecords.length} Candidates`;
                 sortLeaderboardData();
-
             } catch (e) {
                 console.error("Leaderboard Error:", e);
-                container.innerHTML = `<div class="text-center py-20 text-rose-500 font-bold uppercase text-xs">Error loading leaderboard: ${e.message}</div>`;
+                container.innerHTML = `<div class="text-center py-20 text-rose-500 font-bold uppercase text-xs">Error loading leaderboard: ${hubEsc(e.message)}</div>`;
             }
         }
 
@@ -2180,7 +1732,7 @@ function startExam(examDate, examType) {
 
             let rowsHtml = '';
             activeLeaderboardRecords.forEach((s) => {
-                const isMe = s.rollNo === String(activeStudent.rollNo).toUpperCase();
+                const isMe = s.isMe !== undefined ? s.isMe : s.rollNo === String(activeStudent.rollNo).toUpperCase();
                 const rankColor = s.rank === 1 ? 'bg-amber-100 text-amber-800' : (s.rank === 2 ? 'bg-slate-200 text-slate-800' : (s.rank === 3 ? 'bg-orange-100 text-orange-800' : 'bg-slate-100 text-slate-500'));
                 const rowBg = isMe ? 'bg-indigo-50/90 border-2 border-indigo-400 shadow-sm' : 'bg-white hover:bg-slate-50';
 
@@ -2194,7 +1746,7 @@ function startExam(examDate, examType) {
                         <td class="p-3 text-center font-black"><span class="px-2.5 py-1 rounded-full text-xs ${s.hasSubmission ? rankColor : 'text-slate-400'}">${s.hasSubmission ? '#' + s.rank : '—'}</span></td>
                         <td class="p-3 font-mono font-black text-slate-600">#${s.rollNo}</td>
                         <td class="p-3 font-black text-slate-900 uppercase">
-                            ${s.name} ${isMe ? '<span class="bg-indigo-600 text-white text-[8px] px-1.5 py-0.5 rounded ml-1">YOU</span>' : ''}
+                            ${hubEsc(s.name)} ${isMe ? '<span class="bg-indigo-600 text-white text-[8px] px-1.5 py-0.5 rounded ml-1">YOU</span>' : ''}
                         </td>
                         <td class="p-3 text-center text-xs uppercase font-bold text-slate-600">Class ${s.className} — Sec ${s.section}</td>
                         <td class="p-3 text-center">${attBadge}</td>
