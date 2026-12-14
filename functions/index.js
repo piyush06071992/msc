@@ -786,12 +786,17 @@ async function loadRoomAllocations(center, date, roomName) {
         return { allocations, docId };
 }
 
+const printAccess = require("./print-access");
 exports.compileSingleRoomOnDemand = onRequest({
     region: "asia-south1",
     memory: "4GiB", // ⬆️ Increased to handle massive rooms like LH 13 without crashing
     timeoutSeconds: 300,
     cors: true
 }, async (req, res) => {
+    // only owner / sub admin / staff logins (see print-access.js): the packages hold the question papers
+    const printWho = await printAccess.printCaller(admin, req);
+    if (!printWho) { res.status(401).send({ error: "Please log in again: room printing is only for admin and exam staff logins." }); return; }
+    printAccess.cleanOldPrintPackages(admin).catch(e => console.warn("[print cleanup]", e.message));
     const { center, date, type, seatId, skipSeatIds, part, mode, order, names, seats, roomNames } = req.body;
     // combined room: the printed room name is the label ("ROOM 101 (9-12 + 9-10)"); seats come from every shift in roomNames
     const roomName = Array.isArray(roomNames) && roomNames.length > 1 && req.body.roomLabel ? String(req.body.roomLabel) : req.body.roomName;
