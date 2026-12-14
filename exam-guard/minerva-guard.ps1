@@ -223,7 +223,11 @@ if ($Install) {
 
     $script = Join-Path $Dir 'minerva-guard.ps1'
     # the guard: every sign-in + every minute until the end, as the signed-in user (hidden)
-    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" -Run"
+    # started through a tiny VBScript so no black window flashes every minute
+    $vbs = Join-Path $Dir 'run-hidden.vbs'
+    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""$script"" -Run"
+    Set-Content -Path $vbs -Encoding ASCII -Value ('CreateObject("WScript.Shell").Run "' + $psCmd.Replace('"', '""') + '", 0, False')
+    $act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //NoLogo `"$vbs`""
     $tLogon = New-ScheduledTaskTrigger -AtLogOn
     $tEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(5) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration ($end - (Get-Date))
     $usersGroup = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value   # "Users" in any language
