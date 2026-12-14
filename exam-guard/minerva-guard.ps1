@@ -9,13 +9,17 @@
 #                       - if SEB closes, a full-screen cover reopens it after 5 seconds;
 #                         only the invigilator PIN on that cover stops the guard
 #                       - at the end time everything is removed by itself
-#   -Run      (student) the loop above (started by Task Scheduler, hidden)
+#   -Install -PresetCmd <file>   the same with no questions: the one-file "exam lock" a student
+#                       downloads from the exam page carries the end time, the PIN check, the
+#                       date's SEB file address and the live-screen key (only "Yes" clicks)
+#   -Run      (student) the loop above (started by Task Scheduler, hidden); tells the invigilator
+#                       screen every ~20 s whether SEB is open, and stops on a remote unlock
 #   -Remove   (admin / system) undo now: tasks, power settings, files
 #
 # A hard power-off (holding the button 5+ seconds) cannot be blocked by any software; the
 # guard makes SEB come back right after the restart instead.
 # =====================================================================================
-param([switch]$Install, [switch]$Run, [switch]$Remove)
+param([switch]$Install, [switch]$Run, [switch]$Remove, [string]$PresetCmd)
 
 $Dir = Join-Path $env:ProgramData 'MinervaExamGuard'
 $Cfg = Join-Path $Dir 'guard.json'
@@ -29,6 +33,40 @@ function Find-Seb {
     if (${env:ProgramFiles(x86)}) { $c += "${env:ProgramFiles(x86)}\SafeExamBrowser\Application\SafeExamBrowser.exe" }
     foreach ($p in $c) { if (Test-Path $p) { return $p } }
     return $null
+}
+# PBKDF2-SHA256 (same as the website, the server and the Android app); C# so 150000 rounds take well under a second
+function Get-Pbkdf2Hex([string]$pin, [string]$saltHex, [int]$iter) {
+    if (-not ('MinervaPbkdf2' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.Security.Cryptography;
+public static class MinervaPbkdf2 {
+    public static string Hex(string pin, string saltHex, int iter) {
+        byte[] salt = new byte[saltHex.Length / 2];
+        for (int i = 0; i < salt.Length; i++) salt[i] = Convert.ToByte(saltHex.Substring(i * 2, 2), 16);
+        using (var h = new HMACSHA256(System.Text.Encoding.UTF8.GetBytes(pin))) {
+            byte[] blk = new byte[salt.Length + 4]; Buffer.BlockCopy(salt, 0, blk, 0, salt.Length); blk[blk.Length - 1] = 1;
+            byte[] u = h.ComputeHash(blk), t = (byte[])u.Clone();
+            for (int r = 1; r < iter; r++) { u = h.ComputeHash(u); for (int j = 0; j < t.Length; j++) t[j] ^= u[j]; }
+            return BitConverter.ToString(t).Replace("-", "").ToLowerInvariant();
+        }
+    }
+}
+'@
+    }
+    return [MinervaPbkdf2]::Hex($pin, $saltHex, $iter)
+}
+function Test-Pin($c, [string]$pin) {
+    if ($c.pinMode -eq 'pbkdf2') { return ((Get-Pbkdf2Hex $pin $c.pinSalt ([int]$c.pinIter)) -eq ([string]$c.pin).ToLower()) }
+    return ((Get-PinHash $pin) -eq $c.pin)
+}
+# "still here" to the invigilator's live screen; returns the server answer or $null
+function Send-Ping($c, [string]$state) {
+    if (-not $c.ping -or -not $c.ping.url) { return $null }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $b = @{ action = 'ping'; prefix = $c.ping.prefix; id = $c.ping.id; key = $c.ping.key; device = 'guard'; state = $state } | ConvertTo-Json -Compress
+        return Invoke-RestMethod -Uri $c.ping.url -Method Post -Body $b -ContentType 'application/json' -TimeoutSec 6 -UseBasicParsing
+    } catch { return $null }
 }
 function Get-PinHash([string]$pin) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -97,16 +135,45 @@ if ($Remove) {
 if ($Install) {
     if (-not (Test-Admin)) { Write-Host 'Run START-EXAM-GUARD.bat (it asks for the admin password).' -ForegroundColor Red; exit 1 }
     $here = Split-Path -Parent $PSCommandPath
+    Write-Host ''
+    Write-Host '  MINERVA EXAM LOCK - setup' -ForegroundColor Cyan
+    Write-Host '  Safe Exam Browser will reopen by itself until the exam ends, also after a restart.'
+    Write-Host ''
     $sebExe = Find-Seb
-    if (-not $sebExe) { Write-Host ''; Write-Host '  Safe Exam Browser is not installed on this laptop. Install it first (safeexambrowser.org), then run this again.' -ForegroundColor Red; exit 1 }
-    $sebFile = Get-ChildItem -Path $here -Filter *.seb -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $sebFile) { Write-Host ''; Write-Host '  No .seb file next to this script. Put the exam .seb file in this folder and run again.' -ForegroundColor Red; exit 1 }
-
-    Write-Host ''
-    Write-Host '  MINERVA EXAM GUARD - setup' -ForegroundColor Cyan
-    Write-Host '  SEB will reopen by itself until the exam ends, also after a restart.'
-    Write-Host ''
+    if (-not $sebExe) {
+        Write-Host '  Safe Exam Browser is not installed on this laptop.' -ForegroundColor Red
+        Write-Host '  Opening the download page: install it, then open this file again.' -ForegroundColor Yellow
+        try { Start-Process 'https://safeexambrowser.org/download_en.html' } catch { }
+        exit 1
+    }
+    $preset = $null
+    if ($PresetCmd) {
+        try {
+            $m = [regex]::Match([IO.File]::ReadAllText($PresetCmd), '::MG-PRESET ([A-Za-z0-9+/=]+)')
+            $preset = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($m.Groups[1].Value)) | ConvertFrom-Json
+        } catch { Write-Host '  This exam lock file is damaged. Download it again from the exam page.' -ForegroundColor Red; exit 1 }
+    }
+    $sebFile = $null
+    if ($preset) {
+        $sebFile = Join-Path $env:TEMP 'minerva-exam.seb'
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $preset.sebUrl -OutFile $sebFile -UseBasicParsing -TimeoutSec 60
+        } catch { Write-Host '  Could not download the exam settings (SEB file). Check the internet and open this file again.' -ForegroundColor Red; exit 1 }
+        $sebFile = Get-Item $sebFile
+    } else {
+        $sebFile = Get-ChildItem -Path $here -Filter *.seb -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $sebFile) { Write-Host '  No .seb file next to this script. Put the exam .seb file in this folder and run again.' -ForegroundColor Red; exit 1 }
+    }
     $end = $null
+    if ($preset) {
+        $end = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$preset.endMs).LocalDateTime
+        $startAt = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$preset.startMs).LocalDateTime
+        $left = ($end - (Get-Date)).TotalMinutes
+        if ($left -lt 1) { Write-Host '  This exam is already over.' -ForegroundColor Red; exit 1 }
+        if ($left -gt 720) { Write-Host '  The laptop clock looks wrong (exam end is more than 12 hours away). Fix the date / time and try again.' -ForegroundColor Red; exit 1 }
+        if ((Get-Date) -lt $startAt.AddMinutes(-30)) { Write-Host ("  Too early: open this file again after {0}." -f $startAt.AddMinutes(-30).ToString('HH:mm')) -ForegroundColor Yellow; exit 1 }
+    }
     while (-not $end) {
         $t = Read-Host '  Exam ends today at (24-hour, e.g. 12:00)'
         $d = [datetime]::MinValue
@@ -117,6 +184,7 @@ if ($Install) {
         } else { Write-Host '  Type the time like 12:00 or 14:30.' -ForegroundColor Yellow }
     }
     $pin = ''
+    if ($preset) { $pin = '0000' }       # not used: the PIN check comes from the school (hash only)
     while ($pin -notmatch '^\d{4,8}$') {
         $ss = Read-Host '  Invigilator PIN (4-8 digits, not shown)' -AsSecureString
         $pin = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss))
@@ -142,8 +210,16 @@ if ($Install) {
     try { $tmOld = (Get-ItemProperty -Path "Registry::HKEY_USERS\$userSid\Software\Microsoft\Windows\CurrentVersion\Policies\System" -Name DisableTaskMgr -ErrorAction Stop).DisableTaskMgr } catch { }
     [void](Set-TaskMgr $userSid 1)
 
-    [pscustomobject]@{ end = $end.ToString('o'); sebExe = $sebExe; sebFile = (Join-Path $Dir 'exam.seb'); pin = (Get-PinHash $pin); power = $power; userSid = $userSid; taskMgrOld = $tmOld } |
-        ConvertTo-Json -Depth 4 | Set-Content -Path $Cfg -Encoding UTF8
+    $cfgObj = [ordered]@{ end = $end.ToString('o'); sebExe = $sebExe; sebFile = (Join-Path $Dir 'exam.seb'); pin = (Get-PinHash $pin); pinMode = 'local'; power = $power; userSid = $userSid; taskMgrOld = $tmOld }
+    if ($preset) {
+        if ($preset.pin -and $preset.pin.hash) { $cfgObj.pin = $preset.pin.hash; $cfgObj.pinSalt = $preset.pin.salt; $cfgObj.pinIter = $preset.pin.iter; $cfgObj.pinMode = 'pbkdf2' }
+        else { $cfgObj.pin = 'none'; $cfgObj.pinMode = 'none' }
+        if ($preset.ping) { $cfgObj.ping = $preset.ping }
+        $cfgObj.seat = $preset.seat
+    }
+    [pscustomobject]$cfgObj | ConvertTo-Json -Depth 5 | Set-Content -Path $Cfg -Encoding UTF8
+    # the key in guard.json lets this laptop report to the live screen: only Administrators / SYSTEM / Users may read it
+    if ($preset) { Remove-Item $sebFile.FullName -Force -ErrorAction SilentlyContinue }
 
     $script = Join-Path $Dir 'minerva-guard.ps1'
     # the guard: every sign-in + every minute until the end, as the signed-in user (hidden)
@@ -161,12 +237,17 @@ if ($Install) {
     $cPrin = New-ScheduledTaskPrincipal -UserId $system -LogonType ServiceAccount -RunLevel Highest
     $cSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName $CleanName -Action $cAct -Trigger $cTrig -Principal $cPrin -Settings $cSet -Force | Out-Null
+    try { Start-ScheduledTask -TaskName $TaskName } catch { }        # open SEB now, do not wait for the 5 s trigger
 
     Write-Host ''
     Write-Host ("  Exam guard is ON until {0}. Safe Exam Browser opens in a few seconds." -f $end.ToString('HH:mm')) -ForegroundColor Green
     Write-Host '  Power button / lid: do nothing. After a restart SEB opens again at sign-in.'
-    Write-Host '  To stop early: when SEB is closed, type the invigilator PIN on the red screen,'
-    Write-Host '  or run REMOVE-EXAM-GUARD.bat.'
+    if ($preset) {
+        Write-Host '  To stop early: ask the invigilator (Unlock on their screen, or their PIN on the red screen).'
+    } else {
+        Write-Host '  To stop early: when SEB is closed, type the invigilator PIN on the red screen,'
+        Write-Host '  or run REMOVE-EXAM-GUARD.bat.'
+    }
     exit 0
 }
 
@@ -223,7 +304,7 @@ if ($Run) {
             elseif ($script:left -le 0) { $script:left = 1 } else { & $setText }
         })
         $btn.Add_Click({
-            if ((Get-PinHash $box.Text) -eq $c.pin) { $script:stopped = $true; $timer.Stop(); $script:allowClose = $true; $f.Close() }
+            if ($c.pinMode -ne 'none' -and (Test-Pin $c $box.Text)) { $script:stopped = $true; $timer.Stop(); $script:allowClose = $true; $f.Close() }
             else { $box.Text = ''; $hint.Text = 'Wrong PIN:' }
         })
         $f.AcceptButton = $btn
@@ -234,16 +315,40 @@ if ($Run) {
         return $script:stopped
     }
 
+    $sebNames = 'SafeExamBrowser', 'SafeExamBrowser.Client'
+    $startSeb = { try { Start-Process -FilePath $c.sebExe -ArgumentList ('"' + $c.sebFile + '"') } catch { } }
+    # just after a restart / sign-in: tell the live screen
+    $bootMin = 99
+    try { $bootMin = ((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalMinutes } catch { }
+    $nextPing = [datetime]::MinValue
+    $pingState = $(if ($bootMin -lt 6) { 'restarted' } else { 'entered' })
     $first = $true
     while ((Get-Date) -lt $end -and (Test-Path $Cfg)) {
-        $seb = Get-Process -Name 'SafeExamBrowser', 'SafeExamBrowser.Client' -ErrorAction SilentlyContinue
-        if (-not $seb) {
-            if (Show-Cover ($(if ($first) { 3 } else { 5 }))) {
+        $seb = Get-Process -Name $sebNames -ErrorAction SilentlyContinue
+        if ((Get-Date) -ge $nextPing) {
+            $st = $(if ($pingState) { $pingState } elseif ($seb) { 'writing' } else { 'closed' })
+            $r = Send-Ping $c $st
+            $pingState = $null
+            $nextPing = (Get-Date).AddSeconds(20)
+            if ($r -and $r.unlock) {
+                # the invigilator pressed Unlock on the live screen
                 Set-Content -Path $stopFlag -Value $c.end -Encoding ASCII
+                Get-Process -Name $sebNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
                 break
             }
-            try { Start-Process -FilePath $c.sebExe -ArgumentList ('"' + $c.sebFile + '"') } catch { }
-            Start-Sleep -Seconds 12                     # SEB takes a few seconds to start
+        }
+        if (-not $seb) {
+            if ($first) {
+                # sign-in / setup: SEB starts at once, the cover hides the desktop while it loads
+                & $startSeb
+                if (Show-Cover 6) { Set-Content -Path $stopFlag -Value $c.end -Encoding ASCII; break }
+                Start-Sleep -Seconds 6
+            } else {
+                [void](Send-Ping $c 'closed'); $nextPing = (Get-Date).AddSeconds(20)
+                if (Show-Cover 5) { Set-Content -Path $stopFlag -Value $c.end -Encoding ASCII; [void](Send-Ping $c 'left'); break }
+                & $startSeb
+                Start-Sleep -Seconds 10                 # SEB takes a few seconds to start
+            }
         } else {
             Start-Sleep -Seconds 2
         }

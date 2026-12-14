@@ -4,7 +4,7 @@
 //   ExamSec.examTimings(getCollection, date, keys) -> { key: {start:'HH:MM', end:'HH:MM'} } from the timetable exam slot
 //   ExamSec.randomPin() / randomPassword()    -> 8-digit invigilator PIN / 12-character SEB quit password
 //   ExamSec.hashPin(pin)                      -> {pinSalt, pinHash, pinIter} (PBKDF2-SHA256; devices only ever get these)
-//   ExamSec.sebWithQuitPassword(buf, pass)    -> plain XML .seb (Uint8Array) made from the uploaded template
+//   ExamSec.sebWithQuitPassword(buf, pass, {startUrl}) -> plain XML .seb (Uint8Array, .warnings) made from the uploaded template
 (function () {
     const N = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     const secKey = (cls, sec) => `${N(cls)}|${N(sec)}`;
@@ -95,8 +95,20 @@
         throw new Error('This does not look like a Safe Exam Browser settings file.');
     }
 
-    async function sebWithQuitPassword(buf, quitPassword) {
+    // opts.startUrl: SEB opens this page first (our student login -> Start exam -> counted on the live screen)
+    async function sebWithQuitPassword(buf, quitPassword, opts) {
         let xml = await sebXml(buf);
+        const warnings = [];
+        if (opts && opts.startUrl) {
+            const su = /<key>startURL<\/key>\s*(<string>[^<]*<\/string>|<string\s*\/>)/;
+            const val = `<key>startURL</key>\n    <string>${opts.startUrl.replace(/&/g, '&amp;')}</string>`;
+            const host = new URL(opts.startUrl).host;
+            const filtered = /<key>URLFilterEnable<\/key>\s*<true\s*\/>/.test(xml) && !xml.includes(host);
+            if (su.test(xml)) xml = xml.replace(su, val);
+            else { const at = xml.lastIndexOf('</dict>'); xml = xml.slice(0, at) + '    ' + val + '\n' + xml.slice(at); }
+            if (filtered)
+                warnings.push('This SEB file uses a URL filter: allow ' + new URL(opts.startUrl).host + ' (and the Google sign-in addresses) in it, or students cannot open the login page.');
+        }
         const h = await sha256hex(quitPassword);
         const re = /<key>hashedQuitPassword<\/key>\s*(<string>[^<]*<\/string>|<string\s*\/>)/;
         if (re.test(xml)) xml = xml.replace(re, `<key>hashedQuitPassword</key>\n    <string>${h}</string>`);
@@ -107,7 +119,9 @@
         }
         const ar = /<key>allowQuit<\/key>\s*<(true|false)\s*\/>/;
         if (ar.test(xml)) xml = xml.replace(ar, '<key>allowQuit</key>\n    <true/>');
-        return new TextEncoder().encode(xml);
+        const bytes = new TextEncoder().encode(xml);
+        bytes.warnings = warnings;
+        return bytes;
     }
 
     window.ExamSec = { N, secKey, onlineSections, examTimings, randomPin, randomPassword, hashPin, pbkdf2, sha256hex, sebXml, sebWithQuitPassword, PIN_ITER };
