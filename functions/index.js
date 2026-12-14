@@ -1252,6 +1252,25 @@ exports.studentResults = onRequest({
     const r = await studentResultsHandle(tok, req.body || {});
     res.status(r.status).send(r.json);
 });
+// online exam: check-in + device signals for the invigilator screen (functions/exam-live.js)
+const examLiveSrv = require("./exam-live");
+let examLiveHandle = null;
+exports.examLive = onRequest({
+    region: "asia-south1",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    maxInstances: 20,
+    concurrency: 80,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    if (!examLiveHandle) examLiveHandle = examLiveSrv.createExamLive({ admin });
+    const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+    let body = req.body || {};
+    if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
+    const r = await examLiveHandle(tok, body);
+    res.status(r.status).send(r.json);
+});
 const resultsForgetOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: false });
 const resultsForget = async (ids) => {
     for (const g of [...new Set(ids.filter(Boolean))]) {
