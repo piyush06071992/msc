@@ -986,12 +986,23 @@
     // state, in the background; the room is drawn again when it is known). Unknown yet = treated as before.
     function otherPaperOf(room, R, list) {
         const keyIds = [...new Set(R.sheets.map(sh => sh.keyId).filter(Boolean))].sort();
-        if (!keyIds.length || !list.length) return new Set();
-        const sig = keyIds.join(',') + '|' + list.map(s => s.id).sort().join(',');
+        // sheets saved by an earlier upload come back without their paper: work it out from who they belong to
+        const blind = [...new Set(R.sheets.filter(sh => !sh.keyId && sh.stuId).map(sh => sh.stuId))].sort();
+        if ((!keyIds.length && !blind.length) || !list.length) return new Set();
+        const sig = keyIds.join(',') + '|' + blind.join(',') + '|' + list.map(s => s.id).sort().join(',');
         if (R._otherSig === sig) return R._other || new Set();
         R._otherSig = sig; R._other = null;
         (async () => {
-            const keys = (await Promise.all(keyIds.map(id => getKey(id).catch(() => null)))).filter(Boolean);
+            const ids = new Set(keyIds);
+            if (blind.length) {
+                const owners = blind.map(id => room.students.find(x => x.id === id)).filter(Boolean);
+                for (const k of dateKeyIds()) {
+                    if (ids.has(k)) continue;
+                    const key = await getKey(k).catch(() => null); if (!key) continue;
+                    for (const st of owners) { if (await groupFor(key, st).catch(() => null)) { ids.add(k); break; } }
+                }
+            }
+            const keys = (await Promise.all([...ids].map(id => getKey(id).catch(() => null)))).filter(Boolean);
             if (!keys.length) return;
             const out = new Set();
             for (const st of list) {
@@ -1060,7 +1071,9 @@
             const list = sheetOf[s.id] || [];
             const sh = list[0];
             let sheetCell = '<span class="text-slate-300 font-bold">no sheet</span>', doubts = '', mark = '', btn = '', detail = '';
-            if (sh && sh.earlier) {
+            if (!sh && otherPaper.has(s.id)) {
+                sheetCell = '<span class="oc-pill bg-indigo-100 text-indigo-700">📝 Optional paper</span><div class="text-[10px] text-slate-400 font-bold">writes another paper today · sheet goes with that paper</div>';
+            } else if (sh && sh.earlier) {
                 sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
             } else if (sh) {
                 const sc = sheetScore(sh);
@@ -1070,7 +1083,7 @@
                 btn = `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-slate-800 hover:bg-indigo-600 text-white !py-1 !px-2.5">Review</button>`;
                 if (sc) detail = `<tr class="bg-slate-50/70 border-b border-slate-100"><td></td><td colspan="8" class="px-2 pb-2">${statsTable(sc)}</td></tr>`;
             }
-            const warn = (attOf(s) === 'P' && !sh && R.sheets.length) || (attOf(s) === 'A' && sh);
+            const warn = (attOf(s) === 'P' && !sh && R.sheets.length && !otherPaper.has(s.id)) || (attOf(s) === 'A' && sh);
             return `<tr class="border-b border-slate-100 ${warn ? 'bg-rose-50' : ''}"><td class="p-2 text-slate-500 font-bold">${room.direct ? `<b class="text-slate-700">${esc(s._roomName)}</b> ` : ''}${esc(String(s.seatId).replace(/^.*-(R\d+-S\d+)$/, '$1'))}</td><td class="p-2 font-mono">${esc(s.rollNo)}</td><td class="p-2 font-bold">${esc(s.name)}</td><td class="p-2">${esc(classLabel(s))}</td><td class="p-2 text-center">${attBadge(s)}</td><td class="p-2">${sheetCell}</td><td class="p-2 text-center">${doubts}</td><td class="p-2 text-right whitespace-nowrap">${mark}</td><td class="p-2 text-right">${btn}</td></tr>${OC.showStats ? detail : ''}`;
         }).join('');
         const extra = unassigned.map(sh => `<tr class="border-b bg-amber-50"><td class="p-2" colspan="5"><b>${esc(sh.label)}</b><div class="text-[10px] text-rose-600 font-bold">${esc(sh.error || (sh.notes || []).join('; ') || 'Not matched')}</div></td><td class="p-2 text-amber-700 font-black">${sh.other ? 'other room' : 'unmatched'}</td><td class="p-2 text-center">${sh.doubts.length || ''}</td><td></td><td class="p-2 text-right whitespace-nowrap">${sh.keyId || sh.img ? `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-amber-600 text-white !py-1 !px-2.5">Assign</button>` : ''} <button onclick="ocRemoveSheet('${sh.id}')" class="oc-btn bg-rose-100 text-rose-700 !py-1 !px-2">✕</button></td></tr>`).join('');
