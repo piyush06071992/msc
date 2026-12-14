@@ -79,10 +79,13 @@ function createExamLive({ admin, now = () => Date.now() }) {
         const ref = db.collection(prefix + "exam_presence").doc(id);
         const old = (await ref.get()).data() || {};
         const events = (old.events || []).slice(-39);
-        const entries = (old.entries || 0) + 1;
-        events.push({ at: t, device, ev: entries > 1 ? "entered-again" : "entered" });
         const devices = old.devices || {};
-        devices[device] = { keyHash: sha(key), state: "entered", lastAt: t, since: t, ua: String(body.ua || "").slice(0, 160) };
+        // "entered again" = the same kind of device checked in again (laptop lock + SEB on one laptop is normal)
+        const devEntries = ((devices[device] && devices[device].entries) || 0) + 1;
+        const entries = Math.max(old.entries || 0, devEntries);
+        events.push({ at: t, device, ev: devEntries > 1 ? "entered-again" : "entered" });
+        // an Unlock pressed before this check-in does not apply to it
+        devices[device] = { keyHash: sha(key), state: "entered", lastAt: t, since: t, entries: devEntries, unlockSeen: old.unlockAt || 0, ua: String(body.ua || "").slice(0, 160) };
         await ref.set({
             date, sid, coll, name: stu.name || "", rollNo: String(stu.rollNo || ""), className: stu.className || "", section: stu.section || "",
             seat, room, entries, devices, events, startMs, endMs, updatedAt: t, firstAt: old.firstAt || t
