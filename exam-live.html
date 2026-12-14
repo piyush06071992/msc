@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minerva | Live exam room</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
+    <script src="minerva-context.js?v=2"></script>
+    <script src="staff-context.js?v=1"></script>
+    <script src="staff-session-guard.js?v=3"></script>
+    <script src="exam-security.js?v=1"></script>
+    <style>
+        body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+        .seat { min-height: 92px; }
+        @keyframes blink { 50% { opacity: .45; } }
+        .alarm { animation: blink 1s step-start infinite; }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-800 min-h-screen">
+    <!--
+      LIVE EXAM ROOM (invigilator) / ALL ROOMS (admin, ?all=1)
+      Seats of the room come from the seating plan; only students whose section writes ONLINE on this date
+      (Exam Manager → Exam security). Each seat shows which secure app the student opened, read live from
+      exam_presence (written only by the examLive server when the student's device checks in / pings):
+        ⚪ no secure app yet — compare with who is sitting there: present but ⚪ = not using the secure app
+        🟢 writing (laptop lock / Android app reporting) · ✅ entered (SEB) · 🟠 submitted — collect the device
+        🔴 closed / left / restarted / not reporting for 60 s (beep) · ⚠️ entered again
+      Unlock: the student's laptop lock / Android app opens at its next report (about 20 s).
+    -->
+    <header class="bg-slate-900 text-white px-4 sm:px-6 py-4 sticky top-0 z-30 shadow-lg">
+        <div class="max-w-7xl mx-auto flex flex-wrap items-center gap-3 justify-between">
+            <div>
+                <h1 class="text-lg sm:text-xl font-black uppercase tracking-tight">📡 <span id="hd-title">Live exam room</span></h1>
+                <p id="hd-sub" class="text-[11px] font-bold text-slate-300 uppercase tracking-widest">Loading…</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                <input type="date" id="pick-date" class="text-slate-800 p-2 rounded-lg text-sm font-bold">
+                <select id="pick-room" class="text-slate-800 p-2 rounded-lg text-sm font-bold"></select>
+                <button id="btn-sound" onclick="toggleSound()" class="bg-slate-700 hover:bg-slate-600 px-3 py-2 rounded-lg text-xs font-black">🔔 Sound on</button>
+            </div>
+        </div>
+    </header>
+
+    <main class="max-w-7xl mx-auto p-3 sm:p-6 space-y-4">
+        <div id="msg" class="hidden p-4 rounded-2xl font-bold text-sm"></div>
+
+        <section id="info" class="hidden grid sm:grid-cols-4 gap-3">
+            <div class="bg-white rounded-2xl p-4 border border-slate-200">
+                <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Time left</div>
+                <div id="i-left" class="text-2xl font-black text-slate-900">—</div>
+                <div id="i-time" class="text-[11px] font-bold text-slate-500"></div>
+            </div>
+            <div class="bg-white rounded-2xl p-4 border border-slate-200">
+                <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Invigilator PIN</div>
+                <div class="flex items-center gap-2"><span id="i-pin" class="text-2xl font-black font-mono tracking-widest">••••••••</span>
+                    <button onclick="reveal('i-pin','pin')" class="text-[10px] font-black uppercase bg-slate-100 px-2 py-1 rounded">Show</button></div>
+                <div class="text-[11px] font-bold text-slate-500">Laptop lock / Android app</div>
+            </div>
+            <div class="bg-white rounded-2xl p-4 border border-slate-200">
+                <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">SEB quit password</div>
+                <div class="flex items-center gap-2"><span id="i-quit" class="text-xl font-black font-mono">••••••••</span>
+                    <button onclick="reveal('i-quit','quitPassword')" class="text-[10px] font-black uppercase bg-slate-100 px-2 py-1 rounded">Show</button></div>
+                <div class="text-[11px] font-bold text-slate-500">iPad / Windows SEB</div>
+            </div>
+            <div class="bg-white rounded-2xl p-4 border border-slate-200">
+                <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Tally</div>
+                <div id="i-tally" class="text-sm font-black text-slate-800 leading-relaxed">—</div>
+            </div>
+        </section>
+
+        <section id="legend" class="hidden flex flex-wrap gap-2 text-[11px] font-bold">
+            <span class="bg-white border border-slate-200 px-2 py-1 rounded-lg">⚪ No secure app — if the student is sitting here, they are not using it</span>
+            <span class="bg-emerald-50 border border-emerald-200 px-2 py-1 rounded-lg">🟢 Writing</span>
+            <span class="bg-sky-50 border border-sky-200 px-2 py-1 rounded-lg">✅ Entered (SEB)</span>
+            <span class="bg-amber-50 border border-amber-300 px-2 py-1 rounded-lg">🟠 Submitted — collect the device</span>
+            <span class="bg-rose-50 border border-rose-300 px-2 py-1 rounded-lg">🔴 Closed / left / restarted / silent</span>
+        </section>
+
+        <section id="rooms" class="space-y-6"></section>
+
+        <section id="feed-box" class="hidden bg-white rounded-2xl border border-slate-200 p-4">
+            <h2 class="text-xs font-black uppercase tracking-widest text-slate-500 mb-2">Alerts</h2>
+            <div id="feed" class="text-xs font-bold space-y-1 max-h-72 overflow-y-auto"></div>
+        </section>
+    </main>
+
+    <script>
+        const firebaseConfig = { apiKey: "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ", authDomain: "shop-portal-bbbbb.firebaseapp.com", projectId: "shop-portal-bbbbb", storageBucket: "shop-portal-bbbbb.firebasestorage.app", messagingSenderId: "701377739976", appId: "1:701377739976:web:99998220272090e56e79fd" };
+        if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+        const db = firebase.firestore();
+
+        const isAdmin = (() => { try { return sessionStorage.getItem('minervaAdminAuth') === 'true'; } catch (e) { return false; } })();
+        const staff = (() => { try { return JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null'); } catch (e) { return null; } })();
+        const activeCenter = String((isAdmin ? sessionStorage.getItem('minervaAdminCenter') : staff && staff.center) || 'GHUMARWIN').toUpperCase();
+        const coll = (n) => db.collection(MinervaStaffCtx.coll(n, activeCenter));
+        const Q = new URLSearchParams(location.search);
+        const esc = (t) => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const N = ExamSec.N;
+        const SILENT_MS = 60000;            // laptop lock / Android app report every ~20 s
+        const PINGING = ['guard', 'android'];
+        const DEV_NAME = { guard: 'Laptop lock', android: 'Android app', seb: 'SEB' };
+        const STATE_NAME = { entered: 'entered', writing: 'writing', submitted: 'SUBMITTED', closed: 'SEB closed', left: 'lock stopped', restarted: 'restarted', 'entered-again': 'entered again' };
+
+        let S = { date: '', sec: null, rooms: [], myRooms: [], room: '', presence: {}, unsub: null, sound: true, alarmed: {}, feedSeen: 0 };
+
+        function todayIso() { const o = new Date().getTimezoneOffset() * 60000; return new Date(Date.now() - o).toISOString().slice(0, 10); }
+        function hm(ms) { return ms ? new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : ''; }
+        function showMsg(html, tone) {
+            const m = document.getElementById('msg');
+            m.className = 'p-4 rounded-2xl font-bold text-sm ' + (tone === 'bad' ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-amber-50 text-amber-800 border border-amber-200');
+            m.innerHTML = html; m.classList.remove('hidden');
+        }
+        function waitAuth() {
+            return new Promise(res => {
+                const u = firebase.auth().currentUser; if (u) return res(u);
+                let done = false, off = null;
+                off = firebase.auth().onAuthStateChanged(x => { if (x && !done) { done = true; if (off) off(); res(x); } });
+                if (done && off) off();
+                setTimeout(() => res(firebase.auth().currentUser), 15000);
+            });
+        }
+
+        window.onload = async () => {
+            if (!isAdmin && !staff) return location.replace('staff-login.html');
+            const d = document.getElementById('pick-date');
+            d.value = Q.get('date') || todayIso();
+            d.onchange = () => load();
+            document.getElementById('pick-room').onchange = (e) => { S.room = e.target.value; render(); };
+            const u = await waitAuth();
+            if (!u) return showMsg('Not signed in to the database. Log in again.', 'bad');
+            await load();
+            setInterval(render, 5000);         // "silent" states + countdown
+        };
+
+        async function load() {
+            S.date = document.getElementById('pick-date').value;
+            if (S.unsub) { S.unsub(); S.unsub = null; }
+            document.getElementById('msg').classList.add('hidden');
+            document.getElementById('hd-sub').innerText = activeCenter + ' · ' + S.date;
+            try {
+                const [secSnap, roomSnap] = await Promise.all([
+                    coll('exam_security').doc(S.date).get(),
+                    db.collection('exam_seating_rooms').where('date', '==', S.date).where('center', '==', activeCenter).get()
+                ]);
+                S.sec = secSnap.exists ? secSnap.data() : null;
+                const online = S.sec ? S.sec.sections || {} : {};
+                // rooms with online seats only
+                S.rooms = roomSnap.docs.map(doc => {
+                    const r = doc.data(), seats = [];
+                    Object.keys(r.allocations || {}).forEach(seatId => {
+                        const a = r.allocations[seatId];
+                        if (!a || !a.id) return;
+                        const k = ExamSec.secKey(a.className, a.section);
+                        if (!online[k]) return;
+                        seats.push({ seatId, sid: a.id, name: a.name || '', roll: a.rollNo || '', cls: a.className || '', sec: a.section || '', timing: online[k] });
+                    });
+                    seats.sort((x, y) => x.seatId.localeCompare(y.seatId, undefined, { numeric: true }));
+                    return { id: doc.id, name: r.roomName || doc.id, seats };
+                }).filter(r => r.seats.length).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+                // my rooms from the duty chart (by e-mail)
+                S.myRooms = [];
+                if (!isAdmin && staff && staff.email) {
+                    try {
+                        const ds = await coll('duty_rosters').where(firebase.firestore.FieldPath.documentId(), '>=', 'exam_duty_' + S.date).where(firebase.firestore.FieldPath.documentId(), '<=', 'exam_duty_' + S.date + '').get();
+                        ds.forEach(doc => {
+                            const rd = doc.data().rosterData || {};
+                            Object.keys(rd).forEach(rn => Object.values((rd[rn] || {}).columns || {}).forEach(c => {
+                                if (c && c.staff && String(c.staff.email || '').toLowerCase() === String(staff.email).toLowerCase()) S.myRooms.push(N(rn.split(' [')[0]));
+                            }));
+                        });
+                    } catch (e) { console.warn('duty chart', e); }
+                }
+                fillRoomPicker();
+
+                if (!S.sec) showMsg('Exam security is not set for this date. Exam Manager → Exam security → choose the date → Save.');
+                else if (!S.rooms.length) showMsg('No online students in the seating plan of this date.');
+                else if (!isAdmin && !S.myRooms.length) showMsg('You are not on the exam duty chart for this date. Pick a room above.');
+
+                const prefix = MinervaStaffCtx.prefix(activeCenter);
+                S.unsub = db.collection(prefix + 'exam_presence').where('date', '==', S.date).onSnapshot(snap => {
+                    snap.docChanges().forEach(ch => {
+                        if (ch.type === 'removed') delete S.presence[ch.doc.data().sid];
+                        else S.presence[ch.doc.data().sid] = { ...ch.doc.data(), _id: ch.doc.id };
+                    });
+                    render();
+                }, err => showMsg('Live updates stopped: ' + esc(err.message), 'bad'));
+                render();
+            } catch (e) { showMsg('Could not load: ' + esc(e.message), 'bad'); }
+        }
+
+        function fillRoomPicker() {
+            const sel = document.getElementById('pick-room');
+            const mine = S.rooms.filter(r => S.myRooms.includes(N(r.name)));
+            const opts = [];
+            if (isAdmin || Q.get('all')) opts.push(['__all', '🏫 All rooms']);
+            mine.forEach(r => opts.push([r.id, '⭐ ' + r.name + ' (my duty)']));
+            S.rooms.filter(r => !mine.includes(r)).forEach(r => opts.push([r.id, r.name]));
+            sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('') || '<option value="">No rooms</option>';
+            const keep = opts.find(o => o[0] === S.room);
+            S.room = keep ? S.room : (mine[0] ? mine[0].id : (opts[0] ? opts[0][0] : ''));
+            sel.value = S.room;
+            document.getElementById('hd-title').innerText = S.room === '__all' ? 'Live exam — all rooms' : 'Live exam room';
+        }
+
+        // one seat -> {tone, icon, text, lines[], alarm}
+        function seatStatus(seat, now) {
+            const p = S.presence[seat.sid];
+            if (!p || !p.devices || !Object.keys(p.devices).length) return { tone: 'none', icon: '⚪', text: 'No secure app', lines: [] };
+            const lines = [];
+            let tone = 'none', icon = '⚪', text = 'No secure app', alarm = false;
+            const rank = { none: 0, wait: 1, ok: 2, writing: 3, submitted: 4, bad: 5 };
+            const bump = (t, i, x) => { if (rank[t] > rank[tone]) { tone = t; icon = i; text = x; } };
+            Object.keys(p.devices).forEach(dev => {
+                const d = p.devices[dev] || {};
+                const neverRan = dev === 'guard' && d.state === 'entered' && d.lastAt === d.since;   // checked in, file not opened yet
+                const silent = !neverRan && PINGING.includes(dev) && d.lastAt && now - d.lastAt > SILENT_MS && !['submitted', 'closed', 'left'].includes(d.state);
+                let line = DEV_NAME[dev] + ': ' + (STATE_NAME[d.state] || d.state || '') + ' ' + hm(d.since || d.lastAt);
+                if (silent) line += ' · silent since ' + hm(d.lastAt);
+                lines.push(line);
+                if (d.state === 'submitted') bump('submitted', '🟠', 'Submitted ' + hm(d.since));
+                else if (['closed', 'left', 'restarted'].includes(d.state)) { bump('bad', '🔴', DEV_NAME[dev] + ': ' + STATE_NAME[d.state]); alarm = true; }
+                else if (silent) { bump('bad', '🔴', DEV_NAME[dev] + ' not reporting'); alarm = true; }
+                else if (d.state === 'writing') bump('writing', '🟢', 'Writing');
+                else if (neverRan) { lines[lines.length - 1] = 'Laptop lock downloaded ' + hm(d.since) + ', not started yet'; bump('wait', '⏳', 'Lock not started'); }
+                else bump('ok', '✅', 'Entered');
+            });
+            if ((p.entries || 0) > 1) lines.push('⚠️ entered ' + p.entries + ' times');
+            if (p.unlockAt) lines.push('🔓 unlocked ' + hm(p.unlockAt));
+            return { tone, icon, text, lines, alarm, again: (p.entries || 0) > 1 };
+        }
+
+        const TONE = {
+            none: 'bg-white border-slate-200', wait: 'bg-white border-dashed border-slate-400', ok: 'bg-sky-50 border-sky-200', writing: 'bg-emerald-50 border-emerald-300',
+            submitted: 'bg-amber-50 border-amber-400', bad: 'bg-rose-50 border-rose-400'
+        };
+
+        function render() {
+            const now = Date.now();
+            const box = document.getElementById('rooms');
+            const show = S.room === '__all' ? S.rooms : S.rooms.filter(r => r.id === S.room);
+            const has = !!(S.sec && show.length);
+            ['info', 'legend', 'feed-box'].forEach(id => document.getElementById(id).classList.toggle('hidden', !has));
+            if (!has) { box.innerHTML = ''; return; }
+
+            // timing: earliest start / latest end of the shown seats
+            let st = Infinity, en = 0;
+            show.forEach(r => r.seats.forEach(s => { const a = ExamSec.N(s.timing.start), b = ExamSec.N(s.timing.end); st = Math.min(st, +a); en = Math.max(en, +b); }));
+            const endMs = en ? new Date(`${S.date}T${String(en).padStart(4, '0').replace(/(\d\d)(\d\d)/, '$1:$2')}:00+05:30`).getTime() : 0;
+            const left = endMs - now;
+            document.getElementById('i-left').innerText = !endMs ? '—' : left <= 0 ? 'Over' : (Math.floor(left / 3600000) ? Math.floor(left / 3600000) + 'h ' : '') + Math.floor(left % 3600000 / 60000) + 'm';
+            const f = (x) => String(x).padStart(4, '0').replace(/(\d\d)(\d\d)/, '$1:$2');
+            document.getElementById('i-time').innerText = isFinite(st) ? f(st) + ' – ' + f(en) : '';
+
+            let total = 0, inApp = 0, writing = 0, submitted = 0, bad = 0, none = 0;
+            const newAlarms = [];
+            box.innerHTML = show.map(r => {
+                const cards = r.seats.map(s => {
+                    const x = seatStatus(s, now);
+                    total++;
+                    if (x.tone === 'none' || x.tone === 'wait') none++; else inApp++;
+                    if (x.tone === 'writing') writing++;
+                    if (x.tone === 'submitted') submitted++;
+                    if (x.tone === 'bad') bad++;
+                    const akey = s.sid + '|' + x.text;
+                    if (x.alarm && !S.alarmed[akey]) { S.alarmed[akey] = 1; newAlarms.push(s); }
+                    const p = S.presence[s.sid];
+                    const canUnlock = p && p.devices && (p.devices.guard || p.devices.android);
+                    return `<div class="seat rounded-xl border-2 p-2.5 ${TONE[x.tone]} ${x.tone === 'bad' ? 'alarm' : ''}">
+                        <div class="flex justify-between items-start gap-1">
+                            <span class="text-[10px] font-black text-slate-500">${esc(s.seatId.replace(r.name + '-', ''))}</span>
+                            <span class="text-lg leading-none">${x.icon}${x.again ? '⚠️' : ''}</span>
+                        </div>
+                        <div class="font-black text-[13px] leading-tight truncate" title="${esc(s.name)}">${esc(s.name || '—')}</div>
+                        <div class="text-[10px] font-bold text-slate-500">${esc(s.roll)} · ${esc(s.cls)} ${esc(s.sec)}</div>
+                        <div class="text-[11px] font-black mt-1">${esc(x.text)}</div>
+                        ${x.lines.length ? `<div class="text-[10px] font-bold text-slate-500 mt-0.5 leading-snug">${x.lines.map(esc).join('<br>')}</div>` : ''}
+                        ${canUnlock ? `<button onclick="unlockStudent('${esc(p._id)}','${esc(s.name).replace(/'/g, '')}')" class="mt-1.5 text-[10px] font-black uppercase bg-white border border-slate-300 hover:bg-slate-800 hover:text-white px-2 py-1 rounded-lg">🔓 Unlock</button>` : ''}
+                    </div>`;
+                }).join('');
+                return `<div class="bg-white/60 rounded-3xl border border-slate-200 p-3 sm:p-4">
+                    <h2 class="font-black uppercase tracking-tight text-slate-800 mb-3">${esc(r.name)} <span class="text-xs text-slate-400">· ${r.seats.length} online seats</span></h2>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">${cards}</div></div>`;
+            }).join('');
+
+            document.getElementById('i-tally').innerHTML =
+                `${inApp} / ${total} in the secure app<br>` +
+                `<span class="text-emerald-700">🟢 ${writing} writing</span> · <span class="text-amber-700">🟠 ${submitted} submitted</span><br>` +
+                `<span class="text-rose-700">🔴 ${bad}</span> · ⚪ ${none} not yet`;
+            if (newAlarms.length && S.sound) beep();
+            renderFeed(show);
+        }
+
+        function renderFeed(show) {
+            const ids = new Set(); show.forEach(r => r.seats.forEach(s => ids.add(s.sid)));
+            const seatOf = {}; show.forEach(r => r.seats.forEach(s => seatOf[s.sid] = r.name + ' · ' + s.seatId.replace(r.name + '-', '')));
+            const rows = [];
+            Object.values(S.presence).forEach(p => {
+                if (!ids.has(p.sid)) return;
+                (p.events || []).forEach(e => rows.push({ ...e, who: p.name, seat: seatOf[p.sid] }));
+            });
+            rows.sort((a, b) => b.at - a.at);
+            const color = (ev) => ['closed', 'left', 'restarted', 'entered-again'].includes(ev) ? 'text-rose-700' : ev === 'submitted' ? 'text-amber-700' : 'text-slate-600';
+            document.getElementById('feed').innerHTML = rows.slice(0, 80).map(e =>
+                `<div class="${color(e.ev)}">${hm(e.at)} · ${esc(e.seat || '')} · ${esc(e.who || '')} — ${esc(DEV_NAME[e.device] || e.device || '')}: ${esc(STATE_NAME[e.ev] || e.ev)}</div>`).join('') || '<div class="text-slate-400">Nothing yet.</div>';
+        }
+
+        async function unlockStudent(docId, name) {
+            if (!confirm('Unlock ' + name + "'s device now?\nThe laptop lock / Android app opens within about 20 seconds.\nOnly do this when the student has finished or must leave.")) return;
+            try {
+                const prefix = MinervaStaffCtx.prefix(activeCenter);
+                const who = (firebase.auth().currentUser && firebase.auth().currentUser.email) || (staff && staff.email) || '';
+                await db.collection(prefix + 'exam_presence').doc(docId).update({ unlockAt: Date.now(), unlockBy: who });
+            } catch (e) { alert('Could not unlock: ' + e.message); }
+        }
+
+        function reveal(id, field) {
+            const el = document.getElementById(id);
+            el.innerText = el.innerText.startsWith('•') ? (S.sec && S.sec[field]) || '—' : '••••••••';
+        }
+
+        let audioCtx = null;
+        function beep() {
+            try {
+                audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+                [0, 0.25].forEach(t => {
+                    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+                    o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+                    g.gain.setValueAtTime(0.25, audioCtx.currentTime + t);
+                    o.start(audioCtx.currentTime + t); o.stop(audioCtx.currentTime + t + 0.18);
+                });
+            } catch (e) { }
+        }
+        function toggleSound() {
+            S.sound = !S.sound;
+            document.getElementById('btn-sound').innerText = S.sound ? '🔔 Sound on' : '🔕 Sound off';
+            if (S.sound) beep();
+        }
+    </script>
+</body>
+</html>
