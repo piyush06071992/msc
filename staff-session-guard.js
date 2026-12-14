@@ -81,6 +81,35 @@
         });
     }
 
+    // ---------- admins on shared pages (attendance, lesson planner, timetable, evaluator ...) ----------
+    // These pages do not load admin-guard.js. If a teacher / student login was used in this browser
+    // after the admin logged in, the database sign-in is no longer the admin's and every request is
+    // refused ("Missing or insufficient permissions"). Send the admin to log in again instead.
+    function checkAdminSignIn(tries) {
+        let delegated = false; try { delegated = !!sessionStorage.getItem("minervaDelegatedAdmin"); } catch (e) {}
+        if (!isAdminSession() || delegated) return;         // teachers with admin access are staff sign-ins
+        if (!window.firebase || !firebase.apps || !firebase.apps.length || !firebase.auth) {
+            if ((tries || 0) < 50) setTimeout(() => checkAdminSignIn((tries || 0) + 1), 200);
+            return;
+        }
+        firstUser(firebase.auth()).then(async (u) => {
+            let bad = !u;
+            if (u) {
+                try {
+                    const c = (await u.getIdTokenResult()).claims || {};
+                    bad = !!(c.staff || c.student) || ((c.firebase || {}).sign_in_provider !== "password");
+                } catch (e) { return; }                     // offline: nothing to decide now
+            }
+            if (!bad) return;
+            ["minervaAdminAuth", "minervaAdminRole", "minervaAdminBranches", "minervaAdminName", "minervaAdminEmail", "minervaAdminCheckedAt"]
+                .forEach(k => { try { sessionStorage.removeItem(k); } catch (e) {} });
+            try { alert("Your admin login on this browser has ended (a teacher or student login was used here).\n\nPlease log in again as admin."); } catch (e) {}
+            window.location.replace("admin-login.html");
+        });
+    }
+
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { checkAdminSignIn(0); });
+    else checkAdminSignIn(0);
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { startSignIn(0); });
     else startSignIn(0);
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => start(0));
