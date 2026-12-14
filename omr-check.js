@@ -982,6 +982,30 @@
         return MinervaOMRReader.score(key, sh.answers, null, sh.overrides);
     }
 
+    // Which of these students write none of the papers whose sheets were uploaded (worked out once per upload
+    // state, in the background; the room is drawn again when it is known). Unknown yet = treated as before.
+    function otherPaperOf(room, R, list) {
+        const keyIds = [...new Set(R.sheets.map(sh => sh.keyId).filter(Boolean))].sort();
+        if (!keyIds.length || !list.length) return new Set();
+        const sig = keyIds.join(',') + '|' + list.map(s => s.id).sort().join(',');
+        if (R._otherSig === sig) return R._other || new Set();
+        R._otherSig = sig; R._other = null;
+        (async () => {
+            const keys = (await Promise.all(keyIds.map(id => getKey(id).catch(() => null)))).filter(Boolean);
+            if (!keys.length) return;
+            const out = new Set();
+            for (const st of list) {
+                let writes = false;
+                for (const k of keys) { if (await groupFor(k, st).catch(() => 'x')) { writes = true; break; } }   // unsure -> still expected
+                if (!writes) out.add(st.id);
+            }
+            if (R._otherSig !== sig) return;
+            R._other = out;
+            if (out.size && curRoom() && curRoom().id === room.id) renderRoom();
+        })().catch(e => console.warn('optional paper check skipped', e));
+        return new Set();
+    }
+
     function renderRoom() {
         const room = curRoom(), R = OC.byRoom[room.id];
         document.getElementById('oc-crumb').innerHTML = room.direct ? '' : `› <b class="text-white">${esc(room.roomName)}</b>`;
@@ -991,7 +1015,11 @@
         const upRooms = new Set(room.direct ? room.students.filter(s => sheetOf[s.id]).map(s => s._roomId) : [room.id]);
         const inScope = (s) => !room.direct || upRooms.has(s._roomId);
         const issues = [];
-        const presentNoSheet = room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id]);
+        // present students who write ANOTHER paper on this date (e.g. a full optional paper): their sheets are not in
+        // this upload, so they are not "missing" here (checked with the same rule as marking: groupFor)
+        const otherPaper = otherPaperOf(room, R, room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id]));
+        const presentNoSheet = room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id] && !otherPaper.has(s.id));
+        const presentOther = room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id] && otherPaper.has(s.id));
         const absentWithSheet = room.students.filter(s => attOf(s) === 'A' && sheetOf[s.id]);
         const nmWithSheet = room.students.filter(s => attOf(s) === 'NM' && sheetOf[s.id]);
         const unassigned = R.sheets.filter(s => !s.stuId);
@@ -1000,6 +1028,7 @@
         const nDoubts = doubtSheets.reduce((a, s) => a + s.doubts.length, 0);
         if (R.sheets.length) {
             if (presentNoSheet.length) issues.push(['rose', `${presentNoSheet.length} present but no sheet uploaded${room.direct ? ' (in the rooms uploaded)' : ''}`, presentNoSheet.map(s => `${s.rollNo} ${s.name}${room.direct ? ' · ' + s._roomName : ''}`)]);
+            if (presentOther.length) issues.push(['slate', `${presentOther.length} present student(s) write another paper today (optional paper): their sheets come with that paper's upload`, presentOther.map(s => `${s.rollNo} ${s.name}${room.direct ? ' · ' + s._roomName : ''}`)]);
             if (absentWithSheet.length) issues.push(['rose', `${absentWithSheet.length} marked absent but a sheet was found`, absentWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
             if (nmWithSheet.length) issues.push(['amber', `${nmWithSheet.length} sheet(s) for students with no attendance marked`, nmWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
             if (unassigned.length) issues.push(['rose', `${unassigned.length} sheet(s) not matched to a student ${room.direct ? 'seated on this date' : 'of this room'}`, unassigned.map(s => `${s.label}: ${s.error || (s.notes || []).join(', ') || 'no match'}`)]);
@@ -1025,7 +1054,7 @@
         const secHtml = Object.keys(secs).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(k => `<span class="inline-block bg-white border border-slate-200 rounded-lg px-2 py-1 mr-1 mb-1 text-[11px] font-bold">${esc(k)}: <b>${secs[k].sh}</b> sheets / ${secs[k].p} present / ${secs[k].n} seated</span>`).join('');
         const attBadge = (s) => ({ P: '<span class="oc-pill bg-emerald-100 text-emerald-700">P</span>', A: '<span class="oc-pill bg-rose-100 text-rose-700">A</span>', NM: '<span class="oc-pill bg-amber-100 text-amber-700">—</span>' })[attOf(s)];
         const needsLook = (s) => { const l = sheetOf[s.id] || []; return (l.length && (l.some(x => !x.savedAt) || l.length > 1)) || (attOf(s) === 'A' && l.length); };
-        const isMissing = (s) => attOf(s) === 'P' && !(sheetOf[s.id] || []).length;
+        const isMissing = (s) => attOf(s) === 'P' && !(sheetOf[s.id] || []).length && !otherPaper.has(s.id);
         const dShow = OC.dShow || 'review';
         const rows = room.students.filter(s => inScope(s) && (!room.direct || R.sheets.length) && (!room.direct || dShow === 'all' || (dShow === 'missing' ? isMissing(s) : needsLook(s)))).map(s => {
             const list = sheetOf[s.id] || [];
