@@ -104,7 +104,7 @@
         const DEV_NAME = { guard: 'Laptop lock', android: 'Android app', seb: 'SEB' };
         const STATE_NAME = { entered: 'entered', writing: 'writing', submitted: 'SUBMITTED', closed: 'SEB closed', left: 'lock stopped', restarted: 'restarted', 'entered-again': 'entered again' };
 
-        let S = { date: '', sec: null, rooms: [], myRooms: [], room: '', presence: {}, unsub: null, sound: true, alarmed: {}, feedSeen: 0 };
+        let S = { ack: {}, lastBeep: 0, date: '', sec: null, rooms: [], myRooms: [], room: '', presence: {}, unsub: null, sound: true, alarmed: {}, feedSeen: 0 };
 
         function todayIso() { const o = new Date().getTimezoneOffset() * 60000; return new Date(Date.now() - o).toISOString().slice(0, 10); }
         function hm(ms) { return ms ? new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : ''; }
@@ -137,6 +137,7 @@
 
         async function load() {
             S.date = document.getElementById('pick-date').value;
+            try { S.ack = JSON.parse(sessionStorage.getItem('examLiveAck_' + S.date) || '{}'); } catch (e) { S.ack = {}; }
             if (S.unsub) { S.unsub(); S.unsub = null; }
             document.getElementById('msg').classList.add('hidden');
             document.getElementById('hd-sub').innerText = activeCenter + ' · ' + S.date;
@@ -258,7 +259,7 @@
             const f = (x) => String(x).padStart(4, '0').replace(/(\d\d)(\d\d)/, '$1:$2');
             document.getElementById('i-time').innerText = isFinite(st) ? f(st) + ' – ' + f(en) : '';
 
-            let total = 0, inApp = 0, writing = 0, submitted = 0, bad = 0, none = 0;
+            let total = 0, inApp = 0, writing = 0, submitted = 0, bad = 0, none = 0, unacked = 0;
             const newAlarms = [];
             box.innerHTML = show.map(r => {
                 const cards = r.seats.map(s => {
@@ -270,9 +271,10 @@
                     if (x.tone === 'bad') bad++;
                     const akey = s.sid + '|' + x.text;
                     if (x.alarm && !S.alarmed[akey]) { S.alarmed[akey] = 1; newAlarms.push(s); }
+                    if (x.tone === 'bad' && !isAcked(s, x)) unacked++;
                     const p = S.presence[s.sid];
                     const canUnlock = p && p.devices && (p.devices.guard || p.devices.android);
-                    return `<div class="seat rounded-xl border-2 p-2.5 ${TONE[x.tone]} ${x.tone === 'bad' && now - (x.since || now) < 120000 ? 'alarm' : ''}">
+                    return `<div class="seat rounded-xl border-2 p-2.5 ${TONE[x.tone]} ${x.tone === 'bad' && !isAcked(s, x) ? 'alarm' : ''}">
                         <div class="flex justify-between items-start gap-1">
                             <span class="text-[10px] font-black text-slate-500">${esc(s.seatId.replace(r.name + '-', ''))}</span>
                             <span class="text-lg leading-none">${x.icon}${x.again ? '⚠️' : ''}</span>
@@ -281,6 +283,7 @@
                         <div class="text-[10px] font-bold text-slate-500">${esc(s.roll)} · ${esc(s.cls)} ${esc(s.sec)}</div>
                         <div class="text-[11px] font-black mt-1">${esc(x.text)}</div>
                         ${x.lines.length ? `<div class="text-[10px] font-bold text-slate-500 mt-0.5 leading-snug">${x.lines.map(esc).join('<br>')}</div>` : ''}
+                        ${x.tone === 'bad' && !isAcked(s, x) ? `<button onclick="ackSeat('${esc(ackKey(s, x))}')" class="mt-1.5 mr-1 text-[10px] font-black uppercase bg-rose-600 text-white hover:bg-rose-700 px-2 py-1 rounded-lg">👁 Seen</button>` : ''}
                         ${canUnlock ? `<button onclick="unlockStudent('${esc(p._id)}','${esc(s.name).replace(/'/g, '')}')" class="mt-1.5 text-[10px] font-black uppercase bg-white border border-slate-300 hover:bg-slate-800 hover:text-white px-2 py-1 rounded-lg">🔓 Unlock</button>` : ''}
                     </div>`;
                 }).join('');
@@ -293,7 +296,8 @@
                 `${inApp} / ${total} in the secure app<br>` +
                 `<span class="text-emerald-700">🟢 ${writing} writing</span> · <span class="text-amber-700">🟠 ${submitted} submitted</span><br>` +
                 `<span class="text-rose-700">🔴 ${bad}</span> · ⚪ ${none} not yet`;
-            if (newAlarms.length && S.sound) beep();
+            // keeps ringing (every 15 s) until every red seat is marked Seen
+            if (S.sound && (newAlarms.length || (unacked && now - (S.lastBeep || 0) > 15000))) { S.lastBeep = now; beep(); }
             renderFeed(show);
         }
 
@@ -309,6 +313,15 @@
             const color = (ev) => ['closed', 'left', 'restarted', 'entered-again'].includes(ev) ? 'text-rose-700' : ev === 'submitted' ? 'text-amber-700' : 'text-slate-600';
             document.getElementById('feed').innerHTML = rows.slice(0, 80).map(e =>
                 `<div class="${color(e.ev)}">${hm(e.at)} · ${esc(e.seat || '')} · ${esc(e.who || '')} — ${esc(DEV_NAME[e.device] || e.device || '')}: ${esc(STATE_NAME[e.ev] || e.ev)}</div>`).join('') || '<div class="text-slate-400">Nothing yet.</div>';
+        }
+
+        // "Seen" is per screen and per alert (a new problem on the same seat alarms again)
+        const ackKey = (s, x) => s.sid + '|' + x.text + '|' + (x.since || 0);
+        function isAcked(s, x) { return !!S.ack[ackKey(s, x)]; }
+        function ackSeat(k) {
+            S.ack[k] = 1;
+            try { sessionStorage.setItem('examLiveAck_' + S.date, JSON.stringify(S.ack)); } catch (e) { }
+            render();
         }
 
         async function unlockStudent(docId, name) {
