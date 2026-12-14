@@ -35,8 +35,46 @@ const istMs = (date, hhmm) => {
 };
 const BYPASS_ROLLS = ["2391"];         // test roll: may check in on any date (same as the student portal)
 
-function createExamLive({ admin, now = () => Date.now() }) {
+// notes that mean the lock was closed on purpose (invigilator PIN / Unlock / exam time over): no alarm
+const OK_NOTES = ["pin", "unlock", "end"];
+const ALARM_STATES = ["left", "closed", "restarted"];
+const DEV_NAME = { android: "Android app", guard: "Laptop lock", seb: "SEB" };
+const STATE_TEXT = { left: "left the exam / lock stopped", closed: "closed the secure app", restarted: "restarted the device" };
+
+// sendPush(data): optional, sends a phone alert (push.js sendOutbox) to the invigilators on duty in the student's room
+function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
     const db = admin.firestore();
+
+    // e-mails of the staff on the exam duty chart of this date for one room (all shifts of the date)
+    async function dutyEmails(prefix, date, room) {
+        const want = N(String(room || "").split(" [")[0]);
+        if (!want) return [];
+        const id = admin.firestore.FieldPath.documentId();
+        const snap = await db.collection(prefix + "duty_rosters").where(id, ">=", "exam_duty_" + date).where(id, "<=", "exam_duty_" + date + "\uf8ff").get();
+        const out = new Set();
+        snap.forEach(doc => {
+            const rd = doc.data().rosterData || {};
+            Object.keys(rd).forEach(rn => {
+                if (N(rn.split(" [")[0]) !== want) return;
+                Object.values((rd[rn] || {}).columns || {}).forEach(c => { if (c && c.staff && c.staff.email) out.add(String(c.staff.email).trim()); });
+            });
+        });
+        return [...out];
+    }
+
+    async function alarmPush(prefix, d, device, state) {
+        if (!sendPush || !d.room) return;
+        const emails = await dutyEmails(prefix, d.date, d.room);
+        if (!emails.length) return;
+        const who = [d.seat ? "Seat " + String(d.seat).replace(String(d.room) + "-", "") : "", d.rollNo ? "Roll " + d.rollNo : ""].filter(Boolean).join(" · ");
+        await sendPush({
+            kind: "EXAM_LIVE_ALERT",
+            title: "🚨 EXAM ALERT · " + d.room,
+            body: (who ? who + ": " : "") + DEV_NAME[device] + " — " + STATE_TEXT[state] + ". Go to the student now.",
+            link: "exam-live.html?date=" + d.date,
+            emails
+        });
+    }
 
     async function checkin(idToken, body) {
         let claims;
@@ -110,18 +148,28 @@ function createExamLive({ admin, now = () => Date.now() }) {
         if (!dev || dev.keyHash !== sha(key)) return { status: 403, json: { ok: false, code: "replaced" } };
         const t = now();
         const upd = { updatedAt: t, [`devices.${device}.lastAt`]: t };
-        if (dev.state !== state) {
+        // a new note on the same state is news too: "left" (left the app) -> "left" + "pin" (closed with the PIN)
+        const note = String(body.note || "").slice(0, 80);
+        const lastEv = (d.events || []).filter(e => e.device === device).pop();
+        const changed = dev.state !== state || (!!note && note !== ((lastEv && lastEv.note) || ""));
+        if (changed) {
             upd[`devices.${device}.state`] = state;
             upd[`devices.${device}.since`] = t;
             const events = (d.events || []).slice(-39);
-            events.push({ at: t, device, ev: state, note: String(body.note || "").slice(0, 80) });
+            events.push({ at: t, device, ev: state, note });
             upd.events = events;
         }
+        const alarm = changed && dev.state !== state && ALARM_STATES.includes(state) && !OK_NOTES.includes(note);
         // remote unlock from the invigilator screen: delivered once to each device
         let unlock = false;
         if (d.unlockAt && !(dev.unlockSeen >= d.unlockAt)) { unlock = true; upd[`devices.${device}.unlockSeen`] = d.unlockAt; }
-        if (dev.lastAt && t - dev.lastAt < 4000 && dev.state === state && !unlock) return { status: 200, json: { ok: true, endMs: d.endMs || 0, now: t } };   // too often: no write
+        if (dev.lastAt && t - dev.lastAt < 4000 && !changed && !unlock) return { status: 200, json: { ok: true, endMs: d.endMs || 0, now: t } };   // too often: no write
         await ref.update(upd);
+        if (alarm) {
+            try {
+                await Promise.race([alarmPush(prefix, d, device, state), new Promise(r => setTimeout(r, 6000))]);
+            } catch (e) { console.warn("[exam-live] alert push", e.message); }
+        }
         return { status: 200, json: { ok: true, endMs: d.endMs || 0, now: t, unlock } };
     }
 

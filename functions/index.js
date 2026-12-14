@@ -1264,7 +1264,7 @@ exports.examLive = onRequest({
     cors: true
 }, async (req, res) => {
     if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
-    if (!examLiveHandle) examLiveHandle = examLiveSrv.createExamLive({ admin });
+    if (!examLiveHandle) examLiveHandle = examLiveSrv.createExamLive({ admin, sendPush: (d) => pushSrv.sendOutbox(admin, d) });
     const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
     let body = req.body || {};
     if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }

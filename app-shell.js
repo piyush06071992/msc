@@ -32,7 +32,21 @@
         return 0;
     };
     let cfgP = null;
-    const config = () => cfgP || (cfgP = fetch("/app-version.json?t=" + Date.now(), { cache: "no-store" }).then(r => r.json()).catch(() => null));
+    // "latest" = the version of the APK file that is REALLY on the download link (the build stamps it on the file
+    // when it uploads it, ~15 min after the website changes); app-version.json alone would ask phones to update
+    // before the new file exists, and they would download the old one again
+    const apkVersion = (apkUrl) => {
+        const meta = String(apkUrl || "").replace(/[?&]alt=media/, "");
+        if (!/^https:\/\/firebasestorage\.googleapis\.com\//.test(meta)) return Promise.resolve("");
+        return Promise.race([
+            fetch(meta + (meta.includes("?") ? "&" : "?") + "t=" + Date.now(), { cache: "no-store" }).then(r => r.ok ? r.json() : null)
+                .then(m => (m && m.metadata && m.metadata.version) || "").catch(() => ""),
+            new Promise(r => setTimeout(() => r(""), 6000))
+        ]);
+    };
+    const config = () => cfgP || (cfgP = fetch("/app-version.json?t=" + Date.now(), { cache: "no-store" }).then(r => r.json())
+        .then(async c => { if (c && c.apkUrl) { const v = await apkVersion(c.apkUrl); if (v) c.latest = v; } return c; })
+        .catch(() => null));
 
     // ---------- remembered login (app only) ----------
     // kept in the app's own private storage on that phone; a browser (lab PC) never keeps a password here —
