@@ -60,11 +60,11 @@ function Test-Pin($c, [string]$pin) {
     return ((Get-PinHash $pin) -eq $c.pin)
 }
 # "still here" to the invigilator's live screen; returns the server answer or $null
-function Send-Ping($c, [string]$state) {
+function Send-Ping($c, [string]$state, [string]$note = '') {
     if (-not $c.ping -or -not $c.ping.url) { return $null }
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $b = @{ action = 'ping'; prefix = $c.ping.prefix; id = $c.ping.id; key = $c.ping.key; device = 'guard'; state = $state } | ConvertTo-Json -Compress
+        $b = @{ action = 'ping'; prefix = $c.ping.prefix; id = $c.ping.id; key = $c.ping.key; device = 'guard'; state = $state; note = $note } | ConvertTo-Json -Compress
         return Invoke-RestMethod -Uri $c.ping.url -Method Post -Body $b -ContentType 'application/json' -TimeoutSec 6 -UseBasicParsing
     } catch { return $null }
 }
@@ -210,7 +210,7 @@ if ($Install) {
     try { $tmOld = (Get-ItemProperty -Path "Registry::HKEY_USERS\$userSid\Software\Microsoft\Windows\CurrentVersion\Policies\System" -Name DisableTaskMgr -ErrorAction Stop).DisableTaskMgr } catch { }
     [void](Set-TaskMgr $userSid 1)
 
-    $cfgObj = [ordered]@{ end = $end.ToString('o'); sebExe = $sebExe; sebFile = (Join-Path $Dir 'exam.seb'); pin = (Get-PinHash $pin); pinMode = 'local'; power = $power; userSid = $userSid; taskMgrOld = $tmOld }
+    $cfgObj = [ordered]@{ stamp = [string](Get-Date).Ticks; end = $end.ToString('o'); sebExe = $sebExe; sebFile = (Join-Path $Dir 'exam.seb'); pin = (Get-PinHash $pin); pinMode = 'local'; power = $power; userSid = $userSid; taskMgrOld = $tmOld }
     if ($preset) {
         if ($preset.pin -and $preset.pin.hash) { $cfgObj.pin = $preset.pin.hash; $cfgObj.pinSalt = $preset.pin.salt; $cfgObj.pinIter = $preset.pin.iter; $cfgObj.pinMode = 'pbkdf2' }
         else { $cfgObj.pin = 'none'; $cfgObj.pinMode = 'none' }
@@ -265,7 +265,8 @@ if ($Run) {
     $mutex = New-Object Threading.Mutex($true, 'Local\MinervaExamGuard', [ref]$created)
     if (-not $created) { exit 0 }                       # already running in this session
     $stopFlag = Join-Path $env:LOCALAPPDATA 'MinervaExamGuard.stop'
-    if ((Test-Path $stopFlag) -and ((Get-Content $stopFlag -Raw).Trim() -eq $c.end)) { exit 0 }   # stopped by the invigilator for this exam
+    $stopId = $(if ($c.stamp) { [string]$c.stamp } else { [string]$c.end })
+    if ((Test-Path $stopFlag) -and ((Get-Content $stopFlag -Raw).Trim() -eq $stopId)) { exit 0 }   # stopped by the invigilator for this setup
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -332,8 +333,9 @@ if ($Run) {
             $nextPing = (Get-Date).AddSeconds(20)
             if ($r -and $r.unlock) {
                 # the invigilator pressed Unlock on the live screen
-                Set-Content -Path $stopFlag -Value $c.end -Encoding ASCII
+                Set-Content -Path $stopFlag -Value $stopId -Encoding ASCII
                 Get-Process -Name $sebNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                [void](Send-Ping $c 'left' 'unlock')
                 break
             }
         }
@@ -341,11 +343,11 @@ if ($Run) {
             if ($first) {
                 # sign-in / setup: SEB starts at once, the cover hides the desktop while it loads
                 & $startSeb
-                if (Show-Cover 6) { Set-Content -Path $stopFlag -Value $c.end -Encoding ASCII; break }
+                if (Show-Cover 6) { Set-Content -Path $stopFlag -Value $stopId -Encoding ASCII; [void](Send-Ping $c 'left' 'pin'); break }
                 Start-Sleep -Seconds 6
             } else {
                 [void](Send-Ping $c 'closed'); $nextPing = (Get-Date).AddSeconds(20)
-                if (Show-Cover 5) { Set-Content -Path $stopFlag -Value $c.end -Encoding ASCII; [void](Send-Ping $c 'left'); break }
+                if (Show-Cover 5) { Set-Content -Path $stopFlag -Value $stopId -Encoding ASCII; [void](Send-Ping $c 'left' 'pin'); break }
                 & $startSeb
                 Start-Sleep -Seconds 10                 # SEB takes a few seconds to start
             }
