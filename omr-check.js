@@ -984,13 +984,28 @@
 
     // Which of these students write none of the papers whose sheets were uploaded (worked out once per upload
     // state, in the background; the room is drawn again when it is known). Unknown yet = treated as before.
+    // why a present student has no sheet here: Map id -> { kind, src? }. Missing from the map = a sheet is expected.
+    //   saved      a result is already saved for their paper (OMR earlier, Excel or manual entry): nothing missing
+    //   online     their paper is online (or the room print left them out as online): no OMR was printed
+    //   optional   ticked 📝 Optional paper and writes that paper: its sheets come with that paper's upload
+    //   other      writes a paper whose sheets are not in this upload
+    //   nopaper    no paper of this date for their section (check Exam Mapping)
+    //   notprinted the room's OMR print left them out (check before the exam: no sheet was made for them)
+    // A student whose OMR was printed (room / one student / switched to paper) is always expected.
+    function printLog() {
+        if (OC._plogDate !== OC.date || !OC._plog) {
+            OC._plogDate = OC.date;
+            OC._plog = getCollection('omr_print_log').doc(OC.date).get().then(d => d.exists ? d.data() : null).catch(() => null);
+        }
+        return OC._plog;
+    }
     function otherPaperOf(room, R, list) {
+        if (!list.length) return new Map();
         const keyIds = [...new Set(R.sheets.map(sh => sh.keyId).filter(Boolean))].sort();
         // sheets saved by an earlier upload come back without their paper: work it out from who they belong to
         const blind = [...new Set(R.sheets.filter(sh => !sh.keyId && sh.stuId).map(sh => sh.stuId))].sort();
-        if ((!keyIds.length && !blind.length) || !list.length) return new Set();
-        const sig = keyIds.join(',') + '|' + blind.join(',') + '|' + list.map(s => s.id).sort().join(',');
-        if (R._otherSig === sig) return R._other || new Set();
+        const sig = OC.date + '|' + keyIds.join(',') + '|' + blind.join(',') + '|' + list.map(s => s.id).sort().join(',');
+        if (R._otherSig === sig) return R._other || new Map();
         R._otherSig = sig; R._other = null;
         (async () => {
             const ids = new Set(keyIds);
@@ -1003,19 +1018,43 @@
                 }
             }
             const keys = (await Promise.all([...ids].map(id => getKey(id).catch(() => null)))).filter(Boolean);
-            if (!keys.length) return;
-            const out = new Set();
+            const upGroups = new Set(keys.flatMap(k => k.paperGroupIds || []));
+            const [log, groups] = await Promise.all([printLog(), dateGroups()]);
+            const printed = (log && log.students) || {}, onl = (log && log.online) || {};
+            // was this student's room printed at all? (prints from before this record existed: no judgement)
+            const roomPrinted = (st) => room.students.some(x => x._roomId === st._roomId && (printed[x.id] || onl[x.id]));
+            const out = new Map();
             for (const st of list) {
-                let writes = false;
-                for (const k of keys) { if (await groupFor(k, st).catch(() => 'x')) { writes = true; break; } }   // unsure -> still expected
-                if (!writes) out.add(st.id);
+                // the student's own paper(s) today, by the same rule as marking
+                const own = [];
+                for (const g of groups) { if (await groupFor({ paperGroupIds: [g.id] }, st).catch(() => null)) own.push(g); }
+                let saved = null;
+                for (const g of own) {
+                    try { const d = await db.collection('omr_submissions').doc(`${g.id}_${ROLL(st.rollNo)}`).get(); if (d.exists) { saved = d.data(); break; } } catch (e) { }
+                }
+                if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')) }); continue; }
+                if (printed[st.id]) continue;                                                   // OMR printed for them: sheet expected
+                if (onl[st.id] || (own.length && own.every(g => g.mode === 'Online'))) { out.set(st.id, { kind: 'online' }); continue; }
+                if (!own.length) { out.set(st.id, { kind: 'nopaper' }); continue; }
+                if (upGroups.size && !own.some(g => upGroups.has(g.id))) {
+                    out.set(st.id, { kind: own.some(g => g.optionalSubject) && await tickOf(st) ? 'optional' : 'other' }); continue;
+                }
+                if (roomPrinted(st)) out.set(st.id, { kind: 'notprinted' });
             }
             if (R._otherSig !== sig) return;
             R._other = out;
             if (out.size && curRoom() && curRoom().id === room.id) renderRoom();
-        })().catch(e => console.warn('optional paper check skipped', e));
-        return new Set();
+        })().catch(e => console.warn('no-sheet check skipped', e));
+        return new Map();
     }
+    const WHY = {
+        saved: (r) => [`<span class="oc-pill bg-emerald-600 text-white">💾 Result saved</span>`, `already saved (${esc(r.src)}) · nothing missing`, 'emerald'],
+        online: () => ['<span class="oc-pill bg-sky-100 text-sky-700">💻 Online exam</span>', 'online paper · no OMR was printed', 'sky'],
+        optional: () => ['<span class="oc-pill bg-indigo-100 text-indigo-700">📝 Optional paper</span>', 'ticked for the optional paper · sheet goes with that paper', 'indigo'],
+        other: () => ['<span class="oc-pill bg-slate-100 text-slate-700">📄 Another paper</span>', "writes a paper whose sheets are not in this upload", 'slate'],
+        nopaper: () => ['<span class="oc-pill bg-amber-100 text-amber-800">⚠️ No paper mapped</span>', 'no paper of this date for this section · check Exam Mapping', 'amber'],
+        notprinted: () => ['<span class="oc-pill bg-amber-100 text-amber-800">⚠️ No OMR printed</span>', "left out of this room's OMR print · print one in Seating Plan if needed", 'amber']
+    };
 
     function renderRoom() {
         const room = curRoom(), R = OC.byRoom[room.id];
@@ -1030,7 +1069,7 @@
         // this upload, so they are not "missing" here (checked with the same rule as marking: groupFor)
         const otherPaper = otherPaperOf(room, R, room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id]));
         const presentNoSheet = room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id] && !otherPaper.has(s.id));
-        const presentOther = room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id] && otherPaper.has(s.id));
+        const why = (k) => room.students.filter(s => inScope(s) && attOf(s) === 'P' && !sheetOf[s.id] && (otherPaper.get(s.id) || {}).kind === k);
         const absentWithSheet = room.students.filter(s => attOf(s) === 'A' && sheetOf[s.id]);
         const nmWithSheet = room.students.filter(s => attOf(s) === 'NM' && sheetOf[s.id]);
         const unassigned = R.sheets.filter(s => !s.stuId);
@@ -1039,7 +1078,11 @@
         const nDoubts = doubtSheets.reduce((a, s) => a + s.doubts.length, 0);
         if (R.sheets.length) {
             if (presentNoSheet.length) issues.push(['rose', `${presentNoSheet.length} present but no sheet uploaded${room.direct ? ' (in the rooms uploaded)' : ''}`, presentNoSheet.map(s => `${s.rollNo} ${s.name}${room.direct ? ' · ' + s._roomName : ''}`)]);
-            if (presentOther.length) issues.push(['slate', `${presentOther.length} present student(s) write another paper today (optional paper): their sheets come with that paper's upload`, presentOther.map(s => `${s.rollNo} ${s.name}${room.direct ? ' · ' + s._roomName : ''}`)]);
+            const who = (l) => l.map(s => `${s.rollNo} ${s.name}${room.direct ? ' · ' + s._roomName : ''}`);
+            [['notprinted', 'amber', 'present but no OMR was printed for them (left out of the room print)'], ['nopaper', 'amber', 'present but no paper of this date is mapped for their section'],
+             ['online', 'sky', 'present with an online exam: no OMR sheet'], ['optional', 'slate', 'write the optional paper: their sheets come with that paper'],
+             ['other', 'slate', "write another paper: its sheets are not in this upload"], ['saved', 'emerald', 'already have a saved result (Excel / manual / earlier OMR)']]
+                .forEach(([k, col, txt]) => { const l = why(k); if (l.length) issues.push([col, `${l.length} ${txt}`, who(l)]); });
             if (absentWithSheet.length) issues.push(['rose', `${absentWithSheet.length} marked absent but a sheet was found`, absentWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
             if (nmWithSheet.length) issues.push(['amber', `${nmWithSheet.length} sheet(s) for students with no attendance marked`, nmWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
             if (unassigned.length) issues.push(['rose', `${unassigned.length} sheet(s) not matched to a student ${room.direct ? 'seated on this date' : 'of this room'}`, unassigned.map(s => `${s.label}: ${s.error || (s.notes || []).join(', ') || 'no match'}`)]);
@@ -1072,7 +1115,8 @@
             const sh = list[0];
             let sheetCell = '<span class="text-slate-300 font-bold">no sheet</span>', doubts = '', mark = '', btn = '', detail = '';
             if (!sh && otherPaper.has(s.id)) {
-                sheetCell = '<span class="oc-pill bg-indigo-100 text-indigo-700">📝 Optional paper</span><div class="text-[10px] text-slate-400 font-bold">writes another paper today · sheet goes with that paper</div>';
+                const r = otherPaper.get(s.id), w = WHY[r.kind](r);
+                sheetCell = `${w[0]}<div class="text-[10px] text-slate-400 font-bold">${w[1]}</div>`;
             } else if (sh && sh.earlier) {
                 sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
             } else if (sh) {
@@ -1084,7 +1128,8 @@
                 if (sc) detail = `<tr class="bg-slate-50/70 border-b border-slate-100"><td></td><td colspan="8" class="px-2 pb-2">${statsTable(sc)}</td></tr>`;
             }
             const warn = (attOf(s) === 'P' && !sh && R.sheets.length && !otherPaper.has(s.id)) || (attOf(s) === 'A' && sh);
-            return `<tr class="border-b border-slate-100 ${warn ? 'bg-rose-50' : ''}"><td class="p-2 text-slate-500 font-bold">${room.direct ? `<b class="text-slate-700">${esc(s._roomName)}</b> ` : ''}${esc(String(s.seatId).replace(/^.*-(R\d+-S\d+)$/, '$1'))}</td><td class="p-2 font-mono">${esc(s.rollNo)}</td><td class="p-2 font-bold">${esc(s.name)}</td><td class="p-2">${esc(classLabel(s))}</td><td class="p-2 text-center">${attBadge(s)}</td><td class="p-2">${sheetCell}</td><td class="p-2 text-center">${doubts}</td><td class="p-2 text-right whitespace-nowrap">${mark}</td><td class="p-2 text-right">${btn}</td></tr>${OC.showStats ? detail : ''}`;
+            const soft = !sh && otherPaper.has(s.id) && ['nopaper', 'notprinted'].includes(otherPaper.get(s.id).kind);
+            return `<tr class="border-b border-slate-100 ${warn ? 'bg-rose-50' : soft ? 'bg-amber-50' : ''}"><td class="p-2 text-slate-500 font-bold">${room.direct ? `<b class="text-slate-700">${esc(s._roomName)}</b> ` : ''}${esc(String(s.seatId).replace(/^.*-(R\d+-S\d+)$/, '$1'))}</td><td class="p-2 font-mono">${esc(s.rollNo)}</td><td class="p-2 font-bold">${esc(s.name)}</td><td class="p-2">${esc(classLabel(s))}</td><td class="p-2 text-center">${attBadge(s)}</td><td class="p-2">${sheetCell}</td><td class="p-2 text-center">${doubts}</td><td class="p-2 text-right whitespace-nowrap">${mark}</td><td class="p-2 text-right">${btn}</td></tr>${OC.showStats ? detail : ''}`;
         }).join('');
         const extra = unassigned.map(sh => `<tr class="border-b bg-amber-50"><td class="p-2" colspan="5"><b>${esc(sh.label)}</b><div class="text-[10px] text-rose-600 font-bold">${esc(sh.error || (sh.notes || []).join('; ') || 'Not matched')}</div></td><td class="p-2 text-amber-700 font-black">${sh.other ? 'other room' : 'unmatched'}</td><td class="p-2 text-center">${sh.doubts.length || ''}</td><td></td><td class="p-2 text-right whitespace-nowrap">${sh.keyId || sh.img ? `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-amber-600 text-white !py-1 !px-2.5">Assign</button>` : ''} <button onclick="ocRemoveSheet('${sh.id}')" class="oc-btn bg-rose-100 text-rose-700 !py-1 !px-2">✕</button></td></tr>`).join('');
         const st = OC.assign.status[room.id];
