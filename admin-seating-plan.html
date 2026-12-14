@@ -3557,7 +3557,12 @@ async function printSingleStudentOMR(seatId) {
     const stu = currentAllocations[seatId];
     const date = document.getElementById('seating-exam-date').value;
     if (!stu || !date) return alert("Student allocation or exam date missing.");
-    if ((await printRoomOMRsNew([seatId], date, `OMR ${stu.name || seatId}`, true)) === 'DONE') return;
+    let force = null;
+    if (seatPapersToCheck(stu).some(p => p.mode === 'Online')) {
+        if (!confirm(`💻 ${stu.name || seatId} has an ONLINE exam on this date.\n\nPrint a paper OMR sheet and switch this student to paper?\n\n• The OMR result counts (the online attempt is ignored).\n• OMR Checking will then expect this student's sheet.`)) return;
+        force = [seatId];
+    }
+    if ((await printRoomOMRsNew([seatId], date, `OMR ${stu.name || seatId}`, true, force)) === 'DONE') return;
 
     // Validate OMR exists before calling cloud function
     const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
@@ -3783,7 +3788,7 @@ function omrSeatOrder(a, b) {
     const x = m(a), y = m(b); return x[0] - y[0] || x[1] - y[1] || a.localeCompare(b);
 }
 // seats -> sheets. Returns { sheets, problems, useOld }
-async function omrBuildSheets(seatIds, date, named) {      // named: one sheet per seat with name, roll and QR
+async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named: one sheet per seat with name, roll and QR; forcePaper: seat ids of online students switched to paper
     // every print reads the answer keys again: a key changed after this page was opened (digits, answers…) is used at once
     Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);
     const problems = [], plan = [], warnings = [];
@@ -3802,7 +3807,8 @@ async function omrBuildSheets(seatIds, date, named) {      // named: one sheet p
     // SERIES box on the sheet only when the paper has Series B / C / D too
     const multiSer = {};
     if (window.PaperPublish && PaperPublish.multiSeries) { if (PaperPublish.clearCache) PaperPublish.clearCache(); for (const gk of Object.keys(keys)) { try { multiSer[gk] = keys[gk] ? await PaperPublish.multiSeries(db, keys[gk]) : false; } catch (e) { multiSer[gk] = true; } } }
-    const offline = plan.filter(it => it.paper.mode !== 'Online');
+    const forced = new Set(forcePaper || []);
+    const offline = plan.filter(it => it.paper.mode !== 'Online' || forced.has(it.seatId));
     const newCount = offline.filter(it => omrIsNewKey(keys[it.paper.groupKey])).length;
     if (offline.length && newCount === 0) return { sheets: [], problems, warnings, useOld: true };
     offline.forEach(it => { if (!omrIsNewKey(keys[it.paper.groupKey])) problems.push(`Class ${it.stu.className} ${it.stu.section} (${it.paper.subject}): answer key with OMR settings not saved yet (admin-exam → Manage Uploads → Answer Key)`); });
@@ -3866,7 +3872,7 @@ async function omrBuildSheets(seatIds, date, named) {      // named: one sheet p
                 qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll: omrNum(it.stu.rollNo), rollDigits: rd }) } });
         });
         list.sort((a, b) => omrSeatOrder(a.seatId, b.seatId));
-        return { sheets: list, summary: [], problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length };
+        return { sheets: list, summary: [], problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length, record: omrRecordOf(plan, offline, keys, forced) };
     }
     const ord = [...bundles.values()].sort((x, y) => String(x.className).localeCompare(String(y.className), undefined, { numeric: true })
         || String(x.section).localeCompare(String(y.section), undefined, { numeric: true }) || ((x.type === 'NORMAL' || !x.type) ? -1 : (y.type === 'NORMAL' || !y.type) ? 1 : x.type.localeCompare(y.type)));
@@ -3879,7 +3885,34 @@ async function omrBuildSheets(seatIds, date, named) {      // named: one sheet p
         }
     });
     const summary = ord.map(bu => ({ className: bu.className, section: bu.section, type: bu.type, count: bu.count }));
-    return { sheets, summary, problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length };
+    return { sheets, summary, problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length, record: omrRecordOf(plan, offline, keys, forced) };
+}
+// who got an OMR sheet in this print and who was left out for an online exam (OMR Checking tallies against it)
+function omrRecordOf(plan, offline, keys, forced) {
+    const room = (seatId) => { const m = String(seatId).match(/^(.*)-(R\d+-S\d+)$/); return m ? m[1] : ''; };
+    const printed = {}, online = {};
+    offline.forEach(it => { if (it.stu.id && omrIsNewKey(keys[it.paper.groupKey])) printed[it.stu.id] = { room: room(it.seatId), seat: it.seatId, ...(forced.has(it.seatId) ? { switched: true } : {}) }; });
+    plan.forEach(it => { if (it.stu.id && !printed[it.stu.id] && it.paper.mode === 'Online') online[it.stu.id] = { room: room(it.seatId), seat: it.seatId }; });
+    return { printed, online };
+}
+// saved per date: omr_print_log/{date} { students: {id: {room, seat, how, at, by, switched?}}, online: {id: {room, seat}} }
+// A student printed again (e.g. switched to paper) is taken off the online list.
+async function omrSavePrintRecord(date, rec, how) {
+    if (!rec || !date) return;
+    const ids = Object.keys(rec.printed || {}), onl = Object.keys(rec.online || {});
+    if (!ids.length && !onl.length) return;
+    const at = Date.now(), by = (firebase.auth().currentUser && firebase.auth().currentUser.email) || '';
+    const upd = { date, center: activeCenter, updatedAt: at };
+    const students = {}; ids.forEach(id => { students[id] = { ...rec.printed[id], how, at, by }; });
+    if (ids.length) upd.students = students;
+    const online = {}; onl.forEach(id => { online[id] = rec.online[id]; });
+    if (onl.length) upd.online = online;
+    try {
+        const ref = getCollection('omr_print_log').doc(date);
+        await ref.set(upd, { merge: true });
+        const gone = ids.filter(id => rec.printed[id].switched);
+        if (gone.length) await ref.update(Object.fromEntries(gone.map(id => [new firebase.firestore.FieldPath('online', id), firebase.firestore.FieldValue.delete()])));
+    } catch (e) { console.warn('OMR print record not saved', e); }
 }
 // The room's sheets as ONE small PDF (made here, no browser print): opens in a new tab to print or save.
 async function omrPrintSheets(sheets, title) {
@@ -3904,13 +3937,14 @@ async function omrPrintSheets(sheets, title) {
         if (modalText) modalText.innerText = 'Stamping student details onto the uploaded PDFs. This will take a few seconds.';
     }
 }
-async function printRoomOMRsNew(seatIds, date, title, named) {
-    const r = await omrBuildSheets(seatIds.slice().sort(omrSeatOrder), date, !!named);
+async function printRoomOMRsNew(seatIds, date, title, named, forcePaper) {
+    const r = await omrBuildSheets(seatIds.slice().sort(omrSeatOrder), date, !!named, forcePaper);
     if (r.useOld) { alert('🚨 CANNOT PRINT OMR SHEETS\n\nThe answer key of these papers is not uploaded yet. Upload it in Exam Manager → Manage Uploads → 🔑 Answer Key; the OMR sheets are made from it.'); return 'DONE'; }
     if (r.problems.length) { alert(`🚨 CANNOT PRINT OMR SHEETS\n\n- ${r.problems.slice(0, 15).join('\n- ')}`); return 'DONE'; }
     if (r.warnings && r.warnings.length && !confirm(`⚠️ ${r.warnings.length} student(s) have no optional subject set (Students Manager). They get only the common OMR sheet:\n\n- ${r.warnings.slice(0, 15).join('\n- ')}${r.warnings.length > 15 ? '\n…' : ''}\n\nPrint anyway?`)) return 'DONE';
     if (!r.sheets.length) { alert('No paper (offline) OMR sheets to print here.'); return 'DONE'; }
     await omrPrintSheets(r.sheets, title);
+    await omrSavePrintRecord(date, r.record, named ? 'single' : 'room');
     if (r.skippedOnline) alert(`${r.skippedOnline} student(s) with an online exam were skipped.`);
     return 'DONE';
 }
@@ -4388,6 +4422,7 @@ async function runPrintRoom(kind, checked) {
                 if (omrRes.skippedOnline) notes.push(`${omrRes.skippedOnline} online-exam student(s): no OMR sheet.`);
                 if (!omrRes.sheets.length) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no OMR sheets are needed (marks are typed in the Evaluator). Change it in admin-exam → Exam Mapping → ⚙️ Paper settings if this is wrong.' : 'No OMR sheets to print for this room.');
                 omrBytes.sheets = omrRes.sheets.map(x => x && x.data || {});
+                omrSavePrintRecord(date, omrRes.record, window.__prOmrNamed ? 'room-named' : 'room');
                 return MinervaOMR.toPdf(omrRes.sheets, (d, t) => say(`Making OMR sheets: ${d} / ${t}`, from + 5 + span * d / t));   // saved as "one side"
             }
         };
