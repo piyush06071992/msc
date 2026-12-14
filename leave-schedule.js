@@ -241,13 +241,48 @@
             return "";
         }
 
+        // Exam / lunch duties of one staff member on a loaded date (rosters must be loaded):
+        //   [{ s, e, cls: 'Exam duty' | 'Lunch duty', sec: room }]   (minutes from midnight)
+        // who = { email, names: [name variants] }. Times: rawStart/rawEnd, else the "h:mm AM - h:mm PM" text,
+        // else 12:00-12:30 (the lunch break, as the leave form already assumes).
+        function dutySpans(dateIso, who) {
+            const email = String((who && who.email) || "").trim().toLowerCase();
+            const nm = (x) => String(x || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+            const names = new Set(((who && who.names) || []).map(nm).filter(Boolean));
+            const out = [];
+            dutyRosters([dateIso]).forEach(roster => {
+                const isExam = roster.id.startsWith("exam_duty_"), isLunch = roster.id.startsWith("lunch_duty_");
+                if (!isExam && !isLunch) return;
+                Object.keys(roster.rosterData || {}).forEach(room => {
+                    const cols = (roster.rosterData[room] || {}).columns || {};
+                    Object.keys(cols).forEach(colKey => {
+                        const sh = cols[colKey];
+                        if (!sh || sh.status !== "ASSIGNED" || !sh.staff) return;
+                        const se = String(sh.staff.email || "").trim().toLowerCase();
+                        // same person: email, else name (older charts saved without an email)
+                        if (!((email && se === email) || names.has(nm(sh.staff.name)))) return;
+                        if (dutyDateOf(roster, colKey) !== dateIso) return;
+                        let s = Number.isFinite(sh.rawStart) ? sh.rawStart : NaN, e = Number.isFinite(sh.rawEnd) ? sh.rawEnd : NaN;
+                        if (!(s < e)) {
+                            const m = String(sh.timing || "").match(/(\d{1,2}):(\d{2})\s*([AP]M)?\s*-\s*(\d{1,2}):(\d{2})\s*([AP]M)?/i);
+                            const to = (h, mi, ap) => { h = +h % 12; if (/p/i.test(ap || "")) h += 12; else if (!ap && h < 7) h += 12; return h * 60 + +mi; };
+                            if (m) { s = to(m[1], m[2], m[3] || m[6]); e = to(m[4], m[5], m[6] || m[3]); }
+                        }
+                        if (!(s < e)) { s = 720; e = 750; }
+                        out.push({ s, e, cls: isExam ? "Exam duty" : "Lunch duty", sec: room });
+                    });
+                });
+            });
+            return out;
+        }
+
         // Which timetable applies on a loaded date: { source, fromDate? }
         function dayInfo(dateIso) {
             const r = sourceByDate.get(dateIso);
             return r ? { source: r.source, fromDate: r.fromDate } : null;
         }
 
-        return { ensureDates, isLoaded, dayRows, dayInfo, dutyRosters, dutyDateOf };
+        return { ensureDates, isLoaded, dayRows, dayInfo, dutyRosters, dutyDateOf, dutySpans };
     }
 
     // ------------------------------------------------------------------------

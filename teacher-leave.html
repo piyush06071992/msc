@@ -15,7 +15,7 @@
     <script src="teacher-match.js?v=2"></script>
     <script src="staff-cache.js?v=3"></script>
     <script src="planner-date-rules.js?v=2"></script>
-    <script src="leave-schedule.js?v=5"></script>
+    <script src="leave-schedule.js?v=6"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; -webkit-tap-highlight-color: transparent; }
@@ -1624,6 +1624,36 @@ async function loadDatabases() {
             if (latestLeavesSnap) renderAdjustmentRequests(latestLeavesSnap);
         }
 
+        // Force replacement list: besides classes, a teacher is NOT free when at that time they have
+        //   an exam / lunch duty (duty chart), a leave (pending or approved), or already cover another class.
+        function inchargeBusyElsewhere(staff, adj, snap, thisReqId) {
+            const email = (staff.email || "").trim().toLowerCase();
+            const nm = (x) => String(x || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+            const overlaps = (s, e) => adj.start < e && adj.end > s;
+            try {
+                if (leaveSched.dutySpans(adj.date, { email, names: [staff.name] }).some(d => overlaps(d.s, d.e))) return true;
+            } catch (e) { console.warn("Duty check skipped", e); }
+            let busy = false;
+            snap.forEach(d => {
+                if (busy) return;
+                const r = d.data();
+                if (r.status !== "PENDING" && r.status !== "APPROVED") return;
+                const mine = (r.teacherEmail || "").trim().toLowerCase() === email || nm(r.teacherName) === nm(staff.name);
+                if (mine && adj.date >= r.startDate && adj.date <= (r.endDate || r.startDate)) {
+                    let ls = 0, le = 1440;
+                    if (r.type !== "FULL" && r.startTime && r.endTime) { ls = timeToMins(r.startTime); le = timeToMins(r.endTime); }
+                    if (overlaps(ls, le)) { busy = true; return; }
+                }
+                (r.adjustments || []).forEach(a => {
+                    if (busy || a.date !== adj.date || a.substituteResponse === "DECLINED") return;
+                    if (d.id === thisReqId && a.id === adj.id) return;
+                    const subMine = (a.adjustedEmail || "").trim().toLowerCase() === email || (a.adjustedTo && nm(a.adjustedTo) === nm(staff.name));
+                    if (subMine && overlaps(a.start, a.end)) busy = true;
+                });
+            });
+            return busy;
+        }
+
         let adjRenderSeq = 0;
         async function renderAdjustmentRequests(snap) {
                   const seq = ++adjRenderSeq;
@@ -1639,7 +1669,7 @@ async function loadDatabases() {
                               if (a.isEmergency && a.date >= tIso && (!a.substituteResponse || a.substituteResponse === "PENDING")) need.push(a.date);
                           });
                       });
-                      try { await leaveSched.ensureDates(need, { rosters: false }); } catch (e) { console.warn("Incharge timetable load failed", e); }
+                      try { await leaveSched.ensureDates(need); } catch (e) { console.warn("Incharge timetable load failed", e); }   // with duty charts
                       if (seq !== adjRenderSeq) return;
                   }
                   const list = document.getElementById('pending-requests-list');
@@ -1735,7 +1765,7 @@ async function loadDatabases() {
                                           const hhmm = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
                                           const off = MinervaDateRules.holidayForSlot(holidaysData, adj.date, { className: slot.className, section: slot.section, start24: hhmm(s), end24: hhmm(e) });
                                           return !off; 
-            });
+            }) && !inchargeBusyElsewhere(staff, adj, snap, doc.id);
                                     });
 
                                     let deptMap = {};
