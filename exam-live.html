@@ -17,6 +17,8 @@
         .seat { min-height: 92px; }
         @keyframes blink { 50% { opacity: .45; } }
         .alarm { animation: blink 1s step-start infinite; }
+        @keyframes siren { 0%, 100% { background: #b91c1c; } 50% { background: #f59e0b; } }
+        #alarm-bar { animation: siren .8s step-start infinite; }
     </style>
 </head>
 <body class="bg-slate-100 text-slate-800 min-h-screen">
@@ -27,7 +29,9 @@
       exam_presence (written only by the examLive server when the student's device checks in / pings):
         ⚪ no secure app yet — compare with who is sitting there: present but ⚪ = not using the secure app
         🟢 writing (laptop lock / Android app reporting) · ✅ entered (SEB) · 🟠 submitted — collect the device
-        🔴 closed / left / restarted / not reporting for 60 s (beep) · ⚠️ entered again
+        🔴 closed / left / restarted / not reporting for 60 s: flashing bar at the bottom + siren every 8 s + voice
+           (room and seat) until 👁 Seen · ⚠️ entered again
+      Invigilators on the duty chart of that room also get a phone alert (functions/exam-live.js).
       Unlock: the student's laptop lock / Android app opens at its next report (about 20 s).
     -->
     <header class="bg-slate-900 text-white px-4 sm:px-6 py-4 sticky top-0 z-30 shadow-lg">
@@ -44,7 +48,25 @@
         </div>
     </header>
 
-    <main class="max-w-7xl mx-auto p-3 sm:p-6 space-y-4">
+    <!-- tap once: browsers play alarm sound / speech only after a tap on the page -->
+    <div id="start-ov" class="fixed inset-0 z-50 bg-slate-900/95 flex items-center justify-center p-6">
+        <div class="bg-white rounded-3xl p-6 max-w-sm w-full text-center">
+            <div class="text-5xl mb-2">🚨</div>
+            <h2 class="text-xl font-black mb-1">Start live watch</h2>
+            <p class="text-sm font-bold text-slate-500 mb-4">Turns on the alarm sound and voice for your room. Keep this screen open and the volume up during the exam.</p>
+            <button onclick="startWatch()" class="w-full bg-rose-600 hover:bg-rose-700 text-white font-black uppercase py-4 rounded-2xl text-lg">▶ Start</button>
+        </div>
+    </div>
+
+    <!-- big flashing bar while any red seat is not marked Seen -->
+    <div id="alarm-bar" class="hidden fixed left-0 right-0 bottom-0 z-40 text-white shadow-2xl px-3 py-3 sm:px-6">
+        <div class="max-w-7xl mx-auto">
+            <div class="text-lg sm:text-2xl font-black uppercase tracking-tight">🚨 Exam alert — go to the student now</div>
+            <div id="alarm-list" class="mt-2 space-y-1.5 max-h-48 overflow-y-auto"></div>
+        </div>
+    </div>
+
+    <main class="max-w-7xl mx-auto p-3 sm:p-6 space-y-4 pb-56">
         <div id="msg" class="hidden p-4 rounded-2xl font-bold text-sm"></div>
 
         <section id="info" class="hidden grid sm:grid-cols-4 gap-3">
@@ -275,7 +297,7 @@
                     if (x.tone === 'submitted') submitted++;
                     if (x.tone === 'bad') bad++;
                     const akey = s.sid + '|' + x.text;
-                    if (x.alarm && !S.alarmed[akey]) { S.alarmed[akey] = 1; newAlarms.push(s); }
+                    if (x.alarm && !S.alarmed[akey]) { S.alarmed[akey] = 1; newAlarms.push({ ...s, room: r.name, x }); }
                     if (x.tone === 'bad' && !isAcked(s, x)) unacked++;
                     const p = S.presence[s.sid];
                     const canUnlock = p && p.devices && (p.devices.guard || p.devices.android);
@@ -301,8 +323,13 @@
                 `${inApp} / ${total} in the secure app<br>` +
                 `<span class="text-emerald-700">🟢 ${writing} writing</span> · <span class="text-amber-700">🟠 ${submitted} submitted</span><br>` +
                 `<span class="text-rose-700">🔴 ${bad}</span> · ⚪ ${none} not yet`;
-            // keeps ringing (every 15 s) until every red seat is marked Seen
-            if (S.sound && (newAlarms.length || (unacked && now - (S.lastBeep || 0) > 15000))) { S.lastBeep = now; beep(); }
+            renderAlarmBar(show, now);
+            // siren keeps ringing (every 8 s) until every red seat is marked Seen; a new alert is also spoken
+            if (S.sound && (newAlarms.length || (unacked && now - (S.lastBeep || 0) > 8000))) { S.lastBeep = now; siren(); }
+            if (newAlarms.length) {
+                try { if (navigator.vibrate) navigator.vibrate([600, 200, 600, 200, 600]); } catch (e) { }
+                if (S.sound) newAlarms.slice(0, 3).forEach(s => say(s));
+            }
             renderFeed(show);
         }
 
@@ -343,6 +370,51 @@
             el.innerText = el.innerText.startsWith('•') ? (S.sec && S.sec[field]) || '—' : '••••••••';
         }
 
+        function renderAlarmBar(show, now) {
+            const list = [];
+            show.forEach(r => r.seats.forEach(s => {
+                const x = seatStatus(s, now);
+                if (x.tone === 'bad' && !isAcked(s, x)) list.push({ s, x, room: r.name });
+            }));
+            const bar = document.getElementById('alarm-bar');
+            bar.classList.toggle('hidden', !list.length);
+            document.getElementById('alarm-list').innerHTML = list.map(({ s, x, room }) =>
+                `<div class="flex items-center gap-2 bg-black/30 rounded-xl px-3 py-2">
+                    <div class="flex-1 min-w-0 font-black text-sm sm:text-base leading-tight">${esc(room)} · Seat ${esc(s.seatId.replace(room + '-', ''))} · ${esc(s.name || '')} <span class="font-bold">— ${esc(x.text)}</span></div>
+                    <button onclick="ackSeat('${esc(ackKey(s, x))}')" class="shrink-0 bg-white text-rose-700 font-black uppercase text-xs px-3 py-2 rounded-lg">👁 Seen</button>
+                </div>`).join('');
+            clearInterval(S.titleT); S.titleT = null;
+            if (list.length) { let f = false; S.titleT = setInterval(() => { document.title = (f = !f) ? '🚨 ALERT (' + list.length + ')' : 'Live exam room'; }, 800); }
+            else document.title = 'Live exam room';
+        }
+        function startWatch() {
+            document.getElementById('start-ov').classList.add('hidden');
+            try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) { }
+            beep();
+            try { const u = new SpeechSynthesisUtterance('Live watch on'); u.lang = 'en-IN'; speechSynthesis.speak(u); } catch (e) { }
+        }
+        // voice: room, seat and what happened (no name: other students hear it)
+        function say(s) {
+            try {
+                const u = new SpeechSynthesisUtterance('Exam alert. ' + s.room + ', seat ' + s.seatId.replace(s.room + '-', '').replace(/-/g, ' ') + '. ' + s.x.text.replace(/:/g, ','));
+                u.lang = 'en-IN'; u.rate = 0.95; u.volume = 1;
+                speechSynthesis.speak(u);
+            } catch (e) { }
+        }
+        // siren: rising / falling wail, loud, about 2 s
+        function siren() {
+            try {
+                audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+                const t0 = audioCtx.currentTime, o = audioCtx.createOscillator(), g = audioCtx.createGain();
+                o.type = 'square'; o.connect(g); g.connect(audioCtx.destination);
+                o.frequency.setValueAtTime(650, t0);
+                [0, 1].forEach(i => { o.frequency.linearRampToValueAtTime(1400, t0 + i * 1 + 0.5); o.frequency.linearRampToValueAtTime(650, t0 + i * 1 + 1); });
+                g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.5, t0 + 0.05);
+                g.gain.setValueAtTime(0.5, t0 + 1.9); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 2);
+                o.start(t0); o.stop(t0 + 2.05);
+            } catch (e) { }
+        }
+
         let audioCtx = null;
         function beep() {
             try {
@@ -358,7 +430,7 @@
         function toggleSound() {
             S.sound = !S.sound;
             document.getElementById('btn-sound').innerText = S.sound ? '🔔 Sound on' : '🔕 Sound off';
-            if (S.sound) beep();
+            if (S.sound) beep(); else { try { speechSynthesis.cancel(); } catch (e) { } }
         }
     </script>
 </body>
