@@ -1449,15 +1449,17 @@
     }
     // Students Manager "📝 Optional paper" tick: the live student record (read once per student, only when a paper
     // of the date depends on it); the seat copy when it cannot be read
-    async function tickOf(stu) {
-        if (!stu || !stu.id) return !!(stu && stu.optionalPaper === true);
+    function liveOf(stu) {
+        const seat = { optionalPaper: !!(stu && stu.optionalPaper === true), optionalSubject: (stu && stu.optionalSubject) || '' };
+        if (!stu || !stu.id) return Promise.resolve(seat);
         OC._tick = OC._tick || {};
         if (OC._tick[stu.id] === undefined) {
             OC._tick[stu.id] = getCollection('students').doc(stu.id).get()
-                .then(d => d.exists ? d.data().optionalPaper === true : stu.optionalPaper === true).catch(() => stu.optionalPaper === true);
+                .then(d => d.exists ? { optionalPaper: d.data().optionalPaper === true, optionalSubject: d.data().optionalSubject || seat.optionalSubject } : seat).catch(() => seat);
         }
         return OC._tick[stu.id];
     }
+    async function tickOf(stu) { return (await liveOf(stu)).optionalPaper; }
     // the evaluator's paper group of this student's section for this answer key
     async function groupFor(key, stu) {
         const ids = key.paperGroupIds || [];
@@ -1470,9 +1472,21 @@
         // paper with that subject — everyone else is checked against the main paper (as printed: optional-paper-rule.js)
         const secKey = [activeCenter, stu.className, stu.section].join('|');
         const R = window.OptPaperRule;
-        const needRule = gs.some(g => !g.isExtra && (g.optionalSubject ? R.optSubMatch(g.optionalSubject, stu.optionalSubject) : R.skipsAt(g, secKey).some(o => R.optSubMatch(o, stu.optionalSubject))));
-        const me = needRule ? { optionalSubject: stu.optionalSubject, optionalPaper: await tickOf(stu) } : stu;
-        const all = needRule ? await dateGroups() : [];
+        let optSub = stu.optionalSubject;
+        if (!optSub && gs.some(g => !g.isExtra && (g.optionalSubject || R.skipsAt(g, secKey).length))) optSub = (await liveOf(stu)).optionalSubject;   // seat copy may not carry it
+        let needRule = gs.some(g => !g.isExtra && (g.optionalSubject ? R.optSubMatch(g.optionalSubject, optSub) : R.skipsAt(g, secKey).some(o => R.optSubMatch(o, optSub))));
+        // a FULL optional paper of this section counts even when the main paper has no skip set
+        let all = needRule ? await dateGroups() : null;
+        if (!needRule && gs.some(g => !g.isExtra && !g.optionalSubject)) {
+            all = await dateGroups();
+            const full = all.filter(g => R.isFull(g) && !g.superseded && (g.sectionKeys || []).some(k => R.sameKey(k, secKey)));
+            if (full.length) {
+                if (!optSub) optSub = (await liveOf(stu)).optionalSubject;      // seat copy may not carry it
+                needRule = full.some(g => R.optSubMatch(g.optionalSubject, optSub));
+            }
+        }
+        const me = needRule ? { optionalSubject: optSub, optionalPaper: await tickOf(stu) } : stu;
+        all = needRule ? all : [];
         const optOk = (g) => { if (g.isExtra) return true; if (!g.optionalSubject) return !R.skipsMain(me, g, secKey, all); return R.writesOptSubjectPaper(me, g, all, secKey); };
         const listed = (g) => listedExtra(g) && optOk(g);
         const hit = gs.find(g => (g.sectionKeys || []).some(sk => sk.split('|').map(nm).join('|') === want) && listed(g));
