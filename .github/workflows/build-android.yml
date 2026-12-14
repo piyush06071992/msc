@@ -239,8 +239,9 @@ jobs:
                         lockPrefs().edit().clear().commit();
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                     }
-                } else if (checkPersistentViolation()) {
-                    isExamActive = true;
+                } else {
+                    // a red screen from an untimed lock (no PIN, no end time) cannot be opened by anyone: clear it
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                 }
             }
 
@@ -434,7 +435,10 @@ jobs:
                     btnCancel = makeButton("Back", "#334155");
                     btnMain.setOnClickListener(v -> onOverlayButton(true));
                     btnSecond.setOnClickListener(v -> onOverlayButton(false));
-                    btnCancel.setOnClickListener(v -> hideOverlay());
+                    btnCancel.setOnClickListener(v -> {
+                        if (!lockActive && "violation".equals(overlayMode)) { endExamLock("Exam lock closed."); return; }
+                        hideOverlay();
+                    });
                     row.addView(btnMain);
                     row.addView(btnSecond);
                     row.addView(btnCancel);
@@ -463,6 +467,15 @@ jobs:
                     btnMain.setVisibility("submitted".equals(mode) ? View.GONE : View.VISIBLE);
                     btnMain.setText("wifi".equals(mode) ? "Open Wi-Fi" : "Resume exam");
                     btnSecond.setVisibility("wifi".equals(mode) || !lockActive ? View.GONE : View.VISIBLE);
+                    if (!hasPin && !lockActive && "violation".equals(mode)) {
+                        // old untimed lock (no PIN from the school): the invigilator can only close it
+                        unlockForm.setVisibility(View.VISIBLE);
+                        pinInput.setVisibility(View.GONE);
+                        btnMain.setVisibility(View.GONE);
+                        btnSecond.setVisibility(View.GONE);
+                        btnCancel.setVisibility(View.VISIBLE);
+                        btnCancel.setText("Close (invigilator)");
+                    } else { pinInput.setVisibility(View.VISIBLE); btnCancel.setText("Back"); }
                     btnCancel.setVisibility("wifi".equals(mode) ? View.VISIBLE : View.GONE);
                     if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.GONE);
                     overlayLayout.setVisibility(View.VISIBLE);
@@ -549,6 +562,8 @@ jobs:
             }
 
             private void endExamLock(String why) {
+                // last report to the live screen: why the lock ended (end time / invigilator)
+                sendPing("left", why.contains("over") ? "end" : "unlock");
                 runOnUiThread(() -> {
                     lockPrefs().edit().clear().commit();
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
@@ -579,13 +594,15 @@ jobs:
                 }
             }
 
-            private void sendPing() {
+            private void sendPing() { sendPing(null, null); }
+
+            private void sendPing(String forceState, String forceNote) {
                 lastPingAt = System.currentTimeMillis();
                 SharedPreferences p = lockPrefs();
                 final String url = p.getString("pingUrl", "");
                 if (url.isEmpty()) return;
-                String state = pingStateOnce != null ? pingStateOnce : p.getBoolean("submitted", false) ? "submitted" : isTerminated ? "left" : "writing";
-                pingStateOnce = null;
+                String state = forceState != null ? forceState : pingStateOnce != null ? pingStateOnce : p.getBoolean("submitted", false) ? "submitted" : isTerminated ? "left" : "writing";
+                if (forceState == null) pingStateOnce = null;
                 final String body;
                 try {
                     JSONObject o = new JSONObject();
@@ -595,7 +612,8 @@ jobs:
                     o.put("key", p.getString("key", ""));
                     o.put("device", "android");
                     o.put("state", state);
-                    if (isTerminated) o.put("note", p.getString("violation", ""));
+                    if (forceNote != null) o.put("note", forceNote);
+                    else if (isTerminated) o.put("note", p.getString("violation", ""));
                     body = o.toString();
                 } catch (Exception e) { return; }
                 new Thread(() -> {
@@ -617,7 +635,7 @@ jobs:
                             while ((line = br.readLine()) != null) sb.append(line);
                             br.close();
                             JSONObject r = new JSONObject(sb.toString());
-                            if (r.optBoolean("unlock", false)) endExamLock("Unlocked by the invigilator.");
+                            if (forceState == null && r.optBoolean("unlock", false)) endExamLock("Unlocked by the invigilator.");
                         }
                     } catch (Exception ignored) {
                     } finally { if (c != null) c.disconnect(); }
