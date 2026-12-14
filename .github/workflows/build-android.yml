@@ -122,61 +122,94 @@ jobs:
         import java.text.SimpleDateFormat;
         import java.util.Date;
         import java.util.Locale;
+        import java.io.BufferedReader;
+        import java.io.InputStreamReader;
+        import java.io.OutputStream;
+        import java.net.HttpURLConnection;
+        import java.net.URL;
+        import javax.crypto.Mac;
+        import javax.crypto.spec.SecretKeySpec;
+        import org.json.JSONObject;
 
         public class MainActivity extends BridgeActivity {
-            private boolean isExamActive = false; 
+            private boolean isExamActive = false;
             private boolean isArmed = false;
             private boolean isTerminated = false;
             private boolean isConfiguringWifi = false;
             private Handler securityHandler = new Handler();
             private static final String PREFS_NAME = "MinervaSecurityPrefs";
 
+            // Timed exam lock: set by the exam page (startExamLock) after the exam server check-in.
+            // Stays on until the exam end time from Exam Manager, the invigilator PIN, or Unlock on the
+            // invigilator's live screen. Survives closing / reopening the app and a phone restart.
+            private static final String LOCK_PREFS = "MinervaExamLock";
+            private static final String EXAM_HOME = "https://mp.minerva.academy";
+            private boolean lockActive = false;
+            private long lastPingAt = 0;
+            private String pingStateOnce = null;
+            private String overlayMode = "";
+
             private FrameLayout overlayLayout;
-            private TextView overlayTitle, overlayTime, overlayMessage;
+            private LinearLayout overlayContainer;
+            private TextView overlayTitle, overlayTime, overlayMessage, overlayNotice;
             private LinearLayout unlockForm;
             private EditText pinInput;
-            private int secretTapCount = 0;
+            private Button btnMain, btnSecond, btnCancel;
             private View nativeWifiBtn;
+
+            private SharedPreferences lockPrefs() { return getSharedPreferences(LOCK_PREFS, MODE_PRIVATE); }
+            private long serverNow() { return System.currentTimeMillis() + lockPrefs().getLong("offset", 0); }
+            private boolean lockRunning() {
+                SharedPreferences p = lockPrefs();
+                return p.getBoolean("on", false) && serverNow() < p.getLong("endMs", 0);
+            }
+            private String hhmm(long ms) { return new SimpleDateFormat("hh:mm a", Locale.getDefault()).format(new Date(ms)); }
 
             private Runnable securityRunnable = new Runnable() {
                 @Override
                 public void run() {
-                    if (!isExamActive || isTerminated) return;
-                    
-                    ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-                    if (am != null) {
-                        int lockState = am.getLockTaskModeState();
-                        if (lockState != ActivityManager.LOCK_TASK_MODE_NONE) {
-                            isArmed = true; 
-                        } else if (isArmed && !isConfiguringWifi) {
-                            triggerViolation("ERR_03", "Unauthorized system action detected.");
-                            return;
+                    if (!isExamActive) return;
+                    if (lockActive) {
+                        if (!lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
+                        checkSubmitted();
+                        if (System.currentTimeMillis() - lastPingAt > 20000) sendPing();
+                    }
+                    if (!isTerminated && !isConfiguringWifi) {
+                        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                        if (am != null) {
+                            int lockState = am.getLockTaskModeState();
+                            if (lockState != ActivityManager.LOCK_TASK_MODE_NONE) {
+                                isArmed = true;
+                            } else if (isArmed) {
+                                triggerViolation("ERR_03", "The app was unpinned.");
+                            }
                         }
                     }
                     securityHandler.postDelayed(this, 1000);
                 }
             };
 
-            // Alert types: "Important" pops up on screen with sound + vibration; "General" is quieter.
-            // The server picks one per alert (functions/push.js). Normal phone sound.
-            private void createAlertChannels() {
-                if (Build.VERSION.SDK_INT < 26) return;
-                try {
-                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                    if (nm == null) return;
-                    NotificationChannel imp = new NotificationChannel("minerva_important", "Important alerts", NotificationManager.IMPORTANCE_HIGH);
-                    imp.setDescription("Attendance, leave, exams, duties and urgent notices");
-                    imp.enableVibration(true);
-                    imp.setVibrationPattern(new long[]{0, 300, 150, 300});
-                    imp.enableLights(true);
-                    imp.setLightColor(0xFF4F46E5);
-                    imp.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
-                    nm.createNotificationChannel(imp);
-                    NotificationChannel gen = new NotificationChannel("minerva_general", "General updates", NotificationManager.IMPORTANCE_DEFAULT);
-                    gen.setDescription("Holidays, events and other updates");
-                    nm.createNotificationChannel(gen);
-                } catch (Exception e) { }
-            }
+        // Alert types: "Important" pops up on screen with sound + vibration; "General" is quieter.
+        // The server picks one per alert (functions/push.js). Normal phone sound.
+        private void createAlertChannels() {
+            if (Build.VERSION.SDK_INT < 26) return;
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) return;
+                NotificationChannel imp = new NotificationChannel("minerva_important", "Important alerts", NotificationManager.IMPORTANCE_HIGH);
+                imp.setDescription("Attendance, leave, exams, duties and urgent notices");
+                imp.enableVibration(true);
+                imp.setVibrationPattern(new long[]{0, 300, 150, 300});
+                imp.enableLights(true);
+                imp.setLightColor(0xFF4F46E5);
+                imp.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
+                nm.createNotificationChannel(imp);
+                NotificationChannel gen = new NotificationChannel("minerva_general", "General updates", NotificationManager.IMPORTANCE_DEFAULT);
+                gen.setDescription("Holidays, events and other updates");
+                nm.createNotificationChannel(gen);
+            } catch (Exception e) { }
+        }
+
 
             @Override
             public void onCreate(Bundle savedInstanceState) {
@@ -186,87 +219,86 @@ jobs:
                 if (this.bridge != null && this.bridge.getWebView() != null) {
                     this.bridge.getWebView().addJavascriptInterface(new KioskBridge(), "AndroidKiosk");
                 }
-                
+
                 createViolationOverlay();
                 addNativeWifiButton();
-                
-                if (checkPersistentViolation()) {
+
+                if (lockPrefs().getBoolean("on", false)) {
+                    if (lockRunning()) {
+                        // the app was closed or the phone restarted during the exam: straight back into the lock
+                        lockActive = true;
+                        isExamActive = true;
+                        pingStateOnce = "restarted";
+                        securityHandler.postDelayed(() -> {
+                            openExamPage();
+                            if (lockPrefs().getBoolean("submitted", false)) showSubmitted();
+                            else if (checkPersistentViolation()) { }
+                            if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
+                        }, 1500);
+                    } else {
+                        lockPrefs().edit().clear().commit();
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
+                    }
+                } else if (checkPersistentViolation()) {
                     isExamActive = true;
                 }
             }
 
+            private void openExamPage() {
+                if (bridge == null || bridge.getWebView() == null) return;
+                String u = bridge.getWebView().getUrl();
+                if (u == null || !u.contains("mp.minerva.academy")) bridge.getWebView().loadUrl(lockPrefs().getString("examUrl", EXAM_HOME));
+            }
+
             @Override
             public void onBackPressed() {
-                if (isTerminated) {
-                    return; 
-                }
-                
+                if (isTerminated || "submitted".equals(overlayMode)) return;
                 if (this.bridge != null && this.bridge.getWebView() != null) {
-                    // Prevent student from backing out of mp.minerva.academy into the main app during an exam
                     String currentUrl = this.bridge.getWebView().getUrl();
-                    if (isExamActive && currentUrl != null && currentUrl.equals("https://mp.minerva.academy/")) {
-                        return; 
-                    }
-
+                    if (isExamActive && currentUrl != null && (currentUrl.equals(EXAM_HOME + "/") || currentUrl.equals(EXAM_HOME))) return;
                     if (this.bridge.getWebView().canGoBack()) {
                         this.bridge.getWebView().goBack();
                         return;
                     }
                 }
-                
-                if (!isExamActive) {
-                    super.onBackPressed();
-                }
+                if (!isExamActive) super.onBackPressed();
             }
 
             @Override
             public void onResume() {
                 super.onResume();
                 if (!isExamActive) return;
+                if (lockActive && !lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
 
                 applyKioskFlags();
-                if (checkPersistentViolation()) return;
-
                 if (isConfiguringWifi) {
                     isConfiguringWifi = false;
-                    try { startLockTask(); } catch (Exception ignored) {}
+                    isArmed = false;
                 }
-
-                securityHandler.removeCallbacks(securityRunnable);
-                securityHandler.postDelayed(securityRunnable, 1000);
-
                 ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
                 if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
                     try { startLockTask(); } catch (Exception ignored) {}
                 }
+                securityHandler.removeCallbacks(securityRunnable);
+                securityHandler.postDelayed(securityRunnable, 1000);
             }
 
             @Override
             public void onPause() {
                 super.onPause();
                 if (!isExamActive) return;
-
                 securityHandler.removeCallbacks(securityRunnable);
-                if (isArmed && !isTerminated && !isConfiguringWifi) {
-                    triggerViolation("ERR_02", "App focus lost.");
-                }
+                if (isArmed && !isTerminated && !isConfiguringWifi) triggerViolation("ERR_02", "The exam app was left.");
             }
 
             @Override
             public void onWindowFocusChanged(boolean hasFocus) {
                 super.onWindowFocusChanged(hasFocus);
                 if (!isExamActive) return;
-
                 if (hasFocus) {
-                    if (isConfiguringWifi) {
-                        isConfiguringWifi = false;
-                        try { startLockTask(); } catch (Exception ignored) {}
-                    }
                     applyKioskFlags();
-                } else {
-                    if (isArmed && !isTerminated && !isConfiguringWifi) {
-                        triggerViolation("ERR_01", "Unauthorized system action detected.");
-                    }
+                } else if (isArmed && !isTerminated && !isConfiguringWifi) {
+                    triggerViolation("ERR_01", "Another screen was opened.");
                 }
             }
 
@@ -286,156 +318,172 @@ jobs:
                 });
             }
 
+            // Wi-Fi during the exam: only with the invigilator PIN (opening Wi-Fi settings needs the pin released)
             private void addNativeWifiButton() {
                 runOnUiThread(() -> {
                     FrameLayout rootLayout = findViewById(android.R.id.content);
                     if (rootLayout == null || rootLayout.findViewWithTag("wifi_btn") != null) return;
-                    
                     TextView wifiBtn = new TextView(this);
                     wifiBtn.setTag("wifi_btn");
                     wifiBtn.setText("📶 Wi-Fi");
                     wifiBtn.setTextSize(14f);
                     wifiBtn.setTextColor(Color.WHITE);
                     wifiBtn.setPadding(40, 20, 40, 20);
-                    
                     GradientDrawable shape = new GradientDrawable();
                     shape.setCornerRadius(50);
                     shape.setColor(Color.parseColor("#B3000000"));
                     wifiBtn.setBackground(shape);
-                    
                     FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                        Gravity.BOTTOM | Gravity.START
-                    );
+                        FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
                     params.setMargins(40, 0, 0, 40);
                     wifiBtn.setLayoutParams(params);
-                    
-                    wifiBtn.setOnClickListener(v -> {
-                        isConfiguringWifi = true;
-                        isArmed = false; 
-                        try { stopLockTask(); } catch (Exception ignored) {} 
-                        
-                        try {
-                            Intent intent = new Intent(android.provider.Settings.Panel.ACTION_INTERNET_CONNECTIVITY);
-                            startActivity(intent);
-                        } catch (Exception e) {
-                            try {
-                                Intent intent = new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS);
-                                startActivity(intent);
-                            } catch (Exception ex) {
-                                isConfiguringWifi = false;
-                                try { startLockTask(); } catch (Exception ignored) {}
-                            }
-                        }
-                    });
-                    
-                    wifiBtn.setVisibility(View.GONE); 
+                    wifiBtn.setOnClickListener(v -> showOverlay("wifi", "#1E293B", "WI-FI SETTINGS", "",
+                        "The invigilator types the PIN to open Wi-Fi settings.", "Ask the invigilator"));
+                    wifiBtn.setVisibility(View.GONE);
                     nativeWifiBtn = wifiBtn;
                     rootLayout.addView(wifiBtn);
                 });
+            }
+
+            private void openWifiSettings() {
+                isConfiguringWifi = true;
+                isArmed = false;
+                hideOverlay();
+                try { stopLockTask(); } catch (Exception ignored) {}
+                try {
+                    startActivity(new Intent(android.provider.Settings.Panel.ACTION_INTERNET_CONNECTIVITY));
+                } catch (Exception e) {
+                    try { startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)); }
+                    catch (Exception ex) { isConfiguringWifi = false; try { startLockTask(); } catch (Exception ignored) {} }
+                }
+            }
+
+            private Button makeButton(String text, String color) {
+                Button b = new Button(this);
+                b.setText(text);
+                b.setTextColor(Color.parseColor(color));
+                b.setBackgroundColor(Color.WHITE);
+                b.setTypeface(null, android.graphics.Typeface.BOLD);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(12, 16, 12, 0);
+                b.setLayoutParams(lp);
+                return b;
+            }
+
+            private TextView makeText(float size, String color, boolean bold) {
+                TextView t = new TextView(this);
+                t.setTextSize(size);
+                t.setTextColor(Color.parseColor(color));
+                if (bold) t.setTypeface(null, android.graphics.Typeface.BOLD);
+                t.setGravity(Gravity.CENTER);
+                t.setPadding(0, 0, 0, 16);
+                return t;
             }
 
             private void createViolationOverlay() {
                 runOnUiThread(() -> {
                     FrameLayout rootLayout = findViewById(android.R.id.content);
                     if (rootLayout == null || overlayLayout != null) return;
-
                     overlayLayout = new FrameLayout(this);
-                    overlayLayout.setLayoutParams(new FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                    overlayLayout.setLayoutParams(new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
                     overlayLayout.setBackgroundColor(Color.parseColor("#DC2626"));
                     overlayLayout.setClickable(true);
                     overlayLayout.setFocusable(true);
                     overlayLayout.setVisibility(View.GONE);
 
-                    LinearLayout container = new LinearLayout(this);
-                    container.setOrientation(LinearLayout.VERTICAL);
-                    container.setGravity(Gravity.CENTER);
-                    container.setPadding(40, 40, 40, 40);
-                    FrameLayout.LayoutParams cParams = new FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-                    container.setLayoutParams(cParams);
+                    overlayContainer = new LinearLayout(this);
+                    overlayContainer.setOrientation(LinearLayout.VERTICAL);
+                    overlayContainer.setGravity(Gravity.CENTER);
+                    overlayContainer.setPadding(40, 40, 40, 40);
+                    overlayContainer.setLayoutParams(new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
-                    overlayTitle = new TextView(this);
-                    overlayTitle.setText("EXAM TERMINATED");
-                    overlayTitle.setTextSize(26f);
-                    overlayTitle.setTextColor(Color.WHITE);
-                    overlayTitle.setTypeface(null, android.graphics.Typeface.BOLD);
-                    overlayTitle.setGravity(Gravity.CENTER);
-                    overlayTitle.setPadding(0, 0, 0, 10);
-                    overlayTitle.setOnClickListener(v -> {
-                        secretTapCount++;
-                        if (secretTapCount >= 5) {
-                            if (unlockForm != null) unlockForm.setVisibility(View.VISIBLE);
-                        }
-                    });
-                    container.addView(overlayTitle);
-
-                    overlayTime = new TextView(this);
-                    overlayTime.setTextSize(14f);
-                    overlayTime.setTextColor(Color.parseColor("#FFCCCC"));
-                    overlayTime.setGravity(Gravity.CENTER);
-                    overlayTime.setPadding(0, 0, 0, 20);
-                    container.addView(overlayTime);
-
-                    TextView secBadge = new TextView(this);
-                    secBadge.setText("Security Violation");
-                    secBadge.setTextSize(16f);
-                    secBadge.setTextColor(Color.WHITE);
-                    secBadge.setTypeface(null, android.graphics.Typeface.BOLD);
-                    secBadge.setGravity(Gravity.CENTER);
-                    secBadge.setPadding(0, 0, 0, 10);
-                    container.addView(secBadge);
-
-                    overlayMessage = new TextView(this);
-                    overlayMessage.setTextSize(14f);
-                    overlayMessage.setTextColor(Color.WHITE);
-                    overlayMessage.setGravity(Gravity.CENTER);
-                    overlayMessage.setPadding(0, 0, 0, 30);
-                    container.addView(overlayMessage);
-
-                    TextView notice = new TextView(this);
-                    notice.setText("PLEASE CONTACT THE INVIGILATOR");
-                    notice.setTextSize(12f);
-                    notice.setTextColor(Color.WHITE);
-                    notice.setTypeface(null, android.graphics.Typeface.BOLD);
-                    notice.setGravity(Gravity.CENTER);
-                    notice.setPadding(30, 20, 30, 20);
+                    overlayTitle = makeText(26f, "#FFFFFF", true);
+                    overlayTime = makeText(14f, "#FFE4E6", false);
+                    overlayMessage = makeText(16f, "#FFFFFF", true);
+                    overlayNotice = makeText(12f, "#FFFFFF", true);
+                    overlayNotice.setPadding(30, 20, 30, 20);
                     GradientDrawable boxBg = new GradientDrawable();
                     boxBg.setColor(Color.parseColor("#40000000"));
                     boxBg.setCornerRadius(16);
-                    notice.setBackground(boxBg);
-                    container.addView(notice);
+                    overlayNotice.setBackground(boxBg);
+                    overlayContainer.addView(overlayTitle);
+                    overlayContainer.addView(overlayTime);
+                    overlayContainer.addView(overlayMessage);
+                    overlayContainer.addView(overlayNotice);
 
                     unlockForm = new LinearLayout(this);
-                    unlockForm.setOrientation(LinearLayout.HORIZONTAL);
+                    unlockForm.setOrientation(LinearLayout.VERTICAL);
                     unlockForm.setGravity(Gravity.CENTER);
                     unlockForm.setPadding(0, 40, 0, 0);
-                    unlockForm.setVisibility(View.GONE);
 
                     pinInput = new EditText(this);
-                    pinInput.setHint("Admin PIN");
+                    pinInput.setHint("Invigilator PIN");
                     pinInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
                     pinInput.setBackgroundColor(Color.WHITE);
                     pinInput.setTextColor(Color.BLACK);
                     pinInput.setGravity(Gravity.CENTER);
                     pinInput.setPadding(30, 20, 30, 20);
-                    LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(260, LinearLayout.LayoutParams.WRAP_CONTENT);
-                    pinParams.setMargins(0, 0, 20, 0);
-                    pinInput.setLayoutParams(pinParams);
+                    pinInput.setLayoutParams(new LinearLayout.LayoutParams(420, LinearLayout.LayoutParams.WRAP_CONTENT));
                     unlockForm.addView(pinInput);
 
-                    Button unlockBtn = new Button(this);
-                    unlockBtn.setText("Unlock");
-                    unlockBtn.setTextColor(Color.parseColor("#DC2626"));
-                    unlockBtn.setBackgroundColor(Color.WHITE);
-                    unlockBtn.setTypeface(null, android.graphics.Typeface.BOLD);
-                    unlockBtn.setOnClickListener(v -> handleUnlock(pinInput.getText().toString().trim()));
-                    unlockForm.addView(unlockBtn);
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER);
+                    btnMain = makeButton("Resume exam", "#15803D");
+                    btnSecond = makeButton("Unlock device", "#B91C1C");
+                    btnCancel = makeButton("Back", "#334155");
+                    btnMain.setOnClickListener(v -> onOverlayButton(true));
+                    btnSecond.setOnClickListener(v -> onOverlayButton(false));
+                    btnCancel.setOnClickListener(v -> hideOverlay());
+                    row.addView(btnMain);
+                    row.addView(btnSecond);
+                    row.addView(btnCancel);
+                    unlockForm.addView(row);
+                    overlayContainer.addView(unlockForm);
 
-                    container.addView(unlockForm);
-                    overlayLayout.addView(container);
+                    overlayLayout.addView(overlayContainer);
                     rootLayout.addView(overlayLayout);
+                });
+            }
+
+            // mode: violation (red) / submitted (amber) / wifi (dark)
+            private void showOverlay(String mode, String color, String title, String time, String message, String notice) {
+                runOnUiThread(() -> {
+                    if (overlayLayout == null) return;
+                    overlayMode = mode;
+                    overlayLayout.setBackgroundColor(Color.parseColor(color));
+                    overlayTitle.setText(title);
+                    overlayTime.setText(time);
+                    overlayTime.setVisibility(time.isEmpty() ? View.GONE : View.VISIBLE);
+                    overlayMessage.setText(message);
+                    overlayNotice.setText(notice);
+                    boolean hasPin = !lockPrefs().getString("pinHash", "").isEmpty();
+                    unlockForm.setVisibility(hasPin ? View.VISIBLE : View.GONE);
+                    pinInput.setText("");
+                    btnMain.setVisibility("submitted".equals(mode) ? View.GONE : View.VISIBLE);
+                    btnMain.setText("wifi".equals(mode) ? "Open Wi-Fi" : "Resume exam");
+                    btnSecond.setVisibility("wifi".equals(mode) || !lockActive ? View.GONE : View.VISIBLE);
+                    btnCancel.setVisibility("wifi".equals(mode) ? View.VISIBLE : View.GONE);
+                    if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.GONE);
+                    overlayLayout.setVisibility(View.VISIBLE);
+                    overlayLayout.bringToFront();
+                });
+            }
+
+            private void hideOverlay() {
+                runOnUiThread(() -> {
+                    overlayMode = "";
+                    if (overlayLayout != null) overlayLayout.setVisibility(View.GONE);
+                    if (nativeWifiBtn != null && lockActive) nativeWifiBtn.setVisibility(View.VISIBLE);
+                });
+            }
+
+            private void onOverlayButton(boolean main) {
+                String pin = pinInput.getText().toString().trim();
+                checkPin(pin, () -> {
+                    if (!main) { endExamLock("Unlocked by the invigilator."); return; }
+                    if ("wifi".equals(overlayMode)) { openWifiSettings(); return; }
+                    resumeExam();
                 });
             }
 
@@ -446,118 +494,226 @@ jobs:
                     String reason = prefs.getString("reason", "Unknown Activity");
                     String code = prefs.getString("code", "ERR_UNKNOWN");
                     String time = prefs.getString("timestamp", "Unknown Time");
-                    showViolationScreen("EXAM TERMINATED", reason + " (" + code + ")", time);
+                    showViolationScreen(reason + " (" + code + ")", time);
                     return true;
                 }
                 return false;
             }
 
+            // The pin stays on: the student cannot use the phone for anything else until the invigilator comes
             private void triggerViolation(String code, String reason) {
                 if (isTerminated) return;
                 isTerminated = true;
-                try { stopLockTask(); } catch (Exception ignored) {}
-                
                 String timestamp = new SimpleDateFormat("MMM dd, yyyy - hh:mm:ss a", Locale.getDefault()).format(new Date());
-                
-                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-                prefs.edit().putBoolean("isTerminated", true).putString("reason", reason)
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean("isTerminated", true).putString("reason", reason)
                      .putString("code", code).putString("timestamp", timestamp).commit();
-                
-                showViolationScreen("EXAM TERMINATED", reason + " (" + code + ")", timestamp);
+                lockPrefs().edit().putString("violation", code + " " + reason).commit();
+                lastPingAt = 0;
+                showViolationScreen(reason + " (" + code + ")", timestamp);
             }
 
-            private void showViolationScreen(String title, String message, String timestamp) {
+            private void showViolationScreen(String message, String timestamp) {
+                String seat = lockPrefs().getString("seat", "");
+                showOverlay("violation", "#DC2626", "EXAM STOPPED", "Time: " + timestamp,
+                    message + (seat.isEmpty() ? "" : "\nSeat " + seat),
+                    lockPrefs().getString("pinHash", "").isEmpty() ? "PLEASE CONTACT THE INVIGILATOR" : "PLEASE CONTACT THE INVIGILATOR (PIN)");
+            }
+
+            private void showSubmitted() {
+                String seat = lockPrefs().getString("seat", ""), room = lockPrefs().getString("room", "");
+                long at = lockPrefs().getLong("submittedAt", serverNow());
+                showOverlay("submitted", "#D97706", "SUBMITTED ✓", "Submitted at " + hhmm(at),
+                    (room.isEmpty() ? "" : room + " · ") + (seat.isEmpty() ? "" : "Seat " + seat),
+                    "GIVE THIS DEVICE TO THE INVIGILATOR. It stays locked until " + hhmm(lockPrefs().getLong("endMs", 0) - lockPrefs().getLong("offset", 0)) + ".");
+            }
+
+            private void resumeExam() {
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
+                lockPrefs().edit().remove("violation").commit();
+                isTerminated = false;
+                isArmed = false;
+                hideOverlay();
+                if (lockPrefs().getBoolean("submitted", false)) { showSubmitted(); return; }
+                if (bridge != null && bridge.getWebView() != null) {
+                    String currentUrl = bridge.getWebView().getUrl();
+                    if (currentUrl == null || !currentUrl.contains("mp.minerva.academy")) bridge.getWebView().loadUrl(lockPrefs().getString("examUrl", EXAM_HOME));
+                }
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
+                    try { startLockTask(); } catch (Exception ignored) {}
+                }
+                lastPingAt = 0;
+                securityHandler.removeCallbacks(securityRunnable);
+                securityHandler.postDelayed(securityRunnable, 2000);
+                Toast.makeText(this, "Exam resumed", Toast.LENGTH_SHORT).show();
+            }
+
+            private void endExamLock(String why) {
                 runOnUiThread(() -> {
+                    lockPrefs().edit().clear().commit();
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
+                    lockActive = false;
+                    isExamActive = false;
+                    isTerminated = false;
+                    isArmed = false;
+                    securityHandler.removeCallbacks(securityRunnable);
+                    try { stopLockTask(); } catch (Exception ignored) {}
+                    overlayMode = "";
+                    if (overlayLayout != null) overlayLayout.setVisibility(View.GONE);
                     if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.GONE);
-                    if (overlayLayout != null) {
-                        if (overlayTitle != null) overlayTitle.setText(title);
-                        if (overlayTime != null) overlayTime.setText("Time of violation: " + timestamp);
-                        if (overlayMessage != null) overlayMessage.setText(message);
-                        if (unlockForm != null) unlockForm.setVisibility(View.GONE);
-                        if (pinInput != null) pinInput.setText("");
-                        secretTapCount = 0;
-                        overlayLayout.setVisibility(View.VISIBLE);
-                        overlayLayout.bringToFront();
-                    }
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                    if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl("https://minervaacademy.web.app");
+                    Toast.makeText(this, why, Toast.LENGTH_LONG).show();
                 });
             }
 
-            private void handleUnlock(String pin) {
-                if ("9999".equals(pin)) {
-                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-                    prefs.edit().clear().commit(); 
-
-                    isTerminated = false;
-                    isArmed = false;
-                    secretTapCount = 0;
-                    if (pinInput != null) pinInput.setText("");
-                    if (unlockForm != null) unlockForm.setVisibility(View.GONE);
-                    if (overlayLayout != null) overlayLayout.setVisibility(View.GONE);
-                    if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
-
-                    // Restore Exam URL if App was closed during the violation
-                    if (bridge != null && bridge.getWebView() != null) {
-                        String currentUrl = bridge.getWebView().getUrl();
-                        if (currentUrl == null || !currentUrl.contains("mp.minerva.academy")) {
-                            bridge.getWebView().loadUrl("https://mp.minerva.academy");
-                        }
-                    }
-
-                    ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-                    if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
-                        try { startLockTask(); } catch (Exception ignored) {}
-                    }
-                    securityHandler.removeCallbacks(securityRunnable);
-                    securityHandler.postDelayed(securityRunnable, 2000);
-                    Toast.makeText(this, "Exam Resumed", Toast.LENGTH_SHORT).show();
-
-                } else if ("0000".equals(pin)) {
-                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-                    prefs.edit().clear().commit();
-
-                    isExamActive = false; 
-                    isTerminated = false;
-                    isArmed = false;
-                    secretTapCount = 0;
-                    
-                    try { stopLockTask(); } catch (Exception ignored) {}
-                    
-                    if (pinInput != null) pinInput.setText("");
-                    if (unlockForm != null) unlockForm.setVisibility(View.GONE);
-                    if (overlayLayout != null) overlayLayout.setVisibility(View.GONE);
-                    if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.GONE);
-                    
-                    securityHandler.removeCallbacks(securityRunnable);
-                    
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
-                    
-                    if (bridge != null && bridge.getWebView() != null) {
-                        bridge.getWebView().loadUrl("https://minervaacademy.web.app");
-                    }
-
-                    Toast.makeText(this, "Exam Mode Disabled", Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(this, "Incorrect PIN", Toast.LENGTH_SHORT).show();
-                    if (pinInput != null) pinInput.setText("");
+            // the test's "submitted" page: tell the live screen, cover the screen until the invigilator collects the device
+            private void checkSubmitted() {
+                if (bridge == null || bridge.getWebView() == null || lockPrefs().getBoolean("submitted", false)) return;
+                String u = bridge.getWebView().getUrl();
+                if (u != null && u.contains("mp.minerva.academy") && u.contains("/mock-tests/feedback")) {
+                    lockPrefs().edit().putBoolean("submitted", true).putLong("submittedAt", serverNow()).commit();
+                    lastPingAt = 0;
+                    showSubmitted();
                 }
             }
 
+            private void sendPing() {
+                lastPingAt = System.currentTimeMillis();
+                SharedPreferences p = lockPrefs();
+                final String url = p.getString("pingUrl", "");
+                if (url.isEmpty()) return;
+                String state = pingStateOnce != null ? pingStateOnce : p.getBoolean("submitted", false) ? "submitted" : isTerminated ? "left" : "writing";
+                pingStateOnce = null;
+                final String body;
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("action", "ping");
+                    o.put("prefix", p.getString("prefix", ""));
+                    o.put("id", p.getString("id", ""));
+                    o.put("key", p.getString("key", ""));
+                    o.put("device", "android");
+                    o.put("state", state);
+                    if (isTerminated) o.put("note", p.getString("violation", ""));
+                    body = o.toString();
+                } catch (Exception e) { return; }
+                new Thread(() -> {
+                    HttpURLConnection c = null;
+                    try {
+                        c = (HttpURLConnection) new URL(url).openConnection();
+                        c.setConnectTimeout(8000);
+                        c.setReadTimeout(8000);
+                        c.setRequestMethod("POST");
+                        c.setDoOutput(true);
+                        c.setRequestProperty("Content-Type", "application/json");
+                        OutputStream os = c.getOutputStream();
+                        os.write(body.getBytes("UTF-8"));
+                        os.close();
+                        if (c.getResponseCode() == 200) {
+                            BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+                            StringBuilder sb = new StringBuilder();
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                            br.close();
+                            JSONObject r = new JSONObject(sb.toString());
+                            if (r.optBoolean("unlock", false)) endExamLock("Unlocked by the invigilator.");
+                        }
+                    } catch (Exception ignored) {
+                    } finally { if (c != null) c.disconnect(); }
+                }).start();
+            }
+
+            // invigilator PIN: PBKDF2-SHA256 of the PIN set in Exam Manager (the app only has the hash)
+            private void checkPin(String pin, Runnable ok) {
+                SharedPreferences p = lockPrefs();
+                final String salt = p.getString("pinSalt", ""), hash = p.getString("pinHash", "");
+                final int iter = p.getInt("pinIter", 150000);
+                if (hash.isEmpty()) { Toast.makeText(this, "Use Unlock on the invigilator's live screen.", Toast.LENGTH_LONG).show(); return; }
+                if (pin.isEmpty()) { Toast.makeText(this, "Type the invigilator PIN", Toast.LENGTH_SHORT).show(); return; }
+                new Thread(() -> {
+                    boolean good = hash.equalsIgnoreCase(pbkdf2Hex(pin, salt, iter));
+                    runOnUiThread(() -> {
+                        if (good) ok.run();
+                        else { Toast.makeText(this, "Wrong PIN", Toast.LENGTH_SHORT).show(); if (pinInput != null) pinInput.setText(""); }
+                    });
+                }).start();
+            }
+
+            static String pbkdf2Hex(String pin, String saltHex, int iter) {
+                try {
+                    byte[] salt = new byte[saltHex.length() / 2];
+                    for (int i = 0; i < salt.length; i++) salt[i] = (byte) Integer.parseInt(saltHex.substring(i * 2, i * 2 + 2), 16);
+                    Mac mac = Mac.getInstance("HmacSHA256");
+                    mac.init(new SecretKeySpec(pin.getBytes("UTF-8"), "HmacSHA256"));
+                    byte[] blk = new byte[salt.length + 4];
+                    System.arraycopy(salt, 0, blk, 0, salt.length);
+                    blk[blk.length - 1] = 1;
+                    byte[] u = mac.doFinal(blk);
+                    byte[] t = u.clone();
+                    for (int r = 1; r < iter; r++) {
+                        u = mac.doFinal(u);
+                        for (int j = 0; j < t.length; j++) t[j] ^= u[j];
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    for (byte b : t) sb.append(String.format("%02x", b & 0xff));
+                    return sb.toString();
+                } catch (Exception e) { return ""; }
+            }
+
+            private void startLockNow() {
+                isExamActive = true;
+                isTerminated = false;
+                isArmed = false;
+                applyKioskFlags();
+                if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
+                try { startLockTask(); } catch (Exception ignored) {}
+                securityHandler.removeCallbacks(securityRunnable);
+                securityHandler.postDelayed(securityRunnable, 1000);
+            }
+
             public class KioskBridge {
+                // Exam page, after the exam server check-in: {endMs, startMs, now, pin:{salt,hash,iter}, prefix, id, key, seat, room, pingUrl, examUrl, secured}
+                @JavascriptInterface
+                public void startExamLock(String json) {
+                    runOnUiThread(() -> {
+                        try {
+                            JSONObject o = new JSONObject(json);
+                            long now = o.optLong("now", System.currentTimeMillis());
+                            long endMs = o.optLong("endMs", 0);
+                            if (!o.optBoolean("secured", false) || endMs <= now) endMs = now + 3L * 3600 * 1000;   // no timing set: 3 hours
+                            JSONObject pin = o.optJSONObject("pin");
+                            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
+                            lockPrefs().edit().clear()
+                                .putBoolean("on", true)
+                                .putLong("endMs", endMs)
+                                .putLong("offset", now - System.currentTimeMillis())
+                                .putString("pinSalt", pin != null ? pin.optString("salt", "") : "")
+                                .putString("pinHash", pin != null ? pin.optString("hash", "") : "")
+                                .putInt("pinIter", pin != null ? pin.optInt("iter", 150000) : 150000)
+                                .putString("pingUrl", o.optString("pingUrl", ""))
+                                .putString("prefix", o.optString("prefix", ""))
+                                .putString("id", o.optString("id", ""))
+                                .putString("key", o.optString("key", ""))
+                                .putString("seat", o.optString("seat", ""))
+                                .putString("room", o.optString("room", ""))
+                                .putString("examUrl", o.optString("examUrl", EXAM_HOME))
+                                .commit();
+                            lockActive = true;
+                            lastPingAt = 0;
+                            startLockNow();
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "Could not start the exam lock", Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+
+                @JavascriptInterface
+                public boolean examLockOn() { return lockRunning(); }
+
                 @JavascriptInterface
                 public void enableKiosk() {
-                    runOnUiThread(() -> { 
-                        isExamActive = true;
-                        isTerminated = false;
-                        isArmed = false;
-                        applyKioskFlags();
-                        
-                        if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
-                        
-                        try { startLockTask(); } catch (Exception ignored) {}
-                        securityHandler.removeCallbacks(securityRunnable);
-                        securityHandler.postDelayed(securityRunnable, 1000);
-                    });
+                    runOnUiThread(() -> { if (!lockActive) startLockNow(); });
                 }
 
                 // The first app (com.minervastudycircle.app) was signed with a key that no longer exists, so
@@ -660,17 +816,17 @@ jobs:
                     });
                 }
 
+                // a page cannot end a timed exam lock (only the end time, the PIN or the live screen can)
                 @JavascriptInterface
                 public void disableKiosk() {
-                    runOnUiThread(() -> { 
+                    runOnUiThread(() -> {
+                        if (lockActive && lockRunning()) return;
                         isExamActive = false;
                         isTerminated = false;
                         isArmed = false;
-                        
                         try { stopLockTask(); } catch (Exception ignored) {}
                         if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.GONE);
                         securityHandler.removeCallbacks(securityRunnable);
-                        
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
                     });
