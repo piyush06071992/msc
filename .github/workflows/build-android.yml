@@ -270,6 +270,22 @@ jobs:
             private File mpFile() { return new File(getCacheDir(), "mp-paper.pdf"); }
             private boolean mpArmed() { return System.currentTimeMillis() - mpPrefs().getLong("armedAt", 0) < 6L * 3600 * 1000; }
 
+            // Kept alive on mp.minerva.academy while a paper is awaited: many sites make the PDF inside the page and
+            // delete its link right after the download starts, before the app can read it.
+            private static final String MP_HOOK = "(function(){if(window.__mnHook)return;window.__mnHook=1;window.__mnBlobs={};var c=URL.createObjectURL,r=URL.revokeObjectURL;URL.createObjectURL=function(b){var u=c.call(URL,b);try{if(b&&b.size!==undefined)window.__mnBlobs[u]=b;}catch(e){}return u;};URL.revokeObjectURL=function(u){setTimeout(function(){try{r.call(URL,u);}catch(e){}delete window.__mnBlobs[u];},120000);};})();";
+            private final Handler mpHandler = new Handler();
+            private final Runnable mpHookRun = new Runnable() {
+                @Override public void run() {
+                    if (!mpArmed() || lockActive || isExamActive) return;
+                    try {
+                        String u = (bridge != null && bridge.getWebView() != null) ? bridge.getWebView().getUrl() : null;
+                        if (u != null && u.contains("mp.minerva.academy")) bridge.getWebView().evaluateJavascript(MP_HOOK, null);
+                    } catch (Exception ignored) {}
+                    mpHandler.postDelayed(this, 1000);
+                }
+            };
+            private void mpStartHook() { mpHandler.removeCallbacks(mpHookRun); mpHandler.post(mpHookRun); }
+
             private void onWebDownload(String url, String ua, String cd, String mime) {
                 if (lockActive || isExamActive || url == null) return;
                 final String name = URLUtil.guessFileName(url, cd, mime);
@@ -279,13 +295,9 @@ jobs:
                     return;
                 }
                 Toast.makeText(this, "Getting your paper...", Toast.LENGTH_SHORT).show();
-                if (url.startsWith("blob:") || url.startsWith("data:")) {
-                    // made inside the page: the page itself hands the file over
-                    String js = "(function(){fetch(" + JSONObject.quote(url) + ").then(function(r){return r.blob();}).then(function(b){var f=new FileReader();f.onload=function(){AndroidKiosk.mpPaperData(String(f.result)," + JSONObject.quote(name) + ");};f.readAsDataURL(b);}).catch(function(e){AndroidKiosk.mpPaperFailed(String(e));});})();";
-                    if (bridge != null && bridge.getWebView() != null) bridge.getWebView().evaluateJavascript(js, null);
-                    return;
-                }
+                if (!url.startsWith("http")) { mpPageFetch(url, name, "link made in the page"); return; }
                 new Thread(() -> {
+                    String why;
                     try {
                         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                         String ck = CookieManager.getInstance().getCookie(url);
@@ -294,6 +306,8 @@ jobs:
                         c.setInstanceFollowRedirects(true);
                         c.setConnectTimeout(20000);
                         c.setReadTimeout(60000);
+                        int code = c.getResponseCode();
+                        if (code >= 400) throw new Exception("HTTP " + code);
                         InputStream in = c.getInputStream();
                         ByteArrayOutputStream bo = new ByteArrayOutputStream();
                         byte[] buf = new byte[16384];
@@ -301,16 +315,30 @@ jobs:
                         while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
                         in.close();
                         final byte[] data = bo.toByteArray();
-                        runOnUiThread(() -> mpGotPaper(data, name));
+                        if (isPdf(data)) { runOnUiThread(() -> mpGotPaper(data, name)); return; }
+                        why = "app got " + (data.length == 0 ? "an empty file" : "a web page, not a PDF");
                     } catch (Exception e) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "Could not get the paper. Please press Download again.", Toast.LENGTH_LONG).show());
+                        why = "app: " + e.getMessage();
                     }
+                    // the page itself tries (it has the teacher's login)
+                    final String w = why;
+                    runOnUiThread(() -> mpPageFetch(url, name, w));
                 }).start();
             }
 
+            // the page fetches the file itself (its own login + the kept link) and hands it to the app
+            private void mpPageFetch(String url, String name, String before) {
+                String js = "(function(){var u=" + JSONObject.quote(url) + ";var k=window.__mnBlobs&&window.__mnBlobs[u];"
+                    + "(k?Promise.resolve(k):fetch(u,{credentials:'include'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();}))"
+                    + ".then(function(b){var f=new FileReader();f.onload=function(){AndroidKiosk.mpPaperData(String(f.result)," + JSONObject.quote(name) + ");};f.onerror=function(){AndroidKiosk.mpPaperFailed(" + JSONObject.quote(before) + "+' / page: could not read');};f.readAsDataURL(b);})"
+                    + ".catch(function(e){AndroidKiosk.mpPaperFailed(" + JSONObject.quote(before) + "+' / page: '+String(e&&e.message||e));});})();";
+                if (bridge != null && bridge.getWebView() != null) bridge.getWebView().evaluateJavascript(js, null);
+            }
+
+            private boolean isPdf(byte[] d) { return d != null && d.length > 4 && d[0] == '%' && d[1] == 'P' && d[2] == 'D' && d[3] == 'F'; }
+
             private void mpGotPaper(byte[] data, String name) {
-                boolean pdf = data != null && data.length > 4 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F';
-                if (!pdf) { Toast.makeText(this, "This download is not a PDF. Please download the paper as PDF.", Toast.LENGTH_LONG).show(); return; }
+                if (!isPdf(data)) { Toast.makeText(this, "This download is not a PDF. Please download the paper as PDF.", Toast.LENGTH_LONG).show(); return; }
                 try (FileOutputStream o = new FileOutputStream(mpFile())) { o.write(data); }
                 catch (Exception e) { Toast.makeText(this, "Could not keep the paper on this phone.", Toast.LENGTH_LONG).show(); return; }
                 String back = mpPrefs().getString("returnUrl", SITE + "teacher-exam.html");
@@ -336,6 +364,7 @@ jobs:
             @Override
             public void onResume() {
                 super.onResume();
+                if (!isExamActive && mpArmed()) mpStartHook();
                 if (!isExamActive) return;
                 if (lockActive && !lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
 
@@ -909,7 +938,7 @@ jobs:
                 public void openPaperMaker(String returnUrl) {
                     String back = (returnUrl != null && returnUrl.startsWith(SITE)) ? returnUrl : SITE + "teacher-exam.html";
                     mpPrefs().edit().putLong("armedAt", System.currentTimeMillis()).putString("returnUrl", back).commit();
-                    runOnUiThread(() -> { if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(EXAM_HOME); });
+                    runOnUiThread(() -> { if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(EXAM_HOME); mpStartHook(); });
                 }
 
                 @JavascriptInterface
@@ -922,7 +951,11 @@ jobs:
 
                 @JavascriptInterface
                 public void mpPaperFailed(String why) {
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "Could not get the paper. Please press Download again.", Toast.LENGTH_LONG).show());
+                    String w = why == null ? "" : (why.length() > 140 ? why.substring(0, 140) : why);
+                    runOnUiThread(() -> new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Could not get the paper")
+                        .setMessage("Please press Download again. If it fails again, send a screenshot of this message to the office.\n\nReason: " + w)
+                        .setPositiveButton("OK", null).show());
                 }
 
                 @JavascriptInterface
