@@ -426,7 +426,7 @@
     }
     // ---------------- SERIES (A B C D: the same questions shuffled inside each subject) ----------------
     // The sheet is checked with the key of the series the student wrote: the SERIES box on the sheet; if it is blank,
-    // the series the room print gave the student's seat (exam_series_seats) and the sheet goes to review.
+    // the series the seating plan gave the student (exam_series_seats) and the sheet goes to review.
     // A paper with only Series A works exactly as before.
     const SER = (x) => window.ExamScore ? ExamScore.seriesOf(x) : (/^[B-D]$/.test(String(x || '').toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '')) ? String(x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '') : 'A');
     const masterOf = (pgId, s) => SER(s) === 'A' ? pgId : `${pgId}__S${SER(s)}`;
@@ -481,10 +481,10 @@
         await getKey(sh.keyId);
         if (!have.includes(S)) { sh.notes.push(`Series ${S} ${how === 'box' || how === 'light' ? 'is filled on the sheet' : how === 'seat' ? 'was given to this seat' : 'chosen'}, but no Series ${S} answer key is saved. Save it in Manage Uploads, then check this sheet again`); return; }
         const blank = sh.seriesStatus === 'multi' ? 'More than one series filled' : 'Series box blank';
-        // the series filled on the sheet differs from the series this student was given at the room print: check the paper
-        if (how === 'box' || how === 'light') { const given = SER(await seatSeriesOf(sh.stuId) || ''); if (sh.stuId && (await seatSeriesOf(sh.stuId)) && given !== S) sh.notes.push(`Series box says ${S}, but the room print gave this student Series ${given}. Check the series on the student's question paper`); }
+        // the series filled on the sheet differs from the series this student was given in the seating plan: check the paper
+        if (how === 'box' || how === 'light') { const given = SER(await seatSeriesOf(sh.stuId) || ''); if (sh.stuId && (await seatSeriesOf(sh.stuId)) && given !== S) sh.notes.push(`Series box says ${S}, but the seating plan gave this student Series ${given}. Check the series on the student's question paper`); }
         if (how === 'light') sh.notes.push(`Series box filled lightly — read as Series ${S}. Check`);
-        else if (how === 'seat') sh.notes.push(`${blank} — taken as Series ${S} from the room print (seat plan). Check the series on the student's question paper`);
+        else if (how === 'seat') sh.notes.push(`${blank} — taken as Series ${S} from the seating plan. Check the series on the student's question paper`);
         else if (how === 'none' && have.length > 1) sh.notes.push(`${blank} — taken as Series A (this paper has Series ${have.join(', ')}). Check`);
     }
     window.ocSetSeries = async function (id, v) {

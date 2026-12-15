@@ -115,11 +115,12 @@ async function loadPdfBytes(pdfUrl) {
 // opts.names (with 'copies'): every copy carries SEAT · ROLL, the student's NAME, CLASS · SEC · ROOM and the paper,
 //               always in seat order (whole room or one row at a time), so each copy is put on its own desk
 async function compileSingleRoomPackage(center, date, roomName, allocations, docType = 'qp', part, opts = {}) {
-    // SERIES FIXED AT THE FIRST PRINT: a student's series (exam_series_seats, by student id) is reused by every later
-    // print (reprint, trial, single seat), so printing again never gives the student another series and OMR checking
-    // (blank series box) always finds the series the student really got. Only a series whose paper is gone is changed.
+    // SERIES COME FROM THE SEATING PLAN (series-seating.js): exam_series_seats holds every student's series, worked out
+    // from the seat order and saved beside the seating (frozen at the lock). Printing only READS it and saves nothing, so
+    // every print (reprint, single seat) gives the same series and OMR checking (blank series box) finds it.
+    // opts.fresh: ignore the saved series (series-seating.js working them out again); opts.seriesOnly: return them, no PDF.
     const fixedSeries = {};
-    if (docType === 'qp') {
+    if (docType === 'qp' && !opts.fresh) {
         try {
             const fs = await admin.firestore().collection('exam_series_seats').where('date', '==', date).get();
             fs.forEach(d => { const x = d.data(); if (String(x.center || '').toUpperCase() === String(center).toUpperCase()) Object.assign(fixedSeries, x.seats || {}); });
@@ -158,7 +159,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         });
     }
 
-   const [qpSnap, pgSnap] = await Promise.all([
+   const [qpSnap, pgSnap] = opts.pre ? [opts.pre.qp, opts.pre.pg] : await Promise.all([
         admin.firestore().collection(`${prefix}question_papers`).where("date", "==", date).get(),
         admin.firestore().collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] }))
     ]);
@@ -471,6 +472,11 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
     }
 
+    if (opts.seriesOnly) {                       // series-seating.js: every student's main-paper series, nothing printed
+        const out = {};
+        seatSpecificTasks.filter(t => t.main && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); out[t.student.id] = m ? m[1] : 'A'; });
+        return { series: out };
+    }
     if (optSubTasks.length) {                    // each seat: common paper, then its optional-subject paper
         const merged = [];
         seatSpecificTasks.forEach(t => {
@@ -500,18 +506,6 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const firstSec = (e) => e.sections[0] ? `${e.sections[0].className}|${e.sections[0].section}` : "";
     plan.sort((a, b) => sortSec(firstSec(a), firstSec(b)) || a.label.localeCompare(b.label) || a.series.localeCompare(b.series));
     const notesOut = () => { const n = []; if (tickUnread) n.push(`${tickUnread} student(s) with a full optional paper subject: the Students Manager "Optional paper" tick could not be read, so they got the NORMAL paper. Check them.`); return n; };
-    // SERIES of every seat (main paper): OMR Checking uses it when a student leaves the sheet's series box blank
-    // only NEW students (or a student whose series paper is gone) are written; a trial print writes nothing
-    if (docType === 'qp' && mode === 'copies' && !opts.single && !opts.trial) {
-        const seats = {}, all = {};
-        seatSpecificTasks.filter(t => t.main && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); all[t.student.id] = m ? m[1] : 'A'; });
-        Object.keys(all).forEach(id => { if (fixedSeries[id] !== all[id]) seats[id] = all[id]; });
-        if (Object.keys(seats).length && Object.values(all).some(x => x !== 'A')) {
-            const rid = `${date}_${String(center).toUpperCase()}_${String(roomName)}`.replace(/[^a-zA-Z0-9_\-]/g, '_').substring(0, 140);
-            try { await admin.firestore().collection('exam_series_seats').doc(rid).set({ date, center: String(center).toUpperCase(), room: String(roomName), seats, order: opts.order || 'seat', updatedAt: Date.now() }, { merge: true }); }
-            catch (e) { console.warn('series seats not saved', e.message); }
-        }
-    }
     let seatsOut;
     if (opts.seats || opts.names) {              // check list before printing with names: one line per seat
         const sm = (x) => { const m = /-R(\d+)-S(\d+)$/i.exec(x || ''); return m ? { row: +m[1], seat: +m[2] } : { row: 0, seat: 0 }; };
@@ -642,13 +636,13 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
                     const sm = /-R(\d+)-S(\d+)$/i.exec(task.seatId || '');
                     topLeftText = `${sm ? `ROW ${+sm[1]} SEAT ${+sm[2]}` : `SEAT ${task.seatId}`} · ROLL ${stu.rollNo || '-'}`;
                     topRightText = String(stu.name || '').toUpperCase().replace(/[^\x20-\x7E]/g, '?').substring(0, 34);   // the stamp font has Latin letters only
-                    bottomLeftText = `CLASS ${stu.className} · SEC ${stu.section} · ROOM ${roomName}`;
+                    bottomLeftText = `CLASS ${stu.className} · SEC ${stu.section} · ROOM ${roomName}` + (opts.draft && task.multi ? ' · DRAFT' : '');
                     bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : ''].filter(Boolean).join(' · ');
                 } else {                                      // question papers: never the name, roll number or seat
                     const total = copyTotals[copyKey(task)] || 1;
                     topLeftText = `CLASS ${stu.className} · SEC ${stu.section}`;
                     topRightText = opts.single ? '' : `COPY ${task._copy}/${total}`;
-                    bottomLeftText = `ROOM: ${roomName}`;
+                    bottomLeftText = `ROOM: ${roomName}` + (opts.draft && task.multi ? ' · DRAFT: SERIES NOT FINAL' : '');
                     bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : ''].filter(Boolean).join(' · ');
                 }
                 
@@ -806,6 +800,8 @@ async function loadRoomAllocations(center, date, roomName) {
 }
 
 const printAccess = require("./print-access");
+const { createSeriesSeating } = require("./series-seating");
+const seriesSeating = createSeriesSeating({ admin, compile: (...a) => compileSingleRoomPackage(...a) });
 exports.compileSingleRoomOnDemand = onRequest({
     region: "asia-south1",
     memory: "4GiB", // ⬆️ Increased to handle massive rooms like LH 13 without crashing
@@ -820,6 +816,12 @@ exports.compileSingleRoomOnDemand = onRequest({
     // combined room: the printed room name is the label ("ROOM 101 (9-12 + 9-10)"); seats come from every shift in roomNames
     const roomName = Array.isArray(roomNames) && roomNames.length > 1 && req.body.roomLabel ? String(req.body.roomLabel) : req.body.roomName;
     const qpMode = ['copies', 'photocopy', 'counts'].includes(mode) ? mode : 'copies';
+    if (center && date && req.body.action === 'series') {
+        // seating page: work the date's series out now (same rules as the automatic run) and say the lock
+        try { res.status(200).send({ success: true, ...(await seriesSeating.recompute(center, date, 'seating page')) }); }
+        catch (err) { console.error('[series]', err); res.status(500).send({ error: err.message }); }
+        return;
+    }
     if (center && date && !roomName && mode === 'counts') {
         // Manage Uploads counter: every room of the date, the same papers and counts the room print makes
         try {
@@ -886,8 +888,11 @@ exports.compileSingleRoomOnDemand = onRequest({
         }
 
         const docType = type === 'omr' ? 'omr' : 'qp';
+        // before the lock the series can still change (uploads, seating): the copies say DRAFT
+        let draft = false;
+        if (docType === 'qp') { try { draft = !(await seriesSeating.lockState(date, String(center).toUpperCase())).pastLock; } catch (e) { } }
         
-        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { roomNames: combo, mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts', trial: req.body.trial === true || req.get('X-Minerva-Trial') === '1' });
+        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { roomNames: combo, mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts', draft });
         if (qpMode === 'counts' && docType === 'qp') { res.status(200).send({ success: true, combined: !!combo, plan: (pkg && pkg.plan) || [], notes: (pkg && pkg.notes) || [], missingOptional: (pkg && pkg.missingOptional) || [], seats: (pkg && pkg.seats) || [] }); return; }
         const mergedPdfBytes = pkg && pkg.bytes;
         const pkgInfo = { combined: !!combo, optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], notes: (pkg && pkg.notes) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], plan: (pkg && pkg.plan) || [], docType };
@@ -1311,3 +1316,21 @@ exports.resultsCacheKey = onDocumentWritten(resultsForgetOpts("exam_answer_keys/
 exports.resultsCachePaperGroup = onDocumentWritten(resultsForgetOpts("admin_paper_groups/{id}"), async (event) => {
     await resultsForget([event.params.id]);
 });
+
+// ---------- SERIES FROM THE SEATING PLAN (series-seating.js) ----------
+// a seating room, a question paper or a paper group of a date changed: work that date's series out again (until the lock)
+const seriesOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "512MiB", timeoutSeconds: 300, retry: false });
+const seriesDateOf = (event) => { const a = event.data && event.data.after && event.data.after.exists ? event.data.after.data() : null; const b = event.data && event.data.before && event.data.before.exists ? event.data.before.data() : null; return (a || b || {}); };
+exports.seriesOnSeating = onDocumentWritten(seriesOpts("exam_seating_rooms/{id}"), async (event) => {
+    const d = seriesDateOf(event);
+    if (!d.date || !d.center) return;
+    await seriesSeating.debounced(d.center, d.date, "seating changed");
+});
+const seriesOnPapers = (onlyDharamshala) => async (event) => {
+    const d = seriesDateOf(event);
+    if (!d.date) return;
+    for (const c of await seriesSeating.centresOf(d.date, onlyDharamshala)) await seriesSeating.debounced(c, d.date, "papers changed");
+};
+exports.seriesOnPapers = onDocumentWritten(seriesOpts("question_papers/{id}"), seriesOnPapers(false));
+exports.seriesOnPapersDharamshala = onDocumentWritten(seriesOpts("dharamshala_question_papers/{id}"), seriesOnPapers(true));
+exports.seriesOnPaperGroups = onDocumentWritten(seriesOpts("admin_paper_groups/{id}"), seriesOnPapers(undefined));
