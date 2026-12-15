@@ -481,6 +481,8 @@
         await getKey(sh.keyId);
         if (!have.includes(S)) { sh.notes.push(`Series ${S} ${how === 'box' || how === 'light' ? 'is filled on the sheet' : how === 'seat' ? 'was given to this seat' : 'chosen'}, but no Series ${S} answer key is saved. Save it in Manage Uploads, then check this sheet again`); return; }
         const blank = sh.seriesStatus === 'multi' ? 'More than one series filled' : 'Series box blank';
+        // the series filled on the sheet differs from the series this student was given at the room print: check the paper
+        if (how === 'box' || how === 'light') { const given = SER(await seatSeriesOf(sh.stuId) || ''); if (sh.stuId && (await seatSeriesOf(sh.stuId)) && given !== S) sh.notes.push(`Series box says ${S}, but the room print gave this student Series ${given}. Check the series on the student's question paper`); }
         if (how === 'light') sh.notes.push(`Series box filled lightly — read as Series ${S}. Check`);
         else if (how === 'seat') sh.notes.push(`${blank} — taken as Series ${S} from the room print (seat plan). Check the series on the student's question paper`);
         else if (how === 'none' && have.length > 1) sh.notes.push(`${blank} — taken as Series A (this paper has Series ${have.join(', ')}). Check`);
