@@ -1356,6 +1356,11 @@ window.onload = async () => {
 
                 let validGroupIds = [];
                 let groupMetaMap = {}; 
+                // sections whose schedule carries optional papers: "SEC|date" -> { main: [subjects], opts: [optional papers] }
+                // (only the parts whose OWN exam type is ticked). Used to show "—" (not Pending) for students who do not write them.
+                const rcSecOpt = {};
+                const rcU = (x) => String(x || '').trim().toUpperCase();
+                const rcTypeOk = (t) => selectedTypes.some(x => rcU(t).includes(x));
 
                 schSnap.forEach(doc => {
                     const d = doc.data();
@@ -1371,6 +1376,21 @@ window.onload = async () => {
                     if (!typeMatch) {
                         const title = String(d.title || d.tag || '').toUpperCase();
                         selectedTypes.forEach(t => { if (title.includes(t)) typeMatch = true; });
+                    }
+
+                    // optional papers keep their OWN exam type (e.g. a UT optional paper on an OT day)
+                    const ops = Array.isArray(d.optionalPapers) ? d.optionalPapers.filter(p => p && (p.subjects || []).length) : [];
+                    if (secMatch && ops.length) {
+                        const okOps = ops.filter(p => rcTypeOk(p.type || d.type));
+                        const optSet = new Set(ops.flatMap(p => p.subjects.map(rcU)));
+                        const main = Array.isArray(d.mainSubjects) ? d.mainSubjects : (d.subjects || []).filter(x => !optSet.has(rcU(x)));
+                        const cols = [...(typeMatch ? main.map(x => ({ sub: x, type: sType })) : []),
+                                      ...okOps.flatMap(p => p.subjects.map(x => ({ sub: x, type: rcU(p.type || d.type) })))];
+                        if (!cols.length) return;
+                        if (typeMatch) validGroupIds.push(doc.id);
+                        groupMetaMap[doc.id] = { ...d, __cols: cols, __mainOk: typeMatch };
+                        rcSecOpt[`${rcU(d.section)}|${d.date}`] = { main: typeMatch ? main.map(rcU) : [], opts: okOps };
+                        return;
                     }
 
                     if (secMatch && typeMatch) {
@@ -1398,8 +1418,17 @@ window.onload = async () => {
                         }
                         const sch = Object.values(groupMetaMap).find(g => !g.__pg && g.date === pg.date && secs.includes(String(g.section || '').trim().toUpperCase()));
                         if (!sch) return;   // its schedule did not pass the type filter
+                        if (pg.optionalSubject && !pg.isExtra) {      // optional-subject paper: its own exam type
+                            const ent = (sch.optionalPapers || []).find(p => OptPaperRule.optSubMatch(p.optionalSubject, pg.optionalSubject));
+                            const t = rcU(pg.examType || (ent && ent.type) || sch.type);
+                            if (!rcTypeOk(t)) return;
+                            validGroupIds.push(doc.id);
+                            groupMetaMap[doc.id] = { ...sch, type: t, __pg: true, __optMax: Number(pg.maxMarks) || 0, __cols: (pg.subjects || (ent && ent.subjects) || []).map(x => ({ sub: x, type: t })) };
+                            return;
+                        }
+                        if (sch.__mainOk === false) return;   // only the optional paper's type is ticked, not the main paper's
                         validGroupIds.push(doc.id);
-                        groupMetaMap[doc.id] = { ...sch, __pg: true, ...(pg.optionalSubject && !pg.isExtra ? { __optMax: Number(pg.maxMarks) || 0 } : {}) };
+                        groupMetaMap[doc.id] = { ...sch, __pg: true };
                     });
                 } catch (e) { console.warn('Paper groups not read for report cards', e); }
 
@@ -1431,7 +1460,7 @@ window.onload = async () => {
                 if (s.actualBranch === center && String(s.className).toUpperCase() === cls && rcSecOk(s.section)) {
                         studentsMap[String(s.rollNo).toUpperCase()] = {
                             id: s.id, branch: center, rollNo: String(s.rollNo).toUpperCase(), name: s.name, className: s.className, section: s.section,
-                            isActive: s.isActive, statusChangeDate: s.statusChangeDate, optionalSubject: s.optionalSubject,
+                            isActive: s.isActive, statusChangeDate: s.statusChangeDate, optionalSubject: s.optionalSubject, optionalPaper: s.optionalPaper,
                             subjects: {}, examTotals: {}, totalObt: 0, totalMax: 0, examsAttended: 0
                         };
                     }
@@ -1441,12 +1470,12 @@ let globalSubjectsSet = new Set();
                 
              // Pre-populate global subjects from scheduled exams so pending/ungraded exams always show up as columns
                 Object.values(groupMetaMap).forEach(g => {
-                    (g.subjects || []).forEach(sub => {
-                        const upperSub = sub.toUpperCase();
+                    (g.__cols || (g.subjects || []).map(x => ({ sub: x, type: g.type }))).forEach(c => {
+                        const upperSub = String(c.sub).toUpperCase();
                         const compositeKey = `${upperSub}|${g.date}`;
                         globalSubjectsSet.add(compositeKey);
                         reportCardSubjectDates[compositeKey] = g.date; 
-                        reportCardSubjectTypes[compositeKey] = g.type || "EXAM";
+                        if (!reportCardSubjectTypes[compositeKey] || !g.__cols) reportCardSubjectTypes[compositeKey] = c.type || g.type || "EXAM";
                     });
                 });
 
@@ -1608,6 +1637,15 @@ if (examTotalMax > 0) {
                         if (optSubs.includes(sub) && stuOpt !== sub) {
                             stu.subjects[compositeKey] = { obt: '—', max: 0, isUnassignedOpt: true, subjectName: sub };
                             return;
+                        }
+                        // optional paper of this section + date: only its own students write its subjects;
+                        // a student who writes a FULL optional paper does not write the main paper's other subjects
+                        const so = rcSecOpt[`${rcU(stu.section)}|${examDate}`];
+                        if (so && !stu.subjects[compositeKey]) {
+                            const writes = (p) => OptPaperRule.isFull(p) ? OptPaperRule.writesFullOptional(stu, p) : OptPaperRule.optSubMatch(p.optionalSubject, stu.optionalSubject);
+                            const mine = so.opts.find(writes);
+                            const applies = mine && OptPaperRule.isFull(mine) ? mine.subjects.map(rcU) : [...so.main, ...(mine ? mine.subjects.map(rcU) : [])];
+                            if (!applies.includes(sub)) { stu.subjects[compositeKey] = { obt: '—', max: 0, isUnassignedOpt: true, subjectName: sub }; return; }
                         }
 
                         if (stu.isActive === false) {
