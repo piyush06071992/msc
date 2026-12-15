@@ -6281,10 +6281,32 @@ async function requestUnmarkAttendance() {
                     `;
                 });
                 html += '</div>';
+                // what the previous months give (the ledger worked it out): fill / check with it
+                const ci = window.ledgerCarryInfo, carry = window.ledgerCarry || {};
+                const carryOk = ci && ci.month === monthVal && ci.reg === `${normMatch(currentReg.c)}|${normMatch(currentReg.s)}|${normMatch(currentReg.sub)}` && ci.working > 0;
+                const saved = stats.students && Object.keys(stats.students).length > 0;
+                let low = 0;
+                if (carryOk) myStudents.forEach(stu => { const c = carry[stu.id]; const sv = stats.students && stats.students[stu.id]; const a = sv === undefined ? 0 : (typeof sv === 'object' ? (sv.att || 0) : sv); if (c && c.att > a) low++; });
+                if (carryOk) html = `<div class="mb-2 p-3 rounded-xl border-2 ${saved && low ? 'border-rose-300 bg-rose-50 text-rose-800' : 'border-amber-300 bg-amber-50 text-amber-900'} text-[11px] font-bold">
+                    ${saved && low ? `⚠️ The saved baseline has LESS past attendance than the previous months for ${low} student(s). The ledger now uses the previous months for them.` : 'Previous months give each student their own past attendance.'}
+                    <button type="button" onclick="fillBaselineFromPrevious()" class="mt-2 block bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">↺ Fill from previous months (${ci.working} working days)</button>
+                    <span class="block mt-1 text-[10px] opacity-80">Use this baseline only for new admissions / students who came from another section: change just their numbers.</span></div>` + html;
                 stuListContainer.innerHTML = html;
+                if (carryOk && !saved) fillBaselineFromPrevious(true);   // nothing saved yet: start from the previous months, never from 0
                 
                 document.getElementById('august-setup-modal').style.display = 'flex';
             });
+        }
+
+      function fillBaselineFromPrevious(quiet) {
+            const ci = window.ledgerCarryInfo, carry = window.ledgerCarry || {};
+            if (!ci || !ci.working) return;
+            document.getElementById('setup-prev-working').value = ci.working;
+            document.querySelectorAll('[id^="base_att_"]').forEach(inp => {
+                const id = inp.id.slice('base_att_'.length), c = carry[id], w = document.getElementById('base_work_' + id);
+                if (c) { inp.value = c.att; if (w) w.value = c.working; } else if (w) w.value = ci.working;
+            });
+            if (!quiet) alert('Filled from the previous months. Change only new admissions / shifted students, then Save.');
         }
 
       async function saveAugustSetup() {
@@ -6333,6 +6355,11 @@ async function requestUnmarkAttendance() {
 
                 if (hasValidationError) {
                     return alert("🚨 Validation Error: A student's Past Attendance cannot be greater than their Previous Working Days.\n\nPlease correct the highlighted fields (in red) before saving.");
+                }
+                const ci = window.ledgerCarryInfo, carry = window.ledgerCarry || {};
+                if (ci && ci.month === monthVal && ci.working > 0) {
+                    const lowN = Object.keys(studentsMap).filter(id => carry[id] && carry[id].att > studentsMap[id].att).length;
+                    if (lowN && !confirm(`⚠️ ${lowN} student(s) get LESS past attendance than the previous months show (e.g. 0 instead of their real total).\n\nThe ledger keeps the previous months' total for them anyway. Use "↺ Fill from previous months" first.\n\nSave anyway?`)) return;
                 }
 
                data.aggregatedStats = {
@@ -6560,9 +6587,11 @@ let prevUnifiedRecords = {};
                         
                         if (isWorkingDay) {
                             prevActualWorkingDays++;
-                            if (prevUnifiedRecords[dateStr]) {
-                                Object.keys(prevUnifiedRecords[dateStr]).forEach(stuId => {
-                                    let val = prevUnifiedRecords[dateStr][stuId];
+                            // CLASS INCHARGE: a day with only subject marks counts too (the current month shows them the same way)
+                            const ciAny = currentReg.sub === 'CLASS INCHARGE' && prevAnySubjectPresentStatus[dateStr] ? prevAnySubjectPresentStatus[dateStr] : null;
+                            if (prevUnifiedRecords[dateStr] || ciAny) {
+                                [...new Set([...Object.keys(prevUnifiedRecords[dateStr] || {}), ...Object.keys(ciAny || {})])].forEach(stuId => {
+                                    let val = (prevUnifiedRecords[dateStr] || {})[stuId];
                                     if (!val && currentReg.sub === 'CLASS INCHARGE' && prevAnySubjectPresentStatus[dateStr]) {
                                         val = prevAnySubjectPresentStatus[dateStr][stuId];
                                     }
@@ -6695,6 +6724,9 @@ let prevUnifiedRecords = {};
 
      const prevTotalWorking = curStats.globalTotalWorkingDays !== undefined ? curStats.globalTotalWorkingDays : (baselineWorkingDays + prevActualWorkingDays);
                 const grandTotalWorking = prevTotalWorking + totalWorkingDaysMonth;
+                // what the previous months give (without this month's baseline): the Baseline window fills / checks with it
+                window.ledgerCarry = {};
+                window.ledgerCarryInfo = { month: monthVal, reg: `${normMatch(currentReg.c)}|${normMatch(currentReg.s)}|${normMatch(currentReg.sub)}`, working: (latestBaselineMonth || earliestMonthKey) ? baselineWorkingDays + prevActualWorkingDays : 0 };
 
            let subjectTeacherName = "";
                 const ttMatch = timetableData.find(t => normMatch(t.className) === normMatch(currentReg.c) && normMatch(t.section || t.sectionName) === normMatch(currentReg.s) && normMatch(t.subject || t.title) === normMatch(currentReg.sub) && (t.teacherName || t.teacher) && (t.teacherName || t.teacher).toUpperCase() !== 'NONE');
@@ -6819,14 +6851,18 @@ if (isCurrentClass && stu.transferDate && oldSectionPrevStats[stu.id]) {
         stuPrevWork = prevTotalWorking;
     }
 } else {
-    if (curStuStats && (curStuStats.working !== undefined || curStuStats.att !== undefined)) {
+    // same rule as the register screen: this month's saved baseline counts only when it is LARGER than what the
+    // previous months give (a new admission's carry-forward) or when nothing earlier is known. A baseline saved with
+    // "Past Att 0" can no longer wipe out September.
+    if (curStuStats && dynamicPrevWork === 0) {
         stuPrevAtt = curStuStats.att !== undefined ? curStuStats.att : 0;
         stuPrevWork = curStuStats.working !== undefined ? curStuStats.working : prevTotalWorking;
     } else {
-        stuPrevAtt = dynamicPrevAtt;
-        stuPrevWork = dynamicPrevWork;
+        stuPrevAtt = (curStuStats && curStuStats.att > dynamicPrevAtt) ? curStuStats.att : dynamicPrevAtt;
+        stuPrevWork = (curStuStats && curStuStats.working > dynamicPrevWork) ? curStuStats.working : dynamicPrevWork;
     }
 }
+window.ledgerCarry[stu.id] = { att: dynamicPrevAtt, working: dynamicPrevWork };
                 let pCount = 0; let lCount = 0; let aCount = 0; let rowHtml = "";
                     let stuWorkingDaysMonth = 0;
 
