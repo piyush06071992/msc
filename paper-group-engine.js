@@ -56,7 +56,19 @@
         };
     }
 
-    // [Exam type]/[section codes]/[optional subject]/[DDMM]
+    // exam type → the short code of its 📐 Exam Pattern ("JEE Advanced" → "JA"); the 5 fixed types stay as they are
+    let TYPE_CODES = {}, typeCodesP = null;
+    const typeCodeOf = (t) => TYPE_CODES[U(t)] || U(t || 'EXAM');
+    function loadTypeCodes(db, fresh) {
+        if (typeCodesP && !fresh) return typeCodesP;
+        typeCodesP = db.collection('exam_settings').doc('exam_patterns').get().then(d => {
+            const p = (d.exists && d.data().patterns) || {}, m = {};
+            Object.values(p).forEach(x => { if (x && !x.archived && x.name && x.code) m[U(x.name)] = U(x.code).replace(/[^A-Z0-9-]/g, ''); });
+            TYPE_CODES = m; return m;
+        }).catch(e => { console.warn('pattern short codes not read', e); typeCodesP = null; return TYPE_CODES; });
+        return typeCodesP;
+    }
+    // [Exam type code]/[section codes]/[optional subject]/[DDMM]
     function combinedCodeOf(g, date, secCodeMap) {
         const secCodes = [...new Set((g.sectionKeys || []).map(sk => {
             const [b, c, s] = sk.split('|');
@@ -66,7 +78,7 @@
         const d = String(date || '').split('-');
         const dSuffix = d.length === 3 ? `/${d[2]}${d[1]}` : '';
         const optTag = g.optionalSubject ? '/' + String(g.optionalSubject).replace(/[^A-Z0-9]/gi, '') : '';
-        return `${g.examType || 'EXAM'}/${secCodes.join('/')}${optTag}${dSuffix}`.toUpperCase();
+        return `${typeCodeOf(g.examType)}/${secCodes.join('/')}${optTag}${dSuffix}`.toUpperCase();
     }
 
     const sig = (sectionKeys, subjects, opt) => [...(sectionKeys || [])].map(U).sort().join(',') + '#' + [...(subjects || [])].map(U).sort().join(',') + '#' + U(opt);
@@ -244,8 +256,11 @@
             if (d.autoCreated && (d.mode || 'Offline') !== g.mode) upd.mode = g.mode;
             if (g.isOptPaper) {                              // optional paper: its own type / mode follow the staging
                 if ((d.mode || 'Offline') !== g.mode) upd.mode = g.mode;
-                if (d.examType && d.examType !== g.examType) { upd.examType = g.examType; if (d.combinedCode) upd.combinedCode = String(d.combinedCode).replace(/^[^/]*\//, String(g.examType).toUpperCase() + '/'); }
+                if (d.examType && d.examType !== g.examType) { upd.examType = g.examType; if (d.combinedCode) upd.combinedCode = String(d.combinedCode).replace(/^[^/]*\//, typeCodeOf(g.examType) + '/'); }
             }   // staging changed online/offline (a mode the admin set by hand stays)
+            // a code made with the pattern's full name ("JEE ADVANCED/…") takes its short code ("JA/…")
+            { const cc = upd.combinedCode || d.combinedCode || '', t = upd.examType || d.examType || g.examType, pre = cc.split('/')[0];
+              if (cc && pre === U(t) && typeCodeOf(t) !== pre) upd.combinedCode = typeCodeOf(t) + cc.slice(pre.length); }
             if (!g.isOptPaper) { const se = subExamsOf(g); if (!same(d.subExams || {}, se)) upd.subExams = se; }
             if (Object.keys(upd).length) writes.push({ id: d.id, data: upd });
             Object.assign(d, upd);
@@ -300,6 +315,7 @@
 
     // reads every branch (no filter), computes, writes. Throws if any read fails (never guesses from half the data).
     async function read(db, date, codes, prefixOf) {
+        await loadTypeCodes(db);
         const per = await Promise.all(codes.map(c => Promise.all([
             db.collection(prefixOf(c) + 'exam_schedules').where('date', '==', date).get(),
             db.collection(prefixOf(c) + 'exam_mappings').where('date', '==', date).get(),
@@ -315,5 +331,5 @@
 
     const live = (g) => !!g && !g.superseded;
 
-    window.PGEngine = { compute, apply, read, sync, resolveMappings, combinedCodeOf, papersOf, live, OPTSUB_FROM };
+    window.PGEngine = { compute, apply, read, sync, resolveMappings, combinedCodeOf, papersOf, live, OPTSUB_FROM, typeCodeOf, loadTypeCodes };
 })();

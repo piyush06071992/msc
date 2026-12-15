@@ -21,7 +21,7 @@
     <script src="paper-publish.js?v=5"></script>
     <script src="paper-parts.js?v=26"></script>
     <script src="paper-type.js?v=1"></script>
-    <script src="paper-group-engine.js?v=7"></script>
+    <script src="paper-group-engine.js?v=8"></script>
     <script src="syllabus-view.js?v=3"></script>
     <!-- SHEETJS (XLSX) FOR EXCEL PARSING -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
@@ -1061,7 +1061,7 @@
             const nextWeek = new Date(today); nextWeek.setDate(today.getDate()+7);
             document.getElementById('export-end-date').value = (new Date(nextWeek - offset)).toISOString().slice(0,10);
             applyBranchTheme();
-            await Promise.all([fetchDepartmentsFromForm(), fetchStructure(), axLoadPatNames()]);
+            await Promise.all([fetchDepartmentsFromForm(), fetchStructure(), axLoadPatNames(), PGEngine.loadTypeCodes(db)]);
             document.getElementById('exam-date').addEventListener('change', fetchExistingExamsForDate);
             listenForExamsTabular();
             // once per branch: give every exam record its class|section|month keys (teachers read only theirs)
@@ -1977,11 +1977,12 @@
                 // its paper record: type (and the code prefix) or mode
                 const sk = (String(activeCenter).toUpperCase() + '|' + cName + '|' + sName).toUpperCase();
                 const pg = await db.collection('admin_paper_groups').where('date', '==', dateStr).get();
+                await PGEngine.loadTypeCodes(db, true);
                 const pb = db.batch(); let n = 0;
                 pg.forEach(d => {
                     const v = d.data();
                     if (U(v.optionalSubject) !== U(optSub) || !(v.sectionKeys || []).some(k => String(k).toUpperCase() === sk)) return;
-                    const upd = field === 'type' ? { examType: val, ...(v.combinedCode ? { combinedCode: String(v.combinedCode).replace(/^[^/]*\//, String(val).toUpperCase() + '/') } : {}) } : { mode: val };
+                    const upd = field === 'type' ? { examType: val, ...(v.combinedCode ? { combinedCode: String(v.combinedCode).replace(/^[^/]*\//, PGEngine.typeCodeOf(val) + '/') } : {}) } : { mode: val };
                     pb.update(d.ref, upd); n++;
                 });
                 if (n) await pb.commit();
@@ -1993,7 +1994,7 @@
             const docs = snap.docs.filter(doc => { const d = doc.data(); return (d.targets && d.targets.length) ? d.targets.some(t => t.className === cName && t.sections.some(sec => (typeof sec === 'object' ? sec.section : sec) === sName)) : (d.className === cName && d.section === sName); });
             const oldType = docs.length ? (docs[0].data().type || '') : '';
             if (!docs.length) return alert('This section is not in the schedule any more. Refresh the page.');
-            if (!confirm('Change the exam type of Class ' + cName + ' ' + sName + ' on ' + dateStr + ' from ' + oldType + ' to ' + newType + '?\n\nIts papers\' combined codes change too (e.g. ' + oldType + '/… → ' + newType + '/…). Papers already uploaded stay; only the code and type are renamed.')) { if (sel) sel.value = oldType; return; }
+            if (!confirm('Change the exam type of Class ' + cName + ' ' + sName + ' on ' + dateStr + ' from ' + oldType + ' to ' + newType + '?\n\nIts papers\' combined codes change too (e.g. ' + PGEngine.typeCodeOf(oldType) + '/… → ' + PGEngine.typeCodeOf(newType) + '/…). Papers already uploaded stay; only the code and type are renamed.')) { if (sel) sel.value = oldType; return; }
             try {
                 const batch = db.batch();
                 docs.forEach(doc => batch.update(doc.ref, { type: newType }));
@@ -2002,13 +2003,14 @@
                 const sk = (String(activeCenter).toUpperCase() + '|' + cName + '|' + sName).toUpperCase();
                 const ownTyped = new Set(docs.flatMap(doc => (doc.data().optionalPapers || []).filter(op => op.type).map(op => String(op.optionalSubject).toUpperCase())));
                 const pg = await db.collection('admin_paper_groups').where('date', '==', dateStr).get();
+                await PGEngine.loadTypeCodes(db, true);
                 const pb = db.batch(); let n = 0;
                 pg.forEach(d => {
                     const v = d.data();
                     if (!(v.sectionKeys || []).some(k => String(k).toUpperCase() === sk)) return;
                     if (v.optionalSubject && ownTyped.has(String(v.optionalSubject).toUpperCase())) return;   // optional paper with its own type
                     const upd = { examType: newType };
-                    if (v.combinedCode) upd.combinedCode = String(v.combinedCode).replace(/^[^/]*\//, String(newType).toUpperCase() + '/');
+                    if (v.combinedCode) upd.combinedCode = String(v.combinedCode).replace(/^[^/]*\//, PGEngine.typeCodeOf(newType) + '/');
                     pb.update(d.ref, upd); n++;
                 });
                 if (n) await pb.commit();
