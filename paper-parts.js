@@ -119,12 +119,11 @@
         if (settingsCache) return settingsCache;
         try { const d = await DB().collection('exam_settings').doc('paper_parts').get(); settingsCache = d.exists ? d.data() : {}; }
         catch (e) { settingsCache = {}; }
-        settingsCache = { lockWorkingDays: 3, skipSundays: true, seatingLockWorkingDays: 1, ...settingsCache };
+        settingsCache = { lockWorkingDays: 3, skipSundays: true, ...settingsCache };
         return settingsCache;
     }
     async function saveSettings(s) {
         const data = { lockWorkingDays: Math.max(0, parseInt(s.lockWorkingDays, 10) || 0), skipSundays: s.skipSundays !== false, updatedAt: Date.now() };
-        if (s.seatingLockWorkingDays !== undefined) data.seatingLockWorkingDays = Math.max(0, parseInt(s.seatingLockWorkingDays, 10) || 0);
         await DB().collection('exam_settings').doc('paper_parts').set(data, { merge: true });
         settingsCache = null;
         return data;
@@ -165,26 +164,21 @@
         return { lastDay: last, locked: today > last, daysLeft: left, settings: s };
     }
     // ---------- seating plan lock ----------
-    // The seating plan of a date can be changed until N working days before the exam (exam_settings/paper_parts
-    // seatingLockWorkingDays, same holidays / Sundays rule as uploads). After that it is locked, because the first room
-    // print gives every seat its series (A B C D, neighbours differ) and that series stays with the student.
-    // The admin can open it for some hours: exam_settings/seating_unlock_<CENTER>_<date> { until, by, at, regive }.
+    // The seating plan of a date locks on the SAME day as teacher uploads (lockWorkingDays, same holidays / Sundays rule):
+    // the series A B C D follow the seats (functions/series-seating.js works them out from the seating plan, by itself)
+    // until then; after it seats and series are final. The admin can open it for some hours:
+    // exam_settings/seating_unlock_<CENTER>_<date> { until, by, at } (the series then follow the seats again, not for an
+    // exam that is over).
     const unlockDocId = (date, center) => ('seating_unlock_' + norm(center) + '_' + date).replace(/[^a-zA-Z0-9_\-]/g, '_');
     async function seatingLockInfo(date, center) {
         const [s, hol] = await Promise.all([getSettings(), holidays()]);
-        const last = lockDateSync(date, s.seatingLockWorkingDays, hol, s.skipSundays), today = iso(new Date());
+        const last = lockDateSync(date, s.lockWorkingDays, hol, s.skipSundays), today = iso(new Date());
         let un = null; try { const d = await DB().collection('exam_settings').doc(unlockDocId(date, center)).get(); un = d.exists ? d.data() : null; } catch (e) { }
         const openUntil = un && un.until > Date.now() ? un.until : 0;
         return { lastDay: last, pastLock: today > last, locked: today > last && !openUntil, openUntil, openBy: un ? un.by || '' : '' };
     }
-    // regive: also clear the series already given for this date, so the next print gives A B C D in the new seat order
-    async function unlockSeating(date, center, hours, who, regive) {
-        await DB().collection('exam_settings').doc(unlockDocId(date, center)).set({ date, center: norm(center), until: Date.now() + hours * 3600e3, by: who || 'Admin', at: Date.now(), regive: !!regive }, { merge: true });
-        if (!regive) return 0;
-        const sn = await DB().collection('exam_series_seats').where('date', '==', date).get();
-        const mine = sn.docs.filter(d => norm(d.data().center) === norm(center));
-        await Promise.all(mine.map(d => d.ref.delete()));
-        return mine.length;
+    async function unlockSeating(date, center, hours, who) {
+        await DB().collection('exam_settings').doc(unlockDocId(date, center)).set({ date, center: norm(center), until: Date.now() + hours * 3600e3, by: who || 'Admin', at: Date.now() }, { merge: true });
     }
 
     // teachers correct their own answers (not the paper) from the upload deadline until the end of the first
