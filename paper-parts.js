@@ -308,7 +308,11 @@
         })));
         const optStyle = optL > 2 * optN && optL >= 4 ? 'ABCD' : optN > 2 * optL && optN >= 4 ? '1234' : styleOfAnswers(answers);
         const durTxt = titleBoxes.duration ? String(titleBoxes.duration.text || '') : '';
-        return { optStyle,
+        // the set printed on the pages by the paper website ("SET-B  Page No: 1"): the letter most pages carry
+        const setVotes = {};
+        rowsOf.forEach(rows => { const m = rows.map(r => r.text).join('\n').match(/\bSET\s*[-–]\s*([A-D])\b/); if (m) setVotes[m[1].toUpperCase()] = (setVotes[m[1].toUpperCase()] || 0) + 1; });
+        const series = Object.keys(setVotes).sort((a, b) => setVotes[b] - setVotes[a])[0] || '';
+        return { optStyle, series,
             pages: n, questionPages: firstKey, keyPages: n - firstKey, titled, examName, answers, titleBoxes, footer, qLabels, ranges, labelCounts: seenQ,
             duration: parseInt(durTxt.replace(/[^0-9]/g, ''), 10) || 0,
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)

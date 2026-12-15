@@ -28,7 +28,7 @@
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=3"></script>
     <script src="paper-publish.js?v=5"></script>
-    <script src="paper-parts.js?v=25"></script>
+    <script src="paper-parts.js?v=26"></script>
     <script src="paper-type.js?v=1"></script>
     <script src="paper-group-engine.js?v=7"></script>
     <script src="syllabus-view.js?v=3"></script>
@@ -2649,10 +2649,30 @@ function renderAssignedPaperCard(r, index, totalCards) {
             if (teMpQueueNext()) return;
             if (teMpDone || !teMpApp()) return;
             const n = teMpCount(); if (!n) return;
-            const files = []; for (let i = 0; i < n; i++) { const f = teMpFile(i); if (f) files.push(f); }
-            const file = files[0]; if (!file) return;
+            const got = []; for (let i = 0; i < n; i++) { const f = teMpFile(i); if (f) got.push(f); }
+            if (!got.length) return;
             teMpDone = true;
-            try { window.AndroidKiosk.clearMpPaper(); } catch (e) {}
+            teMpExpand(got).then(files => {
+                try { window.AndroidKiosk.clearMpPaper(); } catch (e) {}
+                if (!files.length) return alert('The ZIP from mp.minerva.academy had no PDF inside. Please download the set as PDF.');
+                teMpResumeFiles(files);
+            }, e => { teMpDone = false; alert('Could not open the ZIP: ' + e.message + '\nPlease try again, or download each set as PDF.'); });
+        }
+        // "Download all" on mp.minerva.academy gives one ZIP: the PDFs inside it, in set order
+        async function teMpExpand(got) {
+            const out = [];
+            for (const f of got) {
+                const head = new Uint8Array(await f.slice(0, 2).arrayBuffer());
+                if (!(head[0] === 0x50 && head[1] === 0x4B)) { out.push(f); continue; }
+                if (!window.JSZip) await new Promise((ok, bad) => { const sc = document.createElement('script'); sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'; sc.onload = ok; sc.onerror = () => bad(new Error('Could not load the ZIP reader. Check the internet.')); document.head.appendChild(sc); });
+                const z = await JSZip.loadAsync(f);
+                const names = Object.keys(z.files).filter(k => !z.files[k].dir && /\.pdf$/i.test(k) && !/(^|\/)(__MACOSX|\.)/.test(k)).sort();
+                for (const k of names) out.push(new File([await z.files[k].async('uint8array')], k.split('/').pop().replace(/[^\w .()-]/g, '_'), { type: 'application/pdf' }));
+            }
+            return out.slice(0, 4);
+        }
+        function teMpResumeFiles(files) {
+            const file = files[0];
             let t = null; try { t = JSON.parse(localStorage.getItem(TE_MP_KEY) || 'null'); localStorage.removeItem(TE_MP_KEY); } catch (e) {}
             const parts = window._teParts || {};
             let id = t && t.id && Date.now() - (t.at || 0) < 12 * 3600 * 1000 ? t.id : null;
@@ -2682,9 +2702,11 @@ function renderAssignedPaperCard(r, index, totalCards) {
             if (!m) m = n.match(/(?:^|[\s_.(-])([a-d])\)?$/i);
             return m ? m[1].toUpperCase() : '';
         }
-        function teMpSeriesPick(id, files) {
+        async function teMpSeriesPick(id, files) {
             const P = window._teParts[id];
-            const used = new Set(), rows = files.map(f => { const g = teMpGuessSeries(f.name); const L = g && !used.has(g) ? g : ''; if (L) used.add(L); return { file: f, L }; });
+            // the set printed on the pages (SET-A …) first, then the file name, then the order downloaded
+            const inPdf = await Promise.all(files.map(f => MinervaParts.readPart(f).then(x => x.series || '', () => '')));
+            const used = new Set(), rows = files.map((f, i) => { const g = inPdf[i] || teMpGuessSeries(f.name); const L = g && !used.has(g) ? g : ''; if (L) used.add(L); return { file: f, L, fromPdf: !!inPdf[i] && L === inPdf[i] }; });
             rows.forEach(r => { if (!r.L) { r.L = 'ABCD'.split('').find(x => !used.has(x)) || 'A'; used.add(r.L); } });
             const m = document.createElement('div'); m.id = 'te-mp-choice';
             m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[600] flex items-center justify-center p-4';
@@ -2693,7 +2715,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 <h3 class="text-lg font-black text-slate-900">${files.length} papers came from mp.minerva.academy</h3>
                 <p class="text-[11px] font-bold text-slate-500 mb-3">Check which series each paper is. Series A is checked and uploaded first, then each next series opens by itself.</p>
                 ${rows.map((r, i) => `<div class="flex items-center gap-2 mb-2 p-2.5 rounded-2xl border-2 border-violet-100">
-                    <div class="flex-1 min-w-0"><div class="text-[11px] font-black text-slate-800 truncate">📄 ${teEsc(r.file.name)}</div><div class="text-[10px] font-bold text-slate-400">Paper ${i + 1} downloaded</div></div>
+                    <div class="flex-1 min-w-0"><div class="text-[11px] font-black text-slate-800 truncate">📄 ${teEsc(r.file.name)}</div><div class="text-[10px] font-bold ${r.fromPdf ? 'text-emerald-600' : 'text-slate-400'}">${r.fromPdf ? '✓ SET-' + r.L + ' printed on its pages' : 'Paper ' + (i + 1) + ' downloaded'}</div></div>
                     <select data-i="${i}" class="te-mp-ser p-2 border-2 border-violet-200 rounded-xl text-xs font-black">${'ABCD'.split('').map(L => `<option value="${L}" ${L === r.L ? 'selected' : ''}>Series ${L}</option>`).join('')}</select></div>`).join('')}
                 <button type="button" id="te-mp-start" class="w-full mt-2 py-3 rounded-2xl bg-violet-600 hover:bg-violet-700 text-white font-black uppercase tracking-widest text-sm">Start: check Series A</button>
                 <button type="button" onclick="document.getElementById('te-mp-choice').remove()" class="w-full mt-2 py-2.5 rounded-xl bg-slate-100 font-black text-xs uppercase">Cancel</button></div>`;
@@ -2736,6 +2758,8 @@ function renderAssignedPaperCard(r, index, totalCards) {
             // the other subjects as uploaded now (a colleague may have uploaded meanwhile)
             if (P.want && P.want.order) { const rows = MinervaParts.ownRanges(P.want.order, await teOtherParts(P.d.date, P.d.groupKey)); P.want.rows = rows; P.want.taken = rows.filter(x => x.uploaded && x.subject !== teUp(P.r.subject)); }
             const checks = MinervaParts.checkPart(info, P.want);
+            // the paper website prints the set on every page: it must be the series being uploaded
+            if (info.series) { const exp = P.series || 'A'; checks.push({ ok: info.series === exp, msg: info.series === exp ? `The pages say SET-${exp}` : `This PDF says SET-${info.series} on its pages, but you are uploading Series ${exp}. Download SET-${exp} on the paper website.` }); }
             let sameAs = [];
             if (P.series) {                       // Series B / C / D: the same questions as Series A, only in another order
                 const A = (window._teParts[P.base] || {}).saved || {};
