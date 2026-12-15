@@ -4839,7 +4839,7 @@ async function prStampSheets(doc, skip, label, isA3) {
     }
 }
 
-// 📦 whole room as a ZIP: one PDF per part in print order + PRINT-ALL.bat (SumatraPDF sends each file with its own paper size / sides)
+// 📦 whole room as a ZIP: one PDF per part in print order + PRINT-ALL.bat (print-set.ps1 sends each file with its own paper size / sides: directly, or through SumatraPDF)
 function prLoadZip() {
     if (window.JSZip) return Promise.resolve();
     return new Promise((res, rej) => {
@@ -4879,7 +4879,10 @@ function prPrintPs1(files, room, date) {
     const papers = [...new Set(files.map(f => f.paper))].join(' + ');
     const data = jobs.map((j, i) => `  @{ n=${i + 1}; file=${q(j.file)}; label=${q(j.label)}; paper=${q(j.paper)}; duplex=$${j.duplex ? 'true' : 'false'}; sheets=${Number(j.sheets) || 1} }`).join(",\r\n");
     return `# Minerva print set - made by the website (room print). Double-click PRINT-ALL to open this window.
-# Sends each file to the printer in order, each with its own paper size and sides, using SumatraPDF.
+# Sends each file to the printer in order, each with its own paper size and sides.
+# Way 1 (default): DIRECT - the PDF goes straight to the printer through its Windows printer, with a short PJL header
+#   (paper, one side / both sides); the printer reads the PDF itself (Konica / most office printers). No SumatraPDF.
+# Way 2: SumatraPDF draws the pages through the printer driver (printers that cannot read PDF themselves).
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -4901,7 +4904,39 @@ $S = $null
 foreach ($p in @("$env:LOCALAPPDATA\\SumatraPDF\\SumatraPDF.exe", "$env:ProgramFiles\\SumatraPDF\\SumatraPDF.exe", "\${env:ProgramFiles(x86)}\\SumatraPDF\\SumatraPDF.exe")) {
   if ($p -and (Test-Path -LiteralPath $p)) { $S = $p }
 }
-if (-not $S) { Say "SumatraPDF is not installed on this computer.\`n\`nInstall it once (free) from sumatrapdfreader.org, then double-click PRINT-ALL again." 'Warning'; exit }
+# DIRECT way: raw job (datatype RAW) through the Windows printer
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public class MinervaRaw {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public class DOCINFO { public string pDocName; public string pOutputFile; public string pDataType; }
+  [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool OpenPrinter(string n, out IntPtr h, IntPtr d);
+  [DllImport("winspool.drv", SetLastError = true)] static extern bool ClosePrinter(IntPtr h);
+  [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)] static extern int StartDocPrinter(IntPtr h, int level, [In] DOCINFO di);
+  [DllImport("winspool.drv", SetLastError = true)] static extern bool EndDocPrinter(IntPtr h);
+  [DllImport("winspool.drv", SetLastError = true)] static extern bool StartPagePrinter(IntPtr h);
+  [DllImport("winspool.drv", SetLastError = true)] static extern bool EndPagePrinter(IntPtr h);
+  [DllImport("winspool.drv", SetLastError = true)] static extern bool WritePrinter(IntPtr h, byte[] b, int n, out int w);
+  public static string Send(string printer, string doc, byte[] data) {
+    IntPtr h; if (!OpenPrinter(printer, out h, IntPtr.Zero)) return "cannot open the printer (error " + Marshal.GetLastWin32Error() + ")";
+    try {
+      DOCINFO di = new DOCINFO(); di.pDocName = doc; di.pDataType = "RAW";
+      if (StartDocPrinter(h, 1, di) == 0) return "the printer refused a direct job (error " + Marshal.GetLastWin32Error() + ")";
+      StartPagePrinter(h); int w; bool ok = WritePrinter(h, data, data.Length, out w); EndPagePrinter(h); EndDocPrinter(h);
+      return ok && w == data.Length ? "" : "only part of the file was sent (error " + Marshal.GetLastWin32Error() + ")";
+    } finally { ClosePrinter(h); }
+  }
+}
+"@
+function SendDirect($printer, $j, $path) {
+  $esc = [char]27
+  if ($j.duplex) { $dup = "@PJL SET DUPLEX=ON\`r\`n@PJL SET BINDING=LONGEDGE\`r\`n" } else { $dup = "@PJL SET DUPLEX=OFF\`r\`n" }
+  $name = ('Minerva ' + $Room + ' ' + $j.n) -replace '[^a-zA-Z0-9 _-]', '_'
+  $head = "$esc%-12345X@PJL JOB NAME=""$name""\`r\`n@PJL SET PAPER=$($j.paper)\`r\`n$dup@PJL ENTER LANGUAGE=PDF\`r\`n"
+  $tail = "$esc%-12345X@PJL EOJ NAME=""$name""\`r\`n$esc%-12345X"
+  $enc = [System.Text.Encoding]::ASCII
+  try { $bytes = [byte[]]($enc.GetBytes($head) + [System.IO.File]::ReadAllBytes($path) + $enc.GetBytes($tail)) } catch { return "file not readable" }
+  return [MinervaRaw]::Send($printer, $name, $bytes)
+}
 if (-not (Test-Path -LiteralPath (Join-Path $here $Jobs[0].file))) { Say "Please EXTRACT the ZIP first:\`n\`nright-click the ZIP - Extract All - open the new folder - double-click PRINT-ALL." 'Warning'; exit }
 
 $printers = @()
@@ -4955,8 +4990,19 @@ $def = $printers | Where-Object { $_.Default } | Select-Object -First 1
 if ($def) { $cmb.SelectedItem = $def.Name } else { $cmb.SelectedIndex = 0 }
 $lblState = Lbl '' $bold
 $rowP.Controls.AddRange(@($lblP, $cmb, $lblState))
+$rowW = Flow 'LeftToRight'
+$lblW = Lbl 'Send by:' $bold
+$cmbW = New-Object System.Windows.Forms.ComboBox; $cmbW.DropDownStyle = 'DropDownList'; $cmbW.Width = 420; $cmbW.Margin = New-Object System.Windows.Forms.Padding(3, 4, 10, 4)
+[void]$cmbW.Items.Add('Direct: the printer reads the PDF (recommended)')
+if ($S) { [void]$cmbW.Items.Add('SumatraPDF (printers that cannot read PDF)') }
+$cmbW.SelectedIndex = 0
+$wayFile = Join-Path $env:LOCALAPPDATA 'minerva-print-way.txt'
+try { if ($S -and (Test-Path -LiteralPath $wayFile) -and ((Get-Content -LiteralPath $wayFile -Raw).Trim() -eq 'sumatra')) { $cmbW.SelectedIndex = 1 } } catch { }
+$cmbW.Add_SelectedIndexChanged({ try { if ($cmbW.SelectedIndex -eq 1) { Set-Content -LiteralPath $wayFile -Value 'sumatra' } else { Set-Content -LiteralPath $wayFile -Value 'direct' } } catch { } })
+$lblW2 = Lbl 'If nothing comes out, or pages of strange symbols: Pause, cancel the job on the printer, pick SumatraPDF here.' $big
+$rowW.Controls.AddRange(@($lblW, $cmbW))
 $lblPaper = Lbl "Paper needed: $Papers. Load the trays before you press Start." $big
-$top.Controls.AddRange(@($lblTitle, $rowP, $lblPaper))
+$top.Controls.AddRange(@($lblTitle, $rowP, $rowW, $lblW2, $lblPaper))
 $form.Controls.Add($top)
 
 $bottom = Flow 'TopDown'; $bottom.Dock = 'Bottom'; $bottom.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 10)
@@ -4991,7 +5037,7 @@ function Counts {
 }
 function Buttons {
   $r = $state.running
-  $btnStart.Enabled = -not $r; $btnPause.Enabled = $r; $btnFrom.Enabled = -not $r; $btnAll.Enabled = -not $r; $btnNone.Enabled = -not $r; $btnForget.Enabled = -not $r; $cmb.Enabled = -not $r
+  $btnStart.Enabled = -not $r; $btnPause.Enabled = $r; $btnFrom.Enabled = -not $r; $btnAll.Enabled = -not $r; $btnNone.Enabled = -not $r; $btnForget.Enabled = -not $r; $cmb.Enabled = -not $r; $cmbW.Enabled = -not $r
 }
 function NextItem { foreach ($it in $list.Items) { if ($it.Checked) { return $it } }; return $null }
 function Finish($why) {
@@ -5023,6 +5069,17 @@ $timer.Add_Tick({
   $path = Join-Path $here $j.file
   $next.SubItems[5].Text = 'Sending...'; $next.EnsureVisible(); $state.cur = $next
   $lblStatus.Text = "Sending $($j.n) of $($list.Items.Count): $($j.label)"
+  if ($cmbW.SelectedIndex -ne 1) {             # DIRECT: sent at once, in order (the printer queue keeps the order)
+    [System.Windows.Forms.Application]::DoEvents()
+    $err = SendDirect $cmb.SelectedItem $j $path
+    if (-not $err) {
+      $next.SubItems[5].Text = 'Sent'; $next.ForeColor = [System.Drawing.Color]::SeaGreen; $next.Checked = $false; $state.sent++
+      Add-Content -LiteralPath $progressFile -Value ("{0}\`t{1}" -f $j.file, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    } else {
+      $next.SubItems[5].Text = 'NOT sent: ' + $err; $next.ForeColor = [System.Drawing.Color]::Crimson; $next.Checked = $false; $state.failed++
+    }
+    Counts; return
+  }
   try {
     $state.proc = Start-Process -FilePath $S -ArgumentList @('-print-to', ('"' + $cmb.SelectedItem + '"'), '-print-settings', ('"' + $set + '"'), '-silent', ('"' + $path + '"')) -WindowStyle Hidden -PassThru
     $null = $state.proc.Handle
@@ -5036,7 +5093,7 @@ $cmb.Add_SelectedIndexChanged({ PrinterCheck })
 $list.Add_ItemChecked({ if (-not $state.running) { Counts } })
 $btnStart.Add_Click({
   if (-not (NextItem)) { Say 'Nothing is ticked. Tick the files to print (or press Tick all).' 'Information'; return }
-  $ans = [System.Windows.Forms.MessageBox]::Show("Printer: $($cmb.SelectedItem)\`nPaper needed: $Papers\`n\`nTrays loaded? Start printing now?", $Title, 'YesNo', 'Question')
+  $ans = [System.Windows.Forms.MessageBox]::Show("Printer: $($cmb.SelectedItem)\`nSend by: $($cmbW.SelectedItem)\`nPaper needed: $Papers\`n\`nTrays loaded? Start printing now?", $Title, 'YesNo', 'Question')
   if ($ans -ne 'Yes') { return }
   $state.running = $true; $state.paused = $false; $state.failed = 0; Buttons; $timer.Start()
 })
@@ -5142,7 +5199,9 @@ function prZipReadme(files, room, date) {
         '     Each file is sent in order with the right paper size and sides; a tick shows it was sent.',
         '     Paper stuck or power cut? Open PRINT-ALL again: files already sent show "Sent earlier".',
         '     Or press "Start from no. ..." and type the number of the first set that did not come out.',
-        '  Needs the free SumatraPDF installed once on the print computer (sumatrapdfreader.org).',
+        '  "Send by: Direct" (normal): each PDF goes straight to the printer, which reads it itself (Konica and most office printers).',
+        '  If nothing comes out or you get pages of strange symbols: Pause, cancel the job on the printer, choose',
+        '  "Send by: SumatraPDF" (needs the free SumatraPDF installed once, sumatrapdfreader.org) and press Start again.',
         '  If the window does not open, double-click "PRINT-ALL (simple)" instead (prints on the default printer).', '',
         'BY HAND: open each file in order and print with the settings above.',
         '  Always "Actual size" / 100% (never "Fit"), or the OMR sheets cannot be read.', '',
@@ -5204,7 +5263,7 @@ async function prZipFinish(list, o) {
             <span class="text-[11px] font-bold text-slate-500 shrink-0">${f.folder ? `📁 ${f.items.length} student files · ` : ''}${f.sheets} sheet(s)</span></div>`).join('')}</div>
         <div class="p-3 rounded-2xl border-2 border-indigo-300 bg-indigo-50 text-xs font-bold text-indigo-900">
             <b>To print:</b> right-click the ZIP → <b>Extract All</b> → open the folder → double-click <b>PRINT-ALL</b>. A window opens: pick the printer, press <b>Start printing</b>. It sends every file in order, each with its own paper size and sides, ticks off what was sent, and can pause or start again from any number. Question papers are a folder with <b>one file per student</b>, each printed as its own job, so each student's set comes out separate (turn on Offset / Staple in the printer preferences).
-            First time only: install the free <b>SumatraPDF</b> on the print computer. Or open the files one by one and print them by hand (READ-ME has the settings).</div>
+            The window sends each PDF <b>straight to the printer</b> (it reads the PDF itself, e.g. Konica): nothing to install. For a printer that cannot, pick “Send by: SumatraPDF” in the window (install the free SumatraPDF once). Or open the files one by one and print them by hand (READ-ME has the settings).</div>
         ${notes.length ? `<div class="p-3 rounded-2xl bg-slate-50 text-[11px] font-semibold text-slate-600">${notes.map(prEsc).join('<br>')}<br>${prEsc(parts.join(' → '))}</div>` : ''}
         <div class="grid grid-cols-3 gap-2"><button type="button" id="pr-dl-z" class="${btn}">⬇ Download again</button>
         <button type="button" id="pr-more" class="${btn}">🖨️ Print another</button>
