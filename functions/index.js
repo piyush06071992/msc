@@ -115,6 +115,16 @@ async function loadPdfBytes(pdfUrl) {
 // opts.names (with 'copies'): every copy carries SEAT · ROLL, the student's NAME, CLASS · SEC · ROOM and the paper,
 //               always in seat order (whole room or one row at a time), so each copy is put on its own desk
 async function compileSingleRoomPackage(center, date, roomName, allocations, docType = 'qp', part, opts = {}) {
+    // SERIES FIXED AT THE FIRST PRINT: a student's series (exam_series_seats, by student id) is reused by every later
+    // print (reprint, trial, single seat), so printing again never gives the student another series and OMR checking
+    // (blank series box) always finds the series the student really got. Only a series whose paper is gone is changed.
+    const fixedSeries = {};
+    if (docType === 'qp') {
+        try {
+            const fs = await admin.firestore().collection('exam_series_seats').where('date', '==', date).get();
+            fs.forEach(d => { const x = d.data(); if (String(x.center || '').toUpperCase() === String(center).toUpperCase()) Object.assign(fixedSeries, x.seats || {}); });
+        } catch (e) { console.warn('fixed series not read', e.message); }
+    }
     const mode = docType === 'omr' ? 'seat' : (opts.mode || 'copies');
     if (!allocations || Object.keys(allocations).length === 0) return false;
 
@@ -443,7 +453,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             }
             
             const sIndex = subjectCounters[trackerKey];
-            const assignedSeries = roomSeriesList[sIndex % roomSeriesList.length];
+            const fixed = student.id && fixedSeries[student.id] ? "SERIES " + fixedSeries[student.id] : "";
+            const assignedSeries = fixed && roomSeriesList.includes(fixed) ? fixed : roomSeriesList[sIndex % roomSeriesList.length];
             subjectCounters[trackerKey]++;
             
             const paperLinks = sectionPapers[assignedSeries] || sectionPapers["SERIES A"] || Object.values(sectionPapers)[0] || {};
@@ -490,12 +501,14 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     plan.sort((a, b) => sortSec(firstSec(a), firstSec(b)) || a.label.localeCompare(b.label) || a.series.localeCompare(b.series));
     const notesOut = () => { const n = []; if (tickUnread) n.push(`${tickUnread} student(s) with a full optional paper subject: the Students Manager "Optional paper" tick could not be read, so they got the NORMAL paper. Check them.`); return n; };
     // SERIES of every seat (main paper): OMR Checking uses it when a student leaves the sheet's series box blank
-    if (docType === 'qp' && mode === 'copies' && !opts.single) {
-        const seats = {};
-        seatSpecificTasks.filter(t => t.main && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); seats[t.student.id] = m ? m[1] : 'A'; });
-        if (Object.values(seats).some(x => x !== 'A')) {
+    // only NEW students (or a student whose series paper is gone) are written; a trial print writes nothing
+    if (docType === 'qp' && mode === 'copies' && !opts.single && !opts.trial) {
+        const seats = {}, all = {};
+        seatSpecificTasks.filter(t => t.main && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); all[t.student.id] = m ? m[1] : 'A'; });
+        Object.keys(all).forEach(id => { if (fixedSeries[id] !== all[id]) seats[id] = all[id]; });
+        if (Object.keys(seats).length && Object.values(all).some(x => x !== 'A')) {
             const rid = `${date}_${String(center).toUpperCase()}_${String(roomName)}`.replace(/[^a-zA-Z0-9_\-]/g, '_').substring(0, 140);
-            try { await admin.firestore().collection('exam_series_seats').doc(rid).set({ date, center: String(center).toUpperCase(), room: String(roomName), seats, order: opts.order || 'seat', updatedAt: Date.now() }); }
+            try { await admin.firestore().collection('exam_series_seats').doc(rid).set({ date, center: String(center).toUpperCase(), room: String(roomName), seats, order: opts.order || 'seat', updatedAt: Date.now() }, { merge: true }); }
             catch (e) { console.warn('series seats not saved', e.message); }
         }
     }
@@ -874,7 +887,7 @@ exports.compileSingleRoomOnDemand = onRequest({
 
         const docType = type === 'omr' ? 'omr' : 'qp';
         
-        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { roomNames: combo, mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts' });
+        const pkg = await compileSingleRoomPackage(center, date, roomName, filteredAllocations, docType, part === 'normal' || part === 'optional' ? part : undefined, { roomNames: combo, mode: qpMode, order: order === 'group' && !names ? 'group' : 'seat', single: !!(seatId && allocations[seatId]), names: !!names && qpMode === 'copies', seats: !!seats && qpMode === 'counts', trial: req.body.trial === true || req.get('X-Minerva-Trial') === '1' });
         if (qpMode === 'counts' && docType === 'qp') { res.status(200).send({ success: true, combined: !!combo, plan: (pkg && pkg.plan) || [], notes: (pkg && pkg.notes) || [], missingOptional: (pkg && pkg.missingOptional) || [], seats: (pkg && pkg.seats) || [] }); return; }
         const mergedPdfBytes = pkg && pkg.bytes;
         const pkgInfo = { combined: !!combo, optionalSeats: (pkg && pkg.optionalSeats) || 0, missingOptional: (pkg && pkg.missingOptional) || [], notes: (pkg && pkg.notes) || [], paperSizes: (pkg && pkg.paperSizes) || null, pageMap: (pkg && pkg.pageMap) || [], plan: (pkg && pkg.plan) || [], docType };
