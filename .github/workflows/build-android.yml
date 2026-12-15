@@ -120,6 +120,7 @@ jobs:
         import java.io.FileInputStream;
         import java.io.InputStream;
         import java.io.ByteArrayOutputStream;
+        import java.util.Arrays;
         import android.os.Build;
         import android.os.PowerManager;
         import android.provider.Settings;
@@ -268,6 +269,10 @@ jobs:
             private static final String SITE = "https://minervaacademy.web.app/";
             private SharedPreferences mpPrefs() { return getSharedPreferences(MP_PREFS, MODE_PRIVATE); }
             private File mpFile() { return new File(getCacheDir(), "mp-paper.pdf"); }
+            // app 2.6: several papers in one visit (Series A, B, C, D): mp-paper.pdf, mp-paper-1.pdf ...
+            private File mpFileAt(int i) { return i <= 0 ? mpFile() : new File(getCacheDir(), "mp-paper-" + i + ".pdf"); }
+            private int mpCount() { return mpPrefs().getInt("count", 0); }
+            private android.app.AlertDialog mpDialog;
             private boolean mpArmed() { return System.currentTimeMillis() - mpPrefs().getLong("armedAt", 0) < 6L * 3600 * 1000; }
 
             // Kept alive on mp.minerva.academy while a paper is awaited: many sites make the PDF inside the page and
@@ -339,11 +344,51 @@ jobs:
 
             private void mpGotPaper(byte[] data, String name) {
                 if (!isPdf(data)) { Toast.makeText(this, "This download is not a PDF. Please download the paper as PDF.", Toast.LENGTH_LONG).show(); return; }
-                try (FileOutputStream o = new FileOutputStream(mpFile())) { o.write(data); }
+                int want = Math.max(1, Math.min(4, mpPrefs().getInt("want", 1)));
+                int have = want > 1 ? mpCount() : 0;
+                String nm = name == null ? "paper.pdf" : name;
+                // the same file downloaded again: not kept twice
+                for (int i = 0; i < have; i++) {
+                    if (mpSame(mpFileAt(i), data)) { mpAskNext(have, want, "This paper was already caught."); return; }
+                }
+                try (FileOutputStream o = new FileOutputStream(mpFileAt(have))) { o.write(data); }
                 catch (Exception e) { Toast.makeText(this, "Could not keep the paper on this phone.", Toast.LENGTH_LONG).show(); return; }
+                have++;
+                SharedPreferences.Editor ed = mpPrefs().edit().putString("name" + (have - 1), nm).putInt("count", have).putLong("at", System.currentTimeMillis());
+                if (have == 1) ed.putString("name", nm);
+                ed.commit();
+                if (have >= want) { mpGoBack(have); return; }
+                mpAskNext(have, want, "Paper " + have + " caught: " + nm);
+            }
+
+            private boolean mpSame(File f, byte[] data) {
+                if (f == null || !f.exists() || f.length() != data.length) return false;
+                try (FileInputStream in = new FileInputStream(f)) {
+                    byte[] b = new byte[data.length];
+                    int off = 0, n;
+                    while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+                    return Arrays.equals(b, data);
+                } catch (Exception e) { return false; }
+            }
+
+            // several series: stay on mp.minerva.academy for the next one, or go back with what is caught
+            private void mpAskNext(int have, int want, String first) {
+                if (mpDialog != null && mpDialog.isShowing()) mpDialog.dismiss();
+                if (have <= 0) { Toast.makeText(this, first, Toast.LENGTH_LONG).show(); return; }
+                final int h = have;
+                mpDialog = new android.app.AlertDialog.Builder(MainActivity.this)
+                    .setTitle(have + " of " + want + " papers caught")
+                    .setMessage(first + "\n\nNow download the next series here (" + (want - have) + " left), or go back and upload the " + (have == 1 ? "paper" : have + " papers") + " caught so far.")
+                    .setPositiveButton("Download next", null)
+                    .setNegativeButton("Done: upload " + (have == 1 ? "1 paper" : have + " papers"), (d, w) -> mpGoBack(h))
+                    .setCancelable(true).show();
+            }
+
+            private void mpGoBack(int have) {
+                if (mpDialog != null && mpDialog.isShowing()) mpDialog.dismiss();
                 String back = mpPrefs().getString("returnUrl", SITE + "teacher-exam.html");
-                mpPrefs().edit().putString("name", name == null ? "paper.pdf" : name).putLong("at", System.currentTimeMillis()).remove("armedAt").commit();
-                Toast.makeText(this, "Paper downloaded. Taking you back to upload it.", Toast.LENGTH_LONG).show();
+                mpPrefs().edit().remove("armedAt").commit();
+                Toast.makeText(this, (have > 1 ? have + " papers downloaded" : "Paper downloaded") + ". Taking you back to upload.", Toast.LENGTH_LONG).show();
                 if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(back);
             }
 
@@ -935,9 +980,14 @@ jobs:
 
                 // ---- paper from mp.minerva.academy (app 2.5) ----
                 @JavascriptInterface
-                public void openPaperMaker(String returnUrl) {
+                public void openPaperMaker(String returnUrl) { openPaperMakerMany(returnUrl, 1); }
+
+                // app 2.6: up to 4 papers (Series A-D) in one visit
+                @JavascriptInterface
+                public void openPaperMakerMany(String returnUrl, int want) {
                     String back = (returnUrl != null && returnUrl.startsWith(SITE)) ? returnUrl : SITE + "teacher-exam.html";
-                    mpPrefs().edit().putLong("armedAt", System.currentTimeMillis()).putString("returnUrl", back).commit();
+                    for (int i = 0; i < 4; i++) { try { mpFileAt(i).delete(); } catch (Exception ignored) {} }
+                    mpPrefs().edit().clear().putLong("armedAt", System.currentTimeMillis()).putString("returnUrl", back).putInt("want", Math.max(1, Math.min(4, want))).commit();
                     runOnUiThread(() -> { if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(EXAM_HOME); mpStartHook(); });
                 }
 
@@ -976,7 +1026,25 @@ jobs:
                 }
 
                 @JavascriptInterface
+                public int mpPaperCount() { return hasMpPaper() ? Math.max(1, mpCount()) : 0; }
+
+                @JavascriptInterface
+                public String mpPaperNameAt(int i) { return mpPrefs().getString(i <= 0 ? "name" : "name" + i, "paper.pdf"); }
+
+                @JavascriptInterface
+                public String mpPaperBase64At(int i) {
+                    try (FileInputStream in = new FileInputStream(mpFileAt(i))) {
+                        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        return Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP);
+                    } catch (Exception e) { return ""; }
+                }
+
+                @JavascriptInterface
                 public void clearMpPaper() {
+                    for (int i = 1; i < 4; i++) { try { mpFileAt(i).delete(); } catch (Exception ignored) {} }
                     try { mpFile().delete(); } catch (Exception ignored) {}
                     mpPrefs().edit().clear().commit();
                 }
