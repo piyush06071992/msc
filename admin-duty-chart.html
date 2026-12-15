@@ -2333,7 +2333,7 @@ async function populateEditStaff() {
                 targetCol.timing = `${format12Hour(sInp)} - ${format12Hour(eInp)} (${durLabel})`;
                 
                 // 2. TIMELINE HEALER WITH BOUNDARY SPLITTING (For leading/trailing adjustments)
-                healRoomTimelineWithGaps(roomName, origStart, origEnd, newStartMins, newEndMins);
+                healRoomTimelineWithGaps(roomName, origStart, origEnd, newStartMins, newEndMins, targetCol);
             } else {
                 renderGeneratedGrid(roomName);
             }
@@ -2415,48 +2415,65 @@ async function populateEditStaff() {
           }
             renderGeneratedGrid(keepRoomOpen ? roomName : null);
         }
-        function healRoomTimelineWithGaps(roomName, origStart, origEnd, newStart, newEnd) {
-            let roomShifts = Object.values(generatedRoster[roomName].columns).sort((a,b) => a.rawStart - b.rawStart);
-            
+        // After one shift's time is edited, the other shifts of the room adjust so nothing overlaps or doubles:
+        //  - a shift fully covered by the edited one is removed (its teacher is told);
+        //  - a shift partly covered is trimmed to start/end at the edited shift;
+        //  - a small gap (up to 10 min) left by shortening is taken by the shift next to it;
+        //    a bigger gap (or one at the room's edge) gets a new shift, as before.
+        function healRoomTimelineWithGaps(roomName, origStart, origEnd, newStart, newEnd, edited) {
+            const SMALL_GAP = 10;
+            const label = (sh) => { sh.timing = `${format12Hour(minsTo24(sh.rawStart))} - ${format12Hour(minsTo24(sh.rawEnd))} (${sh.rawEnd - sh.rawStart}m)`; };
+            const all = Object.values(generatedRoster[roomName].columns);
+            if (!edited) edited = all.find(c => c.rawStart === newStart && c.rawEnd === newEnd);
+            let others = all.filter(c => c !== edited).sort((a, b) => a.rawStart - b.rawStart);
+
             const exemptedStaffEmails = Array.from(document.querySelectorAll('.staff-cb:checked')).map(i => i.value.trim().toLowerCase());
             const availablePool = staffData.filter(s => !exemptedStaffEmails.includes(s.email.trim().toLowerCase()));
-            
+
+            // 1. Overlaps with the edited shift
+            const removed = [], extra = [];
+            others = others.filter(o => {
+                if (o.rawEnd <= newStart || o.rawStart >= newEnd) return true;                 // no overlap
+                if (o.rawStart >= newStart && o.rawEnd <= newEnd) { removed.push(o); return false; }   // fully covered
+                if (o.rawStart < newStart && o.rawEnd > newEnd) {                              // edited shift sits inside it
+                    extra.push({ status: 'UNSTAFFED', staff: null, rawStart: newEnd, rawEnd: o.rawEnd });
+                    o.rawEnd = newStart; label(o); return true;
+                }
+                if (o.rawStart < newStart) o.rawEnd = newStart; else o.rawStart = newEnd;
+                label(o); return true;
+            });
+
             let busyEmails = new Set();
             Object.keys(generatedRoster).forEach(r => {
                 Object.values(generatedRoster[r].columns).forEach(c => {
-                   if(c.staff && c.staff.email) busyEmails.add(c.staff.email.trim().toLowerCase());
+                    if (removed.includes(c)) return;
+                    if (c.staff && c.staff.email) busyEmails.add(c.staff.email.trim().toLowerCase());
                 });
             });
+            extra.forEach(x => { const f = fillHealedGap(x.rawStart, x.rawEnd, availablePool, busyEmails, roomName); others.push(f); });
 
-            // Check if user created a leading gap (e.g., original started at 09:00, now starts at 09:30)
-            let leadingGapInserted = false;
-            if (newStart > origStart) {
-                const leadShift = fillHealedGap(origStart, newStart, availablePool, busyEmails, roomName);
-                if (!leadShift.staff) {
-                    alert(`⚠️ Warning: Created leading gap (${minsTo24(origStart)} - ${minsTo24(newStart)}), but no free staff available to fill it! Shift left unstaffed.`);
+            // 2. Gaps left by shortening: the neighbour stretches (small gap) or a new shift is made
+            const gaps = [];
+            if (newStart > origStart) gaps.push([origStart, newStart, 'before']);
+            if (newEnd < origEnd) gaps.push([newEnd, origEnd, 'after']);
+            gaps.forEach(([gs, ge, side]) => {
+                if ([edited, ...others].some(o => o.rawStart < ge && o.rawEnd > gs)) return;   // already covered
+                const nb = side === 'before' ? others.find(o => o.rawEnd === gs) : others.find(o => o.rawStart === ge);
+                if (nb && ge - gs <= SMALL_GAP) {
+                    if (side === 'before') nb.rawEnd = ge; else nb.rawStart = gs;
+                    label(nb); return;
                 }
-                roomShifts.unshift({ ...leadShift, columnKeyName: 'LeadingGap' });
-            }
+                const f = fillHealedGap(gs, ge, availablePool, busyEmails, roomName);
+                if (!f.staff) alert(`⚠️ Warning: New gap ${minsTo24(gs)} - ${minsTo24(ge)} made by this change, but no free staff to fill it. Shift left unstaffed.`);
+                others.push(f);
+            });
 
-      // Check if user created a trailing gap (e.g., original ended at 12:30, now ends at 12:00)
-            let trailingGapInserted = false;
-            if (newEnd < origEnd) {
-                const trailShift = fillHealedGap(newEnd, origEnd, availablePool, busyEmails, roomName);
-                if (!trailShift.staff) {
-                    alert(`⚠️ Warning: Created trailing gap (${minsTo24(newEnd)} - ${minsTo24(origEnd)}), but no free staff available to fill it! Shift left unstaffed.`);
-                }
-                roomShifts.push({ ...trailShift, columnKeyName: 'TrailingGap' });
-            }
-
-            // Force a final sort by rawStart to ensure shifts map exactly to Shift 2/Shift 3 correctly
-            roomShifts.sort((a, b) => a.rawStart - b.rawStart);
-
-            // Re-index all room shifts cleanly
+            const roomShifts = [edited, ...others].filter(Boolean).sort((a, b) => a.rawStart - b.rawStart);
             generatedRoster[roomName].columns = {};
             let shiftCounter = 1;
             roomShifts.forEach(sh => {
                 generatedRoster[roomName].columns[`Shift ${shiftCounter++}`] = {
-                    status: sh.status,
+                    status: sh.staff ? 'ASSIGNED' : 'UNSTAFFED',
                     staff: sh.staff,
                     timing: sh.timing,
                     rawStart: sh.rawStart,
@@ -2464,6 +2481,8 @@ async function populateEditStaff() {
                 };
             });
 
+            const gone = removed.filter(o => o.staff);
+            if (removed.length) setTimeout(() => alert(`ℹ️ ${removed.length} shift${removed.length === 1 ? ' was' : 's were'} covered by this change and removed${gone.length ? `: ${gone.map(o => `${o.staff.name || o.staff.email} (${o.timing.split(' (')[0]})`).join(', ')} is free again` : ''}.`), 300);
             renderGeneratedGrid(roomName);
         }
 
