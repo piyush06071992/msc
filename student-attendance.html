@@ -1104,6 +1104,37 @@
       const normDoc = (val) => String(val || "").replace(/\s/g, '_').toUpperCase();
         const normMatch = (val) => String(val || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
 
+        // PAST ATTENDANCE, built month by month (register screen + ledger): each earlier month adds its P marks; a month's
+        // saved baseline (aggregatedStats.students) can only RAISE a student's total there (new admission carry-forward),
+        // never lower it, so a baseline saved with "Past Att 0" cannot wipe out the months before it, nor later months.
+        // Class Incharge: a day with only subject marks counts the student's subject mark (same as the current month).
+        // Remedial days do not count (same as the working-day count).
+        function chainPrevAtt(prevDocs, c, s, sub) {
+            const att = {}, ci = normMatch(sub) === normMatch('CLASS INCHARGE');
+            const mine = prevDocs.map(it => it.data || it).filter(d => d && d.monthKey && normMatch(d.className) === normMatch(c) && normMatch(d.section) === normMatch(s));
+            [...new Set(mine.map(d => d.monthKey))].sort().forEach(mk => {
+                const own = {}, any = {};
+                mine.filter(d => d.monthKey === mk).forEach(d => {
+                    const same = normMatch(d.subject) === normMatch(sub);
+                    if (same && d.aggregatedStats && d.aggregatedStats.students) Object.entries(d.aggregatedStats.students).forEach(([id, v]) => {
+                        const a = typeof v === 'object' ? (v.att || 0) : (v || 0);
+                        if (a > (att[id] || 0)) att[id] = a;
+                    });
+                    Object.entries(d.records || {}).forEach(([dt, r]) => {
+                        if (same) own[dt] = { ...(own[dt] || {}), ...r };
+                        if (ci) { any[dt] = any[dt] || {}; Object.entries(r || {}).forEach(([id, st]) => { if (st === 'P') any[dt][id] = 'P'; else if ((st === 'L' || st === 'A') && any[dt][id] !== 'P') any[dt][id] = 'L'; }); }
+                    });
+                });
+                new Set([...Object.keys(own), ...Object.keys(any)]).forEach(dt => {
+                    if (remedialDataMap[`${dt}_${normDoc(c)}_${normDoc(s)}`]) return;
+                    new Set([...Object.keys(own[dt] || {}), ...Object.keys(any[dt] || {})]).forEach(id => {
+                        if (((own[dt] || {})[id] || (any[dt] || {})[id]) === 'P') att[id] = (att[id] || 0) + 1;
+                    });
+                });
+            });
+            return att;
+        }
+
         // Custom IDB Cache Deleted. Firebase Native Cache handles offline & Delta Syncs automatically.
         // NOTE: every .get() is still billed in full; only live listeners re-use unchanged documents.
 
@@ -3078,6 +3109,7 @@ function updateAuditSectionFilter() {
 
                 let lowAttRows = [];
                 window.globalLowAttData = [];
+                const chainCache = {};          // past attendance month by month, per register (chainPrevAtt)
 
                 snap.forEach(doc => {
                     const data = doc.data();
@@ -3217,7 +3249,9 @@ function updateAuditSectionFilter() {
                         };
                         
                        let prevBaseStats = getBaselineStuStats(stu.id) || { att: 0, working: baselineWorkingDays };
-                        let dynamicPrevAtt = prevBaseStats.att + (prevActualStudentAtt[stu.id] || 0);
+                        const chainKey = `${cName}|${sName}|${subject}`;
+                        if (!chainCache[chainKey]) chainCache[chainKey] = chainPrevAtt(prevDocsArray, cName, sName, subject);
+                        let dynamicPrevAtt = stu.id in chainCache[chainKey] ? chainCache[chainKey][stu.id] : prevBaseStats.att + (prevActualStudentAtt[stu.id] || 0);
                         let dynamicPrevWork = prevBaseStats.working + prevActualWorkingDays;
 
                         let curStuStats = getCurStuStats(stu.id);
@@ -6725,7 +6759,7 @@ let prevUnifiedRecords = {};
      const prevTotalWorking = curStats.globalTotalWorkingDays !== undefined ? curStats.globalTotalWorkingDays : (baselineWorkingDays + prevActualWorkingDays);
                 const grandTotalWorking = prevTotalWorking + totalWorkingDaysMonth;
                 // what the previous months give (without this month's baseline): the Baseline window fills / checks with it
-                window.ledgerCarry = {};
+                window.ledgerCarry = {}; window._ledgerChain = null;
                 window.ledgerCarryInfo = { month: monthVal, reg: `${normMatch(currentReg.c)}|${normMatch(currentReg.s)}|${normMatch(currentReg.sub)}`, working: (latestBaselineMonth || earliestMonthKey) ? baselineWorkingDays + prevActualWorkingDays : 0 };
 
            let subjectTeacherName = "";
@@ -6837,7 +6871,8 @@ let prevUnifiedRecords = {};
                         };
                         
                        let prevBaseStats = getBaselineStuStats(stu.id) || { att: 0, working: baselineWorkingDays };
-                        let dynamicPrevAtt = prevBaseStats.att + (prevActualStudentAtt[stu.id] || 0);
+                        if (!window._ledgerChain) window._ledgerChain = chainPrevAtt(prevDocsArray, currentReg.c, currentReg.s, currentReg.sub);
+                        let dynamicPrevAtt = stu.id in window._ledgerChain ? window._ledgerChain[stu.id] : prevBaseStats.att + (prevActualStudentAtt[stu.id] || 0);
                         let dynamicPrevWork = prevBaseStats.working + prevActualWorkingDays;
 
                         let curStuStats = getCurStuStats(stu.id);
