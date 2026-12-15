@@ -13,6 +13,7 @@
     <script src="minerva-context.js?v=2"></script>
     <script src="exam-context.js?v=1"></script>
     <script src="paper-publish.js?v=5"></script>
+    <script src="paper-parts.js?v=24"></script>
     <script src="paper-type.js?v=1"></script>
     <script src="optional-paper-rule.js?v=3"></script>
     <script src="staff-session-guard.js?v=3"></script>
@@ -147,6 +148,8 @@
             <input type="text" id="global-student-search" onkeyup="executeGlobalSearch(this.value)" placeholder="🔍 Search student name or roll no..." class="w-full bg-white/10 border border-white/20 text-white text-xs font-bold rounded-xl px-4 py-2.5 outline-none focus:border-amber-400 placeholder-slate-300 uppercase shadow-inner">
             <div id="global-search-results" class="absolute top-full left-0 w-full mt-2 bg-white border border-slate-200 rounded-2xl shadow-2xl max-h-[400px] overflow-y-auto hidden z-[300] divide-y divide-slate-100 text-slate-900"></div>
       </div>
+      <!-- seating lock of the date (Exam Manager → Upload & seating lock) -->
+      <div id="seat-lock-bar" class="hidden mt-2 rounded-xl px-3 py-2 text-xs font-black flex flex-wrap items-center gap-2"></div>
     </header>
 
 <main id="main-workspace" class="max-w-full mx-auto p-2 sm:p-4 grid grid-cols-1 xl:grid-cols-12 gap-4 items-start mt-2 transition-all">
@@ -1073,9 +1076,44 @@ window.onload = async () => {
                 console.error("Error fetching students:", e);
             }
         }
+// ---------- seating lock: no seat changes after the lock day (series A B C D are given seat by seat at the room print) ----------
+let seatLock = { date: '', locked: false };
+async function refreshSeatLock(date) {
+    const bar = document.getElementById('seat-lock-bar');
+    seatLock = { date: date || '', locked: false };
+    if (!date || !window.MinervaParts || !MinervaParts.seatingLockInfo) { bar.classList.add('hidden'); return seatLock; }
+    try { seatLock = { date, ...(await MinervaParts.seatingLockInfo(date, activeCenter)) }; } catch (e) { bar.classList.add('hidden'); return seatLock; }
+    const f = (x) => new Date(x + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' });
+    const t = (ms) => new Date(ms).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    bar.classList.remove('hidden');
+    if (seatLock.locked) {
+        bar.className = 'mt-2 rounded-xl px-3 py-2 text-xs font-black flex flex-wrap items-center gap-2 bg-rose-600 text-white';
+        bar.innerHTML = `🔒 Seating locked since ${f(seatLock.lastDay)} — seats cannot be changed (the series A B C D go seat by seat).` + (isAdmin ? ` <button type="button" onclick="seatLockOpen()" class="ml-auto bg-white text-rose-700 px-2.5 py-1 rounded-lg text-[10px] uppercase">🔓 Open for changes</button>` : ' Ask the admin to open it.');
+    } else if (seatLock.openUntil) {
+        bar.className = 'mt-2 rounded-xl px-3 py-2 text-xs font-black flex flex-wrap items-center gap-2 bg-amber-400 text-slate-900';
+        bar.innerHTML = `🔓 Seating opened by ${seatLock.openBy || 'the admin'} until ${t(seatLock.openUntil)} — changes allowed`;
+    } else {
+        bar.className = 'mt-2 rounded-xl px-3 py-2 text-xs font-black flex flex-wrap items-center gap-2 bg-white/10 text-slate-200 border border-white/20';
+        bar.innerHTML = `🪑 Seating can be changed until ${f(seatLock.lastDay)}; then it locks.`;
+    }
+    return seatLock;
+}
+async function seatLockOpen() {
+    const date = document.getElementById('seating-exam-date').value; if (!date) return;
+    const regive = confirm('Open the seating of ' + date + ' for changes for 4 hours.\n\nGive the series (A B C D) again at the next room print, in the new seat order?\n\nOK = yes, give again (use this BEFORE the exam, so neighbours get different series).\nCancel = no, keep the series students already have (use this after the exam / OMR checking).');
+    if (!confirm('Open the seating of ' + date + ' for 4 hours' + (regive ? ' and give the series again at the next print' : ', keeping the series already given') + '?')) return;
+    try {
+        const who = (firebase.auth().currentUser && firebase.auth().currentUser.email) || 'Admin';
+        const n = await MinervaParts.unlockSeating(date, activeCenter, 4, who, regive);
+        alert('🔓 Seating open for 4 hours.' + (regive ? ' Series given earlier cleared (' + n + ' room record(s)); the next room print gives them again.' : ''));
+    } catch (e) { alert('Could not open: ' + e.message); }
+    refreshSeatLock(date);
+}
+
 async function onExamDateChange() {
             if (document.getElementById('seating-exam-date').value === '__older__') { await fetchAvailableExamDates(true); return; }
             const date = document.getElementById('seating-exam-date').value;
+            refreshSeatLock(date);
             if (date) {
                 await buildPaperMap(date); 
                 await ensureStudentsForExamSections();
@@ -5650,6 +5688,13 @@ async function downloadRoomOptionalPapers() {
   }
 
   async function commitMasterSeatingPlanToCloud(date) {
+        // locked date: nothing is saved; the screen goes back to the saved seating
+        const lk = await refreshSeatLock(date);
+        if (lk.locked) {
+            alert('🔒 The seating of ' + date + ' is locked (Exam Manager → Upload & seating lock).\n\nNothing was changed. ' + (isAdmin ? 'Use "🔓 Open for changes" at the top first.' : 'Ask the admin to open it.'));
+            try { await onExamDateChange(); } catch (e) { }
+            throw new Error('Seating is locked');
+        }
         // 1. Group the massive allocation object by Room Name
         let roomGroups = {};
         
