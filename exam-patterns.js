@@ -74,6 +74,7 @@
             duration: int(p.duration, 0),
             numbering: p.numbering === 'PER_SUBJECT' ? 'PER_SUBJECT' : 'CONTINUOUS',
             instructions: String(p.instructions || '').slice(0, 4000),
+            series: cleanSeries(p),
             subjects: (p.subjectMode === 'STAGING' ? (p.subjects || []).slice(0, 1) : (p.subjects || [])).map(s => ({
                 name: p.subjectMode === 'STAGING' ? ANY : String(s.name || '').trim().replace(/\s+/g, ' ').slice(0, 60),
                 sections: (s.sections || []).map(x => {
@@ -82,13 +83,77 @@
                     const o = { name: String(x.name || '').trim().slice(0, 60), type: t, count: int(x.count, 0), attempt: int(x.attempt, 0), paragraph: !!x.paragraph, marks };
                     if (o.attempt >= o.count) o.attempt = 0;
                     if (t === 'INTEGER' || t === 'DECIMAL') o.digits = Math.min(8, Math.max(4, int(x.digits, 4)));   // OMR: never fewer than 4 answer boxes
-                    if (t === 'DECIMAL') { o.decimals = Math.min(4, Math.max(1, int(x.decimals, 2))); o.negative = !!x.negative; }
+                    if (t === 'DECIMAL') { o.decimals = Math.min(2, Math.max(1, int(x.decimals, 2))); o.negative = !!x.negative; }   // answers to 2 decimal places at most
                     if (t === 'MATRIX') { o.rows = Math.min(6, Math.max(2, int(x.rows, 4))); o.cols = Math.min(8, Math.max(2, int(x.cols, 5))); o.perRow = !!x.perRow; }
                     return o;
                 })
             }))
         };
     }
+    // ---------- series layouts (Series B / C / D: the sections in another order) ----------
+    // series: { count: 1–4, orders: { B: [flat section numbers in the order printed], C: …, D: … } }
+    // flat section number = place in the list of every section of every subject (for a pattern whose subjects are
+    // chosen at staging: of its one block, used inside each chosen subject). No order (or an out-of-date one) = Series A's.
+    const SERIES = ['A', 'B', 'C', 'D'];
+    const flatSections = (p) => { const out = []; (p.subjects || []).forEach((s, si) => (s.sections || []).forEach((x, i) => out.push({ si, i, subject: s.name, x }))); return out; };
+    const isPerm = (o, n) => Array.isArray(o) && o.length === n && new Set(o).size === n && o.every(v => Number.isInteger(v) && v >= 0 && v < n);
+    function cleanSeries(p) {
+        const sr = p.series || {}, count = Math.min(4, Math.max(1, parseInt(sr.count, 10) || 1)), n = flatSections(p).length, orders = {};
+        SERIES.slice(1, count).forEach(L => { const o = (sr.orders || {})[L]; if (Array.isArray(o)) { const v = o.map(Number); if (isPerm(v, n) && v.some((k, j) => k !== j)) orders[L] = v; } });
+        return { count, orders };
+    }
+    // the section order of one series (flat section numbers)
+    function seriesOrder(p, L) {
+        const n = flatSections(p).length, o = ((p.series || {}).orders || {})[L];
+        return isPerm(o, n) ? o.slice() : Array.from({ length: n }, (_, j) => j);
+    }
+    const seriesCount = (p) => Math.min(4, Math.max(1, parseInt((p && p.series || {}).count, 10) || 1));
+
+    // the answer key plan of one series: question numbers, evaluator structure, attempt-any rules and the OMR layout spec.
+    //   paperSubjects: for a pattern whose subjects are chosen at staging, the subjects of this paper (its one block of
+    //   sections is used for each, in the series' order). Subjective sections have no OMR and are left out.
+    function seriesPlan(p, L, paperSubjects) {
+        L = SERIES.includes(String(L || 'A').toUpperCase()) ? String(L || 'A').toUpperCase() : 'A';
+        const order = seriesOrder(p, L), flat = flatSections(p), blocks = [];
+        if (isOpen(p)) {
+            const names = (paperSubjects && paperSubjects.length ? paperSubjects : ['GENERAL']);
+            names.forEach(nm => order.forEach(j => blocks.push({ subject: nm, x: flat[j].x, flat: j })));
+        } else order.forEach(j => blocks.push({ subject: flat[j].subject, x: flat[j].x, flat: j }));
+        const n2 = (v) => Math.round((+v || 0) * 100) / 100;
+        const sections = [], structure = [], choiceRules = [], types = {}, numericQuestions = [];
+        let q = 0, maxDigits = 0;
+        blocks.forEach(b => {
+            const x = b.x, cnt = +x.count || 0;
+            if (x.type === 'SUBJECTIVE' || !cnt) return;
+            const start = q + 1, end = q + cnt; q = end;
+            const mk = x.marks || {}, wrong = -n2(mk.wrong);
+            const st = { subject: b.subject, start, end, sectionName: x.name || '', unattemptedMarks: 0, wrongMarks: wrong === 0 ? 0 : wrong };
+            let tp = null;
+            if (x.type === 'SINGLE') Object.assign(st, { type: 'MCQ', correctMarks: n2(mk.correct), options: 4, labels: 'A,B,C,D' });
+            else if (x.type === 'MULTI') { Object.assign(st, { type: 'MCQ', qtype: 'MULTI', correctMarks: n2(mk.correct), partialMarks: n2(mk.partial), options: 4, labels: 'A,B,C,D' }); tp = { t: 'MULTI' }; }
+            else if (x.type === 'INTEGER') { Object.assign(st, { type: 'Numeric', qtype: 'INT', correctMarks: n2(mk.correct), digits: +x.digits || 4 }); tp = { t: 'INT', digits: +x.digits || 4 }; }
+            else if (x.type === 'DECIMAL') { const dec = Math.min(2, Math.max(1, +x.decimals || 2)); Object.assign(st, { type: 'Numeric', qtype: 'DEC', correctMarks: n2(mk.correct), digits: +x.digits || 4, decimals: dec, negative: !!x.negative }); tp = { t: 'DEC', digits: +x.digits || 4, decimals: dec, neg: !!x.negative }; }
+            else if (x.type === 'MATRIX') {
+                const rows = +x.rows || 4, cols = +x.cols || 5;
+                Object.assign(st, { type: 'MCQ', qtype: 'MATRIX', rows, cols, perRow: !!x.perRow, correctMarks: x.perRow ? n2(n2(mk.correct) * rows) : n2(mk.correct) }, x.perRow ? { rowMarks: n2(mk.correct) } : {});
+                tp = { t: 'MATRIX', rows, cols };
+            }
+            structure.push(st);
+            for (let k = start; k <= end; k++) if (tp) { types[k] = tp; if (tp.t === 'INT' || tp.t === 'DEC') numericQuestions.push(k); }
+            if (tp && tp.digits) maxDigits = Math.max(maxDigits, tp.digits);
+            if (+x.attempt > 0 && +x.attempt < cnt) choiceRules.push({ from: start, to: end, attempt: +x.attempt, rule: 'FIRST' });
+            sections.push({ subject: b.subject, name: x.name || '', type: x.type, count: cnt, attempt: +x.attempt || 0, start, end, flat: b.flat });
+        });
+        const subjectRanges = [];
+        structure.forEach(st => { const r = subjectRanges[subjectRanges.length - 1]; if (r && r.subject === st.subject && r.to === st.start - 1) r.to = st.end; else subjectRanges.push({ subject: st.subject, from: st.start, to: st.end }); });
+        const omr = { version: 2, total: q, mcqLabels: 'ABCD', numericDigits: maxDigits || 4, numericQuestions, types, choiceRules: choiceRules.map(r => ({ ...r })) };
+        return { series: L, total: q, sections, structure, choiceRules, subjectRanges, omr };
+    }
+    // the OMR layout spec of every series of this pattern (all keys carry them, so the reader can switch after the SERIES box)
+    function seriesSpecs(p, paperSubjects) {
+        const out = {}; SERIES.slice(0, seriesCount(p)).forEach(L => { out[L] = seriesPlan(p, L, paperSubjects).omr; }); return out;
+    }
+
     function problems(p, all, id) {
         const out = [];
         if (!p.name) out.push('Give the pattern a name.');
@@ -120,6 +185,8 @@
         const fmt = (v) => v === undefined || v === '' ? '—' : typeof v === 'object' ? Object.keys(v).map(k => k + ' ' + v[k]).join(', ') : String(v);
         f('name', a.name, b.name, 'Name'); f('code', a.code || '', b.code || '', 'Short code'); f('doubt', !!a.doubt, !!b.doubt, 'Doubt session'); f('subjectMode', a.subjectMode || 'FIXED', b.subjectMode || 'FIXED', 'Subjects'); f('paperMode', a.paperMode || 'ASK', b.paperMode || 'ASK', 'Several subjects'); f('marksEntry', a.marksEntry || 'TOTAL', b.marksEntry || 'TOTAL', 'Written marks entry'); f('style', a.style, b.style, 'Paper style'); f('duration', a.duration, b.duration, 'Duration (min)');
         f('numbering', a.numbering, b.numbering, 'Numbering');
+        f('series', seriesCount(a), seriesCount(b), 'Series');
+        SERIES.slice(1).forEach(L => { const x = ((a.series || {}).orders || {})[L], y = ((b.series || {}).orders || {})[L]; if (JSON.stringify(x || null) !== JSON.stringify(y || null)) out.push(`Series ${L} layout ${y ? 'changed' : 'same as A'}`); });
         if ((a.instructions || '') !== (b.instructions || '')) out.push('Special instructions changed');
         const an = (a.subjects || []).map(s => s.name), bn = (b.subjects || []).map(s => s.name);
         bn.filter(n => !an.includes(n)).forEach(n => out.push(`Subject added: ${n}`));
@@ -315,12 +382,34 @@
         const markInputs = (x, si, i) => Object.keys(TYPES[x.type].marks).map(k => `<label class="text-[10px] font-black text-slate-500 uppercase">${MARK_LABEL[k] && !(x.type === 'SUBJECTIVE') ? MARK_LABEL[k] : 'Max marks'}${x.type === 'MATRIX' && x.perRow && k !== 'partial' ? ' (row)' : ''}
                 <input type="number" min="0" step="0.25" value="${x.marks[k]}" data-mark="${si}:${i}:${k}" class="${small} block mt-0.5"></label>`).join('');
         const extraInputs = (x, si, i) => x.type === 'INTEGER' ? digitsInput(x, si, i)
-            : x.type === 'DECIMAL' ? `${digitsInput(x, si, i)}<label class="text-[10px] font-black text-slate-500 uppercase">Decimal places<input type="number" min="1" max="4" value="${x.decimals}" data-f="${si}:${i}:decimals" class="${small} block mt-0.5"></label>
+            : x.type === 'DECIMAL' ? `${digitsInput(x, si, i)}<label class="text-[10px] font-black text-slate-500 uppercase">Decimal places<input type="number" min="1" max="2" value="${x.decimals}" data-f="${si}:${i}:decimals" class="${small} block mt-0.5"></label>
                 <label class="flex items-center gap-1 text-[11px] font-black text-slate-600 mt-4"><input type="checkbox" ${x.negative ? 'checked' : ''} data-fb="${si}:${i}:negative" class="w-4 h-4 accent-indigo-600"> may be negative</label>`
             : x.type === 'MATRIX' ? `<label class="text-[10px] font-black text-slate-500 uppercase">Rows<input type="number" min="2" max="6" value="${x.rows}" data-f="${si}:${i}:rows" class="${small} block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Columns<input type="number" min="2" max="8" value="${x.cols}" data-f="${si}:${i}:cols" class="${small} block mt-0.5"></label>
                 <label class="flex items-center gap-1 text-[11px] font-black text-slate-600 mt-4"><input type="checkbox" ${x.perRow ? 'checked' : ''} data-fb="${si}:${i}:perRow" class="w-4 h-4 accent-indigo-600"> marks per row</label>` : '';
 
+        // Series layouts: how many series, and the order of the sections in Series B / C / D (unset = as Series A)
+        const secLabel = (f) => `${isOpen(p) ? '' : esc(f.subject || 'Subject') + ' · '}${esc(f.x.name || 'Section')} <span class="text-slate-400">(${+f.x.count || 0} × ${TYPES[f.x.type].short})</span>`;
+        const seriesBlock = () => {
+            p.series = p.series || { count: 1, orders: {} }; p.series.orders = p.series.orders || {};
+            const flat = flatSections(p), cnt = seriesCount(p);
+            const rows = SERIES.slice(1, cnt).map(L => {
+                const own = ((p.series.orders || {})[L]), stale = Array.isArray(own) && !isPerm(own, flat.length), o = seriesOrder(p, L), same = o.every((k, j) => k === j);
+                return `<div class="border border-slate-200 rounded-xl p-3">
+                  <div class="flex flex-wrap items-center gap-2 mb-2"><span class="px-2 py-0.5 rounded-lg bg-indigo-600 text-white text-xs font-black">Series ${L}</span>
+                    <span class="text-[11px] font-black ${same ? 'text-slate-500' : 'text-indigo-700'}">${same ? 'same layout as Series A' : 'own layout'}</span>
+                    ${stale ? '<span class="text-[11px] font-black text-amber-700">⚠ the sections changed: set this layout again</span>' : ''}
+                    <span class="flex-1"></span>${same ? '' : `<button type="button" data-sreset="${L}" class="px-2 h-7 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-black">↺ Same as A</button>`}</div>
+                  <ol class="space-y-1">${o.map((k, j) => `<li class="flex items-center gap-2 text-[12px] font-bold text-slate-700"><span class="w-6 text-right font-black text-slate-400">${j + 1}.</span><span class="flex-1">${secLabel(flat[k])}</span>
+                    <button type="button" data-smv="${L}:${j}:-1" ${j ? '' : 'disabled'} class="w-7 h-7 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move up">↑</button>
+                    <button type="button" data-smv="${L}:${j}:1" ${j < o.length - 1 ? '' : 'disabled'} class="w-7 h-7 rounded-lg bg-white border border-slate-200 font-black disabled:opacity-30" title="Move down">↓</button></li>`).join('')}</ol></div>`;
+            }).join('');
+            return `<div class="mt-5 border-2 border-indigo-100 rounded-2xl p-3 bg-indigo-50/40">
+              <div class="flex flex-wrap items-center gap-2"><div class="text-sm font-black text-slate-800 flex-1">🔀 Series layouts <span class="block text-[11px] font-bold text-slate-500">Each series can print the sections in its own order: its answer key form and OMR sheet follow it. Not changed = the same layout as Series A.${isOpen(p) ? ' The order is used inside every subject chosen at staging.' : ''}</span></div>
+                <label class="text-[10px] font-black text-slate-500 uppercase">Series<select id="xp-scount" class="${inp} block mt-0.5">${[1, 2, 3, 4].map(n => `<option value="${n}" ${cnt === n ? 'selected' : ''}>${n === 1 ? 'Only one (A)' : 'A' + '–' + SERIES[n - 1]}</option>`).join('')}</select></label></div>
+              ${seriesReset && cnt > 1 ? '<div class="mt-2 text-[11px] font-black text-amber-700">⚠ The sections were changed, so Series B–D went back to the Series A layout: set their order again.</div>' : ''}
+              ${cnt > 1 ? `<div class="grid lg:grid-cols-2 gap-2 mt-3">${rows}</div>` : ''}</div>`;
+        };
         const draw = () => {
             form.innerHTML = `
               <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -376,10 +465,14 @@
                   </div></div>`).join('')}
                 ${isOpen(p) ? '' : `<button type="button" id="xp-sadd" class="w-full py-3 rounded-2xl border-2 border-dashed border-indigo-300 text-indigo-700 hover:bg-indigo-50 text-sm font-black">➕ Add subject</button>`}
               </div>
+              ${seriesBlock()}
               <label class="block mt-5 text-[10px] font-black text-slate-500 uppercase">Special instructions (printed on the paper's cover, shown before an online test)
                 <textarea id="xp-ins" rows="5" maxlength="4000" class="${inp} w-full block mt-0.5 font-semibold">${esc(p.instructions)}</textarea></label>`;
             bind(); summary();
         };
+        // sections added / removed / moved: a Series B/C/D order would point at the wrong sections, so it starts again
+        const structChanged = () => { const o = (p.series || {}).orders || {}; if (Object.keys(o).length) { p.series.orders = {}; seriesReset = true; } };
+        let seriesReset = false;
         const at = (key) => { const [si, i, f] = key.split(':'); return { x: p.subjects[+si].sections[+i], f }; };
         const bind = () => {
             form.querySelector('#xp-name').oninput = (e) => { p.name = e.target.value; summary(); };
@@ -387,7 +480,7 @@
             form.querySelector('#xp-smode').onchange = (e) => {
                 if (e.target.value === 'STAGING') {
                     if (p.subjects.length > 1 && !confirm('Subjects chosen at staging use ONE block of sections for every subject. Keep the sections of the first subject and remove the others?')) { e.target.value = 'FIXED'; return; }
-                    p.subjectMode = 'STAGING'; p.subjects = [{ name: ANY, sections: (p.subjects[0] || { sections: [sec('Section A', 'SINGLE', '')] }).sections }];
+                    structChanged(); p.subjectMode = 'STAGING'; p.subjects = [{ name: ANY, sections: (p.subjects[0] || { sections: [sec('Section A', 'SINGLE', '')] }).sections }];
                 } else { p.subjectMode = 'FIXED'; p.subjects.forEach(x => { if (x.name === ANY) x.name = ''; }); }
                 draw();
             };
@@ -408,12 +501,18 @@
                 if (el.value === 'SUBJECTIVE' && p.style === 'OBJECTIVE') p.style = 'MIXED';
                 draw();
             });
-            form.querySelectorAll('[data-xadd]').forEach(b => b.onclick = () => { const s = p.subjects[+b.dataset.xadd]; s.sections.push(sec('Section ' + String.fromCharCode(65 + s.sections.length), (s.sections[s.sections.length - 1] || {}).type || 'SINGLE', '')); draw(); });
-            form.querySelectorAll('[data-xdel]').forEach(b => b.onclick = () => { const [si, i] = b.dataset.xdel.split(':').map(Number); p.subjects[si].sections.splice(i, 1); draw(); });
-            form.querySelectorAll('[data-sdel]').forEach(b => b.onclick = () => { const si = +b.dataset.sdel; if (!confirm(`Remove ${p.subjects[si].name || 'this subject'} and its sections?`)) return; p.subjects.splice(si, 1); draw(); });
-            form.querySelectorAll('[data-sup]').forEach(b => b.onclick = () => { const si = +b.dataset.sup; [p.subjects[si - 1], p.subjects[si]] = [p.subjects[si], p.subjects[si - 1]]; draw(); });
-            form.querySelectorAll('[data-sdown]').forEach(b => b.onclick = () => { const si = +b.dataset.sdown; [p.subjects[si + 1], p.subjects[si]] = [p.subjects[si], p.subjects[si + 1]]; draw(); });
-            const sadd = form.querySelector('#xp-sadd'); if (sadd) sadd.onclick = () => { const last = p.subjects[p.subjects.length - 1]; p.subjects.push({ name: '', sections: last ? JSON.parse(JSON.stringify(last.sections)) : [sec('Section A', 'SINGLE', '')] }); draw(); };
+            form.querySelectorAll('[data-xadd]').forEach(b => b.onclick = () => { const s = p.subjects[+b.dataset.xadd]; structChanged(); s.sections.push(sec('Section ' + String.fromCharCode(65 + s.sections.length), (s.sections[s.sections.length - 1] || {}).type || 'SINGLE', '')); draw(); });
+            form.querySelectorAll('[data-xdel]').forEach(b => b.onclick = () => { const [si, i] = b.dataset.xdel.split(':').map(Number); structChanged(); p.subjects[si].sections.splice(i, 1); draw(); });
+            form.querySelectorAll('[data-sdel]').forEach(b => b.onclick = () => { const si = +b.dataset.sdel; if (!confirm(`Remove ${p.subjects[si].name || 'this subject'} and its sections?`)) return; structChanged(); p.subjects.splice(si, 1); draw(); });
+            form.querySelectorAll('[data-sup]').forEach(b => b.onclick = () => { const si = +b.dataset.sup; structChanged(); [p.subjects[si - 1], p.subjects[si]] = [p.subjects[si], p.subjects[si - 1]]; draw(); });
+            form.querySelectorAll('[data-sdown]').forEach(b => b.onclick = () => { const si = +b.dataset.sdown; structChanged(); [p.subjects[si + 1], p.subjects[si]] = [p.subjects[si], p.subjects[si + 1]]; draw(); });
+            form.querySelector('#xp-scount').onchange = (e) => { p.series.count = +e.target.value; draw(); };
+            form.querySelectorAll('[data-sreset]').forEach(b => b.onclick = () => { delete p.series.orders[b.dataset.sreset]; draw(); });
+            form.querySelectorAll('[data-smv]').forEach(b => b.onclick = () => {
+                const [L, j, d] = b.dataset.smv.split(':'), o = seriesOrder(p, L), a = +j, z = a + (+d);
+                [o[a], o[z]] = [o[z], o[a]]; p.series.orders[L] = o; draw();
+            });
+            const sadd = form.querySelector('#xp-sadd'); if (sadd) sadd.onclick = () => { structChanged(); const last = p.subjects[p.subjects.length - 1]; p.subjects.push({ name: '', sections: last ? JSON.parse(JSON.stringify(last.sections)) : [sec('Section A', 'SINGLE', '')] }); draw(); };
         };
         m.querySelector('#xp-save').onclick = async () => {
             if (!opts.canEdit) return alert('Only the admin can change exam patterns.');
@@ -430,5 +529,5 @@
         draw();
     }
 
-    g.MinervaPatterns = { ANY, isOpen, fitsSection, missingIn, asksPaperMode, papersFor, modeText, TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
+    g.MinervaPatterns = { SERIES, seriesCount, seriesOrder, seriesPlan, seriesSpecs, flatSections, ANY, isOpen, fitsSection, missingIn, asksPaperMode, papersFor, modeText, TYPES, list, get, totals, numbers, clean, problems, describeChanges, open };
 })(window);

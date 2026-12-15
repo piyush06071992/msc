@@ -301,7 +301,59 @@
         return res;
     }
 
-    async function readOnce(canvas, getKey, guess) {
+    // ---- pattern questions (Exam Patterns): one or more correct, fixed-point numeric, matrix ----
+    // one or more bubbles of one question / matrix row: every clearly filled one counts
+    function decideMulti(scores, values, T) {
+        const filled = [], faint = [];
+        scores.forEach((s, i) => { if (s >= T.filled) filled.push(i); else if (s >= T.faint) faint.push(i); });
+        if (filled.length) {
+            if (faint.length) return { value: '', status: 'faint', suggestion: filled.concat(faint).sort((a, b) => a - b).map(i => values[i]).join('') };
+            return { value: filled.map(i => values[i]).join(''), status: 'ok' };
+        }
+        const order = scores.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0]);
+        const [s1, i1] = order[0], s2 = order[1] ? order[1][0] : 0;
+        if (s1 >= T.faint && s1 - s2 >= 0.12 && s2 < T.faint - 0.06) return { value: values[i1], status: 'ok', light: true };
+        if (s1 >= T.faint) return { value: '', status: 'faint', suggestion: faint.map(i => values[i]).join('') };
+        return { value: '', status: 'blank' };
+    }
+    function readPatternItem(it, sc, labels, T) {
+        if (it.type === 'MCQ') return decideMulti(sc, labels, T);
+        if (it.type === 'MATRIX') {
+            const parts = [], sugg = []; let doubt = '';
+            for (let i = 0; i < it.rows; i++) {
+                const idx = it.bubbles.map((b, j) => b.row === i ? j : -1).filter(j => j >= 0);
+                const r = decideMulti(idx.map(j => sc[j]), idx.map(j => it.bubbles[j].value), T);
+                const row = global.MinervaOMR.MATRIX_ROWS[i];
+                if (r.status === 'ok') { parts.push(row + ':' + r.value); sugg.push(row + ':' + r.value); }
+                else if (r.status !== 'blank') { doubt = r.status; if (r.suggestion) sugg.push(row + ':' + r.suggestion); }
+            }
+            if (doubt) return { value: '', status: doubt, suggestion: sugg.join(',') };
+            return parts.length ? { value: parts.join(','), status: 'ok' } : { value: '', status: 'blank' };
+        }
+        // numeric in fixed point: columns 0..nd-1 (the last `dec` after the printed point), sign column -1
+        const colOf = {};
+        it.bubbles.forEach((b, i) => { (colOf[b.col] = colOf[b.col] || { scores: [], values: [] }); colOf[b.col].scores.push(sc[i]); colOf[b.col].values.push(b.value); });
+        const dig = []; for (let d = 0; d < it.nd; d++) dig.push(decide(colOf[d].scores, colOf[d].values, T));
+        let neg = false;
+        if (it.neg) {
+            const s = colOf[-1].scores[0];
+            if (s >= T.filled) neg = true; else if (s >= T.faint) return { value: '', status: 'faint', suggestion: '-' + dig.map(x => x.value || x.suggestion || ' ').join('').trim() };
+        }
+        const bad = dig.find(x => x.status === 'multi' || x.status === 'faint');
+        const ip = it.nd - it.dec, show = () => dig.map((x, i) => (i === ip && it.dec ? '.' : '') + (x.value || x.suggestion || '_')).join('');
+        if (bad) return { value: '', status: bad.status, suggestion: (neg ? '-' : '') + show() };
+        const used = dig.map((x, i) => x.status === 'ok' ? i : -1).filter(i => i >= 0);
+        if (!used.length) return neg ? { value: '', status: 'faint', suggestion: '-' } : { value: '', status: 'blank' };
+        const intUsed = used.filter(i => i < ip);
+        if (intUsed.length && intUsed[intUsed.length - 1] - intUsed[0] + 1 !== intUsed.length) return { value: '', status: 'gap', suggestion: (neg ? '-' : '') + show() };
+        if (intUsed.length && intUsed[intUsed.length - 1] !== ip - 1 && used.some(i => i >= ip)) return { value: '', status: 'gap', suggestion: (neg ? '-' : '') + show() };
+        const a = dig.slice(0, ip).map(x => x.value).join('') || '0', b = dig.slice(ip).map(x => x.value || '0').join('');
+        const v = Number(a + (b ? '.' + b : ''));
+        return { value: (neg && v !== 0 ? '-' : '') + String(v), status: 'ok' };
+    }
+
+    // force: { spec } = read again with another series' OMR settings (pattern papers: each series its own layout)
+    async function readOnce(canvas, getKey, guess, force) {
         const G = toGrey(canvas);
         const res = { warnings: [], doubts: [], answers: {}, roll: '', qr: null, colourScan: G.useRed };
         const corners = pickMarkers(G);
@@ -337,16 +389,19 @@
         for (const at of attempts) {
             const key = await getKey(at.keyId);
             if (!key || !key.omr) { res.error = `Answer key ${at.keyId.slice(0, 12)}… not found`; continue; }
-            const num = new Set((key.omr.numericQuestions || []).map(Number));
-            const qs = []; for (let q = 1; q <= key.omr.total; q++) qs.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' });
-            const lay = global.MinervaOMR.layout({ questions: qs, numericDigits: key.omr.numericDigits, rollDigits: at.rollDigits, mcqLabels: key.omr.mcqLabels, version: at.version || 3 });
+            const spec = (force && force.spec) || key.omr;
+            let qs;
+            if (spec.types && global.MinervaOMR.questionsOf) qs = global.MinervaOMR.questionsOf(spec);      // a key made from an Exam Pattern
+            else { const num = new Set((spec.numericQuestions || []).map(Number)); qs = []; for (let q = 1; q <= spec.total; q++) qs.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' }); }
+            const lay = global.MinervaOMR.layout({ questions: qs, numericDigits: spec.numericDigits, rollDigits: at.rollDigits, mcqLabels: spec.mcqLabels, version: at.version || 3 });
+            res.specUsed = spec;
             // sheet-wide thresholds from how dark an empty bubble is on this scan
             const all = [];
             let itemScores = lay.items.map(it => it.bubbles.map(b => bubbleScore(G, map, pxmm, b)));
             let rollScores = lay.roll.bubbles.map(b => bubbleScore(G, map, pxmm, b));
             // printed letters / digits inside the bubbles (black print) make empty bubbles look a little dark:
             // learn how dark an EMPTY "A", "B", "7"… is on this sheet (median of that label) and take it away
-            const labelOf = (it, b, i) => it.type === 'MCQ' ? 'M' + i : 'D' + b.value;
+            const labelOf = (it, b, i) => it.type === 'MCQ' ? 'M' + i : it.type === 'MATRIX' ? 'X' + b.value : b.value === '-' ? 'S-' : 'D' + b.value;
             const byLabel = {};
             lay.items.forEach((it, k) => it.bubbles.forEach((b, i) => (byLabel[labelOf(it, b, i)] = byLabel[labelOf(it, b, i)] || []).push(itemScores[k][i])));
             lay.roll.bubbles.forEach((b, i) => (byLabel['D' + b.value] = byLabel['D' + b.value] || []).push(rollScores[i]));
@@ -356,6 +411,7 @@
             // their lightest bubble, never darker than a typical empty bubble of that kind (MCQ letters / digits).
             const typical = {};
             ['M', 'D'].forEach(t => { const v = Object.keys(byLabel).filter(k => k[0] === t).flatMap(k => byLabel[k]).sort((x, y) => x - y); typical[t] = v.length ? v[Math.floor(v.length * 0.5)] : 0; });
+            if (lay.pattern) { typical.X = typical.M; typical.S = typical.D; }     // matrix letters / the "−" bubble (pattern sheets only)
             Object.keys(byLabel).forEach(k => {
                 const v = byLabel[k].slice().sort((x, y) => x - y);
                 // a quarter of the bubbles at most are filled overall (one per question), but ONE letter can be the
@@ -403,7 +459,8 @@
             lay.items.forEach((it, k) => {
                 const sc = itemScores[k];
                 let r;
-                if (it.type === 'MCQ') r = decide(sc, lay.labels, T);
+                if (it.multi || it.type === 'MATRIX' || (it.type === 'NUM' && it.nd !== undefined)) r = readPatternItem(it, sc, lay.labels, T);
+                else if (it.type === 'MCQ') r = decide(sc, lay.labels, T);
                 else {
                     const cols = []; for (let d = 0; d < lay.numericDigits; d++) cols.push({ scores: [], values: [] });
                     it.bubbles.forEach((b, i) => { cols[b.col].scores.push(sc[i]); cols[b.col].values.push(b.value); });
@@ -418,6 +475,25 @@
             });
             if (res.lightQs && res.lightQs.length) res.warnings.push(`${res.lightQs.length} answer(s) filled lightly (pencil / light pen) were taken as marked: Q${res.lightQs.slice(0, 12).join(', Q')}${res.lightQs.length > 12 ? '…' : ''}`);
             break;
+        }
+        // a paper made from an Exam Pattern: each series has its own OMR layout. The series box is in the same place on
+        // every layout, so it is read first; a sheet of another series is read again with that series' layout.
+        const specs = !force && res.key && res.key.omr && res.key.omr.seriesSpecs;
+        // the same layout? (a key's own omr also carries the list of every series' layout: left out of the comparison)
+        const lay1 = (o) => { const c = { ...(o || {}) }; delete c.seriesSpecs; return JSON.stringify(c); };
+        if (specs && res.series && specs[res.series] && lay1(specs[res.series]) !== lay1(res.specUsed)) {
+            const again = await readOnce(canvas, getKey, guess, { spec: specs[res.series] });
+            if (!again.error) { again.warnings.push(`Read with the Series ${res.series} layout`); return again; }
+        }
+        // series box blank / light / double: the answers of every series layout are kept, and OMR Checking takes the ones
+        // of the series it settles on (seating plan, light mark, chosen by hand)
+        if (specs && !res.series && !res.error && Object.keys(specs).some(L => lay1(specs[L]) !== lay1(res.specUsed))) {
+            res.seriesReads = {};
+            for (const L of Object.keys(specs).sort()) {
+                if (lay1(specs[L]) === lay1(res.specUsed)) { res.seriesReads[L] = { answers: { ...res.answers }, doubts: (res.doubts || []).slice() }; continue; }
+                const r = await readOnce(canvas, getKey, guess, { spec: specs[L] });
+                if (!r.error) res.seriesReads[L] = { answers: r.answers, doubts: r.doubts || [] };
+            }
         }
         return res;
     }
@@ -443,14 +519,15 @@
             const neg = st.wrongMarks !== undefined ? Number(st.wrongMarks) : -1;
             const un = st.unattemptedMarks !== undefined ? Number(st.unattemptedMarks) : 0;
             for (let q = st.start; q <= st.end; q++) {
-                const r = answers[q], att = r !== undefined && r !== '';
-                const ok = att && String(r).trim() === String(ans[q]).trim();
+                const pm = global.ExamScore && global.ExamScore.markOf ? global.ExamScore.markOf(st, ans[q], answers[q]) : null;   // pattern question types (null: as before)
+                const r = answers[q], att = pm ? pm.at : r !== undefined && r !== '';
+                const ok = pm ? pm.ok : att && String(r).trim() === String(ans[q]).trim();
                 const b = bonus[q] || 'NONE';
                 if (b === 'DROP') continue;
                 let m;
                 if (b === 'ALL') m = pos;
                 else if (b === 'ATTEMPTED') m = att ? pos : un;
-                else m = !att ? un : (ok ? pos : neg);
+                else m = pm ? pm.m : !att ? un : (ok ? pos : neg);
                 const ov = ovr[q];
                 if (ov !== undefined && ov !== null && String(ov).trim() !== '' && !isNaN(Number(ov))) m = Number(ov);
                 const ch = cm && cm[q];
@@ -501,7 +578,7 @@
         return { error: res.error || '', warnings: res.warnings || [], doubts: res.doubts || [], answers: res.answers || {}, roll: res.roll || '',
             rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', qr: res.qr || null, keyId: res.keyId || '',
             series: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '',
-            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout };
+            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout, ...(res.seriesReads ? { seriesReads: res.seriesReads } : {}) };
     }
     // a page picture (ImageBitmap) -> canvas the reader can use
     function bitmapCanvas(bmp) {

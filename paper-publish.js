@@ -11,7 +11,7 @@
     let prefixFn = null;          // a page can set its own (admin-exam: the selected session of its branch)
     const prefixOf = (b) => prefixFn ? prefixFn(b) : ((window.ExamCtx && ExamCtx.prefixOf) ? ExamCtx.prefixOf(b) : '');
     const uploadKey = (qpPath, omrPath) => btoa(encodeURIComponent((qpPath || 'NO_QP') + '|||' + (omrPath || 'NO_OMR'))).replace(/=/g, '');
-    const KEY_FIELDS = ['answers', 'structure', 'bonusConfig', 'choiceRules', 'omr', 'marking', 'subjectRanges'];
+    const KEY_FIELDS = ['answers', 'structure', 'bonusConfig', 'choiceRules', 'omr', 'marking', 'subjectRanges', 'pattern'];      // pattern: key typed in the pattern form (pattern-key.js)
     // Series B / C / D have their own master key: exam_answer_keys/{pgId}__S{B|C|D} (exam-score.js)
     const seriesOf = (x) => { const s = String(x == null ? '' : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, ''); return /^[B-D]$/.test(s) ? s : 'A'; };
     const masterId = (pgId, series) => seriesOf(series) === 'A' ? pgId : `${pgId}__S${seriesOf(series)}`;

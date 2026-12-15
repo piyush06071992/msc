@@ -32,6 +32,7 @@
             
             <div class="flex-1 overflow-y-auto custom-scroll flex flex-col p-6 space-y-5 bg-slate-50">
                 <!-- File Selector -->
+                <div id="ak-pattern-banner" class="hidden"></div>
                 <div id="ak-ro-note" class="hidden bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold rounded-2xl p-3"></div>
                 <div id="ak-file-step" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
                     <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">1. Select Answer Key Excel File (.xlsx / .xls)</label>
@@ -366,6 +367,9 @@ async function akOpen(group, saved, opts) {
     window._akReadOnly = ro;
 
     document.getElementById('answer-key-modal').classList.replace('hidden', 'flex');
+    // a paper staged with an Exam Pattern: banner + the pattern key form (pattern-key.js); nothing changes for other papers
+    delete document.getElementById('btn-save-ak').dataset.patternLock;
+    if (window.MinervaPatternKey) MinervaPatternKey.offer(group, saved, opts).catch(e => console.warn('pattern key form', e));
     // a key saved earlier: open its OMR settings straight away (no new upload needed)
     if (saved && saved.answers) {
         const flat = {};
@@ -1034,6 +1038,7 @@ function akFlat(a) {
 }
 async function saveAnswerKey() {
     if (window._akReadOnly) return alert('This answer key can only be changed by the exam office (admin).');
+    if (document.getElementById('btn-save-ak').dataset.patternLock) return alert('This paper follows an Exam Pattern with question types the Excel key cannot hold: type its key in the 📐 pattern key form (top of this window).');
     const answerData = window._tempGlobalAnswers;
     if (!answerData) return alert("No parsed answers to save.");
     const omr = akCompute();

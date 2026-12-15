@@ -38,9 +38,10 @@
                 if ((bonus[q] || 'NONE') === 'DROP') continue;
                 const st = secOf(q); if (!st) continue;
                 const pos = has(st.correctMarks) ? +st.correctMarks : 4, neg = has(st.wrongMarks) ? +st.wrongMarks : -1, un = has(st.unattemptedMarks) ? +st.unattemptedMarks : 0;
-                const r = resp[q], at = has(r), ok = at && String(r).trim() === String(ans[q]).trim();
+                const pm = markOf(st, ans[q], resp[q]);       // pattern question types (null: as before)
+                const r = resp[q], at = pm ? pm.at : has(r), ok = pm ? pm.ok : at && String(r).trim() === String(ans[q]).trim();
                 const b = bonus[q] || 'NONE';
-                let m = b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : (!at ? un : ok ? pos : neg);
+                let m = b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : pm ? pm.m : (!at ? un : ok ? pos : neg);
                 const ov = overrides[q], hand = has(ov) && !isNaN(Number(ov));
                 if (hand) m = Number(ov);
                 qs.push({ q, at, m, adj: R.rule === 'BEST_POS' && !hand && m < 0 ? 0 : m });
@@ -57,6 +58,62 @@
             qs.forEach(x => { map[x.q] = on.has(x.q) ? (x.adj !== x.m ? { count: true, mark: x.adj } : { count: true }) : { count: false }; });
         });
         return map;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // PATTERN QUESTION TYPES (keys made from an Exam Pattern: structure[].qtype). A section without qtype (every key
+    // made before) is marked exactly as before by the callers; markOf returns null for it.
+    //   MULTI   key 'ACD'      all right = correctMarks; only right options, not all = partialMarks × options chosen;
+    //                          any wrong option = wrongMarks (a negative number, as everywhere)
+    //   INT     key '25'       the same number (also '24|25' = either, '20..30' = a range)
+    //   DEC     key '1.25'     the same value to 2 decimal places (also '1.20..1.30', '1.5|1.50')
+    //   MATRIX  key 'A:PQ,B:R' every row exactly right = correctMarks, else wrongMarks; perRow: rowMarks for each
+    //                          right row, wrongMarks for each wrong row (a blank row 0); correctMarks = the full question
+    // ---------------------------------------------------------------------------------
+    const NEW_TYPES = { MULTI: 1, INT: 1, DEC: 1, MATRIX: 1 };
+    const letters = (v) => [...new Set(String(v == null ? '' : v).toUpperCase().replace(/[^A-H1-8]/g, '').split(''))].sort().join('');
+    function matrixOf(v) {
+        const out = {};
+        String(v == null ? '' : v).toUpperCase().split(/[,;\s]+/).forEach(p => { const m = p.match(/^([A-F])[:=-]?([P-W]*)$/); if (m && m[2]) out[m[1]] = [...new Set(m[2].split(''))].sort().join(''); });
+        return out;
+    }
+    function numMatch(r, k, dec) {
+        const x = Number(String(r).trim()); if (String(r).trim() === '' || !isFinite(x)) return false;
+        const tol = dec ? 0.005 + 1e-9 : 1e-9;
+        return String(k == null ? '' : k).split('|').some(part => {
+            const m = part.trim().match(/^(-?[\d.]+)\s*(?:\.\.|to)\s*(-?[\d.]+)$/i);
+            if (m) { const a = Number(m[1]), b = Number(m[2]); return x >= Math.min(a, b) - tol && x <= Math.max(a, b) + tol; }
+            const y = Number(part.trim()); return part.trim() !== '' && isFinite(y) && Math.abs(x - y) <= tol;
+        });
+    }
+    // -> null (old section: callers mark as before) or { at, ok, m, partial }
+    function markOf(st, k, r) {
+        const t = st && st.qtype; if (!t || !NEW_TYPES[t]) return null;
+        const pos = has(st.correctMarks) ? +st.correctMarks : 4, neg = has(st.wrongMarks) ? +st.wrongMarks : 0, un = has(st.unattemptedMarks) ? +st.unattemptedMarks : 0;
+        const at = has(r) && String(r).trim() !== '?';
+        if (String(r).trim() === '?') return { at: true, ok: false, m: neg };          // a doubt saved as wrong
+        if (!at) return { at: false, ok: false, m: un };
+        if (t === 'INT' || t === 'DEC') { const ok = numMatch(r, k, t === 'DEC'); return { at, ok, m: ok ? pos : neg }; }
+        if (t === 'MULTI') {
+            const K = letters(k), R = letters(r);
+            if (!R) return { at: false, ok: false, m: un };
+            if ([...R].some(c => !K.includes(c))) return { at, ok: false, m: neg };
+            if (R === K) return { at, ok: true, m: pos };
+            const part = has(st.partialMarks) ? +st.partialMarks : 0;
+            return { at, ok: part > 0, partial: true, m: Math.min(pos, part * R.length) };
+        }
+        // MATRIX
+        const K = matrixOf(k), R = matrixOf(r), rows = [...new Set(Object.keys(K).concat(Object.keys(R)))];
+        if (!Object.keys(R).length) return { at: false, ok: false, m: un };
+        if (st.perRow) {
+            const rm = has(st.rowMarks) ? +st.rowMarks : pos, rw = neg;
+            let m = 0, right = 0;
+            rows.forEach(x => { if (!R[x]) return; if (R[x] === (K[x] || '')) { m += rm; right++; } else m += rw; });
+            const all = rows.every(x => (R[x] || '') === (K[x] || ''));
+            return { at, ok: all, partial: !all && right > 0, m };
+        }
+        const ok = rows.every(x => (R[x] || '') === (K[x] || ''));
+        return { at, ok, m: ok ? pos : neg };
     }
 
     const dash = '–';
@@ -84,5 +141,5 @@
         return cache;
     }
 
-    global.ExamScore = { choiceMap, choiceNotes, rulesOf, RULES, seriesOf, seriesKeyId, keyFor, loadSeriesKeys };
+    global.ExamScore = { choiceMap, choiceNotes, rulesOf, RULES, seriesOf, seriesKeyId, keyFor, loadSeriesKeys, markOf, numMatch, matrixOf, NEW_TYPES };
 })(typeof window !== 'undefined' ? window : globalThis);

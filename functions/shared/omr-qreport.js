@@ -26,13 +26,15 @@
             const S = out.subjects[sub] || (out.subjects[sub] = { obt: 0, max: 0, attempted: 0, correct: 0, wrong: 0 });
             const pos = has(st.correctMarks) ? +st.correctMarks : 4, neg = has(st.wrongMarks) ? +st.wrongMarks : -1, un = has(st.unattemptedMarks) ? +st.unattemptedMarks : 0;
             for (let q = Number(st.start); q <= Number(st.end); q++) {
-                const r = resp[q], at = has(r);              // '?' = a doubt saved as wrong
-                const ok = at && String(r).trim() === String(ans[q]).trim();
+                const pm = global.ExamScore && global.ExamScore.markOf ? global.ExamScore.markOf(st, ans[q], resp[q]) : null;   // pattern question types (null: as before)
+                const r = resp[q], at = pm ? (pm.at || String(r).trim() === '?') : has(r);              // '?' = a doubt saved as wrong
+                const ok = pm ? pm.ok : at && String(r).trim() === String(ans[q]).trim();
                 const b = bonus[q] || 'NONE', ov = num(overrides[q]);
                 let m, status;
                 if (b === 'DROP') { out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status: 'drop', marks: 0, max: 0 }); continue; }
                 if (b === 'ALL') { m = pos; status = 'bonus'; }
                 else if (b === 'ATTEMPTED') { m = at ? pos : un; status = at ? 'bonus' : 'blank'; }
+                else if (pm) { m = pm.m; status = r === '?' ? 'doubt' : !at ? 'blank' : pm.partial ? 'partial' : ok ? 'right' : 'wrong'; }
                 else { m = !at ? un : ok ? pos : neg; status = r === '?' ? 'doubt' : !at ? 'blank' : ok ? 'right' : 'wrong'; }
                 if (ov !== null) { m = ov; status = 'manual'; }
                 const ch = cm && cm[q];
@@ -44,7 +46,7 @@
                 if (ch && ch.mark !== undefined) m = ch.mark;
                 if (at) { S.attempted++; out.attempted++; if (ok) { S.correct++; out.correct++; } else { S.wrong++; out.wrong++; } } else out.blank++;
                 S.obt += m; S.max += pos; out.obt += m; out.max += pos;
-                out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status, marks: m, max: pos, at, ok, auto: ov !== null ? (b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : (!at ? un : ok ? pos : neg)) : null });
+                out.rows.push({ q, subject: sub, resp: has(r) ? r : '', key: ans[q], status, marks: m, max: pos, at, ok, auto: ov !== null ? (b === 'ALL' ? pos : b === 'ATTEMPTED' ? (at ? pos : un) : pm ? pm.m : (!at ? un : ok ? pos : neg)) : null });
             }
         });
         out.rows.sort((a, b) => a.q - b.q);
@@ -57,7 +59,7 @@
     }
 
     // ---------------- the table ----------------
-    const LABEL = { right: '✓ correct', wrong: '✗ wrong', blank: '— blank', bonus: '★ bonus', drop: 'dropped', manual: '✎ marks set', doubt: '✗ wrong (unclear / double mark)', notcounted: 'not counted (choice)' };
+    const LABEL = { partial: '◐ partly correct', right: '✓ correct', wrong: '✗ wrong', blank: '— blank', bonus: '★ bonus', drop: 'dropped', manual: '✎ marks set', doubt: '✗ wrong (unclear / double mark)', notcounted: 'not counted (choice)' };
     function css() {
         if (document.getElementById('mq-css')) return;
         const s = document.createElement('style'); s.id = 'mq-css';
