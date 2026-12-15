@@ -230,14 +230,14 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         if (!qp.className || !qp.section) return;
         const og = qp.sharedGroupCode && optByCode[norm(qp.sharedGroupCode)];
         if (og) {                                   // an optional paper's own upload
-            const series = qp.series ? qp.series.toUpperCase() : "SERIES A";
+            const series = seriesKeyOf(qp.series);
             og._papers[series] = { qp: qp.url };
             if (qp.layout) og._layout = qp.layout;
             return;
         }
         const os = osById[qp.paperGroupId] || (qp.sharedGroupCode && osByCode[norm(qp.sharedGroupCode)]);
         if (os) {                                   // an optional subject's own upload: never replaces the common paper
-            const series = qp.series ? qp.series.toUpperCase() : "SERIES A";
+            const series = seriesKeyOf(qp.series);
             os._papers[series] = { qp: qp.url };
             if (qp.layout) os._layout = qp.layout;
             return;
@@ -255,7 +255,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             layoutBySection[secKey][subKey] = qp.layout;
         }
 
-        const series = qp.series ? qp.series.toUpperCase() : "SERIES A";
+        const series = seriesKeyOf(qp.series);
         papersBySection[secKey][subKey][series] = {
             qp: qp.url,
             omr: permanentOmrs[secKey] || qp.omrUrl
@@ -719,6 +719,12 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 }
 
 // the saved seats of one (shifted) room: its own document, else a name match, else the old one-document plan
+// "A" / "Series A" / "SET A" / "DEFAULT" / blank -> "SERIES A" (same rule as paper-publish.js seriesOf), so typed
+// variants of one series never split into two series when seats are given A / B / C / D
+function seriesKeyOf(x) {
+    const s = String(x == null ? "" : x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, "");
+    return "SERIES " + (/^[B-D]$/.test(s) ? s : "A");
+}
 async function loadRoomAllocations(center, date, roomName) {
         const safeRoomName = roomName.replace(/[^a-zA-Z0-9]/g, '_');
         const docId = `${center}_${date}_${safeRoomName}`;
