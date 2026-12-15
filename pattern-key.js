@@ -72,15 +72,19 @@
         S.others = out;
     }
 
-    // ---------- one question's input ----------
-    const btn = (on, label, data, ro) => `<button type="button" ${ro ? 'disabled' : ''} data-${data} class="w-7 h-7 rounded-lg text-[11px] font-black border ${on ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-300'}">${label}</button>`;
+    // ---------- one question's input (dropdowns; numbers typed) ----------
+    const combos = (letters) => { const L = letters.split(''), out = []; for (let m = 1; m < (1 << L.length); m++) out.push(L.filter((_, i) => m & (1 << i)).join('')); return out.sort((a, b) => a.length - b.length || a.localeCompare(b)); };
+    const MULTI_OPTS = combos('ABCD');
+    const selCls = 'p-1.5 border-2 rounded-lg font-mono font-black text-sm focus:border-indigo-500 outline-none bg-white';
+    const select = (data, opts, v, ro) => `<select ${ro ? 'disabled' : ''} ${data} class="${selCls} ${v ? 'border-indigo-300 text-indigo-800' : 'border-amber-300 text-slate-400'}"><option value="">—</option>${opts.map(o => `<option value="${o}" ${o === v ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
+    const matrixInfo = (q) => { const st = S.plan.structure.find(x => q >= x.start && q <= x.end) || {}; return { rows: MinervaOMR.MATRIX_ROWS.slice(0, +st.rows || 4).split(''), cols: MinervaOMR.MATRIX_COLS.slice(0, +st.cols || 5) }; };
     function qInput(sec, q) {
         const v = S.answers[q] || '', ro = S.ro;
-        if (sec.type === 'SINGLE') return 'ABCD'.split('').map(c => btn(v === c, c, `pk1="${q}:${c}"`, ro)).join('');
-        if (sec.type === 'MULTI') return 'ABCD'.split('').map(c => btn(v.includes(c), c, `pkm="${q}:${c}"`, ro)).join('');
+        if (sec.type === 'SINGLE') return select(`data-pks="${q}"`, ['A', 'B', 'C', 'D'], v, ro);
+        if (sec.type === 'MULTI') return select(`data-pks="${q}"`, MULTI_OPTS, v, ro);
         if (sec.type === 'MATRIX') {
-            const st = S.plan.structure.find(x => q >= x.start && q <= x.end), rows = +st.rows || 4, cols = +st.cols || 5, m = g.ExamScore ? ExamScore.matrixOf(v) : {};
-            return `<div class="space-y-0.5">${MinervaOMR.MATRIX_ROWS.slice(0, rows).split('').map(r => `<div class="flex items-center gap-0.5"><span class="w-4 text-[11px] font-black text-slate-500">${r}</span>${MinervaOMR.MATRIX_COLS.slice(0, cols).split('').map(c => btn((m[r] || '').includes(c), c, `pkx="${q}:${r}:${c}"`, ro)).join('')}</div>`).join('')}</div>`;
+            const { rows, cols } = matrixInfo(q), m = g.ExamScore ? ExamScore.matrixOf(v) : {};
+            return `<div class="space-y-0.5">${rows.map(r => `<div class="flex items-center gap-1"><span class="w-4 text-[11px] font-black text-slate-500">${r}</span>${select(`data-pkx="${q}:${r}"`, combos(cols), m[r] || '', ro)}</div>`).join('')}</div>`;
         }
         const ph = sec.type === 'DECIMAL' ? 'e.g. 2.25' : 'e.g. 25';
         return `<input ${ro ? 'disabled' : ''} data-pkn="${q}" value="${esc(v)}" placeholder="${ph}" class="w-28 p-1.5 border-2 border-slate-200 rounded-lg font-mono font-black text-sm focus:border-indigo-500 outline-none" inputmode="decimal">`;
@@ -121,8 +125,11 @@
             </div>
             <div class="p-3 border-t border-slate-100">
               <div id="pk-msg" class="text-[11px] font-bold mb-2 max-h-28 overflow-y-auto"></div>
-              <div class="flex flex-wrap gap-2 justify-end">
-                <button type="button" id="pk-prev" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR sheet (Series ${S.series})</button>
+              <div class="flex flex-wrap gap-2 items-center">
+                ${S.ro ? '' : `<button type="button" id="pk-xl" class="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-black uppercase" title="An Excel file of this series with a dropdown for every answer: fill it, then upload it here">📥 Excel template</button>
+                <label class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase cursor-pointer">📤 Upload filled Excel<input type="file" id="pk-xlin" accept=".xlsx" class="hidden"></label>`}
+                <span class="flex-1"></span>
+                <button type="button" id="pk-prev"class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR sheet (Series ${S.series})</button>
                 <button type="button" id="pk-prevk" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR filled with this key</button>
                 ${S.ro ? '' : `<button type="button" id="pk-save" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase">💾 Save ${cnt > 1 ? 'Series ' + S.series + ' ' : ''}key</button>`}
               </div></div></div>`;
@@ -131,20 +138,18 @@
         m.querySelector('#pk-prev').onclick = () => preview(false);
         m.querySelector('#pk-prevk').onclick = () => preview(true);
         const sv = m.querySelector('#pk-save'); if (sv) sv.onclick = save;
+        const xl = m.querySelector('#pk-xl'); if (xl) xl.onclick = () => template().catch(e => alert('Could not make the Excel file: ' + e.message));
+        const xi = m.querySelector('#pk-xlin'); if (xi) xi.onchange = () => { const f = xi.files[0]; xi.value = ''; if (f) readFilled(f).catch(e => alert('Could not read the Excel file: ' + e.message)); };
         bind(m); check();
     }
 
     const secOf = (q) => S.plan.sections.find(x => q >= x.start && q <= x.end);
     function redrawQ(q) { const el = document.querySelector(`[data-pkq="${q}"]`); if (el) { el.innerHTML = qInput(secOf(q), q); bindIn(el); } S.dirty = true; check(); }
     function bindIn(root) {
-        root.querySelectorAll('[data-pk1]').forEach(b => b.onclick = () => { const [q, c] = b.dataset.pk1.split(':'); S.answers[q] = S.answers[q] === c ? '' : c; redrawQ(q); });
-        root.querySelectorAll('[data-pkm]').forEach(b => b.onclick = () => {
-            const [q, c] = b.dataset.pkm.split(':'), cur = new Set(String(S.answers[q] || '').split('').filter(Boolean));
-            cur.has(c) ? cur.delete(c) : cur.add(c); S.answers[q] = [...cur].sort().join(''); redrawQ(q);
-        });
-        root.querySelectorAll('[data-pkx]').forEach(b => b.onclick = () => {
-            const [q, r, c] = b.dataset.pkx.split(':'), mm = ExamScore.matrixOf(S.answers[q] || ''), cur = new Set(String(mm[r] || '').split('').filter(Boolean));
-            cur.has(c) ? cur.delete(c) : cur.add(c); mm[r] = [...cur].sort().join(''); if (!mm[r]) delete mm[r];
+        root.querySelectorAll('[data-pks]').forEach(el => el.onchange = () => { S.answers[el.dataset.pks] = el.value; redrawQ(el.dataset.pks); });
+        root.querySelectorAll('[data-pkx]').forEach(el => el.onchange = () => {
+            const [q, r] = el.dataset.pkx.split(':'), mm = ExamScore.matrixOf(S.answers[q] || '');
+            if (el.value) mm[r] = el.value; else delete mm[r];
             S.answers[q] = Object.keys(mm).sort().map(k => k + ':' + mm[k]).join(','); redrawQ(q);
         });
         root.querySelectorAll('[data-pkn]').forEach(i => i.oninput = () => { S.answers[i.dataset.pkn] = i.value.trim(); S.dirty = true; check(); });
@@ -232,6 +237,110 @@
         return c;
     }
 
+    // ---------- Excel template (a dropdown for every answer) and the filled upload ----------
+    // One row per question (a matrix question: one row per matrix row). A hidden sheet keeps which pattern / series /
+    // layout the file is for, so a file of another series or of an older layout is refused.
+    const XL_TYPES = { SINGLE: 'Single correct', MULTI: 'One or more correct', INTEGER: 'Integer', DECIMAL: 'Decimal (max 2 places)', MATRIX: 'Matrix match' };
+    function loadExcelJS() {
+        if (g.ExcelJS) return Promise.resolve();
+        return new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js'; sc.onload = res; sc.onerror = () => rej(new Error('the Excel tool could not be loaded (internet?)')); document.head.appendChild(sc); });
+    }
+    const layoutSig = () => JSON.stringify(S.plan.omr.types) + '|' + S.plan.total + '|' + S.plan.sections.map(x => x.start + '-' + x.end).join(',');
+    function xlRows() {
+        const out = [];
+        S.plan.sections.forEach(sec => { for (let q = sec.start; q <= sec.end; q++) {
+            if (sec.type === 'MATRIX') { const { rows, cols } = matrixInfo(q), m = ExamScore.matrixOf(S.answers[q] || ''); rows.forEach(r => out.push({ q, row: r, sec, cols, v: m[r] || '' })); }
+            else out.push({ q, row: '', sec, v: S.answers[q] || '' });
+        } });
+        return out;
+    }
+    async function template() {
+        await loadExcelJS();
+        const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet('Answer key', { views: [{ state: 'frozen', ySplit: 5 }] }), lists = wb.addWorksheet('Lists'), meta = wb.addWorksheet('_meta');
+        lists.state = 'veryHidden'; meta.state = 'veryHidden';
+        const code = (S.pgs[0] && (S.pgs[0].combinedCode || S.pgs[0].groupKey)) || '';
+        meta.getCell('A1').value = JSON.stringify({ v: 1, pattern: S.pattern.id, series: S.series, sig: layoutSig(), code });
+        // the dropdown lists (on a hidden sheet: Excel's own list text is limited to 255 letters)
+        const listRef = {}; let lc = 1;
+        const addList = (name, vals) => { vals.forEach((v, i) => { lists.getCell(i + 1, lc).value = v; }); const L = lists.getColumn(lc).letter; listRef[name] = `Lists!$${L}$1:$${L}$${vals.length}`; lc++; };
+        addList('SINGLE', ['A', 'B', 'C', 'D']); addList('MULTI', MULTI_OPTS); addList('BONUS', ['Bonus to everyone', 'Bonus if attempted', 'Dropped']);
+        const rowsAll = xlRows();
+        rowsAll.forEach(r => { if (r.cols && !listRef['MX' + r.cols]) addList('MX' + r.cols, combos(r.cols)); });
+        ws.columns = [{ width: 8 }, { width: 7 }, { width: 18 }, { width: 22 }, { width: 22 }, { width: 16 }, { width: 22 }, { width: 46 }];
+        ws.mergeCells('A1:H1'); ws.getCell('A1').value = `${S.pattern.name} · Series ${S.series} · Answer key`;
+        ws.getCell('A1').font = { bold: true, size: 15, color: { argb: 'FF312E81' } };
+        ws.mergeCells('A2:H2'); ws.getCell('A2').value = `${code} · ${S.plan.total} questions · fill the yellow ANSWER column (and Bonus / drop if needed), then upload this file in the pattern key form`;
+        ws.getCell('A2').font = { italic: true, size: 10, color: { argb: 'FF475569' } };
+        ws.mergeCells('A3:H3'); ws.getCell('A3').value = 'Single / Multiple / Matrix: choose from the dropdown. Integer: a whole number. Decimal: up to 2 decimal places (e.g. 2.25, -0.5).';
+        ws.getCell('A3').font = { size: 10, color: { argb: 'FF475569' } };
+        const head = ws.getRow(5);
+        ['Q No', 'Row', 'Subject', 'Section', 'Question type', 'ANSWER', 'Bonus / drop', 'Marks'].forEach((h, i) => { head.getCell(i + 1).value = h; });
+        head.eachCell(c => { c.font = { bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4338CA' } }; c.alignment = { horizontal: 'center', vertical: 'middle' }; });
+        head.height = 22;
+        const bc = {}; ['ALL', 'ATTEMPTED', 'DROP'].forEach(k => akParseRanges(S.bonus[k] || '').forEach(q => { bc[q] = k; }));
+        const BTXT = { ALL: 'Bonus to everyone', ATTEMPTED: 'Bonus if attempted', DROP: 'Dropped' };
+        const edge = { style: 'thin', color: { argb: 'FFF59E0B' } };
+        let rn = 6, band = 0, lastSec = null;
+        rowsAll.forEach(r => {
+            if (r.sec !== lastSec) { band ^= 1; lastSec = r.sec; }
+            const st = S.plan.structure.find(x => r.q >= x.start && r.q <= x.end) || {};
+            const marks = [r.sec.type === 'MATRIX' && st.perRow ? `+${st.rowMarks} per row` : `+${st.correctMarks}`, st.partialMarks ? `partial ${st.partialMarks}/option` : '', st.wrongMarks ? `${st.wrongMarks} wrong` : '', r.sec.attempt ? `attempt any ${r.sec.attempt} of Q${r.sec.start}–${r.sec.end}` : ''].filter(Boolean).join(' · ');
+            const numeric = r.sec.type === 'INTEGER' || r.sec.type === 'DECIMAL';
+            const first = !r.row || r.row === 'A';
+            const row = ws.getRow(rn);
+            row.values = [first ? r.q : '', r.row, r.sec.subject, r.sec.name, XL_TYPES[r.sec.type], numeric && r.v !== '' && /^-?\d+(\.\d+)?$/.test(r.v) ? Number(r.v) : r.v, first ? (BTXT[bc[r.q]] || '') : '', first ? marks : ''];
+            row.getCell(1).value = r.q;                            // the question number on every row (matrix rows too): read back by it
+            if (!first) row.getCell(1).font = { color: { argb: 'FF94A3B8' } };
+            for (let i = 1; i <= 8; i++) { const c = row.getCell(i); c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: band ? 'FFF8FAFC' : 'FFEEF2FF' } }; c.border = { bottom: { style: 'hair', color: { argb: 'FFCBD5E1' } } }; c.protection = { locked: true }; }
+            const a = row.getCell(6), ref = 'F' + rn;
+            a.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; a.font = { bold: true, size: 12 }; a.alignment = { horizontal: 'center' }; a.protection = { locked: false };
+            a.border = { top: edge, bottom: edge, left: edge, right: edge };
+            if (r.sec.type === 'SINGLE') a.dataValidation = { type: 'list', allowBlank: true, formulae: [listRef.SINGLE], showErrorMessage: true, errorTitle: 'Single correct', error: 'Choose A, B, C or D from the list' };
+            else if (r.sec.type === 'MULTI') a.dataValidation = { type: 'list', allowBlank: true, formulae: [listRef.MULTI], showErrorMessage: true, errorTitle: 'One or more correct', error: 'Choose the right options from the list (e.g. ACD)' };
+            else if (r.sec.type === 'MATRIX') a.dataValidation = { type: 'list', allowBlank: true, formulae: [listRef['MX' + r.cols]], showErrorMessage: true, errorTitle: 'Matrix row ' + r.row, error: 'Choose the matching columns from the list (e.g. PQ)' };
+            else if (r.sec.type === 'INTEGER') { a.dataValidation = { type: 'custom', allowBlank: true, formulae: [`OR(ISBLANK(${ref}),AND(ISNUMBER(${ref}),INT(${ref})=${ref}))`], showErrorMessage: true, errorStyle: 'warning', errorTitle: 'Integer', error: 'A whole number (e.g. 25). For "24 or 25" type 24|25 and press Yes.' }; a.numFmt = '0'; }
+            else { a.dataValidation = { type: 'custom', allowBlank: true, formulae: [`OR(ISBLANK(${ref}),AND(ISNUMBER(${ref}),ROUND(${ref},2)=${ref}))`], showErrorMessage: true, errorStyle: 'warning', errorTitle: 'Decimal', error: 'A number with at most 2 decimal places (e.g. 2.25 or -0.5). For a range type 1.20..1.30 and press Yes.' }; a.numFmt = '0.00'; }
+            if (first) { const b = row.getCell(7); b.protection = { locked: false }; b.dataValidation = { type: 'list', allowBlank: true, formulae: [listRef.BONUS], showErrorMessage: true, error: 'Choose from the list or leave it blank' }; }
+            rn++;
+        });
+        await ws.protect('', { selectLockedCells: true, selectUnlockedCells: true, formatColumns: true });
+        const buf = await wb.xlsx.writeBuffer();
+        const name = `Answer key ${S.pattern.code || S.pattern.name} Series ${S.series} ${code}`.replace(/[^a-zA-Z0-9_\- ]+/g, '_').trim() + '.xlsx';
+        const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+        const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+    async function readFilled(file) {
+        if (typeof XLSX === 'undefined') throw new Error('the Excel reader is not loaded');
+        const wb = XLSX.read(new Uint8Array(await file.arrayBuffer()), { type: 'array' });
+        let meta = null; try { meta = JSON.parse(String((wb.Sheets._meta && wb.Sheets._meta.A1 && wb.Sheets._meta.A1.v) || '')); } catch (e) { }
+        if (!meta || meta.pattern !== S.pattern.id) return alert('This is not the answer key template of this pattern. Download the template here (📥 Excel template), fill it and upload that file.');
+        if (meta.series !== S.series) return alert(`This file is for Series ${meta.series}, but this upload is Series ${S.series}. Open the Series ${meta.series} upload's answer key, or download the Series ${S.series} template.`);
+        if (meta.sig !== layoutSig()) return alert('The pattern (sections / question types / series order) was changed after this template was made. Download the template again and copy the answers into it.');
+        const ws = wb.Sheets['Answer key']; if (!ws) throw new Error('the sheet "Answer key" is missing');
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' }).slice(5);
+        const ans = {}, mx = {}, bonus = { ALL: [], ATTEMPTED: [], DROP: [] }, BK = { 'BONUS TO EVERYONE': 'ALL', 'BONUS IF ATTEMPTED': 'ATTEMPTED', 'DROPPED': 'DROP' };
+        rows.forEach(r => {
+            const q = parseInt(r[0], 10); if (!(q >= 1 && q <= S.plan.total)) return;
+            const row = String(r[1] || '').trim().toUpperCase(), raw = r[5];
+            const v = typeof raw === 'number' ? String(Math.round(raw * 100) / 100) : String(raw == null ? '' : raw).trim().toUpperCase();
+            if (row) { if (v) (mx[q] = mx[q] || {})[row] = [...new Set(v.replace(/[^P-W]/g, '').split(''))].sort().join(''); }
+            else if (v) ans[q] = v;
+            const b = BK[String(r[6] || '').trim().toUpperCase()]; if (b && !bonus[b].includes(q)) bonus[b].push(q);
+        });
+        Object.keys(mx).forEach(q => { const m = mx[q]; ans[q] = Object.keys(m).sort().filter(r => m[r]).map(r => r + ':' + m[r]).join(','); if (!ans[q]) delete ans[q]; });
+        S.answers = {}; Object.keys(ans).forEach(q => { S.answers[+q] = ans[q]; });
+        S.bonus = { ALL: bonus.ALL.join(','), ATTEMPTED: bonus.ATTEMPTED.join(','), DROP: bonus.DROP.join(',') };
+        S.dirty = true; draw();
+        const c = check();
+        alert(`📤 ${Object.keys(ans).length} of ${S.plan.total} answers read from the Excel file.\n${c && c.errors.length ? 'Some need fixing: see the red lines at the bottom.' : 'Check them on screen, then press 💾 Save.'}`);
+    }
+
+    // the section order a series' PDF must follow (Manage Uploads shows it when a pattern paper is uploaded)
+    function orderHtml(p, L, subjects) {
+        return MinervaPatterns.seriesPlan(p, L, subjects).sections.map(x => `<div class="flex gap-2"><span class="w-16 shrink-0 font-black text-slate-800">Q${x.start}${x.end > x.start ? '–' + x.end : ''}</span><span>${MinervaPatterns.isOpen(p) ? '' : esc(x.subject) + ' · '}${esc(x.name)} <span class="text-slate-500">(${x.count} × ${esc((MinervaPatterns.TYPES[x.type] || {}).short || x.type)})</span></span></div>`).join('');
+    }
+
     // ---------- OMR preview ----------
     function layoutOf() {
         const cnt = MinervaPatterns.seriesCount(S.pattern), specs = MinervaPatterns.seriesSpecs(S.pattern, S.subjects);
@@ -298,5 +407,5 @@
         finally { if (document.getElementById('pk-save')) { b.disabled = false; b.textContent = orig; } }
     }
 
-    g.MinervaPatternKey = { offer, patternOf, _numOk: numOk };
+    g.MinervaPatternKey = { offer, patternOf, orderHtml, _numOk: numOk };
 })(window);
