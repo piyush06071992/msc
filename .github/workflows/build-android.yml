@@ -112,6 +112,14 @@ jobs:
         import android.widget.Button;
         import android.widget.Toast;
         import android.webkit.JavascriptInterface;
+        import android.webkit.CookieManager;
+        import android.webkit.URLUtil;
+        import android.util.Base64;
+        import java.io.File;
+        import java.io.FileOutputStream;
+        import java.io.FileInputStream;
+        import java.io.InputStream;
+        import java.io.ByteArrayOutputStream;
         import android.os.Build;
         import android.os.PowerManager;
         import android.provider.Settings;
@@ -218,6 +226,7 @@ jobs:
 
                 if (this.bridge != null && this.bridge.getWebView() != null) {
                     this.bridge.getWebView().addJavascriptInterface(new KioskBridge(), "AndroidKiosk");
+                    this.bridge.getWebView().setDownloadListener((url, ua, cd, mime, len) -> onWebDownload(url, ua, cd, mime));
                 }
 
                 createViolationOverlay();
@@ -249,6 +258,65 @@ jobs:
                 if (bridge == null || bridge.getWebView() == null) return;
                 String u = bridge.getWebView().getUrl();
                 if (u == null || !u.contains("mp.minerva.academy")) bridge.getWebView().loadUrl(lockPrefs().getString("examUrl", EXAM_HOME));
+            }
+
+            // ---- Paper from mp.minerva.academy (app 2.5) ----------------------------------------------------
+            // A teacher's upload card opens mp.minerva.academy (openPaperMaker). When the teacher presses Download
+            // there, the app keeps the PDF and goes back to the upload page, which picks it up (hasMpPaper ...).
+            // Never during an exam (the exam also runs on mp.minerva.academy).
+            private static final String MP_PREFS = "MinervaMpPaper";
+            private static final String SITE = "https://minervaacademy.web.app/";
+            private SharedPreferences mpPrefs() { return getSharedPreferences(MP_PREFS, MODE_PRIVATE); }
+            private File mpFile() { return new File(getCacheDir(), "mp-paper.pdf"); }
+            private boolean mpArmed() { return System.currentTimeMillis() - mpPrefs().getLong("armedAt", 0) < 6L * 3600 * 1000; }
+
+            private void onWebDownload(String url, String ua, String cd, String mime) {
+                if (lockActive || isExamActive || url == null) return;
+                final String name = URLUtil.guessFileName(url, cd, mime);
+                if (!mpArmed()) {
+                    // not started from an upload card: the phone's browser downloads it as usual
+                    if (url.startsWith("http")) { try { startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))); } catch (Exception ignored) {} }
+                    return;
+                }
+                Toast.makeText(this, "Getting your paper...", Toast.LENGTH_SHORT).show();
+                if (url.startsWith("blob:") || url.startsWith("data:")) {
+                    // made inside the page: the page itself hands the file over
+                    String js = "(function(){fetch(" + JSONObject.quote(url) + ").then(function(r){return r.blob();}).then(function(b){var f=new FileReader();f.onload=function(){AndroidKiosk.mpPaperData(String(f.result)," + JSONObject.quote(name) + ");};f.readAsDataURL(b);}).catch(function(e){AndroidKiosk.mpPaperFailed(String(e));});})();";
+                    if (bridge != null && bridge.getWebView() != null) bridge.getWebView().evaluateJavascript(js, null);
+                    return;
+                }
+                new Thread(() -> {
+                    try {
+                        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                        String ck = CookieManager.getInstance().getCookie(url);
+                        if (ck != null) c.setRequestProperty("Cookie", ck);
+                        if (ua != null) c.setRequestProperty("User-Agent", ua);
+                        c.setInstanceFollowRedirects(true);
+                        c.setConnectTimeout(20000);
+                        c.setReadTimeout(60000);
+                        InputStream in = c.getInputStream();
+                        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        in.close();
+                        final byte[] data = bo.toByteArray();
+                        runOnUiThread(() -> mpGotPaper(data, name));
+                    } catch (Exception e) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "Could not get the paper. Please press Download again.", Toast.LENGTH_LONG).show());
+                    }
+                }).start();
+            }
+
+            private void mpGotPaper(byte[] data, String name) {
+                boolean pdf = data != null && data.length > 4 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F';
+                if (!pdf) { Toast.makeText(this, "This download is not a PDF. Please download the paper as PDF.", Toast.LENGTH_LONG).show(); return; }
+                try (FileOutputStream o = new FileOutputStream(mpFile())) { o.write(data); }
+                catch (Exception e) { Toast.makeText(this, "Could not keep the paper on this phone.", Toast.LENGTH_LONG).show(); return; }
+                String back = mpPrefs().getString("returnUrl", SITE + "teacher-exam.html");
+                mpPrefs().edit().putString("name", name == null ? "paper.pdf" : name).putLong("at", System.currentTimeMillis()).remove("armedAt").commit();
+                Toast.makeText(this, "Paper downloaded. Taking you back to upload it.", Toast.LENGTH_LONG).show();
+                if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(back);
             }
 
             @Override
@@ -834,6 +902,50 @@ jobs:
                         try { startActivity(new Intent("android.settings.ZEN_MODE_SETTINGS")); }
                         catch (Exception e) { try { startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (Exception ignored) {} }
                     });
+                }
+
+                // ---- paper from mp.minerva.academy (app 2.5) ----
+                @JavascriptInterface
+                public void openPaperMaker(String returnUrl) {
+                    String back = (returnUrl != null && returnUrl.startsWith(SITE)) ? returnUrl : SITE + "teacher-exam.html";
+                    mpPrefs().edit().putLong("armedAt", System.currentTimeMillis()).putString("returnUrl", back).commit();
+                    runOnUiThread(() -> { if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(EXAM_HOME); });
+                }
+
+                @JavascriptInterface
+                public void mpPaperData(String dataUrl, String name) {
+                    if (!mpArmed() || dataUrl == null) return;
+                    final byte[] b;
+                    try { b = Base64.decode(dataUrl.substring(dataUrl.indexOf(",") + 1), Base64.DEFAULT); } catch (Exception e) { return; }
+                    runOnUiThread(() -> mpGotPaper(b, name));
+                }
+
+                @JavascriptInterface
+                public void mpPaperFailed(String why) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "Could not get the paper. Please press Download again.", Toast.LENGTH_LONG).show());
+                }
+
+                @JavascriptInterface
+                public boolean hasMpPaper() { return mpFile().exists() && System.currentTimeMillis() - mpPrefs().getLong("at", 0) < 24L * 3600 * 1000; }
+
+                @JavascriptInterface
+                public String mpPaperName() { return mpPrefs().getString("name", "paper.pdf"); }
+
+                @JavascriptInterface
+                public String mpPaperBase64() {
+                    try (FileInputStream in = new FileInputStream(mpFile())) {
+                        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        return Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP);
+                    } catch (Exception e) { return ""; }
+                }
+
+                @JavascriptInterface
+                public void clearMpPaper() {
+                    try { mpFile().delete(); } catch (Exception ignored) {}
+                    mpPrefs().edit().clear().commit();
                 }
 
                 // a page cannot end a timed exam lock (only the end time, the PIN or the live screen can)

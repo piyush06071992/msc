@@ -2390,6 +2390,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                 }));
             }));
             await Promise.all(jobs);
+            setTimeout(teMpResume, 300);      // a paper the Minerva app brought back from mp.minerva.academy
             // "View my paper" opens at once: the question pages of each uploaded part are made ready in the background
             setTimeout(() => Object.values(window._teParts).forEach(P => P.saved && P.saved.url && MinervaParts.prefetchQuestions(P.saved.url, P.saved.questionPages)), 800);
             // ONE UPLOAD PER HOD CLUBBING: papers of this card with the same HOD code for my subject (another subject split
@@ -2576,9 +2577,80 @@ function renderAssignedPaperCard(r, index, totalCards) {
             teUploadPart(id + '__S' + L);
         }
         function teUploadPart(id) {
+            // Minerva Android app 2.5+: the paper can be made on mp.minerva.academy and comes back here by itself
+            if (teMpApp()) return teUploadChoice(id);
+            tePickPdf(id);
+        }
+        function tePickPdf(id) {
             const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'application/pdf';
             inp.onchange = () => { if (inp.files[0]) teCheckPart(id, inp.files[0]); };
             inp.click();
+        }
+
+        // ---- Paper from mp.minerva.academy (Minerva Android app) ------------------------------------------
+        // The app opens mp.minerva.academy; when the teacher presses Download there, the app keeps the PDF and
+        // comes back to this page, which opens it on the card the teacher started from. No file to look for.
+        const TE_MP_KEY = 'minervaMpTarget';
+        function teMpApp() { return !!(window.AndroidKiosk && typeof window.AndroidKiosk.openPaperMaker === 'function'); }
+        function teUploadChoice(id) {
+            const P = (window._teParts || {})[id]; if (!P) return;
+            const old = document.getElementById('te-mp-choice'); if (old) old.remove();
+            const m = document.createElement('div'); m.id = 'te-mp-choice';
+            m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[600] flex items-center justify-center p-4';
+            m.innerHTML = `<div class="bg-white w-full max-w-sm rounded-3xl shadow-2xl p-5">
+                <div class="flex items-start justify-between gap-2 mb-3"><div><div class="text-[10px] font-black uppercase tracking-widest text-violet-600">${teEsc(P.r.subject)}${P.series ? ' · Series ' + teEsc(P.series) : ''}</div>
+                <h3 class="text-lg font-black text-slate-900">Upload your paper</h3></div>
+                <button type="button" onclick="document.getElementById('te-mp-choice').remove()" class="w-9 h-9 rounded-xl bg-slate-100 font-black shrink-0">✕</button></div>
+                <button type="button" id="te-mp-go" class="w-full py-4 rounded-2xl bg-violet-600 hover:bg-violet-700 text-white font-black text-sm">📝 Make / download on mp.minerva.academy</button>
+                <p class="text-[11px] font-bold text-slate-500 mt-2 mb-4">Make the paper there and press <b>Download</b>. The app brings it back here by itself — no need to find the file.</p>
+                <button type="button" id="te-mp-file" class="w-full py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-black text-xs uppercase tracking-widest">📁 I already have the PDF file</button>
+            </div>`;
+            document.body.appendChild(m);
+            m.querySelector('#te-mp-file').onclick = () => { m.remove(); tePickPdf(id); };
+            m.querySelector('#te-mp-go').onclick = () => {
+                try { localStorage.setItem(TE_MP_KEY, JSON.stringify({ id, at: Date.now() })); } catch (e) {}
+                m.remove();
+                window.AndroidKiosk.openPaperMaker(location.href.split('#')[0]);
+            };
+        }
+        // a PDF kept by the app → a File for the upload check
+        function teMpFile() {
+            try {
+                if (!teMpApp() || typeof window.AndroidKiosk.hasMpPaper !== 'function' || !window.AndroidKiosk.hasMpPaper()) return null;
+                const b64 = window.AndroidKiosk.mpPaperBase64(); if (!b64) return null;
+                const bin = atob(b64), u8 = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+                const name = (window.AndroidKiosk.mpPaperName() || 'paper.pdf').replace(/[^\w .()-]/g, '_');
+                return new File([u8], /\.pdf$/i.test(name) ? name : name + '.pdf', { type: 'application/pdf' });
+            } catch (e) { console.warn('[mp paper]', e); return null; }
+        }
+        let teMpDone = false;
+        // after the upload cards are drawn: open the paper the app brought back on the card the teacher started from
+        function teMpResume() {
+            if (teMpDone || !teMpApp()) return;
+            const file = teMpFile(); if (!file) return;
+            teMpDone = true;
+            try { window.AndroidKiosk.clearMpPaper(); } catch (e) {}
+            let t = null; try { t = JSON.parse(localStorage.getItem(TE_MP_KEY) || 'null'); localStorage.removeItem(TE_MP_KEY); } catch (e) {}
+            const parts = window._teParts || {};
+            let id = t && t.id && Date.now() - (t.at || 0) < 12 * 3600 * 1000 ? t.id : null;
+            if (id && !parts[id] && id.includes('__S')) {          // a new series card: make it again
+                const [base, L] = id.split('__S'); const B = parts[base];
+                if (B) parts[id] = { id, base, series: L, r: B.r, d: B.d, want: B.want, lock: B.lock, saved: null };
+            }
+            if (id && parts[id]) return teCheckPart(id, file);
+            // no card known: the teacher picks one
+            const open = Object.values(parts).filter(P => teCanUpload(P));
+            if (!open.length) return alert(`📄 ${file.name} came from mp.minerva.academy, but you have no paper to upload right now.`);
+            const m = document.createElement('div'); m.id = 'te-mp-choice';
+            m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[600] flex items-center justify-center p-4';
+            m.innerHTML = `<div class="bg-white w-full max-w-sm rounded-3xl shadow-2xl p-5 max-h-[90vh] overflow-y-auto">
+                <div class="text-[10px] font-black uppercase tracking-widest text-violet-600">📄 ${teEsc(file.name)}</div>
+                <h3 class="text-lg font-black text-slate-900 mb-3">Which paper is this?</h3>
+                ${open.map(P => `<button type="button" data-id="${teEsc(P.id)}" class="te-mp-pick w-full text-left mb-2 p-3 rounded-2xl border-2 border-violet-200 hover:bg-violet-50 font-black text-sm text-slate-800">${teEsc(P.r.subject)}${P.series ? ' · Series ' + teEsc(P.series) : ''}<span class="block text-[10px] font-bold text-slate-500">${teEsc(P.d.combinedCode || '')} · ${teEsc(P.d.date || '')}</span></button>`).join('')}
+                <button type="button" onclick="document.getElementById('te-mp-choice').remove()" class="w-full py-2.5 rounded-xl bg-slate-100 font-black text-xs uppercase">Cancel</button></div>`;
+            document.body.appendChild(m);
+            m.querySelectorAll('.te-mp-pick').forEach(b => b.onclick = () => { m.remove(); teCheckPart(b.dataset.id, file); });
         }
         async function teCheckPart(id, file) {
             const P = (window._teParts || {})[id]; if (!P) return;
