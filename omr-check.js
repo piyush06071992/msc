@@ -478,6 +478,8 @@
         S = SER(S);
         if (have.length < 2 && S === 'A') { sh.keyId = base; sh.series = ''; return; }        // one series only: as before
         sh.series = S; sh.keyId = base + '#S' + S;
+        // a pattern paper whose series have their own OMR layouts: the answers read with this series' layout
+        if (sh.seriesReads && sh.seriesReads[S] && sh.seriesReadAs !== S) { sh.answers = { ...sh.seriesReads[S].answers }; sh.doubts = (sh.seriesReads[S].doubts || []).slice(); sh.seriesReadAs = S; applyAutoWrong(sh); }
         await getKey(sh.keyId);
         if (!have.includes(S)) { sh.notes.push(`Series ${S} ${how === 'box' || how === 'light' ? 'is filled on the sheet' : how === 'seat' ? 'was given to this seat' : 'chosen'}, but no Series ${S} answer key is saved. Save it in Manage Uploads, then check this sheet again`); return; }
         const blank = sh.seriesStatus === 'multi' ? 'More than one series filled' : 'Series box blank';
@@ -536,7 +538,7 @@
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 14 });
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 15 });
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
@@ -907,7 +909,7 @@
         const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: meta.label, error: res.error || '', warnings: res.warnings || [],
             qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
             img: imgUrl || '', stuId: '', file: meta.file, page: meta.page,
-            seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '' };
+            seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', ...(res.seriesReads ? { seriesReads: res.seriesReads } : {}) };
         applyAutoWrong(sh);
         R.sheets.push(sh);
         return sh;
@@ -1288,7 +1290,10 @@
         const navOpts = (sh.stuId ? '' : `<option value="" selected>— this sheet (not matched) —</option>`) + room.students.map(st => `<option value="${esc(st.id)}" ${st.id === sh.stuId ? 'selected' : ''}>${esc(st.rollNo)} · ${esc(st.name)} · ${esc(classLabel(st))}${sheetByStu[st.id] ? '' : '  — no sheet'}</option>`).join('');
         const doubtRows = sh.doubts.map(d => {
             const why = { multi: 'more than one mark', faint: 'very light mark', gap: 'digits with a gap', blank: 'blank' }[d.reason] || d.reason;
-            const input = numSet.has(d.q) || d.type === 'NUM'
+            // a question of a pattern key (one or more correct / decimal / matrix): typed, e.g. ACD · -1.25 · A:PQ,B:R
+            const pt = ((key && key.omr && key.omr.types) || {})[d.q];
+            const input = pt ? `<input id="ocd-${d.q}" data-pt="${esc(pt.t)}" value="${esc(d.suggestion)}" class="w-28 border rounded px-2 py-1 text-xs font-mono" placeholder="${{ MULTI: 'e.g. ACD', MATRIX: 'e.g. A:PQ,B:R', DEC: 'e.g. -1.25', INT: 'e.g. 25' }[pt.t] || 'blank'}"> <span class="text-[10px] text-slate-400">empty = blank</span>`
+                : numSet.has(d.q) || d.type === 'NUM'
                 ? `<input id="ocd-${d.q}" value="${esc(d.suggestion)}" class="w-20 border rounded px-2 py-1 text-xs font-mono" inputmode="numeric" placeholder="blank">`
                 : labels.map(l => `<label class="mr-1.5 whitespace-nowrap"><input type="radio" name="ocd-${d.q}" value="${l}" ${d.suggestion === l ? 'checked' : ''}> ${l}</label>`).join('') + `<label class="whitespace-nowrap"><input type="radio" name="ocd-${d.q}" value="" ${!d.suggestion ? 'checked' : ''}> blank</label>`;
             // admin / exam editors: give marks straight away (e.g. a double mark counted as wrong, 0, or any value)
@@ -1384,7 +1389,7 @@
         }, [sh.page || 1]);
         if (!res || !res.layout) { alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
         Object.assign(sh, { error: '', keyId: res.keyId, seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
-            matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
+            seriesReads: res.seriesReads || null, seriesReadAs: '', matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
         applyAutoWrong(sh);
         return true;
     }
@@ -1421,6 +1426,15 @@
         sh.doubts = sh.doubts.filter(d => {
             const inp = document.getElementById('ocd-' + d.q);
             let v;
+            if (inp && inp.dataset.pt) {
+                const t = inp.dataset.pt, raw = String(inp.value || '').trim().toUpperCase();
+                if (t === 'MULTI') v = [...new Set(raw.replace(/[^A-D]/g, '').split(''))].sort().join('');
+                else if (t === 'MATRIX') { const m = window.ExamScore ? ExamScore.matrixOf(raw) : {}; v = Object.keys(m).sort().map(r => r + ':' + m[r]).join(','); }
+                else if (t === 'DEC') { const n = Number(raw.replace(/[^0-9.\-]/g, '')); v = raw === '' || !isFinite(n) ? '' : String(Math.round(n * 100) / 100); }
+                else { const n = parseInt(raw.replace(/[^0-9\-]/g, ''), 10); v = isFinite(n) ? String(n) : ''; }
+                if (v === '') delete sh.answers[d.q]; else sh.answers[d.q] = v;
+                return false;
+            }
             if (inp) v = digits(inp.value); else { const r = document.querySelector(`input[name="ocd-${d.q}"]:checked`); v = r ? r.value : null; }
             if (v === null) return true;
             if (v === '') delete sh.answers[d.q]; else sh.answers[d.q] = inp ? String(parseInt(v, 10)) : v;

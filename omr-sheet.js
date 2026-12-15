@@ -27,7 +27,63 @@
     const CURRENT = 3;
     const SERIES_X = 143;                    // left edge of the series box (a roll grid of up to 10 digits ends at 139)
 
+    // pattern question types (Exam Patterns): only when a question asks for them. A sheet without them is laid out
+    // exactly as before (layoutQuestions below), so every sheet printed or read earlier stays the same.
+    //   { q, type: 'MCQ', multi: true }                        one or more correct: the same 4 bubbles, every right one filled
+    //   { q, type: 'NUM', digits, decimals, neg }              own number of digit columns; a printed decimal point before the
+    //                                                          last `decimals` columns; neg: a sign column with one "−" bubble
+    //   { q, type: 'MATRIX', rows, cols }                      rows A B C D … × columns P Q R S T …, any number per row
+    const MATRIX_COLS = 'PQRSTUVW', MATRIX_ROWS = 'ABCDEF';
+    const isPatternQ = (qq) => !!(qq && (qq.multi || qq.type === 'MATRIX' || (qq.type === 'NUM' && (qq.digits || qq.decimals || qq.neg))));
+    function layoutPattern(questions, nd, nOpt, pitch, G) {
+        const colGap = 3, r = pitch * G.rr, numUnits = 12;
+        const ndOf = (qq) => Math.max(1, Math.min(8, parseInt(qq.digits, 10) || nd));
+        const widthOf = (qq) => qq.type === 'MATRIX' ? QLABEL + 3 + (qq.cols || 5) * pitch * 1.05
+            : qq.type === 'NUM' ? QLABEL + (ndOf(qq) + (qq.neg ? 1 : 0)) * pitch : QLABEL + nOpt * pitch * 1.05;
+        const colW = Math.max(...questions.map(widthOf)) + colGap;
+        const nCols = Math.max(1, Math.floor((RIGHT - LEFT + colGap) / colW));
+        const rows = Math.floor((G.areaBottom - G.areaTop) / pitch);
+        let col = 0, row = 0;
+        const items = [];
+        for (const qq of questions) {
+            const mr = Math.min(6, Math.max(2, parseInt(qq.rows, 10) || 4)), mc = Math.min(8, Math.max(2, parseInt(qq.cols, 10) || 5));
+            const need = qq.type === 'NUM' ? numUnits : qq.type === 'MATRIX' ? mr + 1 : 1;
+            if (row + need > rows) { col++; row = 0; }
+            if (col >= nCols) return { fits: false };
+            const x = LEFT + col * colW, y = G.areaTop + row * pitch;
+            const it = { q: qq.q, type: qq.type === 'NUM' ? 'NUM' : qq.type === 'MATRIX' ? 'MATRIX' : 'MCQ', x, y, bubbles: [], boxes: [] };
+            if (it.type === 'MCQ') {
+                if (qq.multi) it.multi = true;
+                for (let k = 0; k < nOpt; k++) it.bubbles.push({ cx: x + QLABEL + pitch * 1.05 * k + pitch / 2, cy: y + pitch / 2, r, k });
+                it.w = QLABEL + nOpt * pitch * 1.05; it.h = pitch;
+            } else if (it.type === 'NUM') {
+                const n = ndOf(qq), sg = qq.neg ? 1 : 0;
+                it.nd = n; it.dec = Math.max(0, Math.min(n - 1, parseInt(qq.decimals, 10) || 0)); it.neg = !!qq.neg;
+                if (sg) {                                   // sign column: one "−" bubble on the 0 row (filled only for a negative answer)
+                    it.boxes.push({ x: x + QLABEL + 0.25, y: y + 0.2, w: pitch - 0.5, h: pitch * 1.1, col: -1, sign: true });
+                    it.bubbles.push({ cx: x + QLABEL + pitch / 2, cy: y + pitch * 1.25 + pitch / 2, r, col: -1, value: '-' });
+                }
+                for (let d = 0; d < n; d++) {
+                    const cx0 = x + QLABEL + (d + sg) * pitch;
+                    it.boxes.push({ x: cx0 + 0.25, y: y + 0.2, w: pitch - 0.5, h: pitch * 1.1, col: d });
+                    for (let v = 0; v <= 9; v++) it.bubbles.push({ cx: cx0 + pitch / 2, cy: y + pitch * 1.25 + pitch * v + pitch / 2, r, col: d, value: String(v) });
+                }
+                if (it.dec) it.point = { cx: x + QLABEL + (n - it.dec + sg) * pitch, cy: y + pitch * 1.2 };    // printed decimal point
+                it.w = QLABEL + (n + sg) * pitch; it.h = pitch * 11.3;
+            } else {
+                it.rows = mr; it.cols = mc;
+                for (let i = 0; i < mr; i++) for (let k = 0; k < mc; k++)
+                    it.bubbles.push({ cx: x + QLABEL + 3 + pitch * 1.05 * k + pitch / 2, cy: y + pitch * (i + 1) + pitch / 2, r, row: i, k, value: MATRIX_COLS[k] });
+                it.w = QLABEL + 3 + mc * pitch * 1.05; it.h = pitch * (mr + 1);
+            }
+            items.push(it);
+            row += need;
+        }
+        return { fits: true, items, cols: nCols, colW, pattern: true };
+    }
+
     function layoutQuestions(questions, nd, nOpt, pitch, G) {
+        if (questions.some(isPatternQ)) return layoutPattern(questions, nd, nOpt, pitch, G);
         const colGap = 3;
         const mcqW = QLABEL + nOpt * pitch * 1.05;
         const numW = QLABEL + nd * pitch;
@@ -87,8 +143,8 @@
             const sp = 4.4, sr = 1.55;
             series = { x: SERIES_X, y: ry, bubbles: ['A', 'B', 'C', 'D'].map((v, k) => ({ cx: SERIES_X + sp * k + sp / 2, cy: ry + 4.6, r: sr, value: v })) };
         }
-        const lay = { version, page: PAGE, fits: !!qs.fits, pitch, numericDigits: nd, labels, roll, qr, series, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [],
-            choiceNotes: (opts.choiceNotes || []).slice(0, 4) };      // "Q21–30: attempt any 6" lines (printed under the paper code; bubbles do not move)
+        const lay = { version, page: PAGE, fits: !!qs.fits, ...(qs.pattern ? { pattern: true } : {}), pitch, numericDigits: nd, labels, roll, qr, series, markers: MARKERS.map(([x, y]) => ({ x, y, size: MARK })), items: qs.fits ? qs.items : [],
+            choiceNotes: (opts.choiceNotes || []).slice(0, 4), ...(series && /^[A-D]$/.test(opts.seriesLabel || '') ? { seriesLabel: opts.seriesLabel } : {}) };      // "Q21–30: attempt any 6" lines (printed under the paper code; bubbles do not move)
         if (!qs.fits) lay.reason = `${questions.length} questions do not fit on one A4 sheet with ${nd}-digit numeric grids`;
         if (rx + rd * rp > qr.x - 3) { lay.fits = false; lay.reason = `Roll number of ${rd} digits does not fit in the header`; }
         return lay;
@@ -189,8 +245,13 @@
                 fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
                 fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
             });
+            if (lay.seriesLabel) {        // a pattern paper whose series have their own layouts: this sheet is for one series only
+                fixed.push({ t: 'text', x: S.x, y: S.y + 10.4, s: 'SHEET FOR SERIES ' + lay.seriesLabel, size: 1.9, bold: true, fill: '#000', maxW: 19 });
+                fixed.push({ t: 'text', x: S.x, y: S.y + 12.6, s: 'fill ' + lay.seriesLabel + ' above', size: 1.7, fill: '#555', maxW: 19 });
+            } else {
             fixed.push({ t: 'text', x: S.x, y: S.y + 10.2, s: 'as printed on your', size: 1.7, fill: '#555', maxW: 19 });
             fixed.push({ t: 'text', x: S.x, y: S.y + 12.4, s: 'question paper', size: 1.7, fill: '#555', maxW: 19 });
+            }
         }
         if (d.blank) {
             // REUSABLE sheet (no QR, no paper code, no name): only the branch. OMR Checking finds the student
@@ -213,12 +274,15 @@
             if (!i) fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 8, s: 'CHOICE QUESTIONS', size: 2.1, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });
             fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 11.4 + i * 3.4, s: t, size: 2.2, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });   // right of the roll grid
         });
-        fixed.push({ t: 'text', x: LEFT, y: lay.version >= 3 ? 72 : 85.5, s: 'Use a black or blue ball pen only (no pencil). Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.', size: 2.2, bold: true, fill: INK, maxW: RIGHT - LEFT });
+        fixed.push({ t: 'text', x: LEFT, y: lay.version >= 3 ? 72 : 85.5, s: lay.pattern
+            ? 'Black or blue ball pen only. Fill circles completely. Single correct: one circle. One or more correct: every correct circle. Numeric: one digit per column, the decimal point is printed, fill − for a negative answer. Matrix: every match in each row.'
+            : 'Use a black or blue ball pen only (no pencil). Fill each circle completely. MCQ: fill one circle. Numeric: write the number in the boxes and fill one digit in each column.', size: 2.2, bold: true, fill: INK, maxW: RIGHT - LEFT });
         fixed.push({ t: 'line', x1: LEFT, y1: lay.version >= 3 ? 74 : 88, x2: RIGHT, y2: lay.version >= 3 ? 74 : 88, stroke: '#111', sw: 0.3 });
         // questions
         lay.items.forEach(it => {
             const ans = answers[it.q] !== undefined ? String(answers[it.q]).trim().toUpperCase() : '';
             fixed.push({ t: 'text', x: it.x, y: it.y + lay.pitch * 0.68, s: String(it.q), size: lay.pitch * 0.62, bold: true, fill: '#000' });
+            if (it.multi || it.type === 'MATRIX' || (it.type === 'NUM' && it.nd !== undefined)) { drawPatternItem(fixed, lay, it, ans); return; }
             if (it.type === 'MCQ') {
                 it.bubbles.forEach(b => {
                     const lab = lay.labels[b.k], on = ans !== '' && ans === lab;
@@ -242,6 +306,47 @@
         });
         if (!lay.fits) fixed.push({ t: 'text', x: 105, y: 180, s: lay.reason || 'Does not fit', size: 5, bold: true, fill: INK, anchor: 'middle' });
         return { fixed, own };
+    }
+
+    // a pattern question (multi / own numeric / matrix); ans = the key when a filled sheet is drawn
+    function drawPatternItem(fixed, lay, it, ans) {
+        const bubble = (b, lab, on) => {
+            fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: on ? '#000' : '#fff', stroke: INK, sw: 0.25 });
+            if (!on) fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: lab, size: b.r * 1.15, fill: INK, anchor: 'middle' });
+        };
+        if (it.type === 'MCQ') { it.bubbles.forEach(b => { const lab = lay.labels[b.k]; bubble(b, lab, ans !== '' && ans.includes(lab)); }); return; }
+        if (it.type === 'MATRIX') {
+            const want = parseMatrix(ans);
+            for (let k = 0; k < it.cols; k++) fixed.push({ t: 'text', x: it.x + QLABEL + 3 + lay.pitch * 1.05 * k + lay.pitch / 2, y: it.y + lay.pitch * 0.7, s: MATRIX_COLS[k], size: lay.pitch * 0.5, bold: true, fill: INK, anchor: 'middle' });
+            for (let i = 0; i < it.rows; i++) fixed.push({ t: 'text', x: it.x + QLABEL + 1.2, y: it.y + lay.pitch * (i + 1) + lay.pitch * 0.68, s: MATRIX_ROWS[i], size: lay.pitch * 0.5, bold: true, fill: INK, anchor: 'middle' });
+            it.bubbles.forEach(b => bubble(b, b.value, (want[MATRIX_ROWS[b.row]] || '').includes(b.value)));
+            return;
+        }
+        // numeric with its own columns: the key drawn as digits in fixed point
+        const cols = numCols(ans, it.nd, it.dec);
+        const neg = /^-/.test(ans);
+        it.boxes.forEach(b => {
+            fixed.push({ t: 'rect', x: b.x, y: b.y, w: b.w, h: b.h, stroke: '#111', sw: 0.25 });
+            const ch = b.sign ? (neg ? '−' : '') : (cols ? cols[b.col] : '');
+            if (ch && ch !== ' ') fixed.push({ t: 'text', x: b.x + b.w / 2, y: b.y + b.h * 0.78, s: ch, size: b.h * 0.8, bold: true, fill: '#000', anchor: 'middle' });
+        });
+        if (it.point) fixed.push({ t: 'circle', cx: it.point.cx, cy: it.point.cy, r: 0.45, fill: '#000' });
+        it.bubbles.forEach(b => bubble(b, b.value === '-' ? '−' : b.value, b.value === '-' ? neg : !!(cols && cols[b.col] === b.value)));
+    }
+    // "A:PQ,B:R" -> { A: 'PQ', B: 'R' }
+    function parseMatrix(s) {
+        const out = {};
+        String(s || '').toUpperCase().split(/[,;\s]+/).forEach(p => { const m = p.match(/^([A-F])[:=-]?([P-W]*)$/); if (m && m[2]) out[m[1]] = m[2].split('').sort().join(''); });
+        return out;
+    }
+    // a number -> its digit columns in fixed point (nd columns, dec of them after the point); null when it does not fit
+    function numCols(v, nd, dec) {
+        const s = String(v == null ? '' : v).trim().replace(/^[-+]/, '');
+        if (!/^\d*\.?\d*$/.test(s) || !/\d/.test(s)) return null;
+        const [a, b = ''] = s.split('.');
+        const ip = String(parseInt(a || '0', 10)), fp = (b + '0'.repeat(dec)).slice(0, dec);
+        if (b.replace(/0+$/, '').length > dec || ip.length > nd - dec) return null;
+        return (ip.padStart(nd - dec, ' ') + fp).split('');
     }
 
     function qrModules(text) {
@@ -353,5 +458,19 @@
         return ['MSC3', b, shortKey(o.keyId), String(o.roll || ''), o.rollDigits || ''].join('|');
     }
 
-    global.MinervaOMR = { layout, render, toPdf, steps, shortKey, qrText, PAGE, VERSION: 3 };
+    // questions of a saved key's OMR settings (omr.types: pattern question types, only on keys made from an Exam Pattern)
+    function questionsOf(omr) {
+        const num = new Set(((omr && omr.numericQuestions) || []).map(Number)), types = (omr && omr.types) || {}, out = [];
+        for (let q = 1; q <= ((omr && omr.total) || 0); q++) {
+            const t = types[q];
+            if (!t) { out.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' }); continue; }
+            if (t.t === 'MULTI') out.push({ q, type: 'MCQ', multi: true });
+            else if (t.t === 'MATRIX') out.push({ q, type: 'MATRIX', rows: t.rows, cols: t.cols });
+            else if (t.t === 'INT' || t.t === 'DEC') out.push({ q, type: 'NUM', digits: t.digits, decimals: t.t === 'DEC' ? (t.decimals || 2) : 0, neg: !!t.neg });
+            else out.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' });
+        }
+        return out;
+    }
+
+    global.MinervaOMR = { layout, render, toPdf, steps, shortKey, qrText, PAGE, VERSION: 3, questionsOf, parseMatrix, numCols, MATRIX_COLS, MATRIX_ROWS };
 })(typeof window !== 'undefined' ? window : globalThis);
