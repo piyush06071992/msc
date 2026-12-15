@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Minerva exam</title>
+    <style>
+        html, body { margin: 0; height: 100%; background: #0f172a; font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif; overflow: hidden; }
+        #bar { position: fixed; left: 0; right: 0; top: 0; height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 10px;
+               color: #fff; font-size: 12px; font-weight: 700; background: #312e81; z-index: 2; white-space: nowrap; }
+        #bar.warn { background: #b45309; }
+        #bar.bad { background: #be123c; }
+        #bar .grow { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+        #bar button { font: inherit; font-size: 11px; color: #312e81; background: #fff; border: 0; border-radius: 6px; padding: 4px 8px; }
+        #exam { position: fixed; left: 0; right: 0; top: 34px; bottom: 0; width: 100%; height: calc(100% - 34px); border: 0; background: #fff; }
+        #msg { position: fixed; inset: 34px 0 0 0; display: none; align-items: center; justify-content: center; padding: 24px;
+               background: #f8fafc; color: #0f172a; text-align: center; font-size: 16px; font-weight: 700; z-index: 3; }
+        #msg a { color: #4338ca; }
+    </style>
+</head>
+<body>
+<!--
+  Online exam inside Safe Exam Browser (iPad / SEB laptops).
+  This page stays open around the exam site (shown in the frame below) and tells the exam server
+  "still here" every 15 s. If SEB is closed or the iPad is restarted, the signal stops and the
+  invigilator's live room screen (exam-live.html) turns the seat red.
+  Opened by student-performance.html after the SEB check-in; the check-in data is in sessionStorage.
+-->
+<div id="bar"><span>🛡️ Minerva</span><span class="grow" id="who"></span><span id="state">Connecting…</span><span id="left"></span><button id="done" type="button">Finished</button></div>
+<iframe id="exam" title="Exam" allow="fullscreen; clipboard-write"></iframe>
+<div id="msg"></div>
+<script>
+(function () {
+    const EXAM_LIVE_URL = 'https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/examLive';
+    const PING_MS = 15000;
+    const $ = (id) => document.getElementById(id);
+    let cfg = null;
+    try { cfg = JSON.parse(sessionStorage.getItem('minervaExamFrame') || 'null'); } catch (e) { cfg = null; }
+
+    function message(html) { $('msg').innerHTML = html; $('msg').style.display = 'flex'; }
+    function setState(text, tone) { $('state').textContent = text; $('bar').className = tone || ''; }
+
+    if (!cfg || !cfg.id || !cfg.key || typeof cfg.prefix !== 'string' || !/^https:\/\//.test(cfg.examUrl || '')) {
+        setState('', 'bad');
+        $('done').style.display = 'none';
+        message('Open the exam from the student portal: <br><br><a href="student-login.html?exam=1">Student login</a>');
+        return;
+    }
+
+    $('who').textContent = [cfg.name, cfg.rollNo ? 'Roll ' + cfg.rollNo : '', cfg.seat ? 'Seat ' + cfg.seat : ''].filter(Boolean).join(' · ');
+    $('exam').src = cfg.examUrl;
+
+    let offset = 0, stopped = false, finished = false, timer = null, fails = 0, endSent = false;
+
+    async function ping(state, note) {
+        if (stopped) return;
+        let r, j = {};
+        try {
+            r = await fetch(EXAM_LIVE_URL, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+                body: JSON.stringify({ action: 'ping', prefix: cfg.prefix, id: cfg.id, key: cfg.key, device: 'seb', state, note: note || '' })
+            });
+            j = await r.json().catch(() => ({}));
+        } catch (e) { r = null; }
+        if (!r) {
+            fails++;
+            if (fails >= 2) setState('⚠️ No internet: tell your invigilator', 'warn');
+            return;
+        }
+        fails = 0;
+        if (r.status === 403 && j.code === 'replaced') {
+            stopped = true; clearInterval(timer);
+            setState('⚠️ Exam opened on another device: tell your invigilator', 'bad');
+            return;
+        }
+        if (!r.ok || !j.ok) { setState('⚠️ Exam server problem: tell your invigilator', 'warn'); return; }
+        if (j.now) offset = j.now - Date.now();
+        if (j.endMs) cfg.endMs = j.endMs;
+        if (!finished) setState('✅ Live', '');
+    }
+
+    function tick() {
+        if (!cfg.endMs) { $('left').textContent = ''; return; }
+        const ms = cfg.endMs - (Date.now() + offset);
+        if (ms <= 0) {
+            $('left').textContent = 'Time over';
+            // exam time over: closing SEB from now on is normal, so the live screen should not ring
+            if (!endSent) { endSent = true; finished = true; ping('closed', 'end'); }
+            return;
+        }
+        const m = Math.floor(ms / 60000), h = Math.floor(m / 60);
+        $('left').textContent = (h ? h + 'h ' : '') + (m % 60) + 'm left';
+    }
+
+    $('done').onclick = function () {
+        if (finished) return;
+        if (!confirm('Have you submitted your exam?\n\nTap OK only after you pressed Submit in the exam.')) return;
+        finished = true;
+        ping('submitted', 'student');
+        setState('Submitted: ask your invigilator to close SEB', '');
+        $('done').style.display = 'none';
+    };
+
+    ping('writing');
+    timer = setInterval(function () { if (!finished) ping('writing'); }, PING_MS);
+    tick(); setInterval(tick, 10000);
+})();
+</script>
+</body>
+</html>
