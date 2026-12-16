@@ -54,7 +54,9 @@ function createSeriesSeating({ admin, compile, now }) {
         const un = unDoc && unDoc.exists ? unDoc.data() : null;
         const openUntil = un && un.until > clock() ? un.until : 0;
         const pastLock = todayIst(clock()) > lastDay;
-        return { lastDay, pastLock, locked: pastLock && !openUntil, openUntil };
+        // NO LOCK (admin's choice, Dec 2026): series always follow the seats until the exam day; a change after lastDay is
+        // recorded (lastChange) so the seating page lists the rooms to print again
+        return { lastDay, pastLock, locked: false, openUntil };
     }
 
     // every room of the date with its seats (the same reading as the Manage Uploads counter)
