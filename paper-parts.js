@@ -175,7 +175,8 @@
         const last = lockDateSync(date, s.lockWorkingDays, hol, s.skipSundays), today = iso(new Date());
         let un = null; try { const d = await DB().collection('exam_settings').doc(unlockDocId(date, center)).get(); un = d.exists ? d.data() : null; } catch (e) { }
         const openUntil = un && un.until > Date.now() ? un.until : 0;
-        return { lastDay: last, pastLock: today > last, locked: today > last && !openUntil, openUntil, openBy: un ? un.by || '' : '' };
+        // NO LOCK (admin's choice, Dec 2026): seats can always be changed; lastDay only marks when printed copies stop being drafts
+        return { lastDay: last, pastLock: today > last, locked: false, openUntil, openBy: un ? un.by || '' : '' };
     }
     async function unlockSeating(date, center, hours, who) {
         await DB().collection('exam_settings').doc(unlockDocId(date, center)).set({ date, center: norm(center), until: Date.now() + hours * 3600e3, by: who || 'Admin', at: Date.now() }, { merge: true });
