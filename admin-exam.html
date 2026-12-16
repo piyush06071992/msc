@@ -4012,15 +4012,17 @@ async function fetchMasterUploadsForDate() {
             db.collection("paper_parts").where("date", "==", date).get().catch(() => ({ docs: [] }))
         ]);
         const builds = {}; buildSnap.docs.forEach(d => { builds[d.id] = d.data(); });
-        const partsByPg = {}; partSnap.docs.forEach(d => { const x = d.data(); if (!x.storagePath || MinervaParts.seriesOf(x.series) !== 'A') return; const k = x.paperGroupId || MinervaParts.pgIdOf(date, x.groupKey); (partsByPg[k] = partsByPg[k] || []).push(x); });
+        const partsByPg = {}, partsSerByPg = {};      // Series A parts; Series B / C / D parts (shown in their own columns)
+        partSnap.docs.forEach(d => { const x = d.data(); if (!x.storagePath) return; const k = x.paperGroupId || MinervaParts.pgIdOf(date, x.groupKey), L = MinervaParts.seriesOf(x.series);
+            if (L === 'A') (partsByPg[k] = partsByPg[k] || []).push(x); else ((partsSerByPg[k] = partsSerByPg[k] || {})[L] = partsSerByPg[k][L] || []).push(x); });
         // paper groups of this branch with teacher parts / a join status (not by hand, not optional)
         const myBranch = String(activeCenter || '').toUpperCase();
         const partsGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded && g.combinedCode && !g.isOptionalPaper)
-            .map(g => ({ g, b: builds[g.id] || null, parts: partsByPg[g.id] || [], secs: (g.sectionKeys || []).map(k => String(k).split('|')).filter(p => String(p[0]).toUpperCase() === myBranch).map(p => ({ cls: p[1], sec: p[2] })) }))
+            .map(g => ({ g, b: builds[g.id] || null, parts: partsByPg[g.id] || [], partsSer: partsSerByPg[g.id] || {}, secs: (g.sectionKeys || []).map(k => String(k).split('|')).filter(p => String(p[0]).toUpperCase() === myBranch).map(p => ({ cls: p[1], sec: p[2] })) }))
             .filter(x => x.secs.length && !x.g.optionalSubject && !x.g.isExtra);   // every normal paper: subject by subject (an optional paper is one whole paper: question paper + key)
         window._mdPartsGroups = partsGroups;
         window._mdPgAll = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded && g.combinedCode && !g.isExtra)
-            .map(g => ({ g, b: builds[g.id] || null, parts: partsByPg[g.id] || [], secs: (g.sectionKeys || []).map(k => String(k).split('|')).filter(p => String(p[0]).toUpperCase() === myBranch).map(p => ({ cls: p[1], sec: p[2] })) }))
+            .map(g => ({ g, b: builds[g.id] || null, parts: partsByPg[g.id] || [], partsSer: partsSerByPg[g.id] || {}, secs: (g.sectionKeys || []).map(k => String(k).split('|')).filter(p => String(p[0]).toUpperCase() === myBranch).map(p => ({ cls: p[1], sec: p[2] })) }))
             .filter(x => x.secs.length);
         // optional papers of this date (this branch): their uploads are listed apart from the normal papers
         const optByCode = {};
@@ -4682,7 +4684,15 @@ function mdUploadsTable(o) {
         if (L === 'A') return mine.length || !ups.length ? `${qpCell(x, mine)}<div class="mt-1.5 pt-1.5 border-t border-slate-100">${keyCell(x, mine)}</div>` : '<span class="text-[11px] font-black text-rose-600">❌ Series A not uploaded</span>';
         if (mine.length) return mine.map(g => `${qpCell({ g: {}, parts: [], b: null }, [g])}<div class="mt-1.5 pt-1.5 border-t border-slate-100">${keyCell(x, [g])}</div>`).join('');
         const inBuild = x.b && (x.b.series || []).some(y => PaperPublish.seriesOf(y.series) === L);
-        return inBuild ? `<span class="text-[10px] font-black text-violet-700 uppercase">📦 Teacher parts joined · publishing…</span>` : `<span class="text-[10px] font-bold text-slate-400 uppercase">— not uploaded<br>uses Series A</span>`;
+        if (inBuild) return `<span class="text-[10px] font-black text-violet-700 uppercase">📦 Teacher parts joined · publishing…</span>`;
+        // teachers' Series L parts uploaded so far (the paper is joined once every subject has its Series L part)
+        const sp = (x.partsSer || {})[L] || [];
+        if (sp.length) {
+            const subs = (x.g.subjects || []).map(su => String(su).toUpperCase().trim()), have = new Set(sp.map(p => String(p.subject || '').toUpperCase().trim()));
+            const missing = subs.filter(su => !have.has(su));
+            return `<span class="inline-block text-[10px] font-black ${missing.length ? 'text-amber-800 bg-amber-50 border-amber-300' : 'text-emerald-800 bg-emerald-50 border-emerald-300'} border rounded px-1.5 py-0.5 uppercase">📦 ${subs.length - missing.length}/${subs.length} parts${missing.length ? ' · missing ' + mdEsc(missing.join(', ')) : ' · joining…'}</span>${mdPartsList(subs, sp, null)}`;
+        }
+        return `<span class="text-[10px] font-bold text-slate-400 uppercase">— not uploaded<br>uses Series A</span>`;
     };
     const state = (x, ups) => {
         if (!ups.length) return (!x.g.optionalSubject && !x.g.isOptionalPaper && x.b && (x.b.status === 'ready' || x.b.status === 'manual')) ? 'ok' : (x.parts.length ? 'parts' : 'miss');
