@@ -7099,12 +7099,11 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
         }
 
         // ============================================================================
-        // FINALISED (PRINTED) MONTHS
-        // The first time a completed month is printed, the exact sheet is saved. From then on
-        // the ledger shows and reprints that saved copy, so a printed + stamped sheet never
-        // changes because of later edits or program changes. Anything that differs today is
-        // listed above it as "amended after finalisation" (with the correction log: who / when).
-        // Admin can replace the saved copy with the current sheet (e.g. after reprinting).
+        // PRINTED MONTHS
+        // Each print of a completed month saves the printed sheet as a reference copy. The ledger
+        // always shows (and prints) the CURRENT sheet, so it adapts to later corrections; anything
+        // that differs from the last printed copy is listed above it on screen only (no-print),
+        // with the correction log (who / when). Admin can peek at the last printed copy.
         // ============================================================================
         window.ledgerFrozen = null;
         function finalisedDocId(monthKey) {
@@ -7162,7 +7161,7 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
                 });
                 if (changes.length) out.push({ label, changes });
             });
-            Object.keys(live).forEach(k => { if (!frozen[k]) out.push({ label: `#${live[k][2]} ${live[k][3]}`, changes: ['added after finalisation'] }); });
+            Object.keys(live).forEach(k => { if (!frozen[k]) out.push({ label: `#${live[k][2]} ${live[k][3]}`, changes: ['added since it was printed'] }); });
             return out;
         }
         async function saveLedgerSnapshot(monthKey, replacing) {
@@ -7181,25 +7180,21 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
             await getCollection("attendance_finalised").doc(finalisedDocId(monthKey)).set(rec);
             return rec;
         }
-        async function applyFinalisedView(monthKey) {
+        async function applyFinalisedView(monthKey, liveHtmlOverride) {
+            const container = document.getElementById('ledger-table-container');
+            const liveHtml = (liveHtmlOverride != null) ? liveHtmlOverride : container.innerHTML;
             window.ledgerFrozen = null;
             window.ledgerLiveHtml = null;
-            const container = document.getElementById('ledger-table-container');
+            window.ledgerShowingLive = true;
             let snap;
             try { snap = await getCollection("attendance_finalised").doc(finalisedDocId(monthKey)).get(); }
-            catch (e) { console.warn("Finalised copy check failed:", e); return; }
-            if (!snap.exists) {
-                if (isMonthCompletedKey(monthKey)) {
-                    container.insertAdjacentHTML('afterbegin', `<div class="no-print mb-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
-                        📄 Not finalised yet. The first print of this month saves this sheet as the printed copy; after that it will not change.</div>`);
-                }
-                return;
-            }
+            catch (e) { console.warn("Printed copy check failed:", e); return; }
+            if (!snap.exists) return;
             const fin = snap.data();
-            const liveHtml = container.innerHTML;
             let frozenHtml;
             try { frozenHtml = await unpackHtml(fin); } catch (e) { console.warn(e); return; }
-            const liveRows = readLedgerRows(container).rows;
+            const liveTmp = document.createElement('div'); liveTmp.innerHTML = liveHtml;
+            const liveRows = readLedgerRows(liveTmp).rows;
             let frozenRows = {}, days = [];
             try { frozenRows = JSON.parse(fin.rows || '{}'); days = JSON.parse(fin.days || '[]'); } catch (e) {}
             const diffs = diffLedgerRows(frozenRows, liveRows, days);
@@ -7213,42 +7208,32 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
                     const log = cs.docs.map(d => d.data())
                         .filter(c => normMatch(c.subject) === normMatch(currentReg.sub) && String(c.date || '').startsWith(`${y}-${m}`) && (c.timestamp || 0) > (fin.finalisedAt || 0))
                         .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-                    if (log.length) logHtml = `<div class="mt-2 pt-2 border-t border-rose-200"><p class="font-black uppercase tracking-widest text-[10px] mb-1">Corrections after finalisation</p>` +
+                    if (log.length) logHtml = `<div class="mt-2 pt-2 border-t border-rose-200"><p class="font-black uppercase tracking-widest text-[10px] mb-1">Corrections since it was printed</p>` +
                         log.map(c => `<div>${c.date.split('-')[2]}: ${nameById[c.studentId] || c.studentId} ${c.oldStatus} → ${c.newStatus} · by ${c.approvedBy ? `${c.author || '?'}, approved by ${c.approvedBy}` : (c.author || '?')} · ${new Date(c.timestamp).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}${c.reason ? ` · "${c.reason}"` : ''}</div>`).join('') + `</div>`;
                 } catch (e) { console.warn("Corrections log:", e); }
             }
 
             const when = new Date(fin.finalisedAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
             const amendHtml = diffs.length ? `<div class="mt-2 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-bold">
-                    <p class="font-black uppercase tracking-widest text-[10px] mb-1">⚠️ Amended after finalisation — ${diffs.length} student(s) differ from the printed copy</p>
+                    <p class="font-black uppercase tracking-widest text-[10px] mb-1">✏️ Changed since it was printed — ${diffs.length} student(s) differ from the printed copy</p>
                     ${diffs.map(d => `<div>${d.label}: ${d.changes.join(' · ')}</div>`).join('')}${logHtml}</div>`
                 : `<p class="mt-1 text-emerald-700">✅ No changes since it was printed.</p>`;
             const adminBtns = isAdmin ? `<div class="flex gap-2 mt-2 flex-wrap">
-                    <button onclick="toggleLedgerLive()" id="btn-ledger-live" class="bg-slate-700 hover:bg-slate-800 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">👁 Show current sheet</button>
-                    ${diffs.length ? `<button onclick="replaceFinalisedCopy()" class="bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">♻️ Replace printed copy with current</button>` : ''}
+                    <button onclick="toggleLedgerLive()" id="btn-ledger-live" class="bg-slate-700 hover:bg-slate-800 text-white px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-widest">🖨️ Show last printed copy</button>
                 </div>` : '';
             window.ledgerFrozen = { monthKey, html: frozenHtml, fin };
             window.ledgerLiveHtml = liveHtml;
-            window.ledgerShowingLive = false;
+            window.ledgerShowingLive = true;
             container.innerHTML = `<div id="ledger-fin-banner" class="no-print mb-3 p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-[11px] font-bold">
-                    <p>🔒 Finalised (printed) on ${when} by ${fin.finalisedBy || '?'} — showing the printed copy. Printing again gives the same sheet.</p>
-                    ${amendHtml}${adminBtns}</div><div id="ledger-sheet-holder">${frozenHtml}</div>`;
+                    <p>🖨️ Last printed on ${when} by ${fin.finalisedBy || '?'} — showing the current sheet. Changes are listed here only, not on the print.</p>
+                    ${amendHtml}${adminBtns}</div><div id="ledger-sheet-holder">${liveHtml}</div>`;
         }
         function toggleLedgerLive() {
             if (!window.ledgerFrozen) return;
             window.ledgerShowingLive = !window.ledgerShowingLive;
             document.getElementById('ledger-sheet-holder').innerHTML = window.ledgerShowingLive ? window.ledgerLiveHtml : window.ledgerFrozen.html;
             const b = document.getElementById('btn-ledger-live');
-            if (b) b.textContent = window.ledgerShowingLive ? '🔒 Show printed copy' : '👁 Show current sheet';
-        }
-        async function replaceFinalisedCopy() {
-            if (!isAdmin || !window.ledgerFrozen) return;
-            if (!confirm("Replace the saved printed copy with the CURRENT sheet?\n\nDo this only if you are reprinting this month and replacing the stamped sheets.")) return;
-            try {
-                await saveLedgerSnapshot(window.ledgerFrozen.monthKey, true);
-                alert("✅ Printed copy replaced. Print it now and replace the sheets in the register.");
-                loadLedger();
-            } catch (e) { alert("Could not replace: " + e.message); }
+            if (b) b.textContent = window.ledgerShowingLive ? '🖨️ Show last printed copy' : '👁 Show current sheet';
         }
 async function listenForMissingAttendance() {
             if (!isAdmin) return;
@@ -8532,14 +8517,8 @@ async function tdSendCorrection(id, btn) {
 async function printLedgerPDF() {
             if (!currentReg) return;
             const monthVal = document.getElementById('ledger-month').value; 
-            if (window.ledgerFrozen && window.ledgerFrozen.monthKey === monthVal) {
-                // Finalised month: always print the saved printed copy
-                if (window.ledgerShowingLive) toggleLedgerLive();
-                document.body.classList.add('allow-print');
-                window.print();
-                setTimeout(() => document.body.classList.remove('allow-print'), 1000);
-                return;
-            }
+            // Always print the CURRENT sheet (never the old printed copy)
+            if (window.ledgerFrozen && !window.ledgerShowingLive) toggleLedgerLive();
             const [y, m] = monthVal.split('_');
             const daysInMonth = new Date(y, m, 0).getDate();
             await ensureTimetableHistory(`${y}-${m}-01`);      // that month's own timetable (overrides, master then)
@@ -8611,14 +8590,12 @@ async function printLedgerPDF() {
             }
 
             if (isMonthCompletedKey(monthVal)) {
-                // First print of a completed month: save this exact sheet as the printed copy
-                if (!confirm("This is the first print of a completed month.\n\nThis sheet will be saved as the PRINTED COPY and will not change later (later corrections are shown separately).\n\nContinue?")) return;
-                try {
-                    const banner = document.querySelector('#ledger-table-container > .no-print');
-                    if (banner) banner.remove();
-                    await saveLedgerSnapshot(monthVal, false);
-                } catch (e) { return alert("Could not save the printed copy, so printing was stopped: " + e.message); }
-                await applyFinalisedView(monthVal);
+                // Completed month: remember this sheet as the last printed copy, so later
+                // changes can be listed on screen (never on the print itself)
+                const liveHtml = (window.ledgerLiveHtml != null) ? window.ledgerLiveHtml : document.getElementById('ledger-table-container').innerHTML;
+                try { await saveLedgerSnapshot(monthVal, !!window.ledgerFrozen); }
+                catch (e) { console.warn("Could not save the printed copy:", e); }
+                await applyFinalisedView(monthVal, liveHtml);
             }
             document.body.classList.add('allow-print');
             window.print();
