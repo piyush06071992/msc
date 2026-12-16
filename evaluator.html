@@ -874,7 +874,6 @@
                         <span>📊</span> Download Excel
                     </button>
                     <button onclick="document.getElementById('comprehensive-student-modal').classList.replace('flex', 'hidden')" class="w-8 h-8 bg-white/10 hover:bg-rose-500 rounded-full font-black text-lg transition-colors flex items-center justify-center border border-white/20">✕</button>
-                </div>
             </div>
             
             <div class="p-4 bg-slate-50 flex-1 overflow-hidden flex flex-col space-y-4" id="comp-student-body">
@@ -1178,6 +1177,7 @@ window.onload = async () => {
         let reportCardSubjectDates = {}; // NEW: Stores exam dates mapped to subjects
         let reportCardSubjectTypes = {}; // NEW: Stores exam types mapped to subjects
         let subjectMaxMarks = {}; // NEW: Stores global max marks per subject
+        let rcEntryInfo = {};     // 📋 who saved each column's marks: { 'SUB|date': [{ by, at, sec, n, old }] }
         let activeIndividualStudent = null;
 
        let globalRcDateMap = {};
@@ -1515,6 +1515,36 @@ let globalSubjectsSet = new Set();
                     });
                 });
 
+                // 📋 who saved each subject's marks: the save record (exam_answer_keys marksEntry); saves made before the
+                // record existed: the students with marks, the latest save time (~) and the timetable teacher (or OMR checking)
+                try {
+                    await evEnsureTimetable();
+                    const tMs = (v) => !v ? 0 : typeof v === 'number' ? v : (v.toMillis ? v.toMillis() : (v.seconds ? v.seconds * 1000 : 0));
+                    validGroupIds.forEach(gid => {
+                        const g = groupMetaMap[gid]; if (!g) return;
+                        const recs = Object.values((keysCache[gid] || {}).marksEntry || {}).filter(e => e && !e.draft);
+                        const subsOf = allSubmissions.filter(x => x.groupId === gid && studentsMap[String(x.rollNo || '').toUpperCase()]);
+                        (g.__cols || (g.subjects || []).map(x => ({ sub: x }))).forEach((c, i) => {
+                            const raw = rcU((g.subjects || [])[i] || c.sub);
+                            const ck = `${rcU(c.sub)}|${g.date}`;
+                            const list = rcEntryInfo[ck] || (rcEntryInfo[ck] = []);
+                            const mineRecs = recs.filter(e => rcU(e.sub) === raw);
+                            mineRecs.forEach(e => list.push({ by: e.by || '', at: tMs(e.at), sec: e.sec || '', n: e.n || 0 }));
+                            const doneSecs = new Set(mineRecs.map(e => rcU(e.sec)));
+                            const bySec = {};
+                            subsOf.forEach(x => {
+                                const st = studentsMap[String(x.rollNo).toUpperCase()], sec = rcU(st.section);
+                                if (doneSecs.has(sec)) return;
+                                const direct = x.isDirectImport === true;
+                                if (direct ? !Object.keys(x.directScores || {}).some(k => rcU(k) === raw) : !(x.answers || x.scores || x.subjectScores)) return;
+                                const b = bySec[sec] || (bySec[sec] = { n: 0, at: 0, omr: !direct });
+                                b.n++; b.at = Math.max(b.at, tMs(x.updatedAt) || tMs(x.timestamp) || tMs(x.createdAt));
+                            });
+                            Object.entries(bySec).forEach(([sec, b]) => list.push({ by: b.omr ? 'OMR checking' : evTtTeacher(cls, sec, raw), at: b.at, sec, n: b.n, old: !b.omr }));
+                        });
+                    });
+                } catch (e) { console.warn('Marks entry record not read for report cards', e); }
+
                 // --- FETCH ATTENDANCE TO IDENTIFY ABSENTEES IN REPORT CARD ---
                 let attRecordsMap = {};
                 try {
@@ -1717,7 +1747,7 @@ if (examTotalMax > 0) {
 
                 return { studentsMap, globalSubjectsSet };
                 };
-                reportCardSubjectDates = {}; reportCardSubjectTypes = {};
+                reportCardSubjectDates = {}; reportCardSubjectTypes = {}; rcEntryInfo = {};
                 const studentsMap = {}, globalSubjectsSet = new Set();
                 let anyExam = false;
                 for (const center of centers) for (const cls of clsList) {
@@ -1857,6 +1887,7 @@ reportCardSubjects = Array.from(globalSubjectsSet).sort((a,b) => {
                             </div>
                             <div class="text-[8px] text-slate-500 font-bold mb-0.5">${dateStr}</div>
                             <div class="text-[9px] text-slate-400 font-bold mt-1">Max: ${subMax}</div>
+                            ${rcEntryHtml(compositeKey)}
                             ${adminBulkAction}
                         </th>
                     `;
@@ -4079,6 +4110,24 @@ function evMainWritten(pgAll, cls, sec) {
 // New saves keep exam_answer_keys/{group}.marksEntry[SUB__SEC] = { by, at, firstAt, n, absent, total, draft, src }.
 // Older saves have no record: the students with marks are counted, the time is the latest save of those students (~)
 // and the teacher is the one in the timetable.
+// timetable teacher of a class + section + subject ('' when none)
+function evTtTeacher(cls, sec, sub) {
+    const sm = (v) => String(v || '').split('(')[0].replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const t = (globalTimetable || []).find(t => sm(t.className) === sm(cls) && sm(t.section || t.sectionName) === sm(sec) && sm(t.subject || t.title) === sm(sub));
+    return t ? (t.teacherName || t.teacher || '') : '';
+}
+// report card column: "✅ saved by … · when" per section (~ = saved before the record existed: latest save, timetable teacher)
+function rcEntryHtml(ck) {
+    const list = rcEntryInfo[ck] || [];
+    const when = (ms) => ms ? new Date(ms).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    if (!list.length) return `<div class="text-[8px] font-black text-amber-600 mt-1 normal-case">⏳ No marks saved yet</div>`;
+    const multi = new Set(list.map(e => String(e.sec).toUpperCase())).size > 1;
+    return list.sort((a, b) => String(a.sec).localeCompare(String(b.sec))).map(e => {
+        const who = e.by ? evEsc(e.by) + (e.old ? ' <span class="text-slate-400">(timetable)</span>' : '') : '—';
+        const full = `${multi ? e.sec + ': ' : ''}${e.by || '—'} · ${e.old ? '~' : ''}${when(e.at)} · ${e.n} students`;
+        return `<div title="${evEsc(full)}" class="text-[8px] font-bold ${e.old ? 'text-slate-500' : 'text-emerald-700'} mt-1 normal-case max-w-[170px] mx-auto truncate">✅ ${multi ? evEsc(e.sec) + ': ' : ''}${who}<br>${e.old ? '~ ' : ''}${when(e.at)} · ${e.n} students</div>`;
+    }).join('');
+}
 function evMarksKey(sub, sec) { return (String(sub || '').toUpperCase() + '__' + String(sec || '').toUpperCase()).replace(/[^A-Z0-9_]/g, '_'); }
 async function evMarksStatusOpen(dateArg) {
     let m = document.getElementById('ms-modal');
