@@ -369,14 +369,14 @@ async function donorPart(fs, date, groupKey, subject, pg) {
 // papers (another subject clubbed a section differently, so the sections end up in two papers). The teacher uploads
 // once; every other live paper with the same code uses that upload (a copy that follows it: new version, delete).
 const codeOf = (pg, subject) => String((((pg && pg.subExams) || {})[up(subject)] || {}).shortCode || "").trim();
-async function sharedDonor(fs, date, groupKey, subject, pg) {
-    const code = codeOf(pg, subject);
+async function sharedDonor(fs, date, groupKey, subject, pg, series) {
+    const code = codeOf(pg, subject), L = seriesOf(series);
     if (!code) return null;
     const snap = await fs.collection("paper_parts").where("date", "==", date).where("subject", "==", up(subject)).get();
     let best = null;
     for (const d of snap.docs) {
         const x = d.data();
-        if (!x.storagePath || x.copiedFrom || x.groupKey === groupKey || seriesOf(x.series) !== "A") continue;      // only a teacher's own upload is a source
+        if (!x.storagePath || x.copiedFrom || x.groupKey === groupKey || seriesOf(x.series) !== L) continue;      // only a teacher's own upload (of the same series) is a source
         const og = await fs.collection("admin_paper_groups").doc(pgIdOf(date, x.groupKey)).get();
         if (!og.exists || og.data().superseded || codeOf(og.data(), subject) !== code) continue;
         if (!best || (x.uploadedAt || 0) > (best.uploadedAt || 0)) best = { id: d.id, ...x };
@@ -473,6 +473,29 @@ async function buildGroup(admin, date, groupKey) {
             copiedFrom: did, copiedAt: Date.now(), unlockedUntil: 0, deletedAt: 0 };
         await fs.collection("paper_parts").doc(cid).set(copy);
         parts[sub] = { id: cid, ...copy };
+    }
+    // the same for Series B / C / D: the HOD paper's series upload in another live paper is copied here too
+    // (only for a subject this paper has a Series A part of; a teacher's own series upload here always wins)
+    for (const L of ["B", "C", "D"]) {
+        for (const sub of order) {
+            const own = (serParts[L] || {})[sub];
+            if (own && !own.copiedFrom) continue;
+            const d = parts[sub] ? await sharedDonor(fs, date, groupKey, sub, pg, L) : null;
+            const cid = partIdOf(date, groupKey, sub) + "__S" + L;
+            if (!d) {
+                if (own) {                                          // its source was deleted: this series uses Series A again
+                    await fs.collection("paper_parts").doc(cid).set({ storagePath: "", url: "", answers: {}, count: 0, copiedAt: Date.now(), deletedAt: Date.now() }, { merge: true });
+                    delete serParts[L][sub];
+                }
+                continue;
+            }
+            if (own && own.copiedFrom === d.id && own.storagePath === d.storagePath && (own.version || 0) === (d.version || 0) && (own.keyEditedAt || 0) === (d.keyEditedAt || 0)) continue;   // up to date
+            const { id: did, history, ...rest } = d;
+            const copy = { ...rest, groupKey, paperGroupId: pgId, combinedCode: pg.combinedCode, className: pg.className || rest.className || "", subjects: pg.subjects || rest.subjects || [],
+                copiedFrom: did, copiedAt: Date.now(), unlockedUntil: 0, deletedAt: 0 };
+            await fs.collection("paper_parts").doc(cid).set(copy);
+            (serParts[L] = serParts[L] || {})[sub] = { id: cid, ...copy };
+        }
     }
     if (!hasOwn()) return drop();                       // no part uploaded here or in a shared paper: nothing to join
     // question numbers: each part keeps the numbers the teacher gave it
