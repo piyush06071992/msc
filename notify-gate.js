@@ -178,7 +178,7 @@
                 const say = (m) => { err.textContent = m; err.style.display = "block"; };
                 const done = async () => {
                     try { const t = await getToken(); close(); resolve({ ok: true, token: t, platform }); }
-                    catch (e) { say(e.message || String(e)); }
+                    catch (e) { tokenFailed(el, e, say, resolve); }
                 };
                 el.querySelectorAll("[data-a]").forEach((b) => b.onclick = async () => {
                     const a = b.dataset.a;
@@ -205,6 +205,23 @@
             };
             draw(st);
         });
+    }
+
+    // notifications are allowed, but the phone could not get its alert address (no internet, Wi-Fi blocking Google's
+    // notification service, Google Play services old / off, phone without Google services, wrong date and time):
+    // say why in plain words and never lock the person out. Tried again on the next open.
+    function tokenFailed(el, e, say, resolve) {
+        const raw = String((e && e.message) || e || "");
+        const svc = /SERVICE_NOT_AVAILABLE|AUTHENTICATION_FAILED|MISSING_INSTANCEID_SERVICE|TOO_MANY_REGISTRATIONS|TIMEOUT|INTERNAL_SERVER_ERROR|IOException|did not register/i.test(raw);
+        say(svc ? "This phone could not reach Google's notification service right now. Check: internet / mobile data is on (some Wi-Fi blocks it), Google Play services is updated, phone date & time is set to automatic." : raw);
+        const go = el.querySelector("[data-a=allow], [data-a=check]");
+        if (go) { go.disabled = false; go.textContent = "🔄 Try again"; }
+        if (!el.querySelector("[data-a=later]")) {
+            const b = document.createElement("button");
+            b.className = "btn alt"; b.dataset.a = "later"; b.textContent = "Continue for now (try again later)";
+            b.onclick = () => { close(); resolve({ ok: false, warning: "token", error: raw }); };
+            el.querySelector(".err").after(b);
+        }
     }
 
     // ---------- Android app: battery saver must not hold back alerts ----------
