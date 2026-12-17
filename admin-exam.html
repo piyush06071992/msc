@@ -3575,7 +3575,7 @@ async function rescheduleExamDate(oldDate) {
             document.getElementById('master-upload-series').value = "SERIES A";
             document.getElementById('master-qp-file').value = "";
             document.getElementById('master-omr-file').value = "";
-            window._mdItems = []; window._mdOpt = []; window._mdMode = 'normal';
+            window._mdItems = []; window._mdOpt = []; window._mdMode = 'normal'; window._mdAllFiles = {};
             // print layout: the one this user picked last time (a paper card's own earlier upload wins, see mdRender)
             try { const L = localStorage.getItem('mdLayout'); if (L) document.getElementById('master-upload-layout').value = L; } catch (e) { }
             mdSetMode('normal');
@@ -3633,10 +3633,13 @@ function mdSetMode(mode) {
 }
 
 // a paper staged with an Exam Pattern: the section order the chosen series' PDF must follow (Exam Patterns → Series layouts)
-function mdPatternNote(g) {
-    if (!g || !window.MinervaPatternKey || !window.MinervaPatterns) return '';
+function mdPatternOf(g) {
+    if (!g || !window.MinervaPatternKey || !window.MinervaPatterns) return null;
     const t = String(g.examType || '').replace(/["'<>\\]/g, '').trim().toUpperCase();
-    const p = (window._axExamPatterns || []).find(x => String(x.name).replace(/["'<>\\]/g, '').trim().toUpperCase() === t || (x.code && String(x.code).toUpperCase() === t));
+    return (window._axExamPatterns || []).find(x => String(x.name).replace(/["'<>\\]/g, '').trim().toUpperCase() === t || (x.code && String(x.code).toUpperCase() === t)) || null;
+}
+function mdPatternNote(g) {
+    const p = mdPatternOf(g);
     if (!p) return '';
     const L = PaperPublish.seriesOf(document.getElementById('master-upload-series').value), n = MinervaPatterns.seriesCount(p);
     if (L !== 'A' && n < 2) return `<div class="col-span-full p-3 rounded-xl border-2 border-amber-300 bg-amber-50 text-[11px] font-bold text-amber-900">📐 ${mdEsc(p.name)} has only Series A (Exam Patterns → Series layouts).</div>`;
@@ -3648,6 +3651,84 @@ function mdPatternNote(g) {
         <div class="text-[11px] font-black text-indigo-900 uppercase">📐 ${mdEsc(p.name)} · Series ${L}: the PDF must have its sections in this order</div>
         <div class="text-[10px] font-bold text-slate-500 mb-1.5">The OMR sheet and the answer key of Series ${L} follow it. Change the series above to see another one. After uploading: 🔑 Answer Key → 📐 pattern key form (form or Excel template).</div>
         <div class="grid sm:grid-cols-2 gap-x-6 gap-y-0.5 text-[11px] font-bold text-slate-700">${html}</div></div>`;
+}
+
+// 📚 every series of the picked paper card in one go: one PDF per series, its file name shown (kept across re-renders)
+function mdAllKey(g) { return (document.getElementById('master-upload-date').value || '') + '|' + (g ? g.id : ''); }
+function mdAllFilesOf(g) { window._mdAllFiles = window._mdAllFiles || {}; const k = mdAllKey(g); return (window._mdAllFiles[k] = window._mdAllFiles[k] || {}); }
+function mdAllLetters(g) {
+    const p = mdPatternOf(g); let n = 4;
+    if (p) { try { n = Math.max(1, Math.min(4, MinervaPatterns.seriesCount(p) || 1)); } catch (e) { } }
+    return 'ABCD'.slice(0, n).split('');
+}
+function mdAllPick(L, input) {
+    const g = (window._mdGroups || []).find(x => x.id === window._mdPick); if (!g) return;
+    const files = mdAllFilesOf(g), f = input && input.files && input.files[0];
+    if (f && !/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') { alert('Choose a PDF file.'); return; }
+    if (f) files[L] = f; else delete files[L];
+    mdRender();
+}
+function mdAllBox(g) {
+    if (!g) return '';
+    const files = mdAllFilesOf(g), done = (window._mdDone || {})[g.id] || {}, letters = mdAllLetters(g), p = mdPatternOf(g);
+    const kb = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+    const seen = {};
+    const rows = letters.map(L => {
+        const f = files[L], dn = done[L];
+        const sig = f ? f.name + '|' + f.size : '', twin = sig && seen[sig]; if (sig && !twin) seen[sig] = L;
+        let order = '';
+        if (p) { try { order = MinervaPatternKey.orderHtml(p, L, MinervaPatterns.isOpen(p) ? (g.subjects || []).map(x => String(x).toUpperCase()) : null); } catch (e) { order = ''; } }
+        return `<div class="py-2 border-b border-emerald-200 last:border-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[11px] font-black text-emerald-900 uppercase w-16 shrink-0">Series ${L}</span>
+                <label class="cursor-pointer bg-white hover:bg-emerald-100 border border-emerald-400 text-emerald-800 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase shrink-0">📎 ${f ? 'Change' : 'Choose PDF'}<input type="file" accept="application/pdf" class="hidden md-all-file" data-series="${L}" onchange="mdAllPick('${L}', this)"></label>
+                <span class="text-[11px] font-bold break-all ${f ? 'text-slate-800' : 'text-slate-400'}">${f ? '📄 ' + mdEsc(f.name) + ' <span class="text-slate-400">· ' + kb(f.size) + '</span>' : 'no file · skipped'}</span>
+                ${f ? `<button type="button" onclick="mdAllPick('${L}', null)" class="text-[10px] font-black text-rose-600 hover:underline">✕ remove</button>` : ''}
+            </div>
+            ${twin ? `<div class="text-[10px] font-black text-rose-700 mt-1">⚠️ Same file as Series ${twin}: each series needs its own PDF</div>` : ''}
+            ${dn ? `<div class="text-[10px] font-black mt-1 ${dn === 'parts' ? 'text-rose-700' : 'text-amber-700'}">${dn === 'parts' ? '⚠️ joined from teacher parts now: a file here replaces it' : '✅ already uploaded: a file here replaces it'}</div>` : ''}
+            ${order ? `<details class="mt-1"><summary class="text-[10px] font-black text-indigo-700 cursor-pointer">📐 Section order of Series ${L}</summary><div class="grid sm:grid-cols-2 gap-x-6 gap-y-0.5 text-[11px] font-bold text-slate-700 mt-1">${order}</div></details>` : ''}
+        </div>`;
+    }).join('');
+    const n = letters.filter(L => files[L]).length;
+    return `<div class="col-span-full p-3 rounded-xl border-2 border-emerald-400 bg-emerald-50">
+        <div class="text-[11px] font-black text-emerald-900 uppercase">📚 Upload all series at once · ${mdEsc(g.combinedCode || '')}</div>
+        <div class="text-[10px] font-bold text-slate-500 mb-1">Choose one PDF for each series. A series left empty is skipped. Uses the print layout above.${p ? ` ${mdEsc(p.name)} has Series ${letters.join(', ')}.` : ''}</div>
+        ${rows}
+        <button type="button" id="md-all-btn" onclick="saveMasterAllSeries()" ${n ? '' : 'disabled'} class="mt-2 w-full py-2.5 rounded-xl font-black uppercase text-[11px] tracking-widest ${n ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-slate-200 text-slate-400 cursor-not-allowed'}">☁️ Upload ${n ? n + ' series' : 'all series'} to this paper</button>
+    </div>`;
+}
+async function saveMasterAllSeries() {
+    const date = document.getElementById('master-upload-date').value;
+    const g = (window._mdGroups || []).find(x => x.id === window._mdPick);
+    if (!date || !g || window._mdMode === 'optional') return alert('Pick the paper card first.');
+    const files = mdAllFilesOf(g), done = (window._mdDone || {})[g.id] || {};
+    let list = mdAllLetters(g).filter(L => files[L]);
+    if (!list.length) return alert('Choose at least one series PDF.');
+    const sigs = list.map(L => files[L].name + '|' + files[L].size);
+    if (new Set(sigs).size < sigs.length && !confirm('⚠️ The same PDF is chosen for two series. Each series should have its own PDF.\n\nUpload anyway?')) return;
+    const secs = mdAllSecs(g);
+    if (!confirm(`Upload these PDFs to the paper ${g.combinedCode}?\n\n📄 ${(g.subjects || []).join(' + ')}\n${mdSecLabel(secs)}\n\n` + list.map(L => `Series ${L}: ${files[L].name}${done[L] ? '  (replaces the one there now)' : ''}`).join('\n'))) return;
+    const ok = [];
+    for (const L of list) if (await axSeriesLockOk(date, 'SERIES ' + L)) ok.push(L);
+    list = ok; if (!list.length) return;
+    const btn = document.getElementById('md-all-btn'), main = document.getElementById('btn-save-master-upload');
+    if (main) main.disabled = true;
+    const lines = [];
+    let bad = 0;
+    try {
+        for (let i = 0; i < list.length; i++) {
+            const L = list[i], f = files[L];
+            const b = document.getElementById('md-all-btn') || btn;
+            if (b) { b.disabled = true; b.innerHTML = `⏳ Uploading Series ${L} (${i + 1} of ${list.length})…`; }
+            let r;
+            try { r = await saveMasterPdfUpload({ series: L, qpFile: f, quiet: true, lockChecked: true }); } catch (e) { r = { ok: false, error: e.message }; }
+            if (r && r.ok) { delete files[L]; lines.push(`✅ Series ${L}: ${f.name}${r.extra ? r.extra.replace(/\n+/g, ' ') : ''}`); }
+            else { bad++; lines.push(`❌ Series ${L}: ${f.name} · ${(r && r.error) || 'not uploaded'}`); }
+        }
+    } finally { if (main) main.disabled = false; }
+    alert((bad ? `⚠️ ${list.length - bad} of ${list.length} series uploaded. Press upload again for the failed one(s).` : `✅ All ${list.length} series uploaded to ${g.combinedCode}.`) + '\n\n' + lines.join('\n'));
+    if (bad) { await onMasterUploadDateChange(); window._mdShowDone = true; mdRender(); } else closeMasterUploadModal();
 }
 
 // how many papers are hidden because their PDF of this series is in (and a switch to show them)
@@ -3682,8 +3763,10 @@ function mdRender() {
     // a paper that already has this series' PDF is hidden (📤 show them to replace one on purpose)
     const serL = PaperPublish.seriesOf(document.getElementById('master-upload-series').value);
     const doneOf = (g) => ((window._mdDone || {})[g.id] || {})[serL] || '';
-    const allGroups = window._mdGroups || [], doneN = allGroups.filter(doneOf).length;
-    const groups = window._mdShowDone ? allGroups : allGroups.filter(g => !doneOf(g));
+    // a paper with an Exam Pattern of 2+ series stays until all its series are in (📚 upload all series at once)
+    const hideOf = (g) => { if (!doneOf(g)) return false; const Ls = mdAllLetters(g), d = (window._mdDone || {})[g.id] || {}; return !mdPatternOf(g) || Ls.length < 2 || Ls.every(L => d[L]); };
+    const allGroups = window._mdGroups || [], doneN = allGroups.filter(hideOf).length;
+    const groups = window._mdShowDone ? allGroups : allGroups.filter(g => !hideOf(g));
     if (window._mdPick !== '__manual' && !groups.some(g => g.id === window._mdPick)) window._mdPick = groups.length ? groups[0].id : '__manual';
     const manual = window._mdPick === '__manual' || !groups.length;
     document.getElementById('md-select-btns').style.display = manual ? '' : 'none';
@@ -3709,7 +3792,7 @@ function mdRender() {
                 <input type="radio" name="md-grp" value="__manual" class="mt-0.5 w-4 h-4 accent-slate-700" ${manual ? 'checked' : ''} onchange="window._mdPick=this.value;mdRender()">
                 <span class="flex flex-col gap-0.5"><span class="text-[11px] font-black text-slate-800 uppercase">✋ Choose sections myself</span>
                 <span class="text-[10px] font-bold text-slate-500">Tick classes, sections and subjects one by one</span></span></label>`;
-        if (!manual) { container.innerHTML = cards + mdDoneLine(doneN, serL) + mdPatternNote(groups.find(g => g.id === window._mdPick)); return; }
+        if (!manual) { const pk = groups.find(g => g.id === window._mdPick); container.innerHTML = cards + mdDoneLine(doneN, serL) + mdAllBox(pk) + mdPatternNote(pk); return; }
     }
     if (!groups.length && doneN) cards = `<div class="col-span-full text-[11px] font-black text-emerald-700 uppercase">✅ Every paper of this date has its Series ${serL} PDF</div>`;
     cards += mdDoneLine(doneN, serL);
@@ -3783,16 +3866,18 @@ function mdRender() {
     }
 }
 
-async function saveMasterPdfUpload() {
+// opts (📚 all series at once): { series: 'B', qpFile, quiet: true, lockChecked: true } → no confirm / alert, returns { ok, extra | error }
+async function saveMasterPdfUpload(opts) {
     const date = document.getElementById('master-upload-date').value;
     const layout = document.getElementById('master-upload-layout').value;
     try { localStorage.setItem('mdLayout', layout); } catch (e) { }
-    const series = "SERIES " + PaperPublish.seriesOf(document.getElementById('master-upload-series').value);
-    const qpFile = document.getElementById('master-qp-file').files[0];
-    const omrFile = document.getElementById('master-omr-file').files[0];
-    if (qpFile && !(await axSeriesLockOk(date, series))) return;
+    const series = "SERIES " + PaperPublish.seriesOf(opts ? opts.series : document.getElementById('master-upload-series').value);
+    const qpFile = opts ? opts.qpFile : document.getElementById('master-qp-file').files[0];
+    const omrFile = opts ? null : document.getElementById('master-omr-file').files[0];
+    if (qpFile && !(opts && opts.lockChecked) && !(await axSeriesLockOk(date, series))) return;
     
     const grpPaper = window._mdMode !== 'optional' && window._mdPick !== '__manual' ? (window._mdGroups || []).find(g => g.id === window._mdPick) : null;
+    if (opts && (!grpPaper || !qpFile || !date)) return { ok: false, error: 'no paper card, file or date' };
     const sectionCards = window._mdMode === 'optional' || grpPaper ? [] : document.querySelectorAll('.master-section-card');
     let batchPayloads = [];
     let optPaper = null;
@@ -3804,7 +3889,7 @@ async function saveMasterPdfUpload() {
             const subs = gs.filter(sb => own.includes(sb));
             batchPayloads.push({ branch: x.branch, cls: x.cls, sec: x.sec, subjects: subs.length ? subs : gs });
         });
-        if (!confirm(`Upload this PDF as the paper ${grpPaper.combinedCode}?\n\n📄 ${(grpPaper.subjects || []).join(' + ')}\n${mdSecLabel(batchPayloads)}`)) return;
+        if (!(opts && opts.quiet) && !confirm(`Upload this PDF as the paper ${grpPaper.combinedCode}?\n\n📄 ${(grpPaper.subjects || []).join(' + ')}\n${mdSecLabel(batchPayloads)}`)) return;
     }
     if (window._mdMode === 'optional') {
         const r = document.querySelector('.md-opt-radio:checked');
@@ -3932,10 +4017,12 @@ async function saveMasterPdfUpload() {
             sections: batchPayloads.map(t => ({ className: t.cls, section: t.sec, branch: t.branch || mdU(activeCenter) })), subjects: [...new Set(batchPayloads.flatMap(t => t.subjects))], replaced });
         const fmtR = (r) => `• ${r.fileName || 'paper'} by ${r.by || 'unknown'}${r.at ? ' (' + new Date(r.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ')' : ''}`;
         const extra = (replaced.length ? "\n\nIt replaces:\n" + replaced.map(fmtR).join("\n") + "\n(only the newest paper is printed)" : retiredN ? "\nIt replaces the paper uploaded before for these subjects (only the newest paper is printed)." : "") + (keyCopied ? "\nThe saved answer key is linked to this paper — no need to enter it again." : "");
+        if (opts) return { ok: true, extra };
         alert((optPaper ? "✅ Optional paper uploaded. Only its listed students get it in room printing." : "✅ Normal paper uploaded to all checked subjects and sections!") + extra);
         closeMasterUploadModal();
     } catch (e) {
         console.error(e);
+        if (opts) return { ok: false, error: e.message };
         alert("Upload failed: " + e.message);
     } finally {
       btn.innerHTML = orig;
