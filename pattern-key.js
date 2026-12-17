@@ -126,8 +126,8 @@
             <div class="p-3 border-t border-slate-100">
               <div id="pk-msg" class="text-[11px] font-bold mb-2 max-h-28 overflow-y-auto"></div>
               <div class="flex flex-wrap gap-2 items-center">
-                ${S.ro ? '' : `<button type="button" id="pk-xl" class="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-black uppercase" title="An Excel file of this series with a dropdown for every answer: fill it, then upload it here">📥 Excel template</button>
-                <label class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase cursor-pointer">📤 Upload filled Excel<input type="file" id="pk-xlin" accept=".xlsx" class="hidden"></label>`}
+                ${S.ro ? '' : `<button type="button" id="pk-xl" class="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-black uppercase" title="An Excel file of this series with a dropdown for every answer: fill it, then upload it here. 📤 Upload Excel also reads a plain key: Q number in column A, answer in column B, one sheet per series">📥 Excel template</button>
+                <label class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase cursor-pointer">📤 Upload Excel<input type="file" id="pk-xlin" accept=".xlsx" class="hidden"></label>`}
                 <span class="flex-1"></span>
                 <button type="button" id="pk-prev"class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR sheet (Series ${S.series})</button>
                 <button type="button" id="pk-prevk" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR filled with this key</button>
@@ -360,7 +360,8 @@
         if (typeof XLSX === 'undefined') throw new Error('the Excel reader is not loaded');
         const wb = XLSX.read(new Uint8Array(await file.arrayBuffer()), { type: 'array' });
         let meta = null; try { meta = JSON.parse(String((wb.Sheets._meta && wb.Sheets._meta.A1 && wb.Sheets._meta.A1.v) || '')); } catch (e) { }
-        if (!meta || meta.pattern !== S.pattern.id) return alert('This is not the answer key template of this pattern. Download the template here (📥 Excel template), fill it and upload that file.');
+        if (!meta) return readPlain(wb);
+        if (meta.pattern !== S.pattern.id) return alert('This is not the answer key template of this pattern. Download the template here (📥 Excel template), fill it and upload that file.');
         if (meta.series !== S.series) return alert(`This file is for Series ${meta.series}, but this upload is Series ${S.series}. Open the Series ${meta.series} upload's answer key, or download the Series ${S.series} template.`);
         if (meta.sig !== layoutSig()) return alert('The pattern (sections / question types / series order) was changed after this template was made. Download the template again and copy the answers into it.');
         const ws = wb.Sheets['Answer key']; if (!ws) throw new Error('the sheet "Answer key" is missing');
@@ -371,7 +372,7 @@
             const row = String(r[1] || '').trim().toUpperCase(), raw = r[5];
             const v = typeof raw === 'number' ? String(Math.round(raw * 100) / 100) : String(raw == null ? '' : raw).trim().toUpperCase();
             if (row) { if (v) (mx[q] = mx[q] || {})[row] = [...new Set(v.replace(/[^P-W]/g, '').split(''))].sort().join(''); }
-            else if (v) ans[q] = v;
+            else if (v) ans[q] = letterAns(q, v);
             const b = BK[String(r[6] || '').trim().toUpperCase()]; if (b && !bonus[b].includes(q)) bonus[b].push(q);
         });
         Object.keys(mx).forEach(q => { const m = mx[q]; ans[q] = Object.keys(m).sort().filter(r => m[r]).map(r => r + ':' + m[r]).join(','); if (!ans[q]) delete ans[q]; });
@@ -380,6 +381,42 @@
         S.dirty = true; draw();
         const c = check();
         alert(`📤 ${Object.keys(ans).length} of ${S.plan.total} answers read from the Excel file.\n${c && c.errors.length ? 'Some need fixing: see the red lines at the bottom.' : 'Check them on screen, then press 💾 Save.'}`);
+    }
+
+    // a typed or pasted answer of a lettered question: "b, d" → "BD" (single: one letter); numbers as they are
+    function letterAns(q, v) {
+        const sec = secOf(q); if (!sec) return v;
+        if (sec.type === 'SINGLE' && /^[A-D]$/.test(v.replace(/[^A-Z]/g, ''))) return v.replace(/[^A-Z]/g, '');
+        if (sec.type === 'MULTI' && /^[A-D](\s*[,;/&+ ]?\s*[A-D])*$/.test(v)) return [...new Set(v.replace(/[^A-D]/g, '').split(''))].sort().join('');
+        return v;
+    }
+    // a plain answer-key Excel (not the template): Q number in the first column, the answer in the next one,
+    // one sheet per series ("Set - 1", "Series B" …). Matrix questions need the template.
+    function readPlain(wb) {
+        const idx = S.series.charCodeAt(0) - 64;
+        const keyOf = (n) => { const t = String(n).toUpperCase().replace(/[^A-Z0-9]/g, ' ').trim(), m = t.match(/(?:^|\s)([A-D]|[1-4])$/); return m ? (/\d/.test(m[1]) ? +m[1] : m[1].charCodeAt(0) - 64) : 0; };
+        const readSheet = (name) => {
+            const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: '' }), out = {};
+            rows.forEach(r => { const q = typeof r[0] === 'number' ? r[0] : (/^\s*Q?\s*(\d+)\s*\.?\s*$/i.exec(String(r[0])) || [])[1];
+                const n = +q; if (!(n >= 1 && n === Math.floor(n))) return;
+                const raw = r.slice(1).find(x => x !== '' && x != null); if (raw === undefined) return;
+                out[n] = typeof raw === 'number' ? String(Math.round(raw * 100) / 100) : String(raw).trim().toUpperCase(); });
+            return out;
+        };
+        const sheets = wb.SheetNames.filter(n => !/^_|^LISTS$/i.test(n)).map(n => ({ n, a: readSheet(n) })).filter(x => Object.keys(x.a).length);
+        if (!sheets.length) return alert('No answers found. Put the question number in column A and its answer in column B (one sheet per series), or use 📥 Excel template.');
+        let pick = sheets.length === 1 ? sheets[0] : sheets.find(x => keyOf(x.n) === idx);
+        if (!pick) {
+            const ch = prompt(`This file has ${sheets.length} sheets. Which one is Series ${S.series}?\n\n` + sheets.map((x, i) => `${i + 1}. ${x.n}`).join('\n') + '\n\nType its number:');
+            pick = ch && sheets[(+ch || 0) - 1]; if (!pick) return;
+        } else if (sheets.length > 1 && !confirm(`Series ${S.series}: read the sheet "${pick.n}"?\n\n(Other sheets: ${sheets.filter(x => x !== pick).map(x => x.n).join(', ')})`)) return;
+        if (S.plan.sections.some(x => x.type === 'MATRIX')) return alert('This pattern has matrix-match questions: use 📥 Excel template for it.');
+        const qs = Object.keys(pick.a).map(Number), extra = qs.filter(q => q > S.plan.total);
+        S.answers = {}; qs.filter(q => q <= S.plan.total).forEach(q => { S.answers[q] = letterAns(q, pick.a[q]); });
+        S.dirty = true; draw();
+        const c = check();
+        alert(`📤 ${Object.keys(S.answers).length} of ${S.plan.total} answers read from the sheet "${pick.n}" for Series ${S.series}.` + (extra.length ? `\n⚠️ Q${extra.join(', ')} are beyond the ${S.plan.total} questions of this pattern: left out.` : '')
+            + `\n${c && c.errors.length ? 'Some need fixing: see the red lines at the bottom.' : 'Check them on screen, then press 💾 Save.'}`);
     }
 
     // the section order a series' PDF must follow (Manage Uploads shows it when a pattern paper is uploaded)
@@ -453,5 +490,5 @@
         finally { if (document.getElementById('pk-save')) { b.disabled = false; b.textContent = orig; } }
     }
 
-    g.MinervaPatternKey = { offer, patternOf, orderHtml, _numOk: numOk, _test: { set: (x) => { S = x; }, compute, fittedPlan, fittedSpecs } };
+    g.MinervaPatternKey = { offer, patternOf, orderHtml, _numOk: numOk, _test: { set: (x) => { S = x; }, get: () => S, compute, fittedPlan, fittedSpecs, readPlain } };
 })(window);
