@@ -259,6 +259,9 @@
                 fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
                 fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
             });
+            // a sheet with the student's name: the seat's series is filled in already (data.seriesFill, from the seating plan)
+            const pre = /^[A-D]$/.test(d.seriesFill || '') ? S.bubbles.find(b => b.value === d.seriesFill) : null;
+            if (pre) own.push({ t: 'circle', cx: pre.cx, cy: pre.cy, r: pre.r, fill: INK, stroke: INK, sw: 0.25 });
             if (lay.seriesLabel) {        // a pattern paper whose series have their own layouts: this sheet is for one series only
                 fixed.push({ t: 'text', x: S.x, y: S.y + 10.4, s: 'SHEET FOR SERIES ' + lay.seriesLabel, size: 1.9, bold: true, fill: '#000', maxW: 19 });
                 fixed.push({ t: 'text', x: S.x, y: S.y + 12.6, s: 'fill ' + lay.seriesLabel + ' above', size: 1.7, fill: '#555', maxW: 19 });
