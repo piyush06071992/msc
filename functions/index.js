@@ -1354,7 +1354,7 @@ exports.seriesOnPapers = onDocumentWritten(seriesOpts("question_papers/{id}"), s
 exports.seriesOnPapersDharamshala = onDocumentWritten(seriesOpts("dharamshala_question_papers/{id}"), seriesOnPapers(true));
 exports.seriesOnPaperGroups = onDocumentWritten(seriesOpts("admin_paper_groups/{id}"), seriesOnPapers(undefined));
 // series used per date changed (exam_settings/series_use, e.g. 21 Dec: A–C only): every branch of that date again
-exports.seriesOnUse = onDocumentWritten(seriesOpts("exam_settings/series_use"), async (event) => {
+exports.seriesUseOnWrite = onDocumentWritten(seriesOpts("exam_settings/series_use"), async (event) => {
     const b = (event.data.before.exists && event.data.before.data().dates) || {}, a = (event.data.after.exists && event.data.after.data().dates) || {};
     const dates = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((d) => String(a[d] || "") !== String(b[d] || "") && /^\d{4}-\d{2}-\d{2}$/.test(d));
     for (const d of dates) for (const c of await seriesSeating.centresOf(d)) await seriesSeating.recompute(c, d, "series used changed");
