@@ -35,7 +35,10 @@
     //   { q, type: 'MATRIX', rows, cols }                      rows A B C D … × columns P Q R S T …, any number per row
     const MATRIX_COLS = 'PQRSTUVW', MATRIX_ROWS = 'ABCDEF';
     const isPatternQ = (qq) => !!(qq && (qq.multi || qq.type === 'MATRIX' || (qq.type === 'NUM' && (qq.digits || qq.decimals || qq.neg))));
-    function layoutPattern(questions, nd, nOpt, pitch, G) {
+    // varW (only tried when no sheet with equal columns fits): each column as wide as its own widest question, so a
+    // few wide answers (many digit boxes, a − sign) do not widen every column. Sheets that fit with equal columns are
+    // laid out exactly as before.
+    function layoutPattern(questions, nd, nOpt, pitch, G, varW) {
         const colGap = 3, r = pitch * G.rr, numUnits = 12;
         const ndOf = (qq) => Math.max(1, Math.min(8, parseInt(qq.digits, 10) || nd));
         const widthOf = (qq) => qq.type === 'MATRIX' ? QLABEL + 3 + (qq.cols || 5) * pitch * 1.05
@@ -43,14 +46,23 @@
         const colW = Math.max(...questions.map(widthOf)) + colGap;
         const nCols = Math.max(1, Math.floor((RIGHT - LEFT + colGap) / colW));
         const rows = Math.floor((G.areaBottom - G.areaTop) / pitch);
+        const needOf = (qq) => qq.type === 'NUM' ? numUnits : qq.type === 'MATRIX' ? Math.min(6, Math.max(2, parseInt(qq.rows, 10) || 4)) + 1 : 1;
+        let colX = null;          // varW: left edge of every column
+        if (varW) {
+            const widths = []; let c = 0, rw = 0;
+            for (const qq of questions) { const nd2 = needOf(qq); if (rw + nd2 > rows) { c++; rw = 0; } widths[c] = Math.max(widths[c] || 0, widthOf(qq) + colGap); rw += nd2; }
+            colX = []; let x0 = LEFT;
+            widths.forEach((w, i) => { colX[i] = x0; x0 += w; });
+            if (x0 - colGap > RIGHT) return { fits: false };
+        }
         let col = 0, row = 0;
         const items = [];
         for (const qq of questions) {
             const mr = Math.min(6, Math.max(2, parseInt(qq.rows, 10) || 4)), mc = Math.min(8, Math.max(2, parseInt(qq.cols, 10) || 5));
-            const need = qq.type === 'NUM' ? numUnits : qq.type === 'MATRIX' ? mr + 1 : 1;
+            const need = needOf(qq);
             if (row + need > rows) { col++; row = 0; }
-            if (col >= nCols) return { fits: false };
-            const x = LEFT + col * colW, y = G.areaTop + row * pitch;
+            if (!colX && col >= nCols) return { fits: false };
+            const x = colX ? colX[col] : LEFT + col * colW, y = G.areaTop + row * pitch;
             const it = { q: qq.q, type: qq.type === 'NUM' ? 'NUM' : qq.type === 'MATRIX' ? 'MATRIX' : 'MCQ', x, y, bubbles: [], boxes: [] };
             if (it.type === 'MCQ') {
                 if (qq.multi) it.multi = true;
@@ -79,7 +91,7 @@
             items.push(it);
             row += need;
         }
-        return { fits: true, items, cols: nCols, colW, pattern: true };
+        return { fits: true, items, cols: colX ? colX.length : nCols, colW, pattern: true, ...(colX ? { varW: true } : {}) };
     }
 
     function layoutQuestions(questions, nd, nOpt, pitch, G) {
@@ -126,6 +138,8 @@
         let qs = null, pitch = 0;
         const version = GEO[o.version] ? +o.version : CURRENT, G = GEO[version];
         for (const p of G.pitches) { qs = layoutQuestions(questions, nd, labels.length, p, G); pitch = p; if (qs.fits) break; }   // biggest bubbles that fit
+        // pattern sheet that does not fit with equal columns: columns of their own width (biggest bubbles that fit)
+        if (!qs.fits && questions.some(isPatternQ)) for (const p of G.pitches) { const v = layoutPattern(questions, nd, labels.length, p, G, true); if (v.fits) { qs = v; pitch = p; break; } }
         // roll number: written boxes + 0-9 bubbles per digit
         const rp = G.roll.p, rx = G.roll.x, ry = G.roll.y, rr = rp * 0.36;
         const roll = { boxes: [], bubbles: [], x: rx, y: ry, digits: rd, pitch: rp };
