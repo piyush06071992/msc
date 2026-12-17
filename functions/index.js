@@ -347,6 +347,27 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const bulkAdd = (k, stu) => { const b = bulkSplitCounts[k]; b.count++; if (curSeat) halfSeat[curSeat] = b.matchedSubKey; const sk = `${stu.className}|${stu.section}`; b.bySec = b.bySec || {}; b.bySec[sk] = (b.bySec[sk] || 0) + 1; };
     let subjectCounters = {};
     let missingOmrSections = new Set();
+    // Series per seat (Dec 2026): never the same series as a student of the SAME paper (tk) sitting right in
+    // front (row-1, same seat no.) or right on the left (same row, seat-1). Seats are walked row by row, so the
+    // student behind / on the right checks against this one in turn. The A, B, C… rotation is kept where it
+    // already differs; otherwise the next series in the rotation that differs is taken.
+    const seatSer = {};
+    const posOf = (id) => { const m = /-R(\d+)-S(\d+)$/i.exec(id || ''); return m ? [+m[1], +m[2]] : null; };
+    const pickSeries = (tk, list, seatId, fixed) => {
+        if (subjectCounters[tk] === undefined) subjectCounters[tk] = 0;
+        const n = list.length, pos = posOf(seatId);
+        let ser;
+        if (fixed && list.includes(fixed)) ser = fixed;
+        else {
+            const near = pos ? [seatSer[`${tk}|${pos[0] - 1}|${pos[1]}`], seatSer[`${tk}|${pos[0]}|${pos[1] - 1}`]] : [];
+            const start = subjectCounters[tk] % n;
+            ser = list[start];
+            for (let k = 0; k < n; k++) { const c = list[(start + k) % n]; if (!near.includes(c)) { ser = c; subjectCounters[tk] = start + k; break; } }
+        }
+        subjectCounters[tk]++;
+        if (pos) seatSer[`${tk}|${pos[0]}|${pos[1]}`] = ser;
+        return ser;
+    };
 
     // PASS 1: Map Subjects, Validate OMR Availability, and Build Processing Tasks
     for (let i = 0; i < roomOccupants.length; i++) {
@@ -367,8 +388,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             if (!optSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${(og.subjects || []).join(', ')} optional paper not uploaded`); continue; }
             const optLayout = og._layout || 'A4_STANDARD';
             const trackerKey = 'OPT|' + og.id;
-            if (subjectCounters[trackerKey] === undefined) subjectCounters[trackerKey] = 0;
-            const assignedSeries = optSeries[subjectCounters[trackerKey]++ % optSeries.length];
+            const assignedSeries = pickSeries(trackerKey, optSeries, seatId);
             const subLabel = `${(og.subjects || [])[0] || ''} · OPTIONAL PAPER`;
             if (optLayout === 'A4_HALF_SPLIT') {
                 const bufferKey = optPapers[assignedSeries].qp;
@@ -389,8 +409,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             if (!osSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${osg.optionalSubject} students' optional paper not uploaded`); continue; }
             const osLayout = osg._layout || 'A4_STANDARD';
             const tk = 'OPTSUB|' + osg.id;
-            if (subjectCounters[tk] === undefined) subjectCounters[tk] = 0;
-            const ser = osSeries[subjectCounters[tk]++ % osSeries.length];
+            const ser = pickSeries(tk, osSeries, seatId);
             const lbl = String(osg.optionalSubject || '').toUpperCase() + ' · OPTIONAL PAPER';
             if (osLayout === 'A4_HALF_SPLIT') {
                 const bk = osg._papers[ser].qp;
@@ -404,8 +423,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             if (osSeries.length) {
                 const osLayout = osg._layout || 'A4_STANDARD';
                 const tk = 'OPTSUB|' + osg.id;
-                if (subjectCounters[tk] === undefined) subjectCounters[tk] = 0;
-                const ser = osSeries[subjectCounters[tk]++ % osSeries.length];
+                const ser = pickSeries(tk, osSeries, seatId);
                 const lbl = String(osg.optionalSubject || '').toUpperCase();
                 if (osLayout === 'A4_HALF_SPLIT') {
                     const bk = osg._papers[ser].qp;
@@ -462,14 +480,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             // SEAT SPECIFIC MODE (Standard, Booklet, and all OMRs)
             // Track by basePdfUrl so combined sections sharing the same paper alternate series correctly
             const trackerKey = basePdfUrl;
-            if (subjectCounters[trackerKey] === undefined) {
-                subjectCounters[trackerKey] = 0;
-            }
-            
-            const sIndex = subjectCounters[trackerKey];
             const fixed = student.id && fixedSeries[student.id] ? "SERIES " + fixedSeries[student.id] : "";
-            const assignedSeries = fixed && roomSeriesList.includes(fixed) ? fixed : roomSeriesList[sIndex % roomSeriesList.length];
-            subjectCounters[trackerKey]++;
+            const assignedSeries = pickSeries(trackerKey, roomSeriesList, seatId, fixed);
             
             const paperLinks = sectionPapers[assignedSeries] || sectionPapers["SERIES A"] || Object.values(sectionPapers)[0] || {};
             const pdfUrl = docType === 'omr' ? paperLinks.omr : paperLinks.qp;
