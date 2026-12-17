@@ -435,13 +435,77 @@
         })().catch(e => { delete _qCache[k]; throw e; });
         return _qCache[k];
     }
-    function prefetchQuestions(url, questionPages) { if (url && questionPages) questionsBlob(url, questionPages).catch(() => {}); }
+    // ---- question paper viewer: inside the page (no new tab / outside PDF app), question pages only ----
+    // A new tab pointed at a PDF later was slow on phones (handed to another app) and on PCs often stayed blank
+    // until the tab was left and opened again. pdf.js draws the pages here instead, the first page as soon as it is ready.
+    const _bytes = {};
+    function pdfBytes(url) {
+        if (!_bytes[url]) _bytes[url] = (async () => {
+            let last = '';
+            for (let t = 0; t < 3; t++) {          // storage sometimes answers 429 / 503 for a moment: try again
+                if (t) await new Promise(r => setTimeout(r, 1200 * t));
+                try { const r = await fetch(url); if (r.ok) return await r.arrayBuffer(); last = String(r.status); if (![429, 500, 502, 503, 504].includes(r.status)) break; }
+                catch (e) { last = e.message; }
+            }
+            throw new Error('Could not download the paper (' + last + ')');
+        })().catch(e => { delete _bytes[url]; throw e; });
+        return _bytes[url];
+    }
+    // only the small PDF reader is loaded ahead (papers are downloaded when opened: no data used for papers not viewed)
+    function prefetchQuestions(url, questionPages) { loadPdfJs().catch(() => {}); }
     async function viewQuestions(url, questionPages) {
-        const w = window.open('', '_blank');               // opened at once (a popup opened later is blocked)
-        try { if (w) w.document.write('<title>Opening…</title><body style="font:600 15px system-ui;color:#475569;display:flex;align-items:center;justify-content:center;height:90vh">⏳ Opening the question paper…</body>'); } catch (e) {}
-        let u = url;
-        try { u = (await questionsBlob(url, questionPages)) || url; } catch (e) { u = url; }
-        if (w) w.location.href = u; else window.open(u, '_blank');
+        const old = document.getElementById('mp-qview'); if (old) old.remove();
+        const box = document.createElement('div'); box.id = 'mp-qview';
+        box.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.92);display:flex;flex-direction:column';
+        box.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:10px 12px;background:#0f172a;color:#fff;font:800 13px system-ui">'
+            + '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">&#128196; Question paper <span data-st style="font-weight:600;color:#94a3b8"></span></span>'
+            + '<button data-zo style="background:#334155;color:#fff;border:0;border-radius:8px;padding:6px 10px;font:800 13px system-ui">&minus;</button>'
+            + '<button data-zi style="background:#334155;color:#fff;border:0;border-radius:8px;padding:6px 10px;font:800 13px system-ui">+</button>'
+            + '<button data-x style="background:#e11d48;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:800 12px system-ui">&#10005; Close</button></div>'
+            + '<div data-pages style="flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:12px 8px;text-align:center"><div data-msg style="color:#e2e8f0;font:700 14px system-ui;margin-top:30vh">&#9203; Opening the question paper&hellip;</div></div>';
+        document.body.appendChild(box);
+        const st = box.querySelector('[data-st]'), pages = box.querySelector('[data-pages]'), msg = box.querySelector('[data-msg]');
+        let closed = false, zoom = 1, doc = null, n = 0, gen = 0;
+        const close = () => { closed = true; box.remove(); document.removeEventListener('keydown', onKey); };
+        const onKey = e => { if (e.key === 'Escape') close(); };
+        document.addEventListener('keydown', onKey);
+        box.querySelector('[data-x]').onclick = close;
+        const draw = async () => {
+            const my = ++gen;
+            pages.querySelectorAll('canvas').forEach(c => c.remove());
+            const w = Math.max(200, Math.min(pages.clientWidth - 16, 900)), dpr = Math.min(2, g.devicePixelRatio || 1);
+            for (let i = 1; i <= n; i++) {
+                if (closed || my !== gen) return;
+                const page = await doc.getPage(i);
+                const base = page.getViewport({ scale: 1 });
+                const scale = Math.min(w / base.width, 2.5) * zoom;
+                const vp = page.getViewport({ scale: scale * dpr });
+                const c = document.createElement('canvas');
+                c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+                c.style.cssText = `display:block;margin:0 auto 12px;background:#fff;box-shadow:0 4px 18px rgba(0,0,0,.4);width:${Math.floor(vp.width / dpr)}px;max-width:none`;
+                pages.appendChild(c);
+                await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+                if (msg) msg.remove();
+                st.textContent = `\u00B7 ${n} page${n > 1 ? 's' : ''}`;
+            }
+        };
+        box.querySelector('[data-zi]').onclick = () => { if (doc) { zoom = Math.min(3, zoom * 1.25); draw(); } };
+        box.querySelector('[data-zo]').onclick = () => { if (doc) { zoom = Math.max(0.5, zoom / 1.25); draw(); } };
+        try {
+            const [lib, buf] = await Promise.all([loadPdfJs(), pdfBytes(url)]);
+            if (closed) return;
+            doc = await lib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+            const qp = Number(questionPages) || 0;
+            n = qp > 0 ? Math.min(qp, doc.numPages) : doc.numPages;     // answer-key pages at the end are not shown
+            await draw();
+        } catch (e) {
+            if (closed) return;
+            pages.innerHTML = '';
+            const d = document.createElement('div'); d.style.cssText = 'color:#fecaca;font:700 14px system-ui;margin-top:25vh;padding:0 16px';
+            d.textContent = '\u26A0\uFE0F ' + (e && e.message ? e.message : 'Could not open the paper.') + ' ';
+            const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'Open the file instead';
+            a.style.cssText = 'color:#93c5fd;text-decoration:underline'; d.appendChild(a); pages.appendChild(d);
+        }
     }
     // admin: let the teacher upload again after the lock (for some hours)
     async function unlockPart(ctx, hours, who) {
