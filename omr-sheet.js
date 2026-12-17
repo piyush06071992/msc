@@ -254,13 +254,16 @@
         if (lay.series) {
             const S = lay.series;
             fixed.push({ t: 'text', x: S.x, y: S.y - 1.5, s: 'SERIES (fill)', size: 2.1, bold: true, fill: '#333' });
-            fixed.push({ t: 'rect', x: S.x - 0.6, y: S.y, w: 4.4 * 4 + 1.2, h: 7.6, stroke: '#111', sw: 0.25 });
-            S.bubbles.forEach(b => {
+            // only the series used on the date are printed (data.seriesCount, e.g. 3 = A B C). The bubbles keep their
+            // places, so the reader is unchanged: the space of an unused series is left blank and never reads as filled.
+            const nUse = Math.min(4, Math.max(1, Math.round(+d.seriesCount) || 4)), shown = S.bubbles.slice(0, nUse);
+            fixed.push({ t: 'rect', x: S.x - 0.6, y: S.y, w: 4.4 * nUse + 1.2, h: 7.6, stroke: '#111', sw: 0.25 });
+            shown.forEach(b => {
                 fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
                 fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
             });
             // a sheet with the student's name: the seat's series is filled in already (data.seriesFill, from the seating plan)
-            const pre = /^[A-D]$/.test(d.seriesFill || '') ? S.bubbles.find(b => b.value === d.seriesFill) : null;
+            const pre = /^[A-D]$/.test(d.seriesFill || '') ? shown.find(b => b.value === d.seriesFill) : null;
             if (pre) own.push({ t: 'circle', cx: pre.cx, cy: pre.cy, r: pre.r, fill: INK, stroke: INK, sw: 0.25 });
             if (lay.seriesLabel) {        // a pattern paper whose series have their own layouts: this sheet is for one series only
                 fixed.push({ t: 'text', x: S.x, y: S.y + 10.4, s: 'SHEET FOR SERIES ' + lay.seriesLabel, size: 1.9, bold: true, fill: '#000', maxW: 19 });
