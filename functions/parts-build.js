@@ -616,6 +616,7 @@ async function buildGroup(admin, date, groupKey) {
         const mRef = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), mOld = await mRef.get();
         const mkL = keepAdmin(keyL, styled(mOld.exists ? mOld.data() : null, keyL.style));
         const omrL = omrOfKey(keyL, total);
+        const stL = mkL.kept ? `saved · ${mkL.kept}` : "saved";
         await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, omr: omrL, answers: mkL.answers, answerOverrides: mkL.answerOverrides, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
         for (const b of branches) {
             const copy = { groupKey: fileKeyId(printL.path), date, answers: mkL.answers, structure: keyL.structure, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, series: L,
