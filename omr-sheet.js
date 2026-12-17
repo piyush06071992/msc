@@ -282,7 +282,7 @@
             fixed.push({ t: 'text', x: cx, y: Q.y + W * 0.9, s: 'FILL ROLL NO. CAREFULLY', size: W * 0.062, bold: true, fill: '#333', anchor: 'middle', maxW: W - 4 });
         } else {
             own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
-            own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
+            // the paper code is not printed (Dec 2026): the QR carries the paper, OMR checking finds the student by roll number
         }
         (lay.choiceNotes || []).forEach((t, i) => {             // choice questions, same on every sheet of the paper
             if (!i) fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 8, s: 'CHOICE QUESTIONS', size: 2.1, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });
