@@ -248,6 +248,17 @@
             out[secKey(sec)] = { digits, neg: neg || !!st.negative, dec, base, baseNeg: !!st.negative, baseDec: sec.type === 'DECIMAL' ? (+st.decimals || 2) : 0, type: sec.type,
                 label: `${MinervaPatterns.isOpen(S.pattern) || !sec.subject ? '' : sec.subject + ' · '}${sec.name || 'section'} (Q${sec.start}–${sec.end})` };
         });
+        // One look for every numerical question of the paper (Dec 2026): the same number of boxes, the same
+        // decimal places and the same − column everywhere, so a sheet never hints that one subject / section has
+        // a longer, decimal or negative answer. Decimal sections keep their point; integer sections have none.
+        const all = Object.values(out);
+        if (all.length > 1) {          // (computed before the decimals are levelled, so no section loses a place)
+            const dec = Math.max(0, ...all.filter(n => n.type === 'DECIMAL').map(n => n.dec)), neg = all.some(n => n.neg);
+            const ipDec = Math.max(0, ...all.filter(n => n.type === 'DECIMAL').map(n => n.digits - n.dec));   // places before the point
+            all.forEach(n => { if (n.type === 'DECIMAL') n.dec = dec; n.neg = neg; });
+            const digits = Math.max(...all.map(n => n.type === 'DECIMAL' ? ipDec + dec : n.digits));
+            all.forEach(n => { n.digits = digits; });
+        }
         return out;
     }
     function fitNotes() {
