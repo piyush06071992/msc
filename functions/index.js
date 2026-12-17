@@ -1122,7 +1122,7 @@ const rebuildParts = async (date, groupKey, retry) => {
     }
     catch (e) {
         console.error("parts build", date, groupKey, e);
-        await ref.set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now(), errorAt: Date.now() }, { merge: true });
+        await ref.set({ status: "error", reason: String(e.message || e), date, groupKey, updatedAt: Date.now(), errorAt: Date.now(), errorTag: partsBuild.BUILD_TAG }, { merge: true });
     } finally {
         // a finished build (any outcome) takes its mark off; a newer run's mark stays
         try { await admin.firestore().runTransaction(async (t) => { const d = await t.get(ref); if (d.exists && d.data().buildingAt === stamp) t.update(ref, { buildingAt: admin.firestore.FieldValue.delete(), ...(d.data().status === "error" ? {} : { buildTries: 0 }) }); }); }
@@ -1199,6 +1199,12 @@ exports.paperBuildWatchdog = require("firebase-functions/v2/scheduler").onSchedu
         if (seen.has(d.id) || !b.date || !b.groupKey || b.date < today) continue;
         seen.add(d.id);
         if (b.buildingAt && b.buildingAt >= now - BUILD_STALE) continue;          // running now
+        // failed under an older joiner (e.g. a bug since fixed): one fresh try with the new joiner, the count starts again
+        if (b.status === "error" && !b.buildingAt && b.errorTag !== partsBuild.BUILD_TAG) {
+            await d.ref.set({ errorTag: partsBuild.BUILD_TAG }, { merge: true });
+            await requestBuild(b.date, b.groupKey, "failed with an older joiner: " + (b.reason || ""));
+            continue;
+        }
         if ((b.buildTries || 0) >= BUILD_TRIES) {
             if (b.buildingAt) await d.ref.set({ buildingAt: admin.firestore.FieldValue.delete(), status: "error", reason: `Joining did not finish after ${BUILD_TRIES} tries${b.reason ? " (" + b.reason + ")" : ""}. Press Rebuild`, updatedAt: now }, { merge: true });
             continue;
