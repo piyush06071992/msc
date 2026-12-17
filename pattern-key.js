@@ -198,11 +198,6 @@
                 if (!v) { if (bonus[q] !== 'DROP' && bonus[q] !== 'ALL') blank.push(q); continue; }
                 if (sec.type === 'INTEGER' && !numOk(v, false, true)) errors.push(`Q${q}: "${v}" is not a whole number`);
                 if (sec.type === 'DECIMAL' && !numOk(v, true, true)) errors.push(`Q${q}: "${v}" — a number with at most 2 decimal places (e.g. 2.25, -0.5)`);
-                if (sec.type === 'DECIMAL' && !st.negative && v.split(/\||\.\.|TO/).some(x => x.trim().startsWith('-'))) warnings.push(`Q${q}: negative answer, but the OMR has no − sign for this section (Exam Patterns → may be negative)`);
-                if ((sec.type === 'INTEGER' || sec.type === 'DECIMAL')) {
-                    const first = v.split('|')[0].split(/\.\.|TO/)[0].trim(), digitsNeeded = first.replace(/[^0-9]/g, '').length + (sec.type === 'DECIMAL' && !first.includes('.') ? st.decimals : sec.type === 'DECIMAL' ? Math.max(0, st.decimals - (first.split('.')[1] || '').length) : 0);
-                    if (digitsNeeded > (+st.digits || 4)) warnings.push(`Q${q}: ${first} needs more than the ${st.digits} answer boxes on the OMR`);
-                }
                 if (sec.type === 'MATRIX') { const rows = Object.keys(ExamScore.matrixOf(v)); if (rows.length < (+st.rows || 4)) warnings.push(`Q${q}: matrix rows without a match: ${MinervaOMR.MATRIX_ROWS.slice(0, +st.rows || 4).split('').filter(r => !rows.includes(r)).join(', ')}`); }
                 answers[q] = sec.type === 'INTEGER' || sec.type === 'DECIMAL' ? v.replace(/TO/g, '..').replace(/\s+/g, '') : v;
             }
@@ -225,7 +220,57 @@
                     warnings.push(`${MinervaPatterns.isOpen(S.pattern) ? '' : sec.subject + ' · '}${sec.name || 'section'} (Q${sec.start}–${sec.end}): the answers are not the same set as Series ${L} (Q${o.start}–${o.end}). Same questions shuffled should give the same answers: check`);
             });
         });
-        return { errors, warnings, answers, bonusConfig: bonus };
+        S.need = needOf(answers);
+        Object.keys(S.need).forEach(k => { const n = S.need[k]; if (n.digits > MAX_DIGITS) errors.push(`${n.label}: an answer needs ${n.digits} boxes, the OMR holds at most ${MAX_DIGITS}`); });
+        return { errors, warnings, answers, bonusConfig: bonus, notes: fitNotes() };
+    }
+
+    // ---------- the OMR fits the key ----------
+    // Numerical sections get as many answer boxes as their longest answer needs (never fewer than the pattern's),
+    // a − column when an answer is negative and 2 decimal places when an answer has them. Every series of the key
+    // gets the same widths (the same questions, shuffled), so each student's sheet fits whatever series they write.
+    const MAX_DIGITS = 8;
+    const secKey = (x) => (x.subject || '') + '|' + x.flat;
+    function needOf(answers) {
+        const out = {};
+        S.plan.sections.forEach(sec => {
+            if (sec.type !== 'INTEGER' && sec.type !== 'DECIMAL') return;
+            const st = S.plan.structure.find(x => x.start === sec.start) || {};
+            let dec = sec.type === 'DECIMAL' ? (+st.decimals || 2) : 0, ip = 1, neg = false;
+            for (let q = sec.start; q <= sec.end; q++) String(answers[q] || '').split(/\||\.\./).forEach(v => {
+                v = v.trim(); if (!v) return;
+                if (v.startsWith('-')) neg = true;
+                const [a, b] = v.replace(/^-/, '').split('.');
+                ip = Math.max(ip, String(a || '').replace(/^0+(?=\d)/, '').length || 1);
+                if (sec.type === 'DECIMAL') dec = Math.min(2, Math.max(dec, (b || '').length));
+            });
+            const base = +st.digits || 4, digits = Math.max(base, ip + dec);
+            out[secKey(sec)] = { digits, neg: neg || !!st.negative, dec, base, baseNeg: !!st.negative, baseDec: sec.type === 'DECIMAL' ? (+st.decimals || 2) : 0, type: sec.type,
+                label: `${MinervaPatterns.isOpen(S.pattern) || !sec.subject ? '' : sec.subject + ' · '}${sec.name || 'section'} (Q${sec.start}–${sec.end})` };
+        });
+        return out;
+    }
+    function fitNotes() {
+        return Object.values(S.need || {}).filter(n => n.digits !== n.base || n.neg !== n.baseNeg || n.dec !== n.baseDec)
+            .map(n => `${n.label}: OMR set to ${n.digits} boxes${n.dec ? ` (${n.dec} after the decimal point)` : ''}${n.neg ? ' with a − sign' : ''}, to fit the answers`);
+    }
+    // a plan (one series) with the fitted numerical sections: structure + OMR types
+    function fitPlan(plan) {
+        const need = S.need || {}, out = JSON.parse(JSON.stringify(plan));
+        out.sections.forEach(sec => {
+            const n = need[secKey(sec)]; if (!n) return;
+            const st = out.structure.find(x => x.start === sec.start);
+            if (st) { st.digits = n.digits; if (n.type === 'DECIMAL') st.decimals = n.dec; st.negative = n.neg; }
+            for (let q = sec.start; q <= sec.end; q++) { const t = out.omr.types[q]; if (!t) continue; t.digits = n.digits; if (t.t === 'DEC') t.decimals = n.dec; t.neg = n.neg; }
+        });
+        out.omr.numericDigits = Math.max(4, ...Object.values(out.omr.types).map(t => +t.digits || 0));
+        return out;
+    }
+    const fittedPlan = () => fitPlan(S.plan);
+    function fittedSpecs() {
+        const out = {};
+        MinervaPatterns.SERIES.slice(0, MinervaPatterns.seriesCount(S.pattern)).forEach(L => { out[L] = fitPlan(MinervaPatterns.seriesPlan(S.pattern, L, S.subjects)).omr; });
+        return out;
     }
     function check() {
         const box = document.getElementById('pk-msg'); if (!box || !S) return null;
@@ -233,7 +278,8 @@
         const filled = Object.keys(c.answers).length;
         box.innerHTML = `<div class="text-slate-600 font-black">${filled} / ${S.plan.total} answered${S.others ? (Object.keys(S.others).length ? ` · compared with Series ${Object.keys(S.others).sort().join(', ')}` : '') : ' · reading the other series…'}</div>`
             + c.errors.slice(0, 8).map(e => `<div class="text-rose-700">✕ ${esc(e)}</div>`).join('')
-            + c.warnings.slice(0, 10).map(w => `<div class="text-amber-700">⚠ ${esc(w)}</div>`).join('');
+            + c.warnings.slice(0, 10).map(w => `<div class="text-amber-700">⚠ ${esc(w)}</div>`).join('')
+            + (c.notes || []).map(w => `<div class="text-indigo-700">📐 ${esc(w)}</div>`).join('');
         return c;
     }
 
@@ -343,15 +389,15 @@
 
     // ---------- OMR preview ----------
     function layoutOf() {
-        const cnt = MinervaPatterns.seriesCount(S.pattern), specs = MinervaPatterns.seriesSpecs(S.pattern, S.subjects);
+        const cnt = MinervaPatterns.seriesCount(S.pattern), specs = fittedSpecs(), fp = fittedPlan();
         const differ = Object.keys(specs).some(L => JSON.stringify(specs[L]) !== JSON.stringify(specs.A));
-        return MinervaOMR.layout({ questions: MinervaOMR.questionsOf(S.plan.omr), numericDigits: S.plan.omr.numericDigits, rollDigits: 10, mcqLabels: 'ABCD', seriesBox: cnt > 1,
+        return MinervaOMR.layout({ questions: MinervaOMR.questionsOf(fp.omr), numericDigits: fp.omr.numericDigits, rollDigits: 10, mcqLabels: 'ABCD', seriesBox: cnt > 1,
             choiceNotes: g.ExamScore ? ExamScore.choiceNotes(S.plan.choiceRules) : [], ...(differ ? { seriesLabel: S.series } : {}) });
     }
     function preview(filled) {
+        const c = compute(), ans = {};
         const lay = layoutOf();
         if (!lay.fits) return alert(lay.reason || 'The questions do not fit on one A4 sheet.');
-        const c = compute(), ans = {};
         // a range / choice of numbers shows its first value on the sheet
         Object.keys(c.answers).forEach(q => { ans[q] = String(c.answers[q]).split('|')[0].split('..')[0]; });
         const code = (S.pgs[0] && (S.pgs[0].combinedCode || S.pgs[0].groupKey)) || '';
@@ -381,22 +427,22 @@
             const same = await akSameAsOtherSeries(pgs, ser, c.answers);
             if (same.length && !confirm(`The answers are exactly the same as Series ${same.join(', ')}.\n\nOK = save anyway · Cancel = do not save`)) return;
             const who = typeof activeStaff !== 'undefined' && activeStaff ? (activeStaff.name || activeStaff.email) : 'Admin';
-            const specs = MinervaPatterns.seriesSpecs(S.pattern, S.subjects);
-            const omr = { ...S.plan.omr, seriesSpecs: specs };
+            const fp = fittedPlan(), specs = fittedSpecs();       // the OMR fits this key's answers (boxes, − sign, decimals)
+            const omr = { ...fp.omr, seriesSpecs: specs };
             const pattern = { id: S.pattern.id, name: S.pattern.name, code: S.pattern.code || '', series: ser, order: MinervaPatterns.seriesOrder(S.pattern, ser) };
             const examDate = akDate();
-            const keyDoc = { groupKey: group.groupKey, date: examDate, answers: c.answers, omr, marking: null, subjectRanges: S.plan.subjectRanges, structure: S.plan.structure,
+            const keyDoc = { groupKey: group.groupKey, date: examDate, answers: c.answers, omr, marking: null, subjectRanges: S.plan.subjectRanges, structure: fp.structure,
                 bonusConfig: c.bonusConfig, choiceRules: S.plan.choiceRules, paperGroupIds: pgs.map(p => p.id), series: ser, pattern, updatedAt: Date.now(), updatedBy: who };
             for (const coll of akBranches(group).map(br => akColl('answer_keys', br))) await coll.doc(group.groupKey).set(keyDoc);
             for (const pg of pgs) {
                 const payload = { groupKey: pg.groupKey || '', combinedCode: pg.combinedCode || '', date: pg.date || examDate, series: ser, paperGroupId: pg.id,
-                    structure: S.plan.structure, answers: c.answers, bonusConfig: c.bonusConfig, choiceRules: S.plan.choiceRules, omr, marking: null, subjectRanges: S.plan.subjectRanges,
+                    structure: fp.structure, answers: c.answers, bonusConfig: c.bonusConfig, choiceRules: S.plan.choiceRules, omr, marking: null, subjectRanges: S.plan.subjectRanges,
                     pattern, omrVersion: 2, source: 'pattern-form', answerKeyId: group.groupKey, updatedAt: Date.now(), updatedBy: who };
                 const ref = db.collection('exam_answer_keys').doc(pg._masterId);
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
             }
             if (g.PaperPublish) PaperPublish.clearCache();
-            const rescored = await akRescoreSaved(pgs.map(p => p.id), { structure: S.plan.structure, answers: c.answers, bonusConfig: c.bonusConfig, choiceRules: S.plan.choiceRules }, who, ser);
+            const rescored = await akRescoreSaved(pgs.map(p => p.id), { structure: fp.structure, answers: c.answers, bonusConfig: c.bonusConfig, choiceRules: S.plan.choiceRules }, who, ser);
             S.dirty = false;
             alert(`✅ ${MinervaPatterns.seriesCount(S.pattern) > 1 ? 'Series ' + ser + ' key' : 'Answer key'} saved.${rescored ? `\n${rescored} saved result(s) worked out again with this key.` : ''}\nUsed by the OMR sheets, OMR checking and the evaluator for ${pgs.length} paper group(s).`);
             document.getElementById('pk-modal').remove();
@@ -407,5 +453,5 @@
         finally { if (document.getElementById('pk-save')) { b.disabled = false; b.textContent = orig; } }
     }
 
-    g.MinervaPatternKey = { offer, patternOf, orderHtml, _numOk: numOk };
+    g.MinervaPatternKey = { offer, patternOf, orderHtml, _numOk: numOk, _test: { set: (x) => { S = x; }, compute, fittedPlan, fittedSpecs } };
 })(window);
