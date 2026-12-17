@@ -4229,7 +4229,7 @@ function openPrintRoomModal() {
           ${item('att', '📋 Attendance sheet', 'The attendance sheet of this room')}
           ${item('omr', '📝 OMR sheets', 'OMR sheets of the whole room')}
           <input type="checkbox" id="pr-omr-named" style="display:none" ${window.__prOmrNamed ? 'checked' : ''}>
-          ${item('ak', '🔑 Answer key chits', 'Answer keys of the papers in this room, A4, one side (cut into chits)')}
+          ${item('ak', '🔑 Answer key chits', 'One chit per student in seat order: name, roll no, row/seat and the key of their own series. Several on one A4, one side (cut apart)')}
           ${item('qpnamesrows', '🪪 Question papers with names, row by row', 'One print per row (Row 1, Row 2 …) in seat order. Each copy shows Row · Seat · Roll no and the name. Half-sheet papers come first as one file for the whole room (no names, cut in two); then each row is one file with the A3 booklet and A4 pages of every student together. A check list comes first')}
           <div class="text-[10px] font-bold text-slate-500 ml-1">Print each row as its own job: if paper gets stuck or the power goes, only that row is printed again.</div>
         </div>
@@ -5397,290 +5397,127 @@ function prBundleRestartPanel(host) {
     });
 }
 
+// 🔑 Answer key chits: one chit per student, in seat order, with the name, roll no, row/seat and the key of the
+// student's OWN series (from the seating plan). Several chits on one A4 (6 up to 90 questions, else 4), cut apart.
 // returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
 async function printRoomAnswerKeys(returnDoc) {
     const date = document.getElementById('seating-exam-date').value;
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
+    const fail = (msg) => { if (returnDoc) throw new Error(msg); alert(msg); return null; };
 
-    const shiftedRoomName = getShiftedRoomName(room.name);
-    let printGroups = {};
-    let subjectCountPerSection = {}; 
-    
-    Object.keys(currentAllocations).forEach(seatId => {
-        if (seatId.startsWith(`${shiftedRoomName}-`)) {
-            const stu = currentAllocations[seatId];
-            if (stu && stu.className && stu.section) {
-                const secKey = `${norm(stu.className)}|${norm(stu.section)}`;
-                const papers = sectionPaperMap[secKey] || [];
-                
-                if (papers.length > 0) {
-                    const availableSubjects = papers.map(p => p.subject);
-                    let matchedSubKey = null;
-
-                    const ownP = seatOwnPaper(stu);
-                    if (ownP) {
-                        matchedSubKey = ownP.paper ? ownP.paper.subject : null;
-                    } else if (availableSubjects.length === 1) {
-                        matchedSubKey = availableSubjects[0];
-                    } else if (availableSubjects.length > 1) {
-                        const studentOpt = norm(stu.optionalSubject || "");
-                        if (studentOpt) {
-                            matchedSubKey = availableSubjects.find(sub => {
-                                const subNorm = norm(sub);
-                                return subNorm === studentOpt || subNorm.includes(studentOpt) || studentOpt.includes(subNorm);
-                            });
-                        }
-                        if (!matchedSubKey) {
-                            matchedSubKey = availableSubjects.find(sub => sub === "FULL PAPER" || sub === "UNMAPPED EXAM") || availableSubjects[0];
-                        }
-                    }
-
-                    if (matchedSubKey) {
-                        if (!subjectCountPerSection[secKey]) subjectCountPerSection[secKey] = new Set();
-                        subjectCountPerSection[secKey].add(matchedSubKey);
-
-                        const matchedPaper = papers.find(p => p.subject === matchedSubKey);
-                        if (matchedPaper && matchedPaper.groupKey && !matchedPaper.subjective) {   // written paper: no answer key
-                            const printKey = `${secKey}|${matchedPaper.groupKey}`;
-                            if (!printGroups[printKey]) {
-                                printGroups[printKey] = {
-                                    cls: stu.className,
-                                    sec: stu.section,
-                                    subject: matchedSubKey,
-                                    groupKey: matchedPaper.groupKey,
-                                    count: 0
-                                };
-                            }
-                            printGroups[printKey].count++;
-                        }
-                    }
-                }
-            }
-        }
+    // every student of the room, seat order, and each answer-key paper they write (common + optional subject)
+    const items = [];
+    prRoomSeats(room).forEach(({ seatId, stu }) => {
+        if (!stu || !stu.className) return;
+        const ser = String((stu.id && seriesById[stu.id]) || 'A').toUpperCase();
+        omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective) items.push({ seatId, stu, paper: p, ser: /^[A-D]$/.test(ser) ? ser : 'A' }); });
     });
-
-    if (Object.keys(printGroups).length === 0) { if (returnDoc) throw new Error("Answer keys: no valid subjects mapped for students in this room."); return alert("No valid subjects mapped for students in this room."); }
-
-    const btn = document.getElementById('btn-room-ak') || {};   // (button removed: chits are printed from 🖨️ Print Room)
-    const orig = btn.innerHTML;
-    btn.innerHTML = "⏳ Drawing PDF...";
-    btn.disabled = true;
+    if (!items.length) return fail("Answer keys: no valid subjects mapped for students in this room.");
 
     try {
-        const akSnap = await db.collection("answer_keys").where("date", "==", date).get();
-        let akDatabase = {};
-        akSnap.forEach(doc => {
-            akDatabase[doc.id] = doc.data();
-        });
-        // one key per paper group: the paper group's saved key is laid over each upload's copy
-        if (window.PaperPublish) for (const id of Object.keys(akDatabase)) { try { akDatabase[id] = await PaperPublish.withMaster(db, akDatabase[id]); } catch (e) { } }
-
-        // --- STRICT MISSING ANSWER KEY SCANNER ---
-        let missingUploads = new Set();
-        Object.values(printGroups).forEach(group => {
-            if (!group.groupKey || !akDatabase[group.groupKey]) {
-                missingUploads.add(`Class ${group.cls} Sec ${group.sec} (${group.subject})`);
+        Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);      // a key changed after this page was opened is used at once
+        const base = {}, keyOf = {}, missing = new Set();
+        for (const it of items) if (base[it.paper.groupKey] === undefined) base[it.paper.groupKey] = await omrGetKey(it.paper.groupKey);
+        for (const it of items) {
+            const b = base[it.paper.groupKey], label = `Class ${it.stu.className} Sec ${it.stu.section} (${it.paper.subject})`;
+            if (!b) { missing.add(label); continue; }
+            const id = it.paper.groupKey + '#' + it.ser;
+            if (keyOf[id] === undefined) {
+                keyOf[id] = b;
+                if (it.ser !== 'A') {                     // Series B/C/D: that series' own key (exam_answer_keys/<paper group>__S<letter>)
+                    const pg = (b.paperGroupIds || [])[0]; let m = null;
+                    if (pg) try { const d = await db.collection('exam_answer_keys').doc(`${pg}__S${it.ser}`).get(); m = d.exists ? d.data() : null; } catch (e) { }
+                    keyOf[id] = m && m.answers ? m : null;
+                }
             }
-        });
-
-        if (missingUploads.size > 0) {
-            const missingList = Array.from(missingUploads).join('\n- ');
-            if (returnDoc) throw new Error(`Answer keys missing for:\n- ${missingList}`);
-            alert(`🚨 CANNOT PRINT ANSWER KEYS\n\nThe Answer Keys for the following sections are missing:\n\n- ${missingList}\n\nPlease upload them in the Exam Manager to proceed.`);
-            btn.innerHTML = orig;
-            btn.disabled = false;
-            return;
+            if (!keyOf[id]) missing.add(`${label}: Series ${it.ser} key`);
+            it.key = keyOf[id];
+        }
+        if (missing.size) {
+            const list = [...missing].join('\n- ');
+            return fail(`🚨 CANNOT PRINT ANSWER KEYS\n\nThe answer keys for these are missing:\n\n- ${list}\n\nPlease save them in the Exam Manager to proceed.`);
         }
 
-       // --- NATIVE PDF GENERATION VIA PDF-LIB ---
         const { PDFDocument, rgb, StandardFonts } = window.PDFLib;
         const pdfDoc = await PDFDocument.create();
         const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
         const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const safe = (s) => String(s == null ? '' : s).replace(/[−–—]/g, '-').replace(/[^\x20-\x7E\xA0-\xFF]/g, '');
+        const fit = (s, font, size, w) => { s = safe(s); while (s.length > 1 && font.widthOfTextAtSize(s, size) > w) s = s.slice(0, -2) + '…'; return s; };
+        const multiSub = new Set(items.map(it => it.paper.subject)).size > 1 || items.some(it => omrPapersForStudent(it.stu).papers.length > 1);
+        const anySeries = items.some(it => it.ser !== 'A') || Object.keys(seriesById).length > 0;
 
-        // A4 Portrait Dimensions
-        const pageWidth = 595.28;
-        const pageHeight = 841.89;
-        const margin = 20;
-        const gap = 20;
+        const pageWidth = 595.28, pageHeight = 841.89, margin = 20, gap = 14;
+        // a 6-chit page and a 4-chit page are filled side by side, so a room mixing short and long papers wastes no paper
+        const open = {}; let made = 0;
 
-        let currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
-        let chitIndex = 0; 
-        let chitsFound = false;
-        
-        // Track the current page's grid capacity (to handle mixing sizes safely)
-        let currentGridCapacity = 6; 
-
-        Object.values(printGroups).forEach(group => {
-            const akData = akDatabase[group.groupKey];
-            const answers = akData.answers || {};
-            
-            let uniqueMap = new Map();
+        for (const it of items) {
+            const answers = it.key.answers || {};
+            const uniqueMap = new Map();
             const firstKey = Object.keys(answers)[0];
-            if (!firstKey) return;
-            
-            const isNested = isNaN(parseInt(firstKey));
-
-            if (isNested) {
-                Object.keys(answers).forEach(sub => {
-                    const qMap = answers[sub];
-                    Object.keys(qMap).forEach(qNum => {
-                        const qInt = parseInt(qNum);
-                        if (!isNaN(qInt)) uniqueMap.set(qInt, { qNum: qInt, ans: qMap[qNum] });
-                    });
-                });
-            } else {
-                Object.keys(answers).forEach(qNum => {
-                    const qInt = parseInt(qNum);
-                    if (!isNaN(qInt)) uniqueMap.set(qInt, { qNum: qInt, ans: answers[qNum] });
-                });
-            }
-
-            let allQuestions = Array.from(uniqueMap.values()).sort((a, b) => a.qNum - b.qNum);
+            if (!firstKey) continue;
+            if (isNaN(parseInt(firstKey))) Object.keys(answers).forEach(sub => Object.keys(answers[sub] || {}).forEach(q => { const n = parseInt(q); if (!isNaN(n)) uniqueMap.set(n, { qNum: n, ans: answers[sub][q] }); }));
+            else Object.keys(answers).forEach(q => { const n = parseInt(q); if (!isNaN(n)) uniqueMap.set(n, { qNum: n, ans: answers[q] }); });
+            const allQuestions = [...uniqueMap.values()].sort((a, b) => a.qNum - b.qNum);
             const totalQs = allQuestions.length;
-            if (totalQs === 0) return;
+            if (!totalQs) continue;
 
-            // --- DYNAMIC GRID & SPACING MATH ---
-            // 1. Choose Grid Size (6 chits for <= 90 Qs, 4 chits for > 90 Qs)
-            const chitsPerPage = totalQs <= 90 ? 6 : 4;
-            const chitRows = totalQs <= 90 ? 3 : 2;
-            
-            const chitW = (pageWidth - (margin * 2) - gap) / 2;
-            const chitH = (pageHeight - (margin * 2) - (gap * (chitRows - 1))) / chitRows;
-            
-        // 2. Determine Columns inside Chit to maximize readability
-                const headerHeight = 55;
-                const availableAnsHeight = chitH - headerHeight - 10;
-                
-                let cols = 2;
-                let itemsPerCol = Math.ceil(totalQs / cols);
-                let dynamicLineHeight = availableAnsHeight / itemsPerCol;
-                
-                // Push to more columns if the line height gets too squished (below 9px to accommodate borders safely)
-                while (dynamicLineHeight < 9 && cols < 5) {
-                    cols++;
-                    itemsPerCol = Math.ceil(totalQs / cols);
-                    dynamicLineHeight = availableAnsHeight / itemsPerCol;
-                }
-                
-                // Cap the line height so short exams (e.g., 20 Qs) don't get stretched ridiculously far apart
-                dynamicLineHeight = Math.min(14, dynamicLineHeight);
-                
-                const colWidth = (chitW - 10) / cols; // Maximize horizontal space usage
-                const fontSize = cols >= 5 ? 7 : (cols === 4 ? 7.5 : 8.5); // Slightly scaled down to fit 3-digits
-                const ansOffsetX = cols >= 5 ? 18 : 22; // Safely increased gap for 3-digit question numbers
+            // as many chits on a page as stay readable: 8, 6 or 4 (rows at least 9 pt high, every answer fits its cell whole, never cut)
+            const headerHeight = 66;
+            const plan = (per, cols) => {
+                const chitRows = per / 2, chitW = (pageWidth - margin * 2 - gap) / 2;
+                const chitH = (pageHeight - margin * 2 - gap * (chitRows - 1)) / chitRows;
+                const itemsPerCol = Math.ceil(totalQs / cols), lineH = Math.min(14, (chitH - headerHeight - 8) / itemsPerCol);
+                const colWidth = (chitW - 10) / cols, fontSize = cols >= 5 ? 7 : (cols === 4 ? 7.5 : 8.5), ansOffsetX = cols >= 5 ? 18 : 22;
+                const widest = Math.max(...allQuestions.map(q => fontBold.widthOfTextAtSize(safe(q.ans), 6)));   // a long answer (matrix) may shrink to 6 pt
+                return { perPage: per, chitW, chitH, cols, itemsPerCol, lineH, colWidth, fontSize, ansOffsetX, ok: lineH >= 9 && widest <= colWidth - ansOffsetX - 3 };
+            };
+            let L = null;
+            for (const per of [8, 6, 4]) { for (let c = 2; c <= 5 && !L; c++) { const t = plan(per, c); if (t.ok) L = t; } if (L) break; }
+            if (!L) L = plan(4, 5);                       // a very long paper: the old 4-on-a-page layout
+            const { perPage, chitW, chitH, itemsPerCol, lineH, colWidth, fontSize, ansOffsetX } = L;
 
-            // Generate physical copies
-            for (let i = 1; i <= group.count; i++) {
-                chitsFound = true;
-                
-                // Add new page if the grid is full OR if the grid layout changes (e.g. 4-chit to 6-chit)
-                if (chitIndex >= currentGridCapacity || currentGridCapacity !== chitsPerPage) {
-                    if (chitIndex > 0) currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
-                    chitIndex = 0;
-                    currentGridCapacity = chitsPerPage;
-                }
+            if (!open[perPage] || open[perPage].n >= perPage) open[perPage] = { page: pdfDoc.addPage([pageWidth, pageHeight]), n: 0 };
+            const page = open[perPage].page, chitIndex = open[perPage].n;
+            const x = margin + (chitIndex % 2) * (chitW + gap);
+            const y = pageHeight - margin - Math.floor(chitIndex / 2) * (chitH + gap);   // top of the chit
+            page.drawRectangle({ x, y: y - chitH, width: chitW, height: chitH, borderColor: rgb(0.6, 0.6, 0.6), borderWidth: 1, borderDashArray: [4, 4] });
 
-                const col = chitIndex % 2;
-                const row = Math.floor(chitIndex / 2);
-                const x = margin + (col * (chitW + gap));
-                const y = pageHeight - margin - (row * (chitH + gap)); // Y is the TOP of the chit
-                
-                // Draw Dashed Border
-                currentPage.drawRectangle({
-                    x: x, y: y - chitH, width: chitW, height: chitH,
-                    borderColor: rgb(0.6, 0.6, 0.6), borderWidth: 1, borderDashArray: [4, 4]
-                });
+            const center = (t, font, size, yy, color) => { t = fit(t, font, size, chitW - 16); page.drawText(t, { x: x + (chitW - font.widthOfTextAtSize(t, size)) / 2, y: yy, font, size, color }); };
+            const pos = /-R(\d+)-S(\d+)$/i.exec(it.seatId || '');
+            let cy = y - 15;
+            center(String(it.stu.name || '').toUpperCase(), fontBold, 11, cy, rgb(0.05, 0.05, 0.2)); cy -= 13;
+            center(`ROLL ${it.stu.rollNo || '-'}${pos ? `  •  ROW ${pos[1]}  SEAT ${pos[2]}` : ''}`, fontBold, 9, cy, rgb(0.1, 0.1, 0.1)); cy -= 12;
+            center(`CLASS ${it.stu.className} - SEC ${it.stu.section}${multiSub ? '  •  ' + String(it.paper.subject || '').toUpperCase() : ''}${anySeries ? '  •  SERIES ' + it.ser : ''}`, fontBold, 8.5, cy, rgb(0.15, 0.15, 0.6)); cy -= 11;
+            center(`ROOM ${String(room.name).toUpperCase()}  •  ${date}`, fontReg, 7.5, cy, rgb(0.4, 0.4, 0.4)); cy -= 8;
+            page.drawLine({ start: { x: x + 10, y: cy }, end: { x: x + chitW - 10, y: cy }, thickness: 1, color: rgb(0.8, 0.8, 0.8) });
+            cy -= 8;
 
-                // Draw Headers
-                let currentY = y - 16;
-                const titleText = `CLASS ${group.cls} - SEC ${group.sec}`;
-                const titleW = fontBold.widthOfTextAtSize(titleText, 11);
-                currentPage.drawText(titleText, { x: x + (chitW - titleW)/2, y: currentY, font: fontBold, size: 11, color: rgb(0.1, 0.1, 0.3) });
-                currentY -= 14;
-
-                const secKey = `${norm(group.cls)}|${norm(group.sec)}`;
-                if (subjectCountPerSection[secKey] && subjectCountPerSection[secKey].size > 1) {
-                    const subW = fontBold.widthOfTextAtSize(group.subject, 9);
-                    currentPage.drawText(group.subject, { x: x + (chitW - subW)/2, y: currentY, font: fontBold, size: 9, color: rgb(0.2, 0.2, 0.8) });
-                    currentY -= 12;
-                }
-
-                const metaText = `ROOM: ${room.name.toUpperCase()} • COPY ${i} / ${group.count}`;
-                const metaW = fontBold.widthOfTextAtSize(metaText, 8);
-                currentPage.drawText(metaText, { x: x + (chitW - metaW)/2, y: currentY, font: fontBold, size: 8, color: rgb(0.4, 0.4, 0.4) });
-                currentY -= 12;
-
-                // Draw Header Divider Line
-                currentPage.drawLine({
-                    start: { x: x + 10, y: currentY },
-                    end: { x: x + chitW - 10, y: currentY },
-                    thickness: 1, color: rgb(0.8, 0.8, 0.8)
-                });
-                currentY -= 8; // Small padding before answers
-
-               const startY = currentY;
-                const gridStartX = x + 5;
-
-                // Draw Answer Grid with Borders
-                allQuestions.forEach((q, idx) => {
-                    const c = Math.floor(idx / itemsPerCol);
-                    const r = idx % itemsPerCol;
-                    
-                    const cellX = gridStartX + (c * colWidth);
-                    const cellY = startY - (r * dynamicLineHeight) - 2; // Baseline offset for the box
-                    
-                    // Draw outer border for the specific cell
-                    currentPage.drawRectangle({
-                        x: cellX, 
-                        y: cellY, 
-                        width: colWidth, 
-                        height: dynamicLineHeight,
-                        borderColor: rgb(0.85, 0.85, 0.85), 
-                        borderWidth: 0.5
-                    });
-                    
-                    // Draw inner vertical separator line between Question number and Answer
-                    currentPage.drawLine({
-                        start: { x: cellX + ansOffsetX - 3, y: cellY },
-                        end: { x: cellX + ansOffsetX - 3, y: cellY + dynamicLineHeight },
-                        thickness: 0.5, 
-                        color: rgb(0.85, 0.85, 0.85)
-                    });
-
-                    // Draw the text inside the bordered cell
-                    currentPage.drawText(`${q.qNum}.`, { x: cellX + 3, y: cellY + 3, font: fontReg, size: fontSize, color: rgb(0.3, 0.3, 0.3) });
-                    currentPage.drawText(`${q.ans}`, { x: cellX + ansOffsetX + 1, y: cellY + 3, font: fontBold, size: fontSize, color: rgb(0, 0, 0) });
-                });
-
-                chitIndex++;
-            }
-        });
-
-        if (!chitsFound) {
-            if (returnDoc) return null;
-            alert("No uploaded answer keys found for the subjects allocated in this room.");
-            return;
+            const startY = cy, gridX = x + 5;
+            allQuestions.forEach((q, idx) => {
+                const c = Math.floor(idx / itemsPerCol), r = idx % itemsPerCol;
+                const cellX = gridX + c * colWidth, cellY = startY - r * lineH - 2;
+                page.drawRectangle({ x: cellX, y: cellY, width: colWidth, height: lineH, borderColor: rgb(0.85, 0.85, 0.85), borderWidth: 0.5 });
+                page.drawLine({ start: { x: cellX + ansOffsetX - 3, y: cellY }, end: { x: cellX + ansOffsetX - 3, y: cellY + lineH }, thickness: 0.5, color: rgb(0.85, 0.85, 0.85) });
+                page.drawText(`${q.qNum}.`, { x: cellX + 3, y: cellY + 3, font: fontReg, size: fontSize, color: rgb(0.3, 0.3, 0.3) });
+                const at = safe(q.ans), room = colWidth - ansOffsetX - 3;
+                let sz = fontSize; while (sz > 4 && fontBold.widthOfTextAtSize(at, sz) > room) sz -= 0.25;    // shrink a long answer, never cut it
+                page.drawText(at, { x: cellX + ansOffsetX + 1, y: cellY + 3, font: fontBold, size: sz, color: rgb(0, 0, 0) });
+            });
+            open[perPage].n++; made++;
         }
 
-        // Compile and output the PDF
+        if (!made) { if (returnDoc) return null; alert("No uploaded answer keys found for the subjects allocated in this room."); return; }
         if (returnDoc) return pdfDoc;
         if (window.MinervaPrintGuide) MinervaPrintGuide.setPrefs(pdfDoc, { duplex: false });
         const pdfBytes = await pdfDoc.save();
         if (window.MinervaPrintGuide) MinervaPrintGuide.show('ak');
-        const blob = new Blob([pdfBytes], { type: "application/pdf" });
-        const url = URL.createObjectURL(blob);
-        
-        window.open(url, '_blank');
-
+        window.open(URL.createObjectURL(new Blob([pdfBytes], { type: "application/pdf" })), '_blank');
     } catch (e) {
         console.error("Error generating answer keys:", e);
         if (returnDoc) throw e;
         alert("Failed to generate answer keys: " + e.message);
-    } finally {
-        btn.innerHTML = orig;
-        btn.disabled = false;
     }
 }
 
