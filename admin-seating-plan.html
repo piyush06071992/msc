@@ -5399,7 +5399,7 @@ function prBundleRestartPanel(host) {
 }
 
 // 🔑 Answer key chits: one chit per student, in seat order, with the name, roll no, row/seat and the key of the
-// student's OWN series (from the seating plan). Several chits on one A4 (6 up to 90 questions, else 4), cut apart.
+// student's OWN series (from the seating plan). As many chits on one A4 as stay readable (portrait or landscape), cut apart.
 // returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
 async function printRoomAnswerKeys(returnDoc) {
     const date = document.getElementById('seating-exam-date').value;
@@ -5449,9 +5449,13 @@ async function printRoomAnswerKeys(returnDoc) {
         const multiSub = new Set(items.map(it => it.paper.subject)).size > 1 || items.some(it => omrPapersForStudent(it.stu).papers.length > 1);
         const anySeries = items.some(it => it.ser !== 'A') || Object.keys(seriesById).length > 0;
 
-        const pageWidth = 595.28, pageHeight = 841.89, margin = 20, gap = 14;
-        // a 6-chit page and a 4-chit page are filled side by side, so a room mixing short and long papers wastes no paper
+        const margin = 14, gap = 8, headerHeight = 50;
+        const PAGES = [[595.28, 841.89], [841.89, 595.28]];            // A4 portrait, A4 landscape
+        // pages of each chit size are filled side by side, so a room mixing short and long papers wastes no paper
         const open = {}; let made = 0;
+        // a header line: the font shrinks to fit the chit (down to 5.5 pt); only then is the end cut
+        const shrink = (t, font, size, w) => { t = safe(t); while (size > 5.5 && font.widthOfTextAtSize(t, size) > w) size -= 0.25; return { t: fit(t, font, size, w), size }; };
+        const layoutCache = {};
 
         for (const it of items) {
             const answers = it.key.answers || {};
@@ -5464,49 +5468,60 @@ async function printRoomAnswerKeys(returnDoc) {
             const totalQs = allQuestions.length;
             if (!totalQs) continue;
 
-            // as many chits on a page as stay readable: 8, 6 or 4 (rows at least 9 pt high, every answer fits its cell whole, never cut)
-            const headerHeight = 66;
-            const plan = (per, cols) => {
-                const chitRows = per / 2, chitW = (pageWidth - margin * 2 - gap) / 2;
-                const chitH = (pageHeight - margin * 2 - gap * (chitRows - 1)) / chitRows;
-                const itemsPerCol = Math.ceil(totalQs / cols), lineH = Math.min(14, (chitH - headerHeight - 8) / itemsPerCol);
-                const colWidth = (chitW - 10) / cols, fontSize = cols >= 5 ? 7 : (cols === 4 ? 7.5 : 8.5), ansOffsetX = cols >= 5 ? 18 : 22;
-                const widest = Math.max(...allQuestions.map(q => fontBold.widthOfTextAtSize(safe(q.ans), 6)));   // a long answer (matrix) may shrink to 6 pt
-                return { perPage: per, chitW, chitH, cols, itemsPerCol, lineH, colWidth, fontSize, ansOffsetX, ok: lineH >= 9 && widest <= colWidth - ansOffsetX - 3 };
-            };
-            let L = null;
-            for (const per of [8, 6, 4]) { for (let c = 2; c <= 5 && !L; c++) { const t = plan(per, c); if (t.ok) L = t; } if (L) break; }
-            if (!L) L = plan(4, 5);                       // a very long paper: the old 4-on-a-page layout
-            const { perPage, chitW, chitH, itemsPerCol, lineH, colWidth, fontSize, ansOffsetX } = L;
+            // the most chits on one A4 (portrait or landscape) that stay readable: rows at least 8.5 pt high, answers
+            // at least 6.8 pt, every answer fits its cell whole (a long matrix answer may shrink to 5.5 pt, never cut)
+            const sig = totalQs + '|' + allQuestions.map(q => safe(q.ans).length).reduce((m, v) => Math.max(m, v), 0) + '|' + allQuestions[totalQs - 1].qNum;
+            let L = layoutCache[sig];
+            if (!L) {
+                const widest = Math.max(...allQuestions.map(q => fontBold.widthOfTextAtSize(safe(q.ans), 5.5)));
+                const shortAns = allQuestions.map(q => safe(q.ans)).filter(a => a.length <= 5);      // ordinary answers (ABCD, 12.75, 855) keep the full size
+                const maxQ = allQuestions[totalQs - 1].qNum + '.';
+                const plan = ([W, H], gx, gy, cols) => {
+                    const chitW = (W - margin * 2 - gap * (gx - 1)) / gx, chitH = (H - margin * 2 - gap * (gy - 1)) / gy;
+                    const itemsPerCol = Math.ceil(totalQs / cols), lineH = Math.min(13, (chitH - headerHeight - 4) / itemsPerCol);
+                    const fontSize = Math.min(8.5, lineH * 0.8), colWidth = (chitW - 6) / cols;
+                    const ansOffsetX = fontReg.widthOfTextAtSize(maxQ, fontSize - 0.5) + 6;
+                    return { W, H, gx, gy, per: gx * gy, chitW, chitH, cols, itemsPerCol, lineH, colWidth, fontSize, ansOffsetX,
+                        ok: lineH >= 8.5 && fontSize >= 6.8 && chitW >= 150 && widest <= colWidth - ansOffsetX - 2
+                            && shortAns.every(a => fontBold.widthOfTextAtSize(a, fontSize) <= colWidth - ansOffsetX - 2) };
+                };
+                let best = null;
+                for (const pg of PAGES) for (let gx = 1; gx <= 4; gx++) for (let gy = 1; gy <= 6; gy++) for (let c = 1; c <= 8; c++) {
+                    const t = plan(pg, gx, gy, c); if (!t.ok) continue;
+                    if (!best || t.per > best.per || (t.per === best.per && (t.W < best.W || (t.W === best.W && t.fontSize > best.fontSize)))) best = t;   // ties: portrait, then bigger letters
+                }
+                L = layoutCache[sig] = best || plan(PAGES[0], 1, 1, 6);     // a very long paper: one chit on the page
+            }
+            const { W, H, gx, per, chitW, chitH, itemsPerCol, lineH, colWidth, fontSize, ansOffsetX } = L;
+            const pk = `${W}|${gx}|${per}`;
+            if (!open[pk] || open[pk].n >= per) open[pk] = { page: pdfDoc.addPage([W, H]), n: 0 };
+            const page = open[pk].page, chitIndex = open[pk].n;
+            const x = margin + (chitIndex % gx) * (chitW + gap);
+            const y = H - margin - Math.floor(chitIndex / gx) * (chitH + gap);   // top of the chit
+            page.drawRectangle({ x, y: y - chitH, width: chitW, height: chitH, borderColor: rgb(0.6, 0.6, 0.6), borderWidth: 0.8, borderDashArray: [3, 3] });
 
-            if (!open[perPage] || open[perPage].n >= perPage) open[perPage] = { page: pdfDoc.addPage([pageWidth, pageHeight]), n: 0 };
-            const page = open[perPage].page, chitIndex = open[perPage].n;
-            const x = margin + (chitIndex % 2) * (chitW + gap);
-            const y = pageHeight - margin - Math.floor(chitIndex / 2) * (chitH + gap);   // top of the chit
-            page.drawRectangle({ x, y: y - chitH, width: chitW, height: chitH, borderColor: rgb(0.6, 0.6, 0.6), borderWidth: 1, borderDashArray: [4, 4] });
-
-            const center = (t, font, size, yy, color) => { t = fit(t, font, size, chitW - 16); page.drawText(t, { x: x + (chitW - font.widthOfTextAtSize(t, size)) / 2, y: yy, font, size, color }); };
+            const center = (t, font, size, yy, color) => { const f = shrink(t, font, size, chitW - 10); page.drawText(f.t, { x: x + (chitW - font.widthOfTextAtSize(f.t, f.size)) / 2, y: yy, font, size: f.size, color }); };
             const pos = /-R(\d+)-S(\d+)$/i.exec(it.seatId || '');
-            let cy = y - 15;
-            center(String(it.stu.name || '').toUpperCase(), fontBold, 11, cy, rgb(0.05, 0.05, 0.2)); cy -= 13;
-            center(`ROLL ${it.stu.rollNo || '-'}${pos ? `  •  ROW ${pos[1]}  SEAT ${pos[2]}` : ''}`, fontBold, 9, cy, rgb(0.1, 0.1, 0.1)); cy -= 12;
-            center(`CLASS ${it.stu.className} - SEC ${it.stu.section}${multiSub ? '  •  ' + String(it.paper.subject || '').toUpperCase() : ''}${anySeries ? '  •  SERIES ' + it.ser : ''}`, fontBold, 8.5, cy, rgb(0.15, 0.15, 0.6)); cy -= 11;
-            center(`ROOM ${String(room.name).toUpperCase()}  •  ${date}`, fontReg, 7.5, cy, rgb(0.4, 0.4, 0.4)); cy -= 8;
-            page.drawLine({ start: { x: x + 10, y: cy }, end: { x: x + chitW - 10, y: cy }, thickness: 1, color: rgb(0.8, 0.8, 0.8) });
-            cy -= 8;
+            let cy = y - 12;
+            center(String(it.stu.name || '').toUpperCase(), fontBold, 9.5, cy, rgb(0.05, 0.05, 0.2)); cy -= 10.5;
+            center(`ROLL ${it.stu.rollNo || '-'}${pos ? `  •  ROW ${pos[1]}  SEAT ${pos[2]}` : ''}${anySeries ? '  •  SERIES ' + it.ser : ''}`, fontBold, 8, cy, rgb(0.1, 0.1, 0.1)); cy -= 9.5;
+            center(`CLASS ${it.stu.className} - SEC ${it.stu.section}${multiSub ? '  •  ' + String(it.paper.subject || '').toUpperCase() : ''}`, fontBold, 7, cy, rgb(0.15, 0.15, 0.6)); cy -= 8.5;
+            center(`ROOM ${String(room.name).toUpperCase()}  •  ${date}`, fontReg, 6.5, cy, rgb(0.4, 0.4, 0.4)); cy -= 4.5;
+            page.drawLine({ start: { x: x + 6, y: cy }, end: { x: x + chitW - 6, y: cy }, thickness: 0.6, color: rgb(0.8, 0.8, 0.8) });
+            cy -= lineH - 1;
 
-            const startY = cy, gridX = x + 5;
+            const startY = cy, gridX = x + 3;
             allQuestions.forEach((q, idx) => {
                 const c = Math.floor(idx / itemsPerCol), r = idx % itemsPerCol;
                 const cellX = gridX + c * colWidth, cellY = startY - r * lineH - 2;
                 page.drawRectangle({ x: cellX, y: cellY, width: colWidth, height: lineH, borderColor: rgb(0.85, 0.85, 0.85), borderWidth: 0.5 });
                 page.drawLine({ start: { x: cellX + ansOffsetX - 3, y: cellY }, end: { x: cellX + ansOffsetX - 3, y: cellY + lineH }, thickness: 0.5, color: rgb(0.85, 0.85, 0.85) });
-                page.drawText(`${q.qNum}.`, { x: cellX + 3, y: cellY + 3, font: fontReg, size: fontSize, color: rgb(0.3, 0.3, 0.3) });
+                page.drawText(`${q.qNum}.`, { x: cellX + 2, y: cellY + (lineH - fontSize) / 2 + 1, font: fontReg, size: fontSize - 0.5, color: rgb(0.3, 0.3, 0.3) });
                 const at = safe(q.ans), room = colWidth - ansOffsetX - 3;
                 let sz = fontSize; while (sz > 4 && fontBold.widthOfTextAtSize(at, sz) > room) sz -= 0.25;    // shrink a long answer, never cut it
-                page.drawText(at, { x: cellX + ansOffsetX + 1, y: cellY + 3, font: fontBold, size: sz, color: rgb(0, 0, 0) });
+                page.drawText(at, { x: cellX + ansOffsetX + 1, y: cellY + (lineH - fontSize) / 2 + 1, font: fontBold, size: sz, color: rgb(0, 0, 0) });
             });
-            open[perPage].n++; made++;
+            open[pk].n++; made++;
         }
 
         if (!made) { if (returnDoc) return null; alert("No uploaded answer keys found for the subjects allocated in this room."); return; }
