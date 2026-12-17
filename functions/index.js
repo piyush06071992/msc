@@ -114,6 +114,14 @@ async function loadPdfBytes(pdfUrl) {
 //               check list shown before printing papers with names
 // opts.names (with 'copies'): every copy carries SEAT · ROLL, the student's NAME, CLASS · SEC · ROOM and the paper,
 //               always in seat order (whole room or one row at a time), so each copy is put on its own desk
+// how many series a date uses (1–4), from exam_settings/series_use; 4 when not set
+async function seriesUseOf(date) {
+    try {
+        const d = await admin.firestore().collection('exam_settings').doc('series_use').get();
+        const n = d.exists ? parseInt((d.data().dates || {})[date], 10) : 0;
+        return n >= 1 && n <= 4 ? n : 4;
+    } catch (e) { console.warn('series use not read', e.message); return 4; }
+}
 async function compileSingleRoomPackage(center, date, roomName, allocations, docType = 'qp', part, opts = {}) {
     // SERIES COME FROM THE SEATING PLAN (series-seating.js): exam_series_seats holds every student's series, worked out
     // from the seat order and saved beside the seating (frozen at the lock). Printing only READS it and saves nothing, so
@@ -128,6 +136,10 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     }
     const mode = docType === 'omr' ? 'seat' : (opts.mode || 'copies');
     if (!allocations || Object.keys(allocations).length === 0) return false;
+    // series used on this date (exam_settings/series_use { dates: { date: 3 } }, set on the seating page): A–C = Series D
+    // is never given, even when its PDFs are uploaded. Not set = every uploaded series.
+    const serMax = await seriesUseOf(date);
+    const serOk = (s) => 'ABCD'.indexOf(String(s).slice(-1)) < serMax;
 
     const norm = (str) => String(str || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
@@ -422,7 +434,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
 
         const sectionPapers = matchedSubKey ? papersBySection[secKey][matchedSubKey] : {};
-        let roomSeriesList = Object.keys(sectionPapers).length > 0 ? Object.keys(sectionPapers).sort() : availableSeries;
+        let roomSeriesList = (Object.keys(sectionPapers).length > 0 ? Object.keys(sectionPapers).sort() : availableSeries).filter(serOk);
+        if (!roomSeriesList.length) roomSeriesList = ["SERIES A"];
         
         // FIX: Force OMRs to always remain standard A4, regardless of the Question Paper layout
         const layout = docType === 'omr' ? 'A4_STANDARD' : ((layoutBySection[secKey] && layoutBySection[secKey][matchedSubKey]) ? layoutBySection[secKey][matchedSubKey] : 'A4_STANDARD');
@@ -1340,3 +1353,9 @@ const seriesOnPapers = (onlyDharamshala) => async (event) => {
 exports.seriesOnPapers = onDocumentWritten(seriesOpts("question_papers/{id}"), seriesOnPapers(false));
 exports.seriesOnPapersDharamshala = onDocumentWritten(seriesOpts("dharamshala_question_papers/{id}"), seriesOnPapers(true));
 exports.seriesOnPaperGroups = onDocumentWritten(seriesOpts("admin_paper_groups/{id}"), seriesOnPapers(undefined));
+// series used per date changed (exam_settings/series_use, e.g. 21 Dec: A–C only): every branch of that date again
+exports.seriesOnUse = onDocumentWritten(seriesOpts("exam_settings/series_use"), async (event) => {
+    const b = (event.data.before.exists && event.data.before.data().dates) || {}, a = (event.data.after.exists && event.data.after.data().dates) || {};
+    const dates = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((d) => String(a[d] || "") !== String(b[d] || "") && /^\d{4}-\d{2}-\d{2}$/.test(d));
+    for (const d of dates) for (const c of await seriesSeating.centresOf(d)) await seriesSeating.recompute(c, d, "series used changed");
+});
