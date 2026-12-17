@@ -1235,15 +1235,34 @@ async function checkAndApplyFutureMaster() {
                     allRooms = JSON.parse(cached);
                     resolve(); // Resolve instantly using cache
                 }
-                getCollection("infrastructure_rooms").onSnapshot(snapshot => {
+                // a live listener stops for good after one refusal (e.g. while the sign-in is still being restored
+                // as the page opens): wait for the sign-in and listen again, a few times, before giving up
+                let tries = 0, done = false;
+                const finish = () => { if (!done) { done = true; resolve(); } };
+                const listen = () => getCollection("infrastructure_rooms").onSnapshot(snapshot => {
                     allRooms = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-                    allRooms.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base', numeric: true }));
-                    sessionStorage.setItem('minerva_rooms', JSON.stringify(allRooms));
-                    if (!cached) resolve();
+                    allRooms.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en', { sensitivity: 'base', numeric: true }));
+                    try { sessionStorage.setItem('minerva_rooms', JSON.stringify(allRooms)); } catch (e) { }
+                    finish();
                 }, error => {
+                    tries++;
+                    if (!cached) setTimeout(finish, 5000);   // the timetable is not held up longer than 5 s; the rooms arrive when a retry works
+                    if (tries <= 3) {
+                        console.warn(`Room list: refused (${error.code || error.message}), trying again (${tries}/3)`);
+                        const again = () => setTimeout(listen, 1500 * tries);
+                        try {
+                            const a = firebase.auth();
+                            if (a.currentUser) again();
+                            else { const off = a.onAuthStateChanged(u => { if (u) { off(); again(); } }); setTimeout(() => { try { off(); } catch (e) { } }, 15000); }
+                        } catch (e) { again(); }
+                        return;
+                    }
                     console.error("Live room sync error:", error);
-                    if (!cached) { allRooms = []; resolve(); }
+                    if (!cached) allRooms = [];
+                    finish();
                 });
+                if (cached) done = true;     // already resolved from the saved list
+                listen();
             });
         }
 
