@@ -259,6 +259,9 @@
                 fixed.push({ t: 'circle', cx: b.cx, cy: b.cy, r: b.r, fill: '#fff', stroke: INK, sw: 0.25 });
                 fixed.push({ t: 'text', x: b.cx, y: b.cy + b.r * 0.42, s: b.value, size: b.r * 1.15, fill: INK, anchor: 'middle' });
             });
+            // a sheet with the student's name: the seat's series is filled in already (data.seriesFill, from the seating plan)
+            const pre = /^[A-D]$/.test(d.seriesFill || '') ? S.bubbles.find(b => b.value === d.seriesFill) : null;
+            if (pre) own.push({ t: 'circle', cx: pre.cx, cy: pre.cy, r: pre.r, fill: INK, stroke: INK, sw: 0.25 });
             if (lay.seriesLabel) {        // a pattern paper whose series have their own layouts: this sheet is for one series only
                 fixed.push({ t: 'text', x: S.x, y: S.y + 10.4, s: 'SHEET FOR SERIES ' + lay.seriesLabel, size: 1.9, bold: true, fill: '#000', maxW: 19 });
                 fixed.push({ t: 'text', x: S.x, y: S.y + 12.6, s: 'fill ' + lay.seriesLabel + ' above', size: 1.7, fill: '#555', maxW: 19 });
@@ -282,7 +285,7 @@
             fixed.push({ t: 'text', x: cx, y: Q.y + W * 0.9, s: 'FILL ROLL NO. CAREFULLY', size: W * 0.062, bold: true, fill: '#333', anchor: 'middle', maxW: W - 4 });
         } else {
             own.push({ t: 'qr', x: lay.qr.x, y: lay.qr.y, size: lay.qr.size, text: d.qrText || '' });
-            own.push({ t: 'text', x: RIGHT - 32, y: lay.qr.y + lay.qr.size + 3.4, s: d.paperCode || '', size: 2.3, bold: true, fill: '#111', anchor: 'middle', maxW: 63 });   // stays inside the right margin
+            // the paper code is not printed (Dec 2026): the QR carries the paper, OMR checking finds the student by roll number
         }
         (lay.choiceNotes || []).forEach((t, i) => {             // choice questions, same on every sheet of the paper
             if (!i) fixed.push({ t: 'text', x: RIGHT - 24, y: lay.qr.y + lay.qr.size + 8, s: 'CHOICE QUESTIONS', size: 2.1, bold: true, fill: '#111', anchor: 'middle', maxW: 44 });
