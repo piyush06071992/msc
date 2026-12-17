@@ -1088,7 +1088,33 @@ function seriesChip(stu) {
     const L = stu && stu.id ? seriesById[stu.id] : '';
     return L ? `<span class="text-[7px] font-black text-white px-1 rounded ${SER_COL[L] || 'bg-slate-700'}" title="Series ${L} (from the seating plan)">${L}</span>` : '';
 }
+// series used on a date (exam_settings/series_use { dates: { date: n } }, all branches): e.g. 3 = A–C, Series D never given
+let seriesUse = {};
+function seriesUseBox() {
+    const date = (document.getElementById('seating-exam-date') || {}).value || '', n = +seriesUse[date] || 4;
+    const opt = (v, t) => `<option value="${v}" ${n === v ? 'selected' : ''}>${t}</option>`;
+    return `<div class="mt-3 p-3 rounded-2xl border-2 ${n < 4 ? 'border-orange-300 bg-orange-50' : 'border-slate-200'} flex flex-wrap items-center gap-2">
+        <span class="text-[11px] font-black text-slate-800">Series used on this date (all branches):</span>
+        <select id="pr-ser-use" onchange="seriesUseSave(this.value)" class="border-2 border-slate-300 rounded-lg px-2 py-1 text-[12px] font-black">${opt(4, 'A, B, C, D (every uploaded series)')}${opt(3, 'A, B, C only')}${opt(2, 'A, B only')}${opt(1, 'A only')}</select>
+        ${n < 4 ? `<span class="text-[10px] font-bold text-orange-800 w-full">Series ${'ABCD'.slice(n).split('').join(', ')} ${4 - n > 1 ? 'are' : 'is'} not given to any student on this date, even if uploaded.</span>` : ''}</div>`;
+}
+async function seriesUseSave(v) {
+    const date = (document.getElementById('seating-exam-date') || {}).value || ''; if (!date) return;
+    const n = +v, label = n === 4 ? 'every uploaded series (A–D)' : 'Series ' + 'ABCD'.slice(0, n).split('').join(', ') + ' only';
+    if (!confirm(`Use ${label} on ${date} in ALL branches?\n\nEvery student's series is worked out again. Rooms already printed must be printed again if their series change.`)) { const el = document.getElementById('pr-ser-use'); if (el) el.value = String(+seriesUse[date] || 4); return; }
+    const who = (sessionStorage.getItem('minervaAdminName') || '') || 'Admin';
+    try {
+        await db.collection('exam_settings').doc('series_use').set({ dates: { [date]: n === 4 ? firebase.firestore.FieldValue.delete() : n }, log: firebase.firestore.FieldValue.arrayUnion({ date, n, by: who, at: Date.now() }) }, { merge: true });
+        seriesUse[date] = n === 4 ? undefined : n;
+        await seriesRefresh(date, false);
+        const m = document.getElementById('pr-modal'); if (m) { m.remove(); openPrintRoomModal(); }
+        alert(`✅ ${label} on ${date}. Series worked out again for this branch now; the other branches follow in a minute.`);
+    } catch (e) { alert('Not saved: ' + e.message); }
+}
 function seriesPrintNote() {
+    return seriesUseBox() + seriesPrintNote0();
+}
+function seriesPrintNote0() {
     const any = Object.keys(seriesById).length > 0;
     if (!any) return `<div class="mt-3 p-3 rounded-2xl border-2 border-slate-200 text-[11px] font-bold text-slate-600">Series: only Series A is uploaded for this date, so every student gets Series A. Printing saves nothing: print as many times as you like.</div>`;
     if (seatLock.pastLock) return `<div class="mt-3 p-3 rounded-2xl border-2 border-emerald-300 bg-emerald-50 text-[11px] font-bold text-emerald-900">✅ Final copies. Each copy carries the student's series from the seating plan (the letter on every seat). If you change seats now, the red bar lists the rooms to print again. Printing saves nothing: print as many times as you like.</div>`;
@@ -1098,12 +1124,14 @@ async function loadSeries(date) {
     seriesById = {}; seriesState = null;
     if (!date) return;
     try {
-        const [sn, st] = await Promise.all([
+        const [sn, su, st] = await Promise.all([
             db.collection('exam_series_seats').where('date', '==', date).get(),
+            db.collection('exam_settings').doc('series_use').get().catch(() => null),
             db.collection('exam_settings').doc(('series_state_' + String(activeCenter).toUpperCase().replace(/[^A-Z0-9]/g, '') + '_' + date).replace(/[^a-zA-Z0-9_\-]/g, '_')).get()
         ]);
         sn.docs.map(d => d.data()).filter(x => String(x.center || '').toUpperCase() === String(activeCenter).toUpperCase()).forEach(x => Object.assign(seriesById, x.seats || {}));
         seriesState = st.exists ? st.data() : null;
+        seriesUse = (su && su.exists && su.data().dates) || {};
     } catch (e) { console.warn('series not read', e.message); }
 }
 // asks the server to work the series out now (it also does it by itself); then shows them
