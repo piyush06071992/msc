@@ -4884,47 +4884,53 @@ function closeManualGradingModal() {
             filterResultsTable();
         }
 
+    // Results Hub filters: date (nearest exam date by default) → classes that had an exam that day → their sections.
+    // Changing any filter shows the new result straight away (no page reload).
+    function evResEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+    function evNearestDate(dates) {
+        if (!dates.length) return '';
+        const t = new Date(); const today = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+        if (dates.includes(today)) return today;
+        const ms = (d) => new Date(d + 'T00:00:00').getTime(), now = ms(today);
+        // the closest date; on a tie the past one (its marks exist)
+        return dates.slice().sort((x, y) => (Math.abs(ms(x) - now) - Math.abs(ms(y) - now)) || (ms(x) - ms(y)))[0];
+    }
     async function populateResultDates() {
             const sel = document.getElementById('res-date-select');
             const centerSel = document.getElementById('res-center-select');
             if (centerSel) centerSel.value = activeCenter;
-
+            const keep = sel.value;
             try {
                 const sorted = (await evExamDates(activeCenter)).slice().sort((a,b) => b.localeCompare(a));
-                if (sorted.length === 0) sel.innerHTML = '<option value="">No exams</option>';
-                else {
-                    sel.innerHTML = '<option value="">-- Choose Exam Date --</option>' + sorted.map(d => `<option value="${d}">${new Date(d + 'T00:00:00').toLocaleDateString('en-GB', {day:'numeric',month:'short',year:'numeric'})}</option>`).join('');
-                }
-                await fetchInstituteStructureForCenter();
+                if (sorted.length === 0) { sel.innerHTML = '<option value="">No exams</option>'; evResFillClasses(); return; }
+                sel.innerHTML = '<option value="">-- Choose Exam Date --</option>' + sorted.map(d => `<option value="${d}">${new Date(d + 'T00:00:00').toLocaleDateString('en-GB', {day:'numeric',month:'short',year:'numeric'})}</option>`).join('');
+                sel.value = sorted.includes(keep) ? keep : evNearestDate(sorted);
+                await onResultDateChange();
             } catch(e) { console.error(e); }
         }
 
         async function onResultCenterChange() {
             activeCenter = document.getElementById('res-center-select').value;
             sessionStorage.setItem('minervaAdminCenter', activeCenter);
-            await fetchInstituteStructureForCenter();
-            const dateVal = document.getElementById('res-date-select').value;
-            if (dateVal) onResultDateChange();
+            await populateResultDates();        // that branch's own exam dates
         }
 
         let instituteClassesData = [];
-        async function fetchInstituteStructureForCenter() {
-            try {
-                const prefix = evPrefix(activeCenter);
-                const snap = await db.collection(`${prefix}institute_structure`).get();
-                instituteClassesData = [];
-                snap.forEach(doc => instituteClassesData.push(doc.data()));
-
-                const classSelect = document.getElementById('res-class-select');
-                let classesSet = new Set();
-                instituteClassesData.forEach(item => {
-                    if (item.className) classesSet.add(item.className.trim().toUpperCase());
-                });
-
-                classSelect.innerHTML = '<option value="">-- Select Class --</option>' + Array.from(classesSet).sort().map(c => `
-                    <option value="${c}">${c}</option>
-                `).join('');
-            } catch(e) { console.error("Error fetching institute structure:", e); }
+        // class / section of the chosen date: only those that had an exam that day (date sheet + paper groups)
+        function evResDateSections() {
+            const U = (v) => String(v || '').trim().toUpperCase(), C = U(activeCenter), map = {};
+            const add = (cls, sec) => { cls = U(cls); sec = U(sec); if (!cls || !sec) return; (map[cls] = map[cls] || new Set()).add(sec); };
+            (activeDateGroups || []).forEach(g => add(g.className, g.section));
+            (activeAdminPaperGroups || []).forEach(pg => (pg.sectionKeys || []).forEach(k => { const [b, c, x] = String(k).split('|'); if (U(b) === C) add(c, x); }));
+            return map;
+        }
+        function evResFillClasses() {
+            const classSelect = document.getElementById('res-class-select');
+            const keep = classSelect.value, map = evResDateSections();
+            const classes = Object.keys(map).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            classSelect.innerHTML = (classes.length ? '<option value="">-- Select Class --</option>' : '<option value="">No exam on this date</option>') + classes.map(c => `<option value="${evResEsc(c)}">${evResEsc(c)}</option>`).join('');
+            classSelect.value = classes.includes(keep) ? keep : (classes.length === 1 ? classes[0] : '');
+            onResultClassChange();
         }
 
   async function onResultDateChange() {
@@ -4937,34 +4943,30 @@ function closeManualGradingModal() {
             tableContainer.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase text-xs tracking-widest">Select center, date, class, and section to view results directly.</div>`;
 
             evResCache = {};
-            if (!date) return;
-            try {
-                const prefix = evPrefix(activeCenter);
-                const [schSnap, pgSnap] = await Promise.all([
-                    db.collection(prefix + "exam_schedules").where("date", "==", date).get(),
-                    db.collection("admin_paper_groups").where("date", "==", date).get()
-                ]);
-                activeDateGroups = schSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-                activeAdminPaperGroups = pgSnap.docs.map(doc => ({ id: doc.id, ...doc.data() })).filter(g => !g.superseded);
-            } catch(e) { console.error(e); }
+            activeDateGroups = []; activeAdminPaperGroups = []; currentMatchedPG = null; activeSelectedGroupId = null;
+            if (date) {
+                try {
+                    const prefix = evPrefix(activeCenter);
+                    const [schSnap, pgSnap] = await Promise.all([
+                        db.collection(prefix + "exam_schedules").where("date", "==", date).get(),
+                        db.collection("admin_paper_groups").where("date", "==", date).get()
+                    ]);
+                    if (document.getElementById('res-date-select').value !== date) return;      // another date was picked meanwhile
+                    activeDateGroups = schSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    activeAdminPaperGroups = pgSnap.docs.map(doc => ({ id: doc.id, ...doc.data() })).filter(g => !g.superseded);
+                } catch(e) { console.error(e); }
+            }
+            evResFillClasses();      // keeps the class + section when they also had an exam on the new date, and shows it
         }
         function onResultClassChange() {
             const selectedClass = document.getElementById('res-class-select').value;
             const secSelect = document.getElementById('res-section-select');
-            
-            secSelect.innerHTML = '<option value="">-- Select Section --</option>';
-            if (!selectedClass) return;
-
-            let sectionsSet = new Set();
-            instituteClassesData.forEach(item => {
-                if (item.className && item.className.trim().toUpperCase() === selectedClass && item.sectionName) {
-                    sectionsSet.add(item.sectionName.trim().toUpperCase());
-                }
-            });
-
-            secSelect.innerHTML = '<option value="">-- Select Section --</option>' + Array.from(sectionsSet).sort().map(s => `
-                <option value="${s}">${s}</option>
-            `).join('');
+            const keep = secSelect.value;
+            if (!selectedClass) { secSelect.innerHTML = '<option value="">-- Select Section --</option>'; return; }
+            const secs = [...(evResDateSections()[selectedClass] || [])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            secSelect.innerHTML = '<option value="">-- Select Section --</option>' + secs.map(s => `<option value="${evResEsc(s)}">${evResEsc(s)}</option>`).join('');
+            secSelect.value = secs.includes(keep) ? keep : (secs.length === 1 ? secs[0] : '');
+            if (secSelect.value) onResultSectionChange();
         }
 
 function onResultSectionChange() {
