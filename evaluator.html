@@ -1175,6 +1175,9 @@ window.onload = async () => {
         let reportCardData = [];
         let reportCardSubjects = [];
         let reportCardSubjectDates = {}; // NEW: Stores exam dates mapped to subjects
+        // main-paper records hidden from the report card because the student wrote a FULL optional paper that day
+        // (e.g. a wrong Excel gave them main marks): "date" -> [{ gid, roll, keys: [subject keys] }]. Clear All clears these too.
+        let rcHiddenMain = {};
         let reportCardSubjectTypes = {}; // NEW: Stores exam types mapped to subjects
         let subjectMaxMarks = {}; // NEW: Stores global max marks per subject
         let rcEntryInfo = {};     // 📋 who saved each column's marks: { 'SUB|date': [{ by, at, sec, n, old }] }
@@ -1621,7 +1624,10 @@ let globalSubjectsSet = new Set();
                     const optTag = groupMeta && groupMeta.__optTag ? OPT_TAG : '';
                     if (!optTag && groupMeta) {
                         const so = rcSecOpt[`${rcU(stuObj.section)}|${examDate}`];
-                        if (so && so.opts.some(g => rcReplacesMain(g) && rcWritesOpt(stuObj, g))) return;
+                        if (so && so.opts.some(g => rcReplacesMain(g) && rcWritesOpt(stuObj, g))) {
+                            if (sub.isDirectImport === true && examDate) (rcHiddenMain[examDate] = rcHiddenMain[examDate] || []).push({ gid: gId, roll, keys: Object.keys(sub.directScores || {}) });
+                            return;
+                        }
                     }
 
                     const keyMeta = ExamScore.keyFor(keysCache, gId, sub) || {};
@@ -1753,7 +1759,7 @@ if (examTotalMax > 0) {
 
                 return { studentsMap, globalSubjectsSet };
                 };
-                reportCardSubjectDates = {}; reportCardSubjectTypes = {}; rcEntryInfo = {};
+                reportCardSubjectDates = {}; reportCardSubjectTypes = {}; rcEntryInfo = {}; rcHiddenMain = {};
                 const studentsMap = {}, globalSubjectsSet = new Set();
                 let anyExam = false;
                 for (const center of centers) for (const cls of clsList) {
@@ -5228,7 +5234,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
             if (currentMatchedPG && currentMatchedPG.optionalSubject && !currentMatchedPG.isExtra) { if (!OptPaperRule.writesOptSubjectPaper(s, currentMatchedPG, (activeAdminPaperGroups || []).filter(pg => pg.date === currentMatchedPG.date), evSecKey(s)) && !subOf) return false; }
             else if (currentMatchedPG && currentMatchedPG.isExtra) { if (!(currentMatchedPG.onlyStudentIds || []).includes(s.id)) return false; }
             else if (!subOf && (activeAdminPaperGroups || []).some(pg => pg.isExtra && pg.date === examDate && (pg.onlyStudentIds || []).includes(s.id))) return false;
-            if (currentMatchedPG && !currentMatchedPG.optionalSubject && !currentMatchedPG.isExtra && OptPaperRule.skipsMain(s, currentMatchedPG, evSecKey(s), (activeAdminPaperGroups || []).filter(pg => pg.date === currentMatchedPG.date)) && !subOf) return false;
+            if (currentMatchedPG && !currentMatchedPG.optionalSubject && !currentMatchedPG.isExtra && OptPaperRule.skipsMain(s, currentMatchedPG, evSecKey(s), (activeAdminPaperGroups || []).filter(pg => pg.date === currentMatchedPG.date))) return false;   // wrote the optional paper: a main-paper record is a stray upload, left out as in the report card
             if (s.isActive === false) {
                 const roll = String(s.rollNo || '').trim().toUpperCase();
                 const hasSubmission = !!subOf;
@@ -7269,6 +7275,22 @@ alert(`✅ Action successful. Student exam ${decision}.`);
                         touchedGroups.add(sd.groupId);
                         count++;
                     }
+                });
+
+                // also clear main-paper marks the report card hides (student wrote the optional paper that day)
+                const subU = String(subject).trim().toUpperCase();
+                const examDateKey = String(compositeKey).includes(' · OPT') ? '' : String(compositeKey).split('|').pop();
+                (rcHiddenMain[examDateKey] || []).forEach(h => {
+                    const realKey = h.keys.find(k => String(k).trim().toUpperCase() === subU);
+                    if (!realKey) return;
+                    if (!reportCardData.some(stu => String(stu.rollNo).toUpperCase() === h.roll)) return;
+                    batch.set(db.collection("omr_submissions").doc(`${h.gid}_${h.roll}`), {
+                        isDirectImport: true, updatedAt: Date.now(),
+                        directScores: { [realKey]: firebase.firestore.FieldValue.delete() },
+                        directStats: { [realKey]: firebase.firestore.FieldValue.delete() }
+                    }, { merge: true });
+                    touchedGroups.add(h.gid);
+                    count++;
                 });
 
                 if (count === 0) {
