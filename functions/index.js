@@ -637,13 +637,13 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
                     topLeftText = `${sm ? `ROW ${+sm[1]} SEAT ${+sm[2]}` : `SEAT ${task.seatId}`} · ROLL ${stu.rollNo || '-'}`;
                     topRightText = String(stu.name || '').toUpperCase().replace(/[^\x20-\x7E]/g, '?').substring(0, 34);   // the stamp font has Latin letters only
                     bottomLeftText = `CLASS ${stu.className} · SEC ${stu.section} · ROOM ${roomName}` + (opts.draft && task.multi ? ' · DRAFT' : '');
-                    bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : ''].filter(Boolean).join(' · ');
+                    bottomRightText = task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : '';     // the series only: no subject name (Dec 2026)
                 } else {                                      // question papers: never the name, roll number or seat
                     const total = copyTotals[copyKey(task)] || 1;
                     topLeftText = `CLASS ${stu.className} · SEC ${stu.section}`;
                     topRightText = opts.single ? '' : `COPY ${task._copy}/${total}`;
                     bottomLeftText = `ROOM: ${roomName}` + (opts.draft && task.multi ? ' · DRAFT: SERIES NOT FINAL' : '');
-                    bottomRightText = [cleanLabel(task.matchedSubKey), task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : ''].filter(Boolean).join(' · ');
+                    bottomRightText = task.assignedSeries && (task.multi || task.assignedSeries !== 'SERIES A') ? task.assignedSeries : '';     // the series only: no subject name (Dec 2026)
                 }
                 
             // Shifted Y to 12 for the footer to print strictly below the black OMR corner dots
