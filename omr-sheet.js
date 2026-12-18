@@ -9,7 +9,8 @@
 // render(lay, data, fill) -> SVG string
 //   data: { name, rollNo, className, section, classLabel, room "Lh1 [08:50 - 12:00]", seat, date, dateISO, paperCode, qrText, branchName }
 //         printed by copy: { blank: true, paperType 'NORMAL' | 'OPTIONAL (PE)', copy '3 / 10' } (no name / roll / seat / QR)
-// toPdf(sheets [{layout,data}], onProgress) -> PDF bytes (fixed part drawn once per paper, so files stay small)
+// toPdf(sheets [{layout,data,fill?}], onProgress) -> PDF bytes (fixed part drawn once per paper, so files stay small;
+//   a sheet with fill (the key drawn in) has its own fixed part)
 //   fill: { answers: { q: 'A' | '25' } } to show a filled key, or null for a blank sheet
 // =====================================================================================
 (function (global) {
@@ -445,8 +446,8 @@
         const templates = new Map();             // layout -> embedded fixed part
         for (let i = 0; i < sheets.length; i++) {
             const sh = sheets[i];
-            const st = steps(sh.layout, sh.data, null);
-            let tpl = templates.get(sh.layout);
+            const st = steps(sh.layout, sh.data, sh.fill || null);
+            let tpl = sh.fill ? null : templates.get(sh.layout);
             if (!tpl) {
                 const tdoc = await L.PDFDocument.create();
                 const tf = { r: await tdoc.embedFont(L.StandardFonts.Helvetica), b: await tdoc.embedFont(L.StandardFonts.HelveticaBold) };
@@ -455,7 +456,7 @@
                 st.fixed.forEach(o => draw(tp, o));
                 fonts.r = save; fonts.b = saveB;
                 [tpl] = await doc.embedPdf(await tdoc.save(), [0]);
-                templates.set(sh.layout, tpl);
+                if (!sh.fill) templates.set(sh.layout, tpl);
             }
             const page = doc.addPage([210 * K, PH]);
             page.drawPage(tpl, { x: 0, y: 0, width: 210 * K, height: PH });

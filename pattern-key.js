@@ -449,8 +449,10 @@
         // a range / choice of numbers shows its first value on the sheet
         Object.keys(c.answers).forEach(q => { ans[q] = String(c.answers[q]).split('|')[0].split('..')[0]; });
         const code = (S.pgs[0] && (S.pgs[0].combinedCode || S.pgs[0].groupKey)) || '';
-        const svg = MinervaOMR.render(lay, filled ? { name: 'ANSWER KEY · SERIES ' + S.series, paperCode: code, qrText: '' } : { blank: true, branchName: (g.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || (typeof activeCenter !== 'undefined' ? activeCenter : '') }, filled ? { answers: ans } : null);
-        try { akPreviewSvg = svg; } catch (e) { }
+        const data = filled ? { name: 'ANSWER KEY · SERIES ' + S.series, paperCode: code, qrText: '' } : { blank: true, branchName: (g.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || (typeof activeCenter !== 'undefined' ? activeCenter : '') };
+        const fill = filled ? { answers: ans } : null;
+        const svg = MinervaOMR.render(lay, data, fill);
+        try { akPreviewSvg = svg; akPreviewSheet = { layout: lay, data, fill }; } catch (e) { }     // 🖨 Print makes an A4 PDF of this sheet
         const pm = document.getElementById('omr-preview-modal');
         if (pm) {
             document.getElementById('omr-preview-title').textContent = `${filled ? 'OMR filled with the key' : 'Blank OMR'} · ${S.pattern.name} · Series ${S.series}`;
