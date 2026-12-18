@@ -1331,6 +1331,42 @@ exports.examLive = onRequest({
     const r = await examLiveHandle(tok, body);
     res.status(r.status).send(r.json);
 });
+// IT Security: study-hours lock for the institute PCs (functions/it-security.js)
+//   POST + login: the admin page / delegated staff;  GET ?b=BRANCH&k=KEY[&seb=1]: the PCs
+const itSecuritySrv = require("./it-security");
+let itSecurityHandle = null;
+exports.itSecurity = onRequest({
+    region: "asia-south1",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    maxInstances: 20,
+    concurrency: 80,
+    cors: true
+}, async (req, res) => {
+    if (!itSecurityHandle) itSecurityHandle = itSecuritySrv.createItSecurity({ admin });
+    try {
+        if (req.method === "GET") {
+            const r = await itSecurityHandle.get(req.query || {});
+            res.set("Cache-Control", "no-store");
+            if (r.seb) {
+                res.set("Content-Type", "application/seb");
+                res.set("Content-Disposition", 'attachment; filename="minerva-study.seb"');
+                res.set("X-Seb-Version", String(r.version));
+                res.status(200).send(r.seb);
+            } else res.status(r.status).send(r.json);
+            return;
+        }
+        if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+        const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+        let body = req.body || {};
+        if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
+        const r = await itSecurityHandle.post(tok, body);
+        res.status(r.status).send(r.json);
+    } catch (e) {
+        console.error("[it-security]", e);
+        res.status(500).send({ ok: false, message: "Server error, please try again." });
+    }
+});
 const resultsForgetOpts = (doc) => ({ document: doc, region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: false });
 const resultsForget = async (ids) => {
     for (const g of [...new Set(ids.filter(Boolean))]) {

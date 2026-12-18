@@ -1,0 +1,379 @@
+// =====================================================================================
+// IT SECURITY: study-hours lock for the institute PCs (Safe Exam Browser), one setting per branch
+//
+// Records (server only; the database rules keep every page out of both):
+//   it_security/{BRANCH}         enabled, windows [{days:[0-6], start:"17:00", end:"18:15", from, to}],
+//                                extra [{date, start, end}], skip [date], manual {mode:'on'|'off', until},
+//                                sites [host], includePortal, startUrl, baseSeb (XML, optional),
+//                                pcKey, version (raises when the .seb changes), delegates {staffId: {...}}, log
+//   it_security_secret/{BRANCH}  quitPassword (plain: the admin must be able to see it)
+//
+// POST (header Authorization: Bearer <Firebase ID token>), JSON { action, branch, ... }:
+//   mine                      -> { role: 'admin' | 'staff', branches: [{branch, rights}] (staff) }
+//   load      {branch}        -> settings + my rights (+ quit password, delegates when allowed)
+//   save      {branch, ...}   -> fields by right: schedule / sites / password; newKey (admin only)
+//   delegate  {branch, staffId, rights:{schedule, sites, password, delegate}}
+//   revoke    {branch, staffId}
+// Admin = owner, or an active sub admin with that branch. A delegated staff member gets only the rights
+// the admin (or a delegate with the "delegate" right) gave, and can pass on only rights they have.
+//
+// GET for the PCs (no login, the branch's PC key):  ?b=BRANCH&k=KEY        -> live state (JSON)
+//                                                    ?b=BRANCH&k=KEY&seb=1  -> the .seb file
+// =====================================================================================
+"use strict";
+const crypto = require("crypto");
+
+const RIGHTS = ["schedule", "sites", "password", "delegate"];
+const PORTAL_HOSTS = ["minervaacademy.web.app", "shop-portal-bbbbb.firebaseapp.com", "googleapis.com", "gstatic.com"];
+const IST = 5.5 * 3600e3;
+const DAY = 86400e3;
+const code = (x) => String(x || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_").slice(0, 60);
+const clean = (x, n = 200) => String(x == null ? "" : x).trim().slice(0, n);
+const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "");
+const isTime = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t || "");
+const mins = (t) => +t.slice(0, 2) * 60 + +t.slice(3, 5);
+const istDate = (ms) => new Date(ms + IST).toISOString().slice(0, 10);
+const istMs = (date, hhmm) => Date.parse(`${date}T${hhmm}:00+05:30`);
+const xmlEsc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const sha = (s) => crypto.createHash("sha256").update(String(s), "utf8").digest("hex");
+
+// ---------------------------------- cleaning what the page sends ----------------------------------
+function cleanHost(x) {
+    let h = String(x || "").trim().toLowerCase();
+    h = h.replace(/^[a-z]+:\/\//, "").split(/[\/?#]/)[0].split("@").pop().replace(/:\d+$/, "").replace(/\.$/, "");
+    if (h.startsWith("*.")) h = h.slice(2);
+    if (h.startsWith(".")) h = h.slice(1);
+    return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h) && h.length <= 120 ? h : "";
+}
+function cleanWindows(list) {
+    return (Array.isArray(list) ? list : []).slice(0, 20).map(w => {
+        const days = [...new Set((Array.isArray(w && w.days) ? w.days : []).map(Number).filter(n => Number.isInteger(n) && n >= 0 && n <= 6))].sort();
+        const start = clean(w && w.start, 5), end = clean(w && w.end, 5);
+        if (!days.length || !isTime(start) || !isTime(end) || mins(end) <= mins(start)) return null;
+        const from = isDate(w.from) ? w.from : "", to = isDate(w.to) ? w.to : "";
+        return { days, start, end, from, to };
+    }).filter(Boolean);
+}
+function cleanExtra(list) {
+    return (Array.isArray(list) ? list : []).slice(0, 100).map(x => {
+        const date = clean(x && x.date, 10), start = clean(x && x.start, 5), end = clean(x && x.end, 5);
+        return isDate(date) && isTime(start) && isTime(end) && mins(end) > mins(start) ? { date, start, end } : null;
+    }).filter(Boolean).sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start));
+}
+const cleanSkip = (list) => [...new Set((Array.isArray(list) ? list : []).map(d => clean(d, 10)).filter(isDate))].sort().slice(-200);
+function cleanRights(r, cap) {
+    const out = {};
+    RIGHTS.forEach(k => { out[k] = !!(r && r[k]) && (!cap || !!cap[k]); });
+    return out;
+}
+
+// ---------------------------------- the schedule ----------------------------------
+// lock periods of one India date (ms), from the weekly windows and the extra dates; none on a skipped date
+function periodsOn(cfg, date) {
+    if ((cfg.skip || []).includes(date)) return [];
+    const wd = new Date(date + "T00:00:00Z").getUTCDay();
+    const out = [];
+    (cfg.windows || []).forEach(w => {
+        if (!w.days.includes(wd) || (w.from && date < w.from) || (w.to && date > w.to)) return;
+        out.push([istMs(date, w.start), istMs(date, w.end)]);
+    });
+    (cfg.extra || []).forEach(x => { if (x.date === date) out.push([istMs(date, x.start), istMs(date, x.end)]); });
+    return out.sort((a, b) => a[0] - b[0]);
+}
+// { active, until, next, manual }   until: when the current lock ends; next: when the next lock starts (7 days ahead)
+function liveState(cfg, now) {
+    if (!cfg || cfg.enabled !== true) return { active: false, until: 0, next: 0, manual: "" };
+    const m = cfg.manual || {};
+    if ((m.mode === "on" || m.mode === "off") && +m.until > now) {
+        if (m.mode === "on") return { active: true, until: +m.until, next: 0, manual: "on" };
+    }
+    const manualOffUntil = m.mode === "off" && +m.until > now ? +m.until : 0;
+    const today = istDate(now);
+    let active = false, until = 0, next = 0;
+    for (let i = -1; i <= 7 && !next; i++) {
+        const date = istDate(Date.parse(today + "T12:00:00+05:30") + i * DAY);
+        for (const [s, e] of periodsOn(cfg, date)) {
+            if (e <= now) continue;
+            if (s <= now && !manualOffUntil) { active = true; until = Math.max(until, e); continue; }
+            const from = Math.max(s, manualOffUntil);
+            if (from < e && from > now && !next) next = from;
+        }
+    }
+    return { active, until: active ? until : 0, next, manual: manualOffUntil ? "off" : "" };
+}
+
+// ---------------------------------- the .seb file ----------------------------------
+function allowList(cfg) {
+    const set = new Set((cfg.sites || []).map(cleanHost).filter(Boolean));
+    if (cfg.includePortal !== false) PORTAL_HOSTS.forEach(h => set.add(h));
+    return [...set];
+}
+function startUrlOf(cfg) {
+    const u = clean(cfg.startUrl, 500);
+    if (/^https?:\/\/[^\s<>"]+$/i.test(u)) return u;
+    const first = (cfg.sites || []).map(cleanHost).find(Boolean);
+    return first ? "https://" + first : "https://minervaacademy.web.app";
+}
+const rulesXml = (hosts) => "<array>\n" + hosts.map(h =>
+    `        <dict>\n            <key>action</key>\n            <integer>1</integer>\n            <key>active</key>\n            <true/>\n` +
+    `            <key>expression</key>\n            <string>${xmlEsc(h)}</string>\n            <key>regex</key>\n            <false/>\n        </dict>\n`).join("") + "    </array>";
+// set one top-level key of the settings list (replaces the old value: string / integer / true / false / array / dict)
+function setKey(xml, key, valueXml) {
+    const re = new RegExp(`<key>${key}</key>\\s*(<string>[^<]*</string>|<string\\s*/>|<integer>[^<]*</integer>|<(true|false)\\s*/>|<array>[\\s\\S]*?</array>|<array\\s*/>)`);
+    const val = `<key>${key}</key>\n    ${valueXml}`;
+    if (re.test(xml)) return xml.replace(re, () => val);
+    const at = xml.lastIndexOf("</dict>");
+    if (at < 0) throw new Error("The .seb file has no settings list.");
+    return xml.slice(0, at) + "    " + val + "\n" + xml.slice(at);
+}
+const TEMPLATE = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>sebConfigPurpose</key>
+    <integer>0</integer>
+    <key>browserWindowAllowAddressBar</key>
+    <true/>
+    <key>newBrowserWindowAllowAddressBar</key>
+    <true/>
+    <key>allowBrowsingBackForward</key>
+    <true/>
+    <key>showReloadButton</key>
+    <true/>
+    <key>newBrowserWindowByLinkPolicy</key>
+    <integer>2</integer>
+    <key>allowDownUploads</key>
+    <true/>
+</dict>
+</plist>
+`;
+function buildSeb(cfg, quitPassword) {
+    let xml = cfg.baseSeb && /<plist[\s>]/.test(cfg.baseSeb) && cfg.baseSeb.includes("</dict>") ? cfg.baseSeb : TEMPLATE;
+    xml = setKey(xml, "startURL", `<string>${xmlEsc(startUrlOf(cfg))}</string>`);
+    xml = setKey(xml, "URLFilterEnable", "<true/>");
+    xml = setKey(xml, "URLFilterEnableContentFilter", "<false/>");
+    xml = setKey(xml, "URLFilterRules", rulesXml(allowList(cfg)));
+    xml = setKey(xml, "allowQuit", "<true/>");
+    if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
+    return xml;
+}
+
+// ---------------------------------- the server ----------------------------------
+function createItSecurity({ admin, now = () => Date.now() }) {
+    const db = admin.firestore();
+    const cfgRef = (b) => db.collection("it_security").doc(b);
+    const secRef = (b) => db.collection("it_security_secret").doc(b);
+    const ok = (json) => ({ status: 200, json: { ok: true, ...(json || {}) } });
+    const fail = (message, status = 400) => ({ status, json: { ok: false, message } });
+
+    async function caller(idToken) {
+        if (!idToken) return null;
+        let t;
+        try { t = await admin.auth().verifyIdToken(idToken, true); } catch (e) { return null; }
+        if (t.student) return null;
+        if (t.staff) {
+            const staffId = clean(t.staffId, 128);
+            let email = clean(t.email, 200).toLowerCase();
+            if (!email && staffId) {
+                try { const s = await db.collection("staff_applications").doc(staffId).get(); email = clean(s.exists && s.data().email, 200).toLowerCase(); } catch (e) { }
+            }
+            return { kind: "staff", uid: t.uid, staffId, email };
+        }
+        if (((t.firebase || {}).sign_in_provider) !== "password") return null;
+        const o = await db.collection("owners").doc(t.uid).get();
+        if (o.exists) return { kind: "admin", uid: t.uid, email: clean(t.email, 200), branches: ["ALL"] };
+        const s = await db.collection("sub_admins").doc(t.uid).get();
+        if (s.exists && s.data().active === true) {
+            const br = (Array.isArray(s.data().branches) ? s.data().branches : []).map(code);
+            return { kind: "admin", uid: t.uid, email: clean(t.email, 200), branches: br.includes("ALL") ? ["ALL"] : br };
+        }
+        return null;
+    }
+    const delegateOf = (cfg, me) => Object.values((cfg && cfg.delegates) || {}).find(d =>
+        (d.uid && d.uid === me.uid) || (me.staffId && d.staffId === me.staffId) || (me.email && d.email && d.email === me.email)) || null;
+    // { admin: bool, rights } or null
+    function accessOf(me, branch, cfg) {
+        if (me.kind === "admin") return me.branches.includes("ALL") || me.branches.includes(branch) ? { admin: true, rights: cleanRights({ schedule: 1, sites: 1, password: 1, delegate: 1 }) } : null;
+        const d = delegateOf(cfg, me);
+        return d ? { admin: false, rights: cleanRights(d.rights), entry: d } : null;
+    }
+    const by = (me) => me.email || me.uid;
+    const logLine = (me, what) => ({ at: now(), by: by(me), what: clean(what, 200) });
+
+    // the staff record's list of IT Security branches (the teacher portal shows the button from it)
+    async function markStaff(staffId, branch, on) {
+        if (!staffId) return;
+        try {
+            await db.collection("staff_applications").doc(staffId).update({
+                itSecurityBranches: on ? admin.firestore.FieldValue.arrayUnion(branch) : admin.firestore.FieldValue.arrayRemove(branch)
+            });
+        } catch (e) { console.warn("[it-security] staff mark", e.message); }
+    }
+
+    function publicCfg(cfg, acc) {
+        const out = {
+            enabled: cfg.enabled === true, windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || [],
+            manual: cfg.manual || null, sites: cfg.sites || [], includePortal: cfg.includePortal !== false, portalHosts: PORTAL_HOSTS,
+            startUrl: cfg.startUrl || "", hasBaseSeb: !!cfg.baseSeb, pcKey: cfg.pcKey || "", version: cfg.version || 0,
+            updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "", log: (cfg.log || []).slice(-30)
+        };
+        if (acc.admin || acc.rights.delegate) out.delegates = Object.values(cfg.delegates || {}).map(d => ({
+            staffId: d.staffId, name: d.name, email: d.email, dept: d.dept || "", rights: cleanRights(d.rights), grantedBy: d.grantedBy || "", at: d.at || 0
+        }));
+        return out;
+    }
+
+    async function post(idToken, body) {
+        const me = await caller(idToken);
+        if (!me) return fail("Please sign in again (admin, or staff given IT Security).", 401);
+        const action = clean(body.action, 20);
+
+        if (action === "mine") {
+            if (me.kind === "admin") return ok({ role: "admin", branches: me.branches });
+            const snap = await db.collection("it_security").get();
+            const list = [];
+            snap.forEach(d => { const e = delegateOf(d.data(), me); if (e) list.push({ branch: d.id, rights: cleanRights(e.rights) }); });
+            return ok({ role: "staff", branches: list });
+        }
+
+        const branch = code(body.branch);
+        if (!branch) return fail("Choose a branch.");
+        const snap = await cfgRef(branch).get();
+        const cfg = snap.exists ? snap.data() : {};
+        const acc = accessOf(me, branch, cfg);
+        if (!acc) return fail("You have no IT Security access for this branch.", 403);
+
+        if (action === "load") {
+            const out = { config: publicCfg(cfg, acc), rights: acc.rights, isAdmin: acc.admin, state: liveState(cfg, now()), serverTime: now() };
+            if (acc.rights.password) { const s = await secRef(branch).get(); out.quitPassword = s.exists ? (s.data().quitPassword || "") : ""; }
+            return ok(out);
+        }
+
+        if (action === "save") {
+            const upd = {}, notes = [];
+            let sebChanged = false;
+            const want = (k) => Object.prototype.hasOwnProperty.call(body, k);
+            if (["enabled", "windows", "extra", "skip", "manual"].some(want)) {
+                if (!acc.rights.schedule) return fail("You may not change the timings.", 403);
+                if (want("enabled")) { upd.enabled = body.enabled === true; notes.push(upd.enabled ? "switched ON" : "switched OFF"); }
+                if (want("windows")) { upd.windows = cleanWindows(body.windows); notes.push("weekly timings"); }
+                if (want("extra")) { upd.extra = cleanExtra(body.extra); notes.push("extra dates"); }
+                if (want("skip")) { upd.skip = cleanSkip(body.skip); notes.push("no-lock dates"); }
+                if (want("manual")) {
+                    const m = body.manual || {};
+                    const until = Math.min(+m.until || 0, now() + 2 * DAY);
+                    upd.manual = (m.mode === "on" || m.mode === "off") && until > now() ? { mode: m.mode, until, by: by(me) } : null;
+                    notes.push(upd.manual ? (upd.manual.mode === "on" ? "lock now" : "unlock now") + " until " + new Date(until + IST).toISOString().slice(0, 16).replace("T", " ") : "manual cleared");
+                }
+            }
+            if (["sites", "includePortal", "startUrl", "baseSeb"].some(want)) {
+                if (!acc.rights.sites) return fail("You may not change the websites.", 403);
+                if (want("sites")) upd.sites = [...new Set((Array.isArray(body.sites) ? body.sites : []).map(cleanHost).filter(Boolean))].slice(0, 200);
+                if (want("includePortal")) upd.includePortal = body.includePortal !== false;
+                if (want("startUrl")) {
+                    const u = clean(body.startUrl, 500);
+                    if (u && !/^https?:\/\/[^\s<>"]+$/i.test(u)) return fail("The start page must begin with https://");
+                    upd.startUrl = u;
+                }
+                if (want("baseSeb")) {
+                    const x = String(body.baseSeb || "");
+                    if (x && (x.length > 400000 || !/<plist[\s>]/.test(x) || !x.includes("</dict>"))) return fail("That .seb file could not be read (it must be an unencrypted SEB settings file).");
+                    upd.baseSeb = x || admin.firestore.FieldValue.delete();
+                }
+                sebChanged = true; notes.push("websites / SEB settings");
+            }
+            if (want("quitPassword")) {
+                if (!acc.rights.password) return fail("You may not change the quit password.", 403);
+                const pw = String(body.quitPassword || "");
+                if (pw.length < 4 || pw.length > 64) return fail("The quit password needs 4 to 64 characters.");
+                await secRef(branch).set({ quitPassword: pw, updatedAt: now(), updatedBy: by(me) });
+                sebChanged = true; notes.push("quit password");
+            }
+            if (body.newKey === true) {
+                if (!acc.admin) return fail("Only the admin can make a new PC key.", 403);
+                upd.pcKey = crypto.randomBytes(16).toString("hex"); notes.push("new PC key (old PCs must be set up again)");
+            }
+            if (!notes.length) return fail("Nothing to save.");
+            if (!cfg.pcKey && !upd.pcKey) upd.pcKey = crypto.randomBytes(16).toString("hex");
+            if (sebChanged) upd.version = (cfg.version || 0) + 1;
+            upd.updatedAt = now(); upd.updatedBy = by(me);
+            upd.log = [...(cfg.log || []), logLine(me, notes.join(", "))].slice(-60);
+            await cfgRef(branch).set(upd, { merge: true });
+            const fresh = (await cfgRef(branch).get()).data() || {};
+            return ok({ config: publicCfg(fresh, acc), state: liveState(fresh, now()) });
+        }
+
+        if (action === "delegate") {
+            if (!acc.rights.delegate) return fail("You may not give IT Security to others.", 403);
+            const staffId = clean(body.staffId, 128);
+            if (!staffId || staffId.includes("/")) return fail("Choose a staff member.");
+            const s = await db.collection("staff_applications").doc(staffId).get();
+            if (!s.exists) return fail("Staff member not found.");
+            const x = s.data() || {}, det = x.details || {};
+            const find = (re) => { const k = Object.keys(det).find(k => re.test(k.toLowerCase())); return k ? clean(det[k], 120) : ""; };
+            const rights = cleanRights(body.rights, acc.admin ? null : acc.rights);
+            if (!RIGHTS.some(k => rights[k])) return fail("Tick at least one right.");
+            const entry = {
+                staffId, uid: clean(x.authUid, 128), email: clean(x.email, 200).toLowerCase(),
+                name: find(/name/) || clean(x.name, 120) || clean(x.email, 120), dept: find(/department|subject/),
+                rights, grantedBy: by(me), grantedByUid: me.uid, at: now()
+            };
+            if (!acc.admin) {
+                const old = (cfg.delegates || {})[staffId];
+                if (old && old.grantedByUid !== me.uid) return fail("This person's access was given by someone else; only they or the admin can change it.", 403);
+            }
+            await cfgRef(branch).set({
+                delegates: { [staffId]: entry }, pcKey: cfg.pcKey || crypto.randomBytes(16).toString("hex"),
+                log: [...(cfg.log || []), logLine(me, "gave access to " + entry.name + " (" + RIGHTS.filter(k => rights[k]).join(", ") + ")")].slice(-60)
+            }, { merge: true });
+            await markStaff(staffId, branch, true);
+            const fresh = (await cfgRef(branch).get()).data() || {};
+            return ok({ config: publicCfg(fresh, acc) });
+        }
+
+        if (action === "revoke") {
+            const staffId = clean(body.staffId, 128);
+            const d = (cfg.delegates || {})[staffId];
+            if (!d) return fail("Not found.");
+            const self = d === acc.entry;
+            if (!acc.admin && !self && !(acc.rights.delegate && d.grantedByUid === me.uid)) return fail("Only the admin, or the person who gave this access, can remove it.", 403);
+            await cfgRef(branch).update({
+                ["delegates." + staffId]: admin.firestore.FieldValue.delete(),
+                log: [...(cfg.log || []), logLine(me, "removed access of " + (d.name || staffId))].slice(-60)
+            });
+            await markStaff(staffId, branch, false);
+            const fresh = (await cfgRef(branch).get()).data() || {};
+            return ok({ config: acc.admin || !self ? publicCfg(fresh, acc) : null });
+        }
+        return fail("Unknown action.");
+    }
+
+    // the PCs: live state / the .seb file (branch + PC key, no login)
+    async function get(q) {
+        const branch = code(q.b), key = clean(q.k, 64);
+        if (!branch || !/^[a-f0-9]{32}$/.test(key)) return { status: 400, json: { ok: false, message: "Bad request." } };
+        const snap = await cfgRef(branch).get();
+        const cfg = snap.exists ? snap.data() : null;
+        const good = !!(cfg && cfg.pcKey && cfg.pcKey.length === key.length && crypto.timingSafeEqual(Buffer.from(cfg.pcKey), Buffer.from(key)));
+        if (!good) return { status: 403, json: { ok: false, message: "Wrong PC key." } };
+        if (q.seb) {
+            const s = await secRef(branch).get();
+            const pw = s.exists ? s.data().quitPassword : "";
+            if (!pw) return { status: 409, json: { ok: false, message: "Set the quit password first." } };
+            return { status: 200, seb: buildSeb(cfg, pw), version: cfg.version || 0 };
+        }
+        const st = liveState(cfg, now());
+        return {
+            status: 200, json: {
+                ok: true, branch, enabled: cfg.enabled === true, active: st.active, until: st.until, next: st.next, manual: st.manual,
+                version: cfg.version || 0, serverTime: now(),
+                // for a PC that loses the internet: it keeps following the weekly timings it saw last
+                windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || []
+            }
+        };
+    }
+
+    return { post, get };
+}
+
+module.exports = { createItSecurity, liveState, buildSeb, cleanHost, cleanWindows, cleanExtra, periodsOn, PORTAL_HOSTS };
