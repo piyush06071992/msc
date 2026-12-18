@@ -1119,7 +1119,18 @@
         // saved baseline (aggregatedStats.students) can only RAISE a student's total there (new admission carry-forward),
         // never lower it, so a baseline saved with "Past Att 0" cannot wipe out the months before it, nor later months.
         // Class Incharge: a day with only subject marks counts the student's subject mark (same as the current month).
-        // Remedial days do not count (same as the working-day count).
+        // Remedial days and Sundays do not count (same as the working-day count).
+        // SUNDAYS (management, Dec 2026): never a working day and never counted anywhere, even when a register
+        // was marked that day. Those marks stay saved, but no ledger, total, percentage or audit shows or counts them.
+        function isSundayIso(ds) {
+            const [y, m, d] = String(ds || '').split('-').map(Number);
+            return !!(y && m && d) && new Date(y, m - 1, d).getDay() === 0;
+        }
+        // first day of this academic session (1 Aug 2026 in 2026-27; 1 April from 2027)
+        function attSessionStartIso(todayIso) {
+            const t = todayIso || todayISO, y = +t.slice(0, 4), m = +t.slice(5, 7);
+            return ["2026-08-01", `${m >= 4 ? y : y - 1}-04-01`].sort().pop();
+        }
         function chainPrevAtt(prevDocs, c, s, sub) {
             const att = {}, ci = normMatch(sub) === normMatch('CLASS INCHARGE');
             const mine = prevDocs.map(it => it.data || it).filter(d => d && d.monthKey && normMatch(d.className) === normMatch(c) && normMatch(d.section) === normMatch(s));
@@ -1137,7 +1148,7 @@
                     });
                 });
                 new Set([...Object.keys(own), ...Object.keys(any)]).forEach(dt => {
-                    if (remedialDataMap[`${dt}_${normDoc(c)}_${normDoc(s)}`]) return;
+                    if (remedialDataMap[`${dt}_${normDoc(c)}_${normDoc(s)}`] || isSundayIso(dt)) return;
                     new Set([...Object.keys(own[dt] || {}), ...Object.keys(any[dt] || {})]).forEach(id => {
                         if (((own[dt] || {})[id] || (any[dt] || {})[id]) === 'P') att[id] = (att[id] || 0) + 1;
                     });
@@ -1652,30 +1663,55 @@ async function bumpAttendanceMetadata(monthKey) {
             return h;
       }
       // query(col) -> query on the history collection; returns plain history docs
-      // The page first loads only the last 30 days of timetable history. Older dates (a ledger of an earlier
-      // month, its cumulative totals, the audit, a past date in the register) need the history of THOSE dates:
-      // the overrides / master changes inside the range + the last master saved before it (the timetable in
-      // force on its first day). Without it they were judged by today's timetable ("UNMARKED" where the
-      // printout says "No class scheduled"). Loaded once per range; merged into timetableHistoryData.
+      // TIMETABLE OF A DATE: the page first loads the saved timetables from the 1st of last month on (plus the
+      // master in force on that day). Any older date (a ledger of an earlier month, its cumulative totals, the
+      // audit, a past date in the register, an exam room) loads the timetables of THOSE dates first: the
+      // overrides / master changes inside the range + the last master saved before it (the timetable in force
+      // on its first day). Loaded once per range, merged into timetableHistoryData. No date is judged by
+      // today's timetable, and nothing is cut off after a number of days.
       const ttHistCover = { from: null };          // from this date on, everything is loaded (incl. the master before it)
       const ttHistSeen = new Set();
       const ttHistKey = (h) => [h.type, h.date, h.version_id || '', h.lastUpdated || '', h.tag || ''].join('|');
+      const TT_MASTER_TYPES = ["LIVE_MASTER_UPDATE", "APPLIED_MASTER", "FUTURE_MASTER"];
+      const ttIsMaster = (h) => !!h && TT_MASTER_TYPES.includes(h.type) && h.status !== "CANCELLED" && Array.isArray(h.schedule);
       function ttHistAdd(list) {
             if (!ttHistSeen.size) (timetableHistoryData || []).forEach(h => ttHistSeen.add(ttHistKey(h)));
             (list || []).forEach(h => { if (!h) return; const k = ttHistKey(h); if (ttHistSeen.has(k)) return; ttHistSeen.add(k); timetableHistoryData.push(h); });
       }
+      // the master timetable in force just before fromIso: the saved copies before it, newest first, 10 at a time
+      // (a branch with a daily override every day has many copies in between), then every master of that date
+      // (same date: the newest save wins)
+      async function ttMasterBefore(fromIso) {
+            const slim = await isSlimHistoryReady();
+            const coll = getCollection(slim ? "timetable_history_slim" : "timetable_history");
+            const toDoc = (d) => (slim ? expandSlimHistory(d.data()) : d.data());
+            let cursor = null;
+            for (let page = 0; page < 40; page++) {
+                let q = coll.where("date", "<", fromIso).orderBy("date", "desc").limit(10);
+                if (cursor) q = q.startAfter(cursor);
+                const snap = await q.get();
+                if (snap.empty) return [];
+                const hit = snap.docs.filter(d => d.id !== "__status").map(toDoc).find(ttIsMaster);
+                if (hit) {
+                    const same = await coll.where("date", "==", hit.date).get();
+                    return same.docs.filter(d => d.id !== "__status").map(toDoc).filter(ttIsMaster);
+                }
+                cursor = snap.docs[snap.docs.length - 1];
+            }
+            return [];
+      }
+      // saved timetables dated fromIso .. before upTo, plus the master in force on fromIso
+      async function ttHistoryFrom(fromIso, upTo) {
+            const [inRange, masters] = await Promise.all([
+                getHistoryDocs(c => upTo ? c.where("date", ">=", fromIso).where("date", "<", upTo) : c.where("date", ">=", fromIso)),
+                ttMasterBefore(fromIso)
+            ]);
+            return inRange.concat(masters);
+      }
       async function ensureTimetableHistory(fromIso) {
             if (!fromIso || (ttHistCover.from && fromIso >= ttHistCover.from)) return;
             try {
-                const upTo = ttHistCover.from || '9999-12-31';                   // the rest is loaded already (or at page load)
-                const [inRange, before] = await Promise.all([
-                    getHistoryDocs(c => c.where("date", ">=", fromIso).where("date", "<", upTo)),
-                    getHistoryDocs(c => c.where("date", "<", fromIso).orderBy("date", "desc").limit(15))
-                ]);
-                const MASTER = ["LIVE_MASTER_UPDATE", "APPLIED_MASTER", "FUTURE_MASTER"];
-                const masters = before.filter(h => h && MASTER.includes(h.type) && h.status !== "CANCELLED" && Array.isArray(h.schedule));
-                const lastDate = masters.map(h => h.date).sort().pop();
-                ttHistAdd(inRange.concat(masters.filter(h => h.date === lastDate)));
+                ttHistAdd(await ttHistoryFrom(fromIso, ttHistCover.from || null));   // the rest is loaded already
                 ttHistCover.from = fromIso;
             } catch (e) { console.warn("Timetable history for older dates not loaded", e); }
       }
@@ -1704,10 +1740,10 @@ async function bumpAttendanceMetadata(monthKey) {
                 // holidays / remedial classes from the start of this academic year (1 Aug 2026 in 2026-27; 1 April afterwards)
                 const acadYearStart = (iso) => { const y = +iso.slice(0, 4), m = +iso.slice(5, 7); return `${m >= 4 ? y : y - 1}-04-01`; };
                 const sessionStartIso = ["2026-08-01", acadYearStart(todayLocalIso)].sort().pop();
-                const lookbackDate = new Date(nowObj.getTime() - nowObj.getTimezoneOffset() * 60000);
-                lookbackDate.setDate(lookbackDate.getDate() - 30);
-                const minHistoryIso = lookbackDate.toISOString().split('T')[0];
-                window.ttMinHistoryIso = minHistoryIso;
+                // saved timetables from the 1st of last month on (+ the master in force then); older dates load theirs
+                // when they are opened (ensureTimetableHistory)
+                const [ty, tm] = todayLocalIso.split('-').map(Number);
+                const histFromIso = tm === 1 ? `${ty - 1}-12-01` : `${ty}-${String(tm - 1).padStart(2, '0')}-01`;
 
                 const [ttSnap, structSnap, holSnap, staffSnap, histDocs, remSnap, splSnap] = await Promise.all([
                     ttPromise,
@@ -1716,7 +1752,7 @@ async function bumpAttendanceMetadata(monthKey) {
                     userIsAdmin
                         ? MinervaStaffCache.getApproved(db.collection("staff_applications"))
                         : Promise.resolve({ docs: [] }),
-                    getHistoryDocs(c => c.where("date", ">=", minHistoryIso)),
+                    ttHistoryFrom(histFromIso, null),
                     getCollection("remedial_classes").where("date", ">=", sessionStartIso).get(),
                     // school duties + authorised leaves of the WHOLE session (Dec 2026: only 30 days were read, so older
                     // ledgers, past-date registers and audits lost them)
@@ -1728,6 +1764,7 @@ async function bumpAttendanceMetadata(monthKey) {
                     structures: structSnap.docs.map(d => ({ id: d.id, ...d.data() })),
                     holidays: holSnap.docs.map(d => d.data()),
                     timetableHistory: histDocs,
+                    historyFrom: histFromIso,
                     staff: staffSnap.docs.map(d => ({ id: d.id, ...d.data() })),
                     remedial: remSnap.docs.map(d => ({ id: d.id, ...d.data() })),
                     specialLeaves: splSnap.docs.map(d => ({ id: d.id, ...d.data() }))
@@ -1919,12 +1956,15 @@ if (isAdmin) {
                 document.getElementById('global-rem-end-date').value = todayISO;
             }
 
+            // every month of this session, newest first (not only the last six)
             const monthSelect = document.getElementById('ledger-month');
             let mHtml = "";
-            for(let i=0; i<6; i++) {
-                let d = new Date(); 
+            const firstMonth = attSessionStartIso(todayISO).slice(0, 7);
+            for (let i = 0; i < 36; i++) {
+                let d = new Date();
                 d.setDate(1); // Prevent month overflow by setting to the 1st
                 d.setMonth(d.getMonth() - i);
+                if (`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` < firstMonth) break;
                 let val = `${d.getFullYear()}_${String(d.getMonth()+1).padStart(2,'0')}`;
                 mHtml += `<option value="${val}">${monthNames[d.getMonth()]} ${d.getFullYear()}</option>`;
             }
@@ -2359,7 +2399,7 @@ function switchMainTab(tab) {
                 const structures = masterBundle.structures;
                 holidaysData = masterBundle.holidays;
                 timetableHistoryData = masterBundle.timetableHistory;
-                ttHistCover.from = null; ttHistSeen.clear();      // older ranges are loaded again on demand
+                ttHistCover.from = masterBundle.historyFrom || null; ttHistSeen.clear();      // older ranges load on demand
                 staffList = masterBundle.staff;
                 MinervaTeacher.setStaff(staffList);   // admin: current names by email (teachers see their own slots)
                 
@@ -3201,7 +3241,8 @@ function updateAuditSectionFilter() {
                             const cm = String(curD.getMonth() + 1).padStart(2, '0');
                             const cd = String(curD.getDate()).padStart(2, '0');
                             const dateStrIter = `${cy}-${cm}-${cd}`;
-                            
+                            if (isSundayIso(dateStrIter)) { curD.setDate(curD.getDate() + 1); continue; }   // Sundays never count
+
                            const status = checkDateStatus(dateStrIter, cName, sName, subject);
                             let hasAttendanceMarked = prevUnifiedRecords[dateStrIter] && Object.keys(prevUnifiedRecords[dateStrIter]).length > 0;
                             const remKey = `${dateStrIter}_${normDoc(cName)}_${normDoc(sName)}`;
@@ -3234,6 +3275,8 @@ function updateAuditSectionFilter() {
                     let validDates = [];
                     
                     Object.keys(records).forEach(dateStr => {
+                        // same days as the ledger: no Sundays, no remedial days
+                        if (isSundayIso(dateStr) || remedialDataMap[`${dateStr}_${normDoc(cName)}_${normDoc(sName)}`]) return;
                         if (dateStr <= filterDate && Object.keys(records[dateStr]).length > 0) {
                             currentWorking++;
                             validDates.push(dateStr);
@@ -3461,10 +3504,11 @@ function updateAuditSectionFilter() {
                         const data = doc.data();
                         if (data.records) {
                             Object.keys(data.records).forEach(dateStr => {
+                                if (isSundayIso(dateStr)) return;      // Sundays never count
                                 Object.keys(data.records[dateStr]).forEach(stuId => {
                                     const status = data.records[dateStr][stuId];
                                     if (!studentDailyStatus[stuId]) studentDailyStatus[stuId] = {};
-                                    
+
                                   // If marked Present for ANY subject on this day, they are considered Present for the day globally
                                     if (studentDailyStatus[stuId][dateStr] !== 'P') {
                                         if (status === 'P') {
@@ -3669,6 +3713,7 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
             listContainer.innerHTML = `<div class="text-center py-10"><span class="loader"></span></div>`;
 
        try {
+                await ensureTimetableHistory(String(dateStr || '').slice(0, 8) + '01');   // an older exam date: that month's timetable
                 // every shift of a combined room, read only
                 let seatedStudents = await loadExamRoomSeats(roomName, dateStr);
 
@@ -4165,11 +4210,11 @@ async function loadStudentPersonalView() {
         let stats = { P: 0, L: 0, Total: 0 };
         let historyLog = [];
 
-        // Generate exact month keys for the past 6 months
+        // every month of this session (not only the last few), newest first
         let monthKeys = [];
+        const startIso = attSessionStartIso(MinervaDateIso(new Date()));
         let d = new Date();
-        for(let i=0; i<6; i++) {
-            let mDate = new Date(d.getFullYear(), d.getMonth() - i, 1);
+        for (let mDate = new Date(d.getFullYear(), d.getMonth(), 1); MinervaDateIso(mDate) >= startIso.slice(0, 8) + '01'; mDate = new Date(mDate.getFullYear(), mDate.getMonth() - 1, 1)) {
             monthKeys.push(`${mDate.getFullYear()}_${String(mDate.getMonth()+1).padStart(2,'0')}`);
         }
 
@@ -4189,6 +4234,7 @@ async function loadStudentPersonalView() {
 
                 if (matchesClass && matchesSec && matchesSub && data.records) {
                     Object.keys(data.records).forEach(dateStr => {
+                        if (isSundayIso(dateStr)) return;      // Sundays never count
                         const status = data.records[dateStr][stuId];
                         if (status === 'P' || status === 'A' || status === 'L') {
                             let effStat = status === 'A' ? 'L' : status;
@@ -4288,7 +4334,7 @@ async function loadDailyAttendance() {
         if (currentReg && currentReg.isExamRoom) {
             return loadExamRoomAttendance(currentReg.s, dateStr);
         }
-        if (dateStr && window.ttMinHistoryIso && dateStr < window.ttMinHistoryIso) await ensureTimetableHistory(dateStr.slice(0, 8) + '01');   // older than the loaded 30 days: that month's timetable
+        if (dateStr && !activeStudent) await ensureTimetableHistory(dateStr.slice(0, 8) + '01');   // an older date: that month's timetable first (nothing to load when it is there)
 
         const [y, m, d] = dateStr.split('-');
         const monthKey = `${y}_${m}`;
@@ -6528,6 +6574,7 @@ let prevUnifiedRecords = {};
                     } else {
                         if (data.records) {
                             Object.keys(data.records).forEach(dKey => {
+                                if (isSundayIso(dKey)) return;          // Sundays never count
                                 Object.entries(data.records[dKey]).forEach(([stuId, status]) => {
                                     const stuObj = studentsData.find(s => s.id === stuId);
                                     if (stuObj && stuObj.transferDate) {
@@ -6623,14 +6670,15 @@ let prevUnifiedRecords = {};
                         const cm = String(curD.getMonth() + 1).padStart(2, '0');
                         const cd = String(curD.getDate()).padStart(2, '0');
                         const dateStr = `${cy}-${cm}-${cd}`;
-                        
+                        if (isSundayIso(dateStr)) { curD.setDate(curD.getDate() + 1); continue; }   // Sundays never count, even when marked
+
                         const status = checkDateStatus(dateStr);
                         let hasAttendanceMarked = prevUnifiedRecords[dateStr] && Object.keys(prevUnifiedRecords[dateStr]).length > 0;
-                        
+
                         if (currentReg.sub === 'CLASS INCHARGE' && !hasAttendanceMarked && prevAnySubjectPresentStatus[dateStr]) {
                             hasAttendanceMarked = Object.keys(prevAnySubjectPresentStatus[dateStr]).length > 0;
                         }
-                        
+
                         const remKey = `${dateStr}_${normDoc(currentReg.c)}_${normDoc(currentReg.s)}`;
                         const isRemedialDay = remedialDataMap[remKey] ? true : false;
                         
@@ -6733,6 +6781,7 @@ let prevUnifiedRecords = {};
                 
           for(let d=1; d<=daysInMonth; d++) {
                     const dateStr = `${y}-${m}-${String(d).padStart(2,'0')}`;
+                    if (isSundayIso(dateStr)) continue;      // no Sunday column: never shown, never counted (marks stay saved)
                     const status = checkDateStatus(dateStr);
                     let hasAttendanceMarked = curRecords[dateStr] && Object.keys(curRecords[dateStr]).length > 0;
                     
@@ -6865,7 +6914,7 @@ let prevUnifiedRecords = {};
                             <th class="sticky-col-1 maroon-bg print-maroon-header" rowspan="2" style="width: 60px; border: 1px solid #000;">Adm.<br>No.</th>
                         <th class="sticky-col-2 maroon-bg print-maroon-header" rowspan="2" style="width: 40px; border: 1px solid #000;">Roll<br>No.</th>
                         <th class="sticky-col-3 maroon-bg print-maroon-header" rowspan="2" style="width: 200px; border: 1px solid #000;">Name of Student</th>
-                        <th colspan="${daysInMonth}" class="text-center py-1 tracking-widest border-b border-black text-[9px] maroon-bg print-maroon-header">DATES (1 TO 31)</th>
+                        <th colspan="${dayStatuses.length}" class="text-center py-1 tracking-widest border-b border-black text-[9px] maroon-bg print-maroon-header">DATES (SUNDAYS NOT SHOWN)</th>
                      <th rowspan="2" class="rotate-text h-[100px] w-[30px] leading-tight maroon-light-bg print-maroon-header-light border: 1px solid #000;">Leaves<br>Current month</th>
                         <th rowspan="2" class="rotate-text h-[100px] w-[30px] leading-tight maroon-light-bg print-maroon-header-light border: 1px solid #000;">Attendance<br>Curr. month</th>
                         <th rowspan="2" class="rotate-text h-[100px] w-[30px] leading-tight maroon-light-bg print-maroon-header-light border: 1px solid #000;">Previous month<br>Attendance</th>
@@ -7165,20 +7214,25 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
             return { rows, days };
         }
         const LEDGER_SUMMARY_COLS = ['Leaves', 'Attendance (month)', 'Previous attendance', 'G. Total attendance', 'Total working days'];
-        function diffLedgerRows(frozen, live, days) {
+        // days: date columns of the printed copy; liveDays: of the current sheet. Matched by the date, so a
+        // column the current sheet no longer has (Sundays, Dec 2026) is skipped instead of shifting every date.
+        function diffLedgerRows(frozen, live, days, liveDays) {
             const out = [];
             const nDays = days.length;
+            const lDays = liveDays || days, nLive = lDays.length, liveCol = {};
+            lDays.forEach((dd, i) => { liveCol[dd] = i; });
             Object.keys(frozen).forEach(k => {
                 const a = frozen[k], b = live[k];
                 const label = `#${a[2]} ${a[3]}`;
                 if (!b) { out.push({ label, changes: ['not on the current sheet'] }); return; }
                 const changes = [];
                 for (let i = 0; i < nDays; i++) {
-                    const x = a[4 + i] || '', y = b[4 + i] || '';
+                    if (!(days[i] in liveCol)) continue;
+                    const x = a[4 + i] || '', y = b[4 + liveCol[days[i]]] || '';
                     if (x !== y) changes.push(`${days[i]}: ${x || '–'} → ${y || '–'}`);
                 }
                 LEDGER_SUMMARY_COLS.forEach((name, j) => {
-                    const x = a[4 + nDays + j], y = b[4 + nDays + j];
+                    const x = a[4 + nDays + j], y = b[4 + nLive + j];
                     if (x !== y) changes.push(`${name}: ${x} → ${y}`);
                 });
                 if (changes.length) out.push({ label, changes });
@@ -7216,10 +7270,10 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
             let frozenHtml;
             try { frozenHtml = await unpackHtml(fin); } catch (e) { console.warn(e); return; }
             const liveTmp = document.createElement('div'); liveTmp.innerHTML = liveHtml;
-            const liveRows = readLedgerRows(liveTmp).rows;
+            const liveRead = readLedgerRows(liveTmp), liveRows = liveRead.rows;
             let frozenRows = {}, days = [];
             try { frozenRows = JSON.parse(fin.rows || '{}'); days = JSON.parse(fin.days || '[]'); } catch (e) {}
-            const diffs = diffLedgerRows(frozenRows, liveRows, days);
+            const diffs = diffLedgerRows(frozenRows, liveRows, days, liveRead.days);
 
             let logHtml = '';
             if (diffs.length) {
@@ -8192,7 +8246,7 @@ function updateStudentAuditFilters() {
                         const records = data.records || {};
 
                        Object.keys(records).forEach(dateStr => {
-                            if (dateStr >= fromDate && dateStr <= toDate) {
+                            if (dateStr >= fromDate && dateStr <= toDate && !isSundayIso(dateStr)) {      // Sundays never count
                                 let status = records[dateStr][stuId];
                                 if (status === 'P' || status === 'A' || status === 'L') {
                                     if (status === 'A') status = 'L';
@@ -8269,6 +8323,7 @@ async function loadDiscrepancies() {
                 const monthKey = `${y}_${m}`;
                 const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
                 const dayName = dayNames[new Date(parseInt(y), parseInt(m)-1, parseInt(d)).getDay()];
+                await ensureTimetableHistory(`${y}-${m}-01`);      // an older date: that month's timetable (class times)
 
                 // Fetch all attendance records for this month
                 const snap = await getCollection("attendance_records")
