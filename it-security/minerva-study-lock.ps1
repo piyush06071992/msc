@@ -1,0 +1,285 @@
+# =====================================================================================
+# MINERVA STUDY LOCK (Windows) - institute PCs: during study hours only Safe Exam Browser with the
+# allowed websites; outside them the PC is normal. Settings live on the website (Admin -> IT Security),
+# so a change there reaches every PC within about a minute: this PC is set up only once.
+#
+#   -Install -PresetCmd <file>  (admin, once per PC)  the setup file downloaded from IT Security
+#                       carries the branch and its PC key. Every sign-in starts a hidden checker.
+#   -Run      (every signed-in user, hidden) asks the website every minute:
+#                       lock time      -> opens Safe Exam Browser with the branch settings
+#                                         (fetched fresh from the website each time) and keeps it open
+#                       not lock time  -> closes the Safe Exam Browser that this lock opened
+#                       2 minutes before a lock: a notice to save work
+#                       SEB closed during a lock: a red screen; it reopens SEB, unless the quit
+#                       password is typed (then this PC stays open until the end of this lock)
+#                       no internet: nothing new opens; a lock still ends on time (last timings seen)
+#                       an exam lock (Minerva exam guard) on this PC: this lock does nothing
+#   -Remove   (admin)   undo: task + files
+# =====================================================================================
+param([switch]$Install, [switch]$Run, [switch]$Remove, [string]$PresetCmd)
+
+$Dir = Join-Path $env:ProgramData 'MinervaStudyLock'
+$Cfg = Join-Path $Dir 'lock.json'
+$TaskName = 'MinervaStudyLock'
+$ExamGuardCfg = Join-Path $env:ProgramData 'MinervaExamGuard\guard.json'
+$SebNames = 'SafeExamBrowser', 'SafeExamBrowser.Client'
+
+function Find-Seb {
+    $c = @("$env:ProgramFiles\SafeExamBrowser\Application\SafeExamBrowser.exe")
+    if (${env:ProgramFiles(x86)}) { $c += "${env:ProgramFiles(x86)}\SafeExamBrowser\Application\SafeExamBrowser.exe" }
+    foreach ($p in $c) { if (Test-Path $p) { return $p } }
+    return $null
+}
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function Get-Sha256Hex([string]$s) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)))).Replace('-', '').ToLowerInvariant()
+}
+function Get-State($c) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $u = '{0}?b={1}&k={2}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key)
+        $r = Invoke-RestMethod -Uri $u -Method Get -TimeoutSec 10 -UseBasicParsing
+        if ($r -and $r.ok) { return $r }
+    } catch { }
+    return $null
+}
+$Epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+function Get-NowMs { return [int64](([DateTime]::UtcNow - $Epoch).TotalMilliseconds) }
+function Format-Ist([int64]$ms) { return $Epoch.AddMilliseconds($ms).AddHours(5.5).ToString('HH:mm') }
+# the lock periods of today (India time) from the last timings seen: used only when the website cannot be reached
+function Get-OfflineUntil($s, [int64]$nowMs) {
+    if (-not $s -or -not $s.enabled) { return 0 }
+    $ist = [DateTime]::UtcNow.AddHours(5.5)
+    $date = $ist.ToString('yyyy-MM-dd'); $wd = [int]$ist.DayOfWeek
+    if (@($s.skip) -contains $date) { return 0 }
+    $day0 = [int64](($ist.Date - $Epoch).TotalMilliseconds) - [int64](5.5 * 3600000)
+    $per = @()
+    foreach ($w in @($s.windows)) {
+        if (-not $w) { continue }
+        if (@($w.days) -notcontains $wd) { continue }
+        if ($w.from -and $date -lt $w.from) { continue }
+        if ($w.to -and $date -gt $w.to) { continue }
+        $per += , @($w.start, $w.end)
+    }
+    foreach ($x in @($s.extra)) { if ($x -and $x.date -eq $date) { $per += , @($x.start, $x.end) } }
+    foreach ($p in $per) {
+        $a = $day0 + ([int]$p[0].Substring(0, 2) * 60 + [int]$p[0].Substring(3, 2)) * 60000
+        $b = $day0 + ([int]$p[1].Substring(0, 2) * 60 + [int]$p[1].Substring(3, 2)) * 60000
+        if ($nowMs -ge $a -and $nowMs -lt $b) { return $b }
+    }
+    return 0
+}
+
+# ------------------------------------------------------------------ REMOVE
+function Invoke-Remove {
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    try {
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like '*minerva-study-lock.ps1*-Run*' -and $_.ProcessId -ne $PID } |
+            ForEach-Object { Invoke-CimMethod -InputObject $_ -MethodName Terminate | Out-Null }
+    } catch { }
+    if (Test-Path $Dir) { Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+if ($Remove) {
+    if (-not (Test-Admin)) { Write-Host '  Run the remove file as administrator (it asks by itself).' -ForegroundColor Red; exit 1 }
+    Invoke-Remove
+    Write-Host ''
+    Write-Host '  Study lock removed from this PC. It works normally now.' -ForegroundColor Green
+    Write-Host '  (If Safe Exam Browser is open right now, close it with the quit password.)'
+    exit 0
+}
+
+# ------------------------------------------------------------------ INSTALL
+if ($Install) {
+    if (-not (Test-Admin)) { Write-Host '  Run the setup file as administrator (it asks by itself).' -ForegroundColor Red; exit 1 }
+    Write-Host ''
+    Write-Host '  MINERVA STUDY LOCK - PC setup' -ForegroundColor Cyan
+    Write-Host '  In study hours this PC opens only the allowed websites. The timings come from the website.'
+    Write-Host ''
+    $preset = $null
+    try {
+        $m = [regex]::Match([IO.File]::ReadAllText($PresetCmd), '::SL-PRESET ([A-Za-z0-9+/=]+)')
+        $preset = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($m.Groups[1].Value)) | ConvertFrom-Json
+    } catch { }
+    if (-not $preset -or -not $preset.url -or -not $preset.branch -or -not $preset.key) {
+        Write-Host '  This setup file is damaged. Download it again from Admin -> IT Security.' -ForegroundColor Red; exit 1
+    }
+    if (-not (Find-Seb)) {
+        Write-Host '  Safe Exam Browser is not installed on this PC.' -ForegroundColor Red
+        Write-Host '  Opening the download page: install it, then open this setup file again.' -ForegroundColor Yellow
+        try { Start-Process 'https://safeexambrowser.org/download_en.html' } catch { }
+        exit 1
+    }
+    $c = [pscustomobject]@{ url = [string]$preset.url; branch = [string]$preset.branch; key = [string]$preset.key }
+    $st = Get-State $c
+    if (-not $st) {
+        Write-Host '  Could not reach the website with this file (no internet, or the PC key was changed).' -ForegroundColor Red
+        Write-Host '  Check the internet; if it works, download a new setup file from Admin -> IT Security.' -ForegroundColor Yellow
+        exit 1
+    }
+
+    Invoke-Remove      # an older setup
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    Copy-Item -Path $PSCommandPath -Destination (Join-Path $Dir 'minerva-study-lock.ps1') -Force
+    $c | Add-Member -NotePropertyName installedAt -NotePropertyValue ((Get-Date).ToString('o'))
+    $c | ConvertTo-Json | Set-Content -Path $Cfg -Encoding UTF8
+    # students may read and run, not change: Administrators + SYSTEM full, Users read
+    icacls $Dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+
+    $script = Join-Path $Dir 'minerva-study-lock.ps1'
+    $vbs = Join-Path $Dir 'run-hidden.vbs'
+    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""$script"" -Run"
+    Set-Content -Path $vbs -Encoding ASCII -Value ('CreateObject("WScript.Shell").Run "' + $psCmd.Replace('"', '""') + '", 0, False')
+    $act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //NoLogo `"$vbs`""
+    # every sign-in, and every minute (starts the checker again if it was stopped)
+    $tLogon = New-ScheduledTaskTrigger -AtLogOn
+    $tEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $usersGroup = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value   # "Users" in any language
+    $prin = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
+    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $tLogon, $tEvery -Principal $prin -Settings $set -Force | Out-Null
+    try { Start-ScheduledTask -TaskName $TaskName } catch { }
+
+    Write-Host ''
+    Write-Host ("  Study lock is set up on this PC (branch {0})." -f $c.branch) -ForegroundColor Green
+    if (-not $st.enabled) { Write-Host '  The lock system is OFF on the website right now: the PC works normally until it is switched ON.' }
+    elseif ($st.active) { Write-Host ("  Study hours now: Safe Exam Browser opens in a few seconds (until {0})." -f (Format-Ist $st.until)) }
+    elseif ($st.next) { Write-Host ("  Next study hours start at {0}." -f (Format-Ist $st.next)) }
+    Write-Host '  Change timings / websites / quit password on the website: this PC follows within a minute.'
+    exit 0
+}
+
+# ------------------------------------------------------------------ RUN (each signed-in user, hidden)
+if ($Run) {
+    if (-not (Test-Path $Cfg)) { exit 0 }
+    $c = Get-Content $Cfg -Raw | ConvertFrom-Json
+    $created = $false
+    $mutex = New-Object Threading.Mutex($true, 'Local\MinervaStudyLock', [ref]$created)
+    if (-not $created) { exit 0 }                        # already running in this session
+    $sebExe = Find-Seb
+    if (-not $sebExe) { $mutex.ReleaseMutex(); exit 0 }
+
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    # a small notice in the corner that closes by itself
+    function Show-Notice([string]$text, [int]$seconds) {
+        $f = New-Object Windows.Forms.Form
+        $f.FormBorderStyle = 'FixedToolWindow'; $f.TopMost = $true; $f.ShowInTaskbar = $false; $f.Text = 'Minerva study hours'
+        $f.Width = 460; $f.Height = 170; $f.StartPosition = 'Manual'
+        $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $f.Left = $wa.Right - $f.Width - 20; $f.Top = $wa.Bottom - $f.Height - 20
+        $l = New-Object Windows.Forms.Label
+        $l.Dock = 'Fill'; $l.TextAlign = 'MiddleCenter'; $l.Font = New-Object Drawing.Font('Segoe UI', 12, [Drawing.FontStyle]::Bold); $l.Text = $text
+        $f.Controls.Add($l)
+        $t = New-Object Windows.Forms.Timer; $t.Interval = $seconds * 1000; $t.Add_Tick({ $t.Stop(); $f.Close() })
+        $f.Add_Shown({ $t.Start() })
+        [void]$f.ShowDialog(); $f.Dispose()
+    }
+    # full-screen cover while SEB (re)opens; returns $true when the quit password was typed
+    function Show-Cover([int]$seconds, [string]$untilText, [string]$quitHash) {
+        $script:paused = $false
+        $f = New-Object Windows.Forms.Form
+        $f.FormBorderStyle = 'None'; $f.WindowState = 'Maximized'; $f.TopMost = $true; $f.ShowInTaskbar = $false
+        $f.BackColor = [Drawing.Color]::FromArgb(30, 27, 75)
+        $lbl = New-Object Windows.Forms.Label
+        $lbl.Dock = 'Top'; $lbl.Height = 260; $lbl.ForeColor = [Drawing.Color]::White; $lbl.TextAlign = 'MiddleCenter'
+        $lbl.Font = New-Object Drawing.Font('Segoe UI', 24, [Drawing.FontStyle]::Bold)
+        $f.Controls.Add($lbl)
+        $panel = New-Object Windows.Forms.FlowLayoutPanel
+        $panel.Dock = 'Top'; $panel.Height = 70; $panel.Padding = New-Object Windows.Forms.Padding(20, 10, 20, 10)
+        $hint = New-Object Windows.Forms.Label
+        $hint.Text = 'Quit password (staff):'; $hint.AutoSize = $true; $hint.ForeColor = [Drawing.Color]::White
+        $hint.Font = New-Object Drawing.Font('Segoe UI', 13); $hint.Margin = New-Object Windows.Forms.Padding(0, 8, 8, 0)
+        $box = New-Object Windows.Forms.TextBox
+        $box.UseSystemPasswordChar = $true; $box.Width = 200; $box.Font = New-Object Drawing.Font('Segoe UI', 13)
+        $btn = New-Object Windows.Forms.Button
+        $btn.Text = 'Open this PC'; $btn.AutoSize = $true; $btn.Font = New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bold)
+        $btn.BackColor = [Drawing.Color]::White
+        $panel.Controls.AddRange(@($hint, $box, $btn))
+        $f.Controls.Add($panel); $panel.BringToFront()
+        $script:left = $seconds; $script:allowClose = $false
+        $setText = { $lbl.Text = "STUDY HOURS until $untilText`n`nOnly the allowed websites are open.`nSafe Exam Browser opens in $($script:left) s" }
+        & $setText
+        $timer = New-Object Windows.Forms.Timer; $timer.Interval = 1000
+        $timer.Add_Tick({
+            $script:left--
+            if ($script:left -le 0 -and $box.Text.Length -eq 0) { $timer.Stop(); $script:allowClose = $true; $f.Close() }
+            elseif ($script:left -le 0) { $script:left = 1 } else { & $setText }
+        })
+        $btn.Add_Click({
+            if ($quitHash -and $box.Text.Length -gt 0 -and (Get-Sha256Hex $box.Text) -eq $quitHash.ToLowerInvariant()) { $script:paused = $true; $timer.Stop(); $script:allowClose = $true; $f.Close() }
+            else { $box.Text = ''; $hint.Text = 'Wrong password:' }
+        })
+        $f.AcceptButton = $btn
+        $f.Add_FormClosing({ param($s, $e) if (-not $script:allowClose) { $e.Cancel = $true } })   # no Alt+F4
+        $f.Add_Shown({ $f.Activate(); $box.Focus() | Out-Null; $timer.Start() })
+        [void]$f.ShowDialog(); $f.Dispose()
+        return $script:paused
+    }
+
+    $sebUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
+    $startSeb = { try { Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') } catch { } }
+    $stopSeb = { Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+
+    $state = $null; $skew = 0; $nextPoll = [datetime]::MinValue
+    $openedByUs = $false        # SEB opened by this lock (only that one is closed at the end)
+    $pausedUntil = 0            # quit password typed: this PC stays open until then (this lock only)
+    $noticeFor = 0              # the lock start already announced
+    $first = $true
+    while (Test-Path $Cfg) {
+        if ((Get-Date) -ge $nextPoll) {
+            $r = Get-State $c
+            if ($r) { $state = $r; $skew = [int64]$r.serverTime - (Get-NowMs); $online = $true } else { $online = $false }
+            $nextPoll = (Get-Date).AddSeconds(60)
+        }
+        $now = (Get-NowMs) + $skew
+        $examOn = Test-Path $ExamGuardCfg                 # the exam lock is in charge of SEB now
+        $until = 0
+        if ($state) {
+            if ($online) { if ($state.active -and $now -lt [int64]$state.until) { $until = [int64]$state.until } }
+            else { $until = Get-OfflineUntil $state $now }
+        }
+        $lockOn = ($until -gt 0) -and ($now -ge $pausedUntil) -and -not $examOn
+        $seb = Get-Process -Name $SebNames -ErrorAction SilentlyContinue
+
+        if ($lockOn) {
+            if (-not $seb) {
+                if (-not $online) {
+                    # no internet: SEB cannot load its settings; nothing to protect against either
+                } elseif (-not $openedByUs) {
+                    & $startSeb; $openedByUs = $true
+                    [void](Show-Cover 8 (Format-Ist $until) $state.quitHash)
+                    Start-Sleep -Seconds 4
+                } else {
+                    # SEB was closed during study hours
+                    if (Show-Cover 8 (Format-Ist $until) $state.quitHash) { $pausedUntil = $until; $openedByUs = $false }
+                    else { & $startSeb; Start-Sleep -Seconds 10 }
+                }
+            } else { Start-Sleep -Seconds 3 }
+        } else {
+            if ($seb -and $openedByUs -and -not $examOn -and $now -ge $pausedUntil) { & $stopSeb; Start-Sleep -Seconds 2 }
+            if ($seb -and $openedByUs -and $now -lt $pausedUntil) { }        # staff opened the PC: leave SEB as it is
+            if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { $openedByUs = $false }
+            if ($pausedUntil -and $now -ge $pausedUntil) { $pausedUntil = 0 }
+            # 2 minutes before the next lock: save your work
+            if ($online -and $state -and $state.enabled -and -not $state.active -and $state.next -and -not $examOn) {
+                $left = [int64]$state.next - $now
+                if ($left -gt 0 -and $left -le 120000 -and $noticeFor -ne [int64]$state.next) {
+                    $noticeFor = [int64]$state.next
+                    Show-Notice ("Study hours start at {0}.`nSave your work: this PC will switch to the study browser." -f (Format-Ist $state.next)) 25
+                }
+            }
+            Start-Sleep -Seconds 5
+        }
+        $first = $false
+    }
+    $mutex.ReleaseMutex()
+    exit 0
+}
+
+Write-Host 'Use the setup file from Admin -> IT Security.'
