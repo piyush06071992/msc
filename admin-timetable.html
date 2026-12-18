@@ -1156,9 +1156,36 @@ async function checkAndApplyFutureMaster() {
      // --- LIVE TEACHER NAMES ---
      // A slot keeps the teacher's EMAIL; the name shown is always the staff list's current spelling.
      const ttNormName = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
-     function ttTeacherByName(name) {
+     // Two staff can share a name (Dec 2026: two "Sanjeev Kumar" in Dharamshala, a Mathematics teacher and a staff
+     // member of another department; every class got the first one's email, so his registers never showed).
+     // A slot's teacher is therefore known by the EMAIL of the teacher picked in the list. A name alone gives a
+     // teacher only when it is unique, or when exactly one of those staff teaches the slot's subject.
+     function ttTeacherByName(name, subject) {
          const n = ttNormName(name);
-         return n ? allTeachers.find(t => ttNormName(t.name) === n) : undefined;
+         const same = n ? allTeachers.filter(t => ttNormName(t.name) === n) : [];
+         if (same.length <= 1) return same[0];
+         const teach = subject ? same.filter(t => ttTeaches(t, subject)) : [];
+         return teach.length === 1 ? teach[0] : undefined;
+     }
+     const ttNormEmail = (x) => String(x || '').trim().toLowerCase();
+     // the email of the teacher picked in a row's list (each option carries its teacher's email)
+     function ttEntryEmail(ent, name, subject) {
+         const sel = ent && ent.querySelector('.ent-tea');
+         const opt = sel && sel.selectedOptions && sel.selectedOptions[0];
+         if (opt && opt.dataset.email) return opt.dataset.email;
+         const t = ttTeacherByName(name, subject);
+         return t ? (t.email || "") : "";
+     }
+     // A slot whose email is a staff member who does not teach its subject, while exactly one staff member with the
+     // same name does: the same-name subject teacher (the email was taken by name from the wrong person).
+     function ttRightTeacher(slot) {
+         const name = slot.teacherName || slot.teacher, sub = slot.subject;
+         if (!name || name === 'NONE' || !sub || SPECIAL_SUBJECTS.includes(String(sub).toUpperCase())) return null;
+         const e = ttNormEmail(slot.teacherEmail);
+         const cur = e ? allTeachers.find(t => ttNormEmail(t.email) === e) : null;
+         if (cur && ttTeaches(cur, sub)) return cur;
+         const teach = allTeachers.filter(t => ttNormName(t.name) === ttNormName(name) && ttTeaches(t, sub));
+         return teach.length === 1 ? teach[0] : (cur || null);
      }
      // Rename every slot from its email (and give a slot without one its email, by name).
      function ttLiveNames(slots) {
@@ -1168,7 +1195,8 @@ async function checkAndApplyFutureMaster() {
          const fix = (slot, nameK, teaK, emailK) => {
              const cur = slot[teaK] || slot[nameK];
              if (!cur || cur === 'NONE') return;
-             const t = (slot[emailK] && byEmail.get(String(slot[emailK]).trim().toLowerCase())) || (!slot[emailK] && ttTeacherByName(cur));
+             let t = (slot[emailK] && byEmail.get(String(slot[emailK]).trim().toLowerCase())) || (!slot[emailK] && ttTeacherByName(cur, slot.subject));
+             if (teaK === 'teacher') { const r = ttRightTeacher(slot); if (r) t = r; }       // the same-name subject teacher
              if (!t) return;
              if (slot[teaK] !== t.name || slot[nameK] !== t.name || slot[emailK] !== t.email) changed++;
              slot[teaK] = t.name; slot[nameK] = t.name; slot[emailK] = t.email;
@@ -1180,6 +1208,39 @@ async function checkAndApplyFutureMaster() {
          });
          return changed;
      }
+
+     // ONE-TIME REPAIR (Dec 2026), from the console of this page (the branch picked at the top):
+     //   await ttRepairTeacherEmails()        -> lists the classes saved with a same-name staff member's email
+     //   await ttRepairTeacherEmails(true)    -> puts the subject teacher's email on them and saves
+     // Covers the weekly timetable and every saved timetable change (daily overrides, specific dates, masters).
+     window.ttRepairTeacherEmails = async function (apply) {
+         if (!allTeachers.length) await fetchTeachers();
+         const out = [], fix = (slot, where, date) => {
+             const r = ttRightTeacher(slot);
+             if (!r || ttNormEmail(r.email) === ttNormEmail(slot.teacherEmail)) return false;
+             out.push({ where, date: date || '', class: slot.className, section: slot.section || slot.sectionName, subject: slot.subject, day: slot.day || '', teacher: r.name, from: slot.teacherEmail || '(none)', to: r.email });
+             if (apply) { slot.teacher = r.name; slot.teacherName = r.name; slot.teacherEmail = r.email; }
+             return true;
+         };
+         const ttSnap = await getCollection("timetable").get();
+         const slotWrites = [];
+         ttSnap.docs.forEach(d => { const sl = d.data(); if (fix(sl, 'weekly timetable')) slotWrites.push([d.ref, { teacher: sl.teacher, teacherName: sl.teacherName, teacherEmail: sl.teacherEmail }]); });
+         const hSnap = await getCollection("timetable_history").get();
+         const histWrites = [];
+         hSnap.docs.forEach(d => {
+             const h = d.data(); if (!Array.isArray(h.schedule)) return;
+             let n = 0; h.schedule.forEach(sl => { if (sl && fix(sl, h.type || 'history', h.date)) n++; });
+             if (n) histWrites.push([d.ref, { schedule: h.schedule }]);
+         });
+         console.log(`${activeCenter}: ${out.length} class(es) carry a same-name staff member's email (${slotWrites.length} weekly slot(s), ${histWrites.length} saved timetable change(s))`);
+         if (out.length) console.table(out);
+         if (!apply || !out.length) return out.length ? 'Check the list, then run: await ttRepairTeacherEmails(true)' : 'Nothing to repair';
+         for (let i = 0; i < slotWrites.length; i += 200) {          // small slot documents: 200 per batch
+             const b = db.batch(); slotWrites.slice(i, i + 200).forEach(([ref, data]) => b.update(ref, data)); await b.commit();
+         }
+         for (const [ref, data] of histWrites) await ref.update(data);  // a whole timetable each: one at a time
+         return `Saved: ${slotWrites.length} weekly slot(s) and ${histWrites.length} saved timetable change(s). Reload the page.`;
+     };
 
      // a teacher's departments as a clean list ("Biology, IT" -> ["Biology","IT"]), read the same way as the
      // Faculty Hub (MinervaStaffCache.deptKey): the Department field, never "comfortable for" or the branch
@@ -2049,8 +2110,7 @@ async function saveHoliday() {
                         let origRemark = ent.getAttribute('data-orig-rem') || "";
 
                         if (teacher !== "NONE" && !isTemporarySub) {
-                            const tObj = ttTeacherByName(teacher);
-                            if (tObj) teacherEmail = tObj.email || ""; 
+                            teacherEmail = ttEntryEmail(ent, teacher, sub); 
                         }
 
                         const activeDays = Array.from(ent.querySelectorAll('.ent-day:checked')).map(cb => cb.value);
@@ -2194,7 +2254,7 @@ async function saveHoliday() {
                         const tKey = `${slot.start24}-${slot.end24}`;
                         if(!timeContainers[tKey]) timeContainers[tKey] = { start24: slot.start24, end24: slot.end24, entries: [] };
                         
-                        let existingEntry = timeContainers[tKey].entries.find(e => e.subject === slot.subject && e.teacher === slot.teacher && e.room === slot.room);
+                        let existingEntry = timeContainers[tKey].entries.find(e => e.subject === slot.subject && e.teacher === slot.teacher && ttNormEmail(e.teacherEmail) === ttNormEmail(slot.teacherEmail) && e.room === slot.room);
                         if(existingEntry) {
                             if(!existingEntry.days.includes(slot.day)) existingEntry.days.push(slot.day);
                         } else {
@@ -2202,6 +2262,7 @@ async function saveHoliday() {
                             id: Math.random().toString(36).substr(2,9), 
                             subject: slot.subject, 
                             teacher: slot.teacher, 
+                            teacherEmail: slot.teacherEmail || "", 
                             room: slot.room, 
                             remark: slot.remark, 
                             days: [slot.day],
@@ -2497,8 +2558,7 @@ async function saveHoliday() {
                         teacherEmail = ent.getAttribute('data-orig-tea-email') || "";
                         remark = ent.getAttribute('data-orig-rem') || "";
                     } else if (teacher !== "NONE") {
-                        const tObj = ttTeacherByName(teacher);
-                        if (tObj) teacherEmail = tObj.email || ""; 
+                        teacherEmail = ttEntryEmail(ent, teacher, sub); 
                     }
 
                     const activeDays = Array.from(ent.querySelectorAll('.ent-day:checked')).map(cb => cb.value);
@@ -2737,6 +2797,7 @@ async function saveHoliday() {
                             subject: newSlot.subject,
                             oldTeacher: oldSlot.teacher,
                             newTeacher: newSlot.teacher,
+                            newTeacherEmail: newSlot.teacherEmail || "",
                             oldRoom: oldSlot.room,
                             newRoom: newSlot.room,
                             teaChanged, rmChanged
@@ -2838,8 +2899,8 @@ async function saveHoliday() {
                             if (change.teaChanged) {
                                 slot.teacher = change.newTeacher;
                                 slot.teacherName = change.newTeacher;
-                                const tObj = ttTeacherByName(change.newTeacher);
-                                slot.teacherEmail = tObj ? tObj.email : "";
+                                const tObj = change.newTeacherEmail ? null : ttTeacherByName(change.newTeacher, slot.subject);
+                                slot.teacherEmail = change.newTeacherEmail || (tObj ? tObj.email : "");
                             }
                             if (change.rmChanged) slot.room = change.newRoom;
                             scheduleChanged = true;
@@ -2903,8 +2964,7 @@ async function saveHoliday() {
                             teacherEmail = ent.getAttribute('data-orig-tea-email') || "";
                             remark = ent.getAttribute('data-orig-rem') || "";
                         } else if (teacher !== "NONE") {
-                            const tObj = ttTeacherByName(teacher);
-                            if (tObj) teacherEmail = tObj.email || ""; 
+                            teacherEmail = ttEntryEmail(ent, teacher, sub); 
                         }
 
                         const activeDays = Array.from(ent.querySelectorAll('.ent-day:checked')).map(cb => cb.value);
@@ -3373,7 +3433,7 @@ function generateReadHTML(blockData, className, sectionName) {
                 </select>
 
               <div class="ent-tea-wrap relative flex items-center justify-center w-full px-0.5">
-                    <select class="ent-tea smart-input smart-select text-[9px] font-bold p-0 m-0 -mt-0.5 flex-1 text-center truncate" style="color: ${typeof getDynamicColor === 'function' ? getDynamicColor(entryData.teacher || 'NONE') : '#64748b'}" data-selected="${entryData.teacher}" onfocus="this.dataset.prev = this.value" onmousedown="this.dataset.prev = this.value" onchange="if (!ttTeacherChange(this)) return; this.parentElement.parentElement.setAttribute('data-temp-sub', 'false'); const __sd = this.parentElement.parentElement.querySelector('.ent-subdept'); if (__sd) __sd.remove(); this.blur(); this.style.color=typeof getDynamicColor === 'function' ? getDynamicColor(this.value) : '#64748b'; triggerInlineSave('${blockId}')">
+                    <select class="ent-tea smart-input smart-select text-[9px] font-bold p-0 m-0 -mt-0.5 flex-1 text-center truncate" style="color: ${typeof getDynamicColor === 'function' ? getDynamicColor(entryData.teacher || 'NONE') : '#64748b'}" data-selected="${entryData.teacher}" data-selected-email="${entryData.teacherEmail || ''}" onfocus="this.dataset.prev = this.value" onmousedown="this.dataset.prev = this.value" onchange="if (!ttTeacherChange(this)) return; this.parentElement.parentElement.setAttribute('data-temp-sub', 'false'); const __sd = this.parentElement.parentElement.querySelector('.ent-subdept'); if (__sd) __sd.remove(); this.blur(); this.style.color=typeof getDynamicColor === 'function' ? getDynamicColor(this.value) : '#64748b'; triggerInlineSave('${blockId}')">
                         <option value="NONE">- TBA -</option>
                     </select>
                     <button type="button" onclick="peekTeacher(this.previousElementSibling.value)" class="text-[10px] opacity-40 hover:opacity-100 hover:scale-125 transition-all shrink-0 ml-0.5" title="View Teacher Schedule">ℹ️</button>
@@ -3434,22 +3494,32 @@ function handleEntrySubject(blockId, entId) {
             } else {
                 tWrap.classList.remove('hidden'); 
                let teacherOptionsHtml = '<option value="NONE">- Teacher -</option>';
-               let foundPrev = false;
-                allTeachers.forEach(t => {
-                    if (showAll || ttTeaches(t, sub)) {
-                        const isSelected = (t.name === prevSel) ? 'selected' : '';
-                        if (isSelected) foundPrev = true;
-                        teacherOptionsHtml += `<option value="${t.name}" ${isSelected}>${t.name}</option>`;
-                    }
+               // each option carries its teacher's EMAIL (two staff can share a name); the saved teacher is found by
+               // email; a saved email of a same-name staff member who does not teach this subject gives way to the
+               // one who does (the old name lookup took the wrong person)
+               const esc = (x) => String(x || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+               const list = allTeachers.filter(t => showAll || ttTeaches(t, sub));
+               const prevEmail = ttNormEmail(tSel.getAttribute('data-selected-email'));
+               let pick = prevEmail ? list.find(t => ttNormEmail(t.email) === prevEmail && ttTeaches(t, sub)) : null;
+               if (!pick && prevSel && prevSel !== "NONE") {
+                   const same = list.filter(t => ttNormName(t.name) === ttNormName(prevSel));
+                   const teach = same.filter(t => ttTeaches(t, sub));
+                   pick = (prevEmail && same.find(t => ttNormEmail(t.email) === prevEmail && !teach.length)) || (teach.length === 1 ? teach[0] : (same.length === 1 ? same[0] : null));
+               }
+               const nameCount = {}; list.forEach(t => { const k = ttNormName(t.name); nameCount[k] = (nameCount[k] || 0) + 1; });
+                list.forEach(t => {
+                    const label = nameCount[ttNormName(t.name)] > 1 ? `${t.name} · ${(t.dept || []).join(', ')}` : t.name;
+                    teacherOptionsHtml += `<option value="${esc(t.name)}" data-email="${esc(t.email)}" ${t === pick ? 'selected' : ''}>${esc(label)}</option>`;
                 });
                 
                 // Force substitute teacher into the dropdown even if their department doesn't match
-                if (prevSel && prevSel !== "NONE" && !foundPrev) {
-                    teacherOptionsHtml += `<option value="${prevSel}" selected>${prevSel}</option>`;
+                if (prevSel && prevSel !== "NONE" && !pick) {
+                    teacherOptionsHtml += `<option value="${esc(prevSel)}" data-email="${esc(tSel.getAttribute('data-selected-email'))}" selected>${esc(prevSel)}</option>`;
                 }
                 tSel.innerHTML = teacherOptionsHtml; // set once (was re-parsed for every teacher)
                 
                 tSel.setAttribute('data-selected', ''); 
+                tSel.setAttribute('data-selected-email', ''); 
             }
 
          // --- DYNAMIC COLOR ASSIGNMENT ---
@@ -4300,8 +4370,7 @@ function isBlockSuspendedByHoliday(className, sectionName, sMins, eMins) {
                         teacherEmail = ent.getAttribute('data-orig-tea-email') || "";
                         remark = ent.getAttribute('data-orig-rem') || "";
                     } else if (teacher !== "NONE") {
-                        const tObj = ttTeacherByName(teacher);
-                        if (tObj) teacherEmail = tObj.email || ""; 
+                        teacherEmail = ttEntryEmail(ent, teacher, sub); 
                     }
                     
                     const activeDays = Array.from(ent.querySelectorAll('.ent-day:checked')).map(cb => cb.value);
@@ -4562,11 +4631,11 @@ function isBlockSuspendedByHoliday(className, sectionName, sMins, eMins) {
                         const tKey = `${slot.start24}-${slot.end24}`;
                         if(!timeContainers[tKey]) timeContainers[tKey] = { start24: slot.start24, end24: slot.end24, entries: [] };
 
-                        let existingEntry = timeContainers[tKey].entries.find(e => e.subject === slot.subject && e.teacher === slot.teacher && e.room === slot.room);
+                        let existingEntry = timeContainers[tKey].entries.find(e => e.subject === slot.subject && e.teacher === slot.teacher && ttNormEmail(e.teacherEmail) === ttNormEmail(slot.teacherEmail) && e.room === slot.room);
                         if(existingEntry) {
                             if(!existingEntry.days.includes(slot.day)) existingEntry.days.push(slot.day);
                         } else {
-                            timeContainers[tKey].entries.push({ subject: slot.subject, teacher: slot.teacher, room: slot.room, remark: slot.remark, days: [slot.day] });
+                            timeContainers[tKey].entries.push({ subject: slot.subject, teacher: slot.teacher, teacherEmail: slot.teacherEmail || "", room: slot.room, remark: slot.remark, days: [slot.day] });
                         }
                     });
 
@@ -4877,8 +4946,7 @@ function processSave(type) {
                             teacherEmail = ent.getAttribute('data-orig-tea-email') || "";
                             remark = ent.getAttribute('data-orig-rem') || "";
                         } else if (teacher !== "NONE") {
-                            const tObj = ttTeacherByName(teacher);
-                            if (tObj) teacherEmail = tObj.email || ""; 
+                            teacherEmail = ttEntryEmail(ent, teacher, sub); 
                         }
 
                         const activeDays = Array.from(ent.querySelectorAll('.ent-day:checked')).map(cb => cb.value);
@@ -5072,8 +5140,7 @@ async function confirmMultiDates() {
                     teacherEmail = ent.getAttribute('data-orig-tea-email') || "";
                     remark = ent.getAttribute('data-orig-rem') || "";
                 } else if (teacher !== "NONE") {
-                    const tObj = ttTeacherByName(teacher);
-                    if (tObj) teacherEmail = tObj.email || ""; 
+                    teacherEmail = ttEntryEmail(ent, teacher, sub); 
                 }
 
                 sourceSlots.push({ className, section: sectionName, start24: s24, end24: e24, timeRange, duration: dur, subject: sub, teacher, teacherName, teacherEmail, room, remark, sMins, eMins, examType: examTypeTag });
@@ -5432,6 +5499,7 @@ const batch = db.batch();
                     entries.push({
                         subject: row.querySelector('.ent-sub').value,
                         teacher: row.querySelector('.ent-tea').value || "NONE",
+                        teacherEmail: ttEntryEmail(row, row.querySelector('.ent-tea').value, row.querySelector('.ent-sub').value),
                         room: row.querySelector('.ent-room').value,
                         remark: row.querySelector('.ent-rem').value,
                         days: Array.from(row.querySelectorAll('.ent-day:checked')).map(cb => cb.value)
