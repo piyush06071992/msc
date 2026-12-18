@@ -1718,7 +1718,9 @@ async function bumpAttendanceMetadata(monthKey) {
                         : Promise.resolve({ docs: [] }),
                     getHistoryDocs(c => c.where("date", ">=", minHistoryIso)),
                     getCollection("remedial_classes").where("date", ">=", sessionStartIso).get(),
-                    getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", minHistoryIso).get()
+                    // school duties + authorised leaves of the WHOLE session (Dec 2026: only 30 days were read, so older
+                    // ledgers, past-date registers and audits lost them)
+                    getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", sessionStartIso).get()
                 ]);
 
                 return {
@@ -4610,8 +4612,9 @@ async function loadDailyAttendance() {
                 }
 
               let val = todaysData[stu.id] || "";
-                // Force override to 'P' globally if on School Duty, ignoring past mistakes
-                if (hasDuty) {
+                // School duty = Present on the CLASS INCHARGE register only (Dec 2026). On a subject register a duty
+                // during the class is Leave (locked below); a duty outside the class time leaves the mark to the teacher.
+                if (hasDuty && isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub)) {
                     val = "P";
                 } else if (currentReg.sub === "CLASS INCHARGE" && val === "") {
                     if (anySubjectPresentStatus[stu.id]) {
@@ -4653,9 +4656,9 @@ async function loadDailyAttendance() {
         const shouldLockSpecial = specialLeave && (isDuty || !isProtectedIncharge);
 
         if (shouldLockSpecial) {
-            effectiveVal = isDuty ? 'P' : 'L'; // Lock logic visually
+            effectiveVal = (isDuty && isProtectedIncharge) ? 'P' : 'L'; // Lock logic visually: duty = P only on the Class Incharge register
             const badgeColor = isDuty ? 'text-purple-700 bg-purple-50 border-purple-200' : 'text-sky-700 bg-sky-50 border-sky-200';
-            const iconText = isDuty ? '🏛️ School Duty' : '🏃 Auth. Leave';
+            const iconText = isDuty ? (isProtectedIncharge ? '🏛️ School Duty' : '🏛️ School Duty (Leave here)') : '🏃 Auth. Leave';
             
             const canMarkReturned = !isDuty && canModify && !isAdmin && !activeStudent && dateStr === todayISO && specialLeave.id;
             attControls = `
@@ -4888,8 +4891,11 @@ function getActiveTeacherName() {
             
           if (specialLeave) {
                 const isDuty = specialLeave.category === 'DUTY';
-                if (isDuty && newStatus === 'L') {
+                if (isDuty && isProtectedIncharge && newStatus === 'L') {
                     return alert("🚨 Correction Blocked: This student is on Official School Duty. You cannot mark them Absent. Cancel the Duty from the Leaves & Duties tab first if necessary.");
+                }
+                if (isDuty && !isProtectedIncharge && newStatus === 'P') {      // subject register: a duty during the class is Leave
+                    return alert("🚨 Correction Blocked: This student was on School Duty during this class. In a subject register a duty counts as Leave (it counts as Present only in the Class Incharge register). Cancel the Duty from the Leaves & Duties tab first if necessary.");
                 }
                 if (!isDuty && !isProtectedIncharge && newStatus === 'P') {
                     return alert("🚨 Correction Blocked: This student is on an Authorized Special Leave. You cannot mark them Present. Cancel the leave from the Leaves & Duties tab first if necessary.");
@@ -5070,9 +5076,9 @@ async function shareWholeClassWhatsApp() {
             myStudents.forEach(stu => {
                 let status = todaysData[stu.id] || '';
 
-            // Force override for School Duty
+            // School Duty: Present on the Class Incharge register only; a subject register keeps its own mark (Dec 2026)
             const activeLeaveData = specialLeavesData.find(s => s.studentId === stu.id && s.date === dateStr && s.status === 'ACTIVE');
-            if (activeLeaveData && activeLeaveData.category === 'DUTY') {
+            if (activeLeaveData && activeLeaveData.category === 'DUTY' && isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub)) {
                 status = 'P';
             }
 
@@ -5460,6 +5466,11 @@ async function backgroundSyncClassIncharge(dateStr, monthKey, className, section
                 }
             });
         }
+
+        // School duty = Present on the Class Incharge register (the subjects hold Leave for a duty during their class)
+        Object.keys(aggregated).forEach(stuId => {
+            if (specialLeavesData.some(s => s.studentId === stuId && s.date === dateStr && s.status === 'ACTIVE' && s.category === 'DUTY')) aggregated[stuId] = 'P';
+        });
 
         const inchargeDocId = `att_${activeCenter}_${normDoc(className)}_${normDoc(sectionName)}_CLASS_INCHARGE_${monthKey}`;
         const inchargeDocRef = getCollection("attendance_records").doc(inchargeDocId);
@@ -6644,6 +6655,7 @@ let prevUnifiedRecords = {};
                                     if (!val && currentReg.sub === 'CLASS INCHARGE' && prevAnySubjectPresentStatus[dateStr]) {
                                         val = prevAnySubjectPresentStatus[dateStr][stuId];
                                     }
+                                    val = ledgerDutyMark(stuId, dateStr, val);      // school duty (same rule as the month on screen)
                                     if (val === 'P') {
                                         prevActualStudentAtt[stuId] = (prevActualStudentAtt[stuId] || 0) + 1;
                                     }
@@ -6973,16 +6985,11 @@ let shouldGreyOut = false;
                        } else {
                             let effectiveRecStatus = curRecords[ds.date] && curRecords[ds.date][stu.id];
                             
-                            // Dynamic School Duty Override for Ledger Visuals
-                            let hasDuty = false;
-                            const activeLeaveData = specialLeavesData.find(s => s.studentId === stu.id && s.date === ds.date && s.status === 'ACTIVE');
-                            if (activeLeaveData && activeLeaveData.category === 'DUTY') hasDuty = true;
-
-                            if (hasDuty) {
-                                effectiveRecStatus = 'P'; // School Duty counts as Present globally
-                            } else if (!effectiveRecStatus && currentReg.sub === 'CLASS INCHARGE' && anySubjectPresentStatus[ds.date] && anySubjectPresentStatus[ds.date][stu.id]) {
+                            if (!effectiveRecStatus && currentReg.sub === 'CLASS INCHARGE' && anySubjectPresentStatus[ds.date] && anySubjectPresentStatus[ds.date][stu.id]) {
                                 effectiveRecStatus = anySubjectPresentStatus[ds.date][stu.id];
                             }
+                            // School duty: P on the Class Incharge register, L on a subject register when it covers the class
+                            effectiveRecStatus = ledgerDutyMark(stu.id, ds.date, effectiveRecStatus);
 
                           if (effectiveRecStatus) {
                                 const val = effectiveRecStatus;
@@ -7914,6 +7921,21 @@ schedule.forEach(slot => {
                 .map(t => ({ start: afMins(t.start24), end: afMins(t.end24), label: `${t.start24 || '?'}–${t.end24 || '?'}` }))
                 .filter(t => t.start !== null && t.end !== null);
         }
+        // School duty in the LEDGER (Dec 2026): Present on the Class Incharge register; on a subject register the
+        // student was away, so a duty that covers the class (full day, or its time overlaps one of the subject's
+        // classes that day) is Leave. A part-day duty outside the class time, or with no class time known (extra /
+        // exam marks), keeps the saved mark.
+        function ledgerDutyMark(stuId, dateStr, saved) {
+            const duty = specialLeavesData.find(s => s.studentId === stuId && s.date === dateStr && s.status === 'ACTIVE' && s.category === 'DUTY');
+            if (!duty || !currentReg) return saved;
+            if (isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub)) return 'P';
+            if (!saved) return saved;                       // a subject day without a mark stays unmarked
+            if (duty.type === 'FULL') return 'L';
+            const ls = afMins(duty.startTime), le = duty.endTime ? afMins(duty.endTime) : 24 * 60;
+            if (ls === null || le === null) return saved;
+            const slots = afClassSlots({ date: dateStr, className: currentReg.c, section: currentReg.s, subject: currentReg.sub });
+            return slots.some(t => t.start < le && t.end > ls) ? 'L' : saved;
+        }
         async function buildAutoFill(req) {
             const [y, m] = req.date.split('-');
             const monthKey = `${y}_${m}`;
@@ -7963,7 +7985,7 @@ schedule.forEach(slot => {
                 const leave = leavesL.find(x => hits(x) === true), leaveUnknown = !leave && leavesL.find(x => hits(x) === null);
                 const dutyOut = duties.find(x => hits(x) === false), leaveOut = leavesL.find(x => hits(x) === false);
                 if (kept) { row.val = kept === 'P' ? 'P' : 'L'; row.why = 'Already in the register (kept)'; row.kept = true; }
-                else if (duty) { row.val = 'P'; row.why = `School duty ${duty.type === 'FULL' ? '(full day)' : span(duty) + ' during the class'}`; }
+                else if (duty) { const incReg = normMatch(req.subject) === 'classincharge'; row.val = incReg ? 'P' : 'L'; row.why = `School duty ${duty.type === 'FULL' ? '(full day)' : span(duty) + ' during the class'}${incReg ? '' : ' — Leave in a subject register'}`; }
                 else if (dutyUnknown) { row.why = `Part-day duty ${span(dutyUnknown)}, class time unknown — teacher fills`; }
                 else if (!inc) { row.why = 'No Class Incharge mark — teacher fills'; }
                 else if (row.inc === 'L') { row.val = 'L'; row.why = 'Leave in Class Incharge' + (dutyOut ? ` (duty ${span(dutyOut)} is outside the class time)` : ''); }
