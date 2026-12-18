@@ -1147,10 +1147,16 @@
                         if (ci) { any[dt] = any[dt] || {}; Object.entries(r || {}).forEach(([id, st]) => { if (st === 'P') any[dt][id] = 'P'; else if ((st === 'L' || st === 'A') && any[dt][id] !== 'P') any[dt][id] = 'L'; }); }
                     });
                 });
-                new Set([...Object.keys(own), ...Object.keys(any)]).forEach(dt => {
+                // school duty (SD) counts as present, also on a day of this month with no saved mark for the student
+                const duty = {};
+                specialLeavesData.forEach(x => { if (x.status === 'ACTIVE' && x.category === 'DUTY' && String(x.date || '').slice(0, 7) === mk.replace('_', '-')) (duty[x.date] = duty[x.date] || []).push(x.studentId); });
+                new Set([...Object.keys(own), ...Object.keys(any), ...Object.keys(duty)]).forEach(dt => {
                     if (remedialDataMap[`${dt}_${normDoc(c)}_${normDoc(s)}`] || isSundayIso(dt)) return;
-                    new Set([...Object.keys(own[dt] || {}), ...Object.keys(any[dt] || {})]).forEach(id => {
-                        if (((own[dt] || {})[id] || (any[dt] || {})[id]) === 'P') att[id] = (att[id] || 0) + 1;
+                    const marked = !!(own[dt] || any[dt]);
+                    if (!marked && (dt > todayISO || checkDateStatus(dt, c, s, sub).isExcluded)) return;   // not a working day
+                    new Set([...Object.keys(own[dt] || {}), ...Object.keys(any[dt] || {}), ...(duty[dt] || [])]).forEach(id => {
+                        const v = dutyMarkFor(c, s, sub, id, dt, (own[dt] || {})[id] || (any[dt] || {})[id]);
+                        if (v === 'P' || v === 'SD') att[id] = (att[id] || 0) + 1;
                     });
                 });
             });
@@ -3256,13 +3262,11 @@ function updateAuditSectionFilter() {
                             
                             if (isWorkingDay) {
                                 prevActualWorkingDays++;
-                                if (prevUnifiedRecords[dateStrIter]) {
-                                    Object.keys(prevUnifiedRecords[dateStrIter]).forEach(stuId => {
-                                        if (prevUnifiedRecords[dateStrIter][stuId] === 'P') {
-                                            prevActualStudentAtt[stuId] = (prevActualStudentAtt[stuId] || 0) + 1;
-                                        }
-                                    });
-                                }
+                                const onDuty = specialLeavesData.filter(x => x.date === dateStrIter && x.status === 'ACTIVE' && x.category === 'DUTY').map(x => x.studentId);
+                                [...new Set([...Object.keys(prevUnifiedRecords[dateStrIter] || {}), ...onDuty])].forEach(stuId => {
+                                    const v = dutyMarkFor(cName, sName, subject, stuId, dateStrIter, (prevUnifiedRecords[dateStrIter] || {})[stuId]);
+                                    if (v === 'P' || v === 'SD') prevActualStudentAtt[stuId] = (prevActualStudentAtt[stuId] || 0) + 1;   // SD = present
+                                });
                             }
                             curD.setDate(curD.getDate() + 1);
                         }
@@ -3335,7 +3339,8 @@ function updateAuditSectionFilter() {
 
                         let currAtt = 0;
                         validDates.forEach(date => {
-                            if (records[date][stu.id] === 'P') currAtt++;
+                            const v = dutyMarkFor(cName, sName, subject, stu.id, date, records[date][stu.id]);
+                            if (v === 'P' || v === 'SD') currAtt++;            // school duty (SD) counts as present
                         });
 
                         const grandAtt = stuPrevAtt + currAtt;
@@ -3885,7 +3890,19 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
                     const specialLeave = isStudentOnSpecialLeave(stu.id, dateStr, classEndTimeStr, classStartTimeStr);
 
                     let attControls = "";
-                    if (specialLeave) {
+                    if (specialLeave && specialLeave.category === 'DUTY') {
+                        // School duty during the exam (full day, or its time covers the exam): SD. The exam register keeps 'L'
+                        // (the paper was not written); the ledger shows SD and counts it present, and the Evaluator /
+                        // Results Hub show "School duty" instead of asking for marks (Dec 2026).
+                        effectiveVal = 'L';
+                        attControls = `
+                            <div class="px-3 py-1.5 rounded-lg border text-[9px] font-black uppercase tracking-widest text-purple-700 bg-purple-50 border-purple-200 flex flex-col justify-center items-end text-right shrink-0">
+                                <span class="flex items-center gap-1">🏛️ SD · School Duty: ${specialLeave.type==='FULL'?'Full Day':specialLeave.startTime+(specialLeave.endTime?' to '+specialLeave.endTime:' onwards')}</span>
+                                <span class="text-[8px] font-bold text-purple-600 mt-0.5">By: ${specialLeave.authorizerName} (${specialLeave.authorizerDept})</span>
+                            </div>
+                            <input type="radio" name="att_${stu.id}" value="L" class="att-radio hidden" checked>
+                        `;
+                    } else if (specialLeave) {
                         effectiveVal = 'L'; // Lock logic visually
                         attControls = `
                             <div class="px-3 py-1.5 rounded-lg border text-[9px] font-black uppercase tracking-widest text-sky-700 bg-sky-50 border-sky-200 flex flex-col justify-center items-end text-right shrink-0">
@@ -4235,11 +4252,11 @@ async function loadStudentPersonalView() {
                 if (matchesClass && matchesSec && matchesSub && data.records) {
                     Object.keys(data.records).forEach(dateStr => {
                         if (isSundayIso(dateStr)) return;      // Sundays never count
-                        const status = data.records[dateStr][stuId];
-                        if (status === 'P' || status === 'A' || status === 'L') {
+                        const status = dutyMarkFor(currentReg.c, currentReg.s, currentReg.sub, stuId, dateStr, data.records[dateStr][stuId]);
+                        if (status === 'P' || status === 'A' || status === 'L' || status === 'SD') {
                             let effStat = status === 'A' ? 'L' : status;
                             if (!historyLog.some(log => log.date === dateStr)) {
-                                stats[effStat]++;
+                                stats[effStat === 'SD' ? 'P' : effStat]++;      // school duty counts as present
                                 stats.Total++;
                                 historyLog.push({ date: dateStr, status: effStat });
                             }
@@ -4248,6 +4265,12 @@ async function loadStudentPersonalView() {
                 }
             });
         }
+        // school duty on a day with no mark in this register (SD = present), in the months shown
+        specialLeavesData.filter(x => x.studentId === stuId && x.status === 'ACTIVE' && x.category === 'DUTY' && monthKeys.includes(String(x.date).slice(0, 7).replace('-', '_'))
+            && x.date <= todayISO && !isSundayIso(x.date) && !historyLog.some(log => log.date === x.date)).forEach(x => {
+            if (dutyMarkFor(currentReg.c, currentReg.s, currentReg.sub, stuId, x.date, '') !== 'SD') return;
+            stats.P++; stats.Total++; historyLog.push({ date: x.date, status: 'SD' });
+        });
 
         if (stats.Total === 0) {
             container.innerHTML = `
@@ -4299,6 +4322,7 @@ async function loadStudentPersonalView() {
                 if(log.status === 'P') sPill = `<span class="bg-emerald-100 text-emerald-700 px-3 py-1 rounded-md text-[10px] font-black uppercase tracking-widest">Present</span>`;
                 else if(log.status === 'A') sPill = `<span class="bg-rose-100 text-rose-700 px-3 py-1 rounded-md text-[10px] font-black uppercase tracking-widest">Absent</span>`;
                 else if(log.status === 'L') sPill = `<span class="bg-amber-100 text-amber-700 px-3 py-1 rounded-md text-[10px] font-black uppercase tracking-widest">Leave</span>`;
+                else if(log.status === 'SD') sPill = `<span class="bg-purple-100 text-purple-700 px-3 py-1 rounded-md text-[10px] font-black uppercase tracking-widest">SD · School duty</span>`;
 
                 html += `
                     <div class="flex justify-between items-center p-3 rounded-xl border border-slate-100 hover:bg-slate-50 transition-colors">
@@ -4335,6 +4359,14 @@ async function loadDailyAttendance() {
             return loadExamRoomAttendance(currentReg.s, dateStr);
         }
         if (dateStr && !activeStudent) await ensureTimetableHistory(dateStr.slice(0, 8) + '01');   // an older date: that month's timetable first (nothing to load when it is there)
+        // SUNDAYS ARE LOCKED (management, Dec 2026): no register can be marked on a Sunday. Exam rooms are not
+        // registers and stay open (an exam held on a Sunday still needs its room attendance).
+        if (dateStr && isSundayIso(dateStr) && !activeStudent) {
+            const lc = document.getElementById('daily-students-list'), sb = document.getElementById('save-daily-btn');
+            if (lc) lc.innerHTML = `<div class="text-center py-10 px-4 bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl"><div class="text-3xl">🔒</div><div class="mt-2 font-black uppercase tracking-widest text-xs text-slate-700">Sunday: attendance is locked</div><div class="mt-1 text-[11px] font-bold text-slate-500">Sundays are never marked or counted in any ledger. Pick another date.</div></div>`;
+            if (sb) { sb.disabled = true; sb.classList.add('opacity-50', 'cursor-not-allowed'); sb.innerHTML = '🔒 Sunday: locked'; }
+            return;
+        }
 
         const [y, m, d] = dateStr.split('-');
         const monthKey = `${y}_${m}`;
@@ -4658,8 +4690,8 @@ async function loadDailyAttendance() {
                 }
 
               let val = todaysData[stu.id] || "";
-                // School duty = Present on the CLASS INCHARGE register only (Dec 2026). On a subject register a duty
-                // during the class is Leave (locked below); a duty outside the class time leaves the mark to the teacher.
+                // School duty = SD, counted as present (Dec 2026): on the Class Incharge register any duty that day; on a
+                // subject register a duty during the class (locked below); a duty outside the class time leaves the mark to the teacher.
                 if (hasDuty && isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub)) {
                     val = "P";
                 } else if (currentReg.sub === "CLASS INCHARGE" && val === "") {
@@ -4702,9 +4734,9 @@ async function loadDailyAttendance() {
         const shouldLockSpecial = specialLeave && (isDuty || !isProtectedIncharge);
 
         if (shouldLockSpecial) {
-            effectiveVal = (isDuty && isProtectedIncharge) ? 'P' : 'L'; // Lock logic visually: duty = P only on the Class Incharge register
+            effectiveVal = isDuty ? 'P' : 'L'; // school duty = SD, counted as present on every register it covers (Dec 2026)
             const badgeColor = isDuty ? 'text-purple-700 bg-purple-50 border-purple-200' : 'text-sky-700 bg-sky-50 border-sky-200';
-            const iconText = isDuty ? (isProtectedIncharge ? '🏛️ School Duty' : '🏛️ School Duty (Leave here)') : '🏃 Auth. Leave';
+            const iconText = isDuty ? '🏛️ SD · School Duty (present)' : '🏃 Auth. Leave';
             
             const canMarkReturned = !isDuty && canModify && !isAdmin && !activeStudent && dateStr === todayISO && specialLeave.id;
             attControls = `
@@ -4924,6 +4956,7 @@ function getActiveTeacherName() {
             const reason = document.getElementById('corr-reason').value.trim();
 
             if (!dateStr || !reason) return alert("Please provide both target date and reason.");
+            if (isSundayIso(dateStr)) return alert("🔒 Sunday: attendance is locked. Sundays are never marked or counted.");
 
       // --- NEW: SPECIAL LEAVE / DUTY BLOCKER ---
             const dDate = new Date(dateStr);
@@ -5122,11 +5155,8 @@ async function shareWholeClassWhatsApp() {
             myStudents.forEach(stu => {
                 let status = todaysData[stu.id] || '';
 
-            // School Duty: Present on the Class Incharge register only; a subject register keeps its own mark (Dec 2026)
-            const activeLeaveData = specialLeavesData.find(s => s.studentId === stu.id && s.date === dateStr && s.status === 'ACTIVE');
-            if (activeLeaveData && activeLeaveData.category === 'DUTY' && isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub)) {
-                status = 'P';
-            }
+            // School Duty (SD) = Present: on the Class Incharge register any duty that day; on a subject register a duty covering the class (Dec 2026)
+            if (dutyMarkFor(currentReg.c, currentReg.s, currentReg.sub, stu.id, dateStr, status) === 'SD') status = 'P';
 
             if (status === 'A') status = 'L'; // Convert historical absent to leave
 
@@ -5467,6 +5497,7 @@ async function shareWholeClassWhatsApp() {
         }
 
 async function backgroundSyncClassIncharge(dateStr, monthKey, className, sectionName) {
+    if (isSundayIso(dateStr)) return;          // Sundays are locked: nothing is copied to the Class Incharge register
     try {
         const snap = await getCollection("attendance_records")
             .where("monthKey", "==", monthKey)
@@ -5513,7 +5544,7 @@ async function backgroundSyncClassIncharge(dateStr, monthKey, className, section
             });
         }
 
-        // School duty = Present on the Class Incharge register (the subjects hold Leave for a duty during their class)
+        // School duty (SD) = Present on the Class Incharge register (and on a subject register when the duty covers the class)
         Object.keys(aggregated).forEach(stuId => {
             if (specialLeavesData.some(s => s.studentId === stuId && s.date === dateStr && s.status === 'ACTIVE' && s.category === 'DUTY')) aggregated[stuId] = 'P';
         });
@@ -5601,6 +5632,7 @@ async function saveDailyAttendance() {
     if (dateStr > todayISO) {
         return alert("🚨 Action Blocked: Future dates cannot be marked.");
     }
+    if (!currentReg.isExamRoom && isSundayIso(dateStr)) return alert("🔒 Sunday: attendance is locked. Sundays are never marked or counted.");
 
     const btn = document.getElementById('save-daily-btn');
     const [y, m, d] = dateStr.split('-');
@@ -6697,14 +6729,16 @@ let prevUnifiedRecords = {};
                             prevActualWorkingDays++;
                             // CLASS INCHARGE: a day with only subject marks counts too (the current month shows them the same way)
                             const ciAny = currentReg.sub === 'CLASS INCHARGE' && prevAnySubjectPresentStatus[dateStr] ? prevAnySubjectPresentStatus[dateStr] : null;
-                            if (prevUnifiedRecords[dateStr] || ciAny) {
-                                [...new Set([...Object.keys(prevUnifiedRecords[dateStr] || {}), ...Object.keys(ciAny || {})])].forEach(stuId => {
+                            // students on school duty that day count too, even with no saved mark (SD = present)
+                            const onDuty = specialLeavesData.filter(x => x.date === dateStr && x.status === 'ACTIVE' && x.category === 'DUTY').map(x => x.studentId);
+                            if (prevUnifiedRecords[dateStr] || ciAny || onDuty.length) {
+                                [...new Set([...Object.keys(prevUnifiedRecords[dateStr] || {}), ...Object.keys(ciAny || {}), ...onDuty])].forEach(stuId => {
                                     let val = (prevUnifiedRecords[dateStr] || {})[stuId];
                                     if (!val && currentReg.sub === 'CLASS INCHARGE' && prevAnySubjectPresentStatus[dateStr]) {
                                         val = prevAnySubjectPresentStatus[dateStr][stuId];
                                     }
                                     val = ledgerDutyMark(stuId, dateStr, val);      // school duty (same rule as the month on screen)
-                                    if (val === 'P') {
+                                    if (val === 'P' || val === 'SD') {               // SD (school duty) counts as present
                                         prevActualStudentAtt[stuId] = (prevActualStudentAtt[stuId] || 0) + 1;
                                     }
                                 });
@@ -7037,12 +7071,16 @@ let shouldGreyOut = false;
                             if (!effectiveRecStatus && currentReg.sub === 'CLASS INCHARGE' && anySubjectPresentStatus[ds.date] && anySubjectPresentStatus[ds.date][stu.id]) {
                                 effectiveRecStatus = anySubjectPresentStatus[ds.date][stu.id];
                             }
-                            // School duty: P on the Class Incharge register, L on a subject register when it covers the class
+                            // School duty: SD (counted as present) on the Class Incharge register, and on a subject register when it covers the class
                             effectiveRecStatus = ledgerDutyMark(stu.id, ds.date, effectiveRecStatus);
 
                           if (effectiveRecStatus) {
                                 const val = effectiveRecStatus;
-                                if (val === 'P') { 
+                                if (val === 'SD') {
+                                    cellContent = "SD";
+                                    inlineStyle = "color: #6b21a8; font-weight: 900; font-size: 8px;";
+                                    pCount++;
+                                } else if (val === 'P') { 
                                     cellContent = "P"; 
                                     inlineStyle = "color: #000080; font-weight: 900;"; 
                                     pCount++; 
@@ -7150,6 +7188,7 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
                             <tr>
                                 <td colspan="100" style="border: none !important; padding-top: 15mm; padding-bottom: 5mm; background: white;">
                                     <div class="w-full text-black font-sans text-left">
+                                        <div class="text-[10px] font-bold px-8 pb-6"><b>ABBREVIATIONS:</b> P = Present &nbsp;·&nbsp; L = Leave / Absent &nbsp;·&nbsp; SD = School Duty (counted as Present) &nbsp;·&nbsp; − = not on the roll that day &nbsp;·&nbsp; Sundays are not shown or counted</div>
                                         <div class="flex justify-between items-end text-sm font-bold uppercase px-8">
                                             <p>Checked by: <span class="border-b border-black inline-block w-40"></span></p>
                                             <p>Verified by: <span class="border-b border-black inline-block w-40"></span></p>
@@ -7229,6 +7268,7 @@ rowHtml += `<td class="border border-black" style="${inlineStyle}">${cellContent
                 for (let i = 0; i < nDays; i++) {
                     if (!(days[i] in liveCol)) continue;
                     const x = a[4 + i] || '', y = b[4 + liveCol[days[i]]] || '';
+                    if ((x === 'P' && y === 'SD') || (x === 'SD' && y === 'P')) continue;    // school duty now shown as SD: still present, not a change
                     if (x !== y) changes.push(`${days[i]}: ${x || '–'} → ${y || '–'}`);
                 }
                 LEDGER_SUMMARY_COLS.forEach((name, j) => {
@@ -7839,6 +7879,7 @@ schedule.forEach(slot => {
         // Apply an approved CORRECTION request to the register (same steps as a direct correction:
         // change the student's mark, log it in attendance_corrections, re-sync the Class Incharge register)
         async function applyCorrectionRequest(req) {
+            if (isSundayIso(req.date)) throw new Error(req.date + " is a Sunday: Sundays are locked (never marked or counted)");
             const [y, m] = req.date.split('-');
             const monthKey = `${y}_${m}`;
             const docId = `att_${activeCenter}_${normDoc(req.className)}_${normDoc(req.section)}_${normDoc(req.subject)}_${monthKey}`;
@@ -7975,20 +8016,22 @@ schedule.forEach(slot => {
                 .map(t => ({ start: afMins(t.start24), end: afMins(t.end24), label: `${t.start24 || '?'}–${t.end24 || '?'}` }))
                 .filter(t => t.start !== null && t.end !== null);
         }
-        // School duty in the LEDGER (Dec 2026): Present on the Class Incharge register; on a subject register the
-        // student was away, so a duty that covers the class (full day, or its time overlaps one of the subject's
-        // classes that day) is Leave. A part-day duty outside the class time, or with no class time known (extra /
-        // exam marks), keeps the saved mark.
-        function ledgerDutyMark(stuId, dateStr, saved) {
+        // School duty in the LEDGER (Dec 2026, management): shown as SD and counted as PRESENT, for any date of the
+        // session (no 30-day window). Class Incharge register: SD on every day the student has a duty (full day or
+        // timings). Subject register: SD when the duty is full day or its time overlaps one of that subject's classes
+        // that day; a part-day duty outside the class time (or with no class time known) keeps the saved mark.
+        function dutyMarkFor(c, sec, sub, stuId, dateStr, saved) {
             const duty = specialLeavesData.find(s => s.studentId === stuId && s.date === dateStr && s.status === 'ACTIVE' && s.category === 'DUTY');
-            if (!duty || !currentReg) return saved;
-            if (isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub)) return 'P';
-            if (!saved) return saved;                       // a subject day without a mark stays unmarked
-            if (duty.type === 'FULL') return 'L';
+            if (!duty || !c) return saved;
+            if (isRegisterSubjectIncharge(c, sec, sub)) return 'SD';
+            if (duty.type === 'FULL') return 'SD';
             const ls = afMins(duty.startTime), le = duty.endTime ? afMins(duty.endTime) : 24 * 60;
             if (ls === null || le === null) return saved;
-            const slots = afClassSlots({ date: dateStr, className: currentReg.c, section: currentReg.s, subject: currentReg.sub });
-            return slots.some(t => t.start < le && t.end > ls) ? 'L' : saved;
+            const slots = afClassSlots({ date: dateStr, className: c, section: sec, subject: sub });
+            return slots.some(t => t.start < le && t.end > ls) ? 'SD' : saved;
+        }
+        function ledgerDutyMark(stuId, dateStr, saved) {
+            return currentReg ? dutyMarkFor(currentReg.c, currentReg.s, currentReg.sub, stuId, dateStr, saved) : saved;
         }
         async function buildAutoFill(req) {
             const [y, m] = req.date.split('-');
@@ -8039,7 +8082,7 @@ schedule.forEach(slot => {
                 const leave = leavesL.find(x => hits(x) === true), leaveUnknown = !leave && leavesL.find(x => hits(x) === null);
                 const dutyOut = duties.find(x => hits(x) === false), leaveOut = leavesL.find(x => hits(x) === false);
                 if (kept) { row.val = kept === 'P' ? 'P' : 'L'; row.why = 'Already in the register (kept)'; row.kept = true; }
-                else if (duty) { const incReg = normMatch(req.subject) === 'classincharge'; row.val = incReg ? 'P' : 'L'; row.why = `School duty ${duty.type === 'FULL' ? '(full day)' : span(duty) + ' during the class'}${incReg ? '' : ' — Leave in a subject register'}`; }
+                else if (duty) { row.val = 'P'; row.why = `School duty (SD, counted present) ${duty.type === 'FULL' ? '(full day)' : span(duty) + ' during the class'}`; }
                 else if (dutyUnknown) { row.why = `Part-day duty ${span(dutyUnknown)}, class time unknown — teacher fills`; }
                 else if (!inc) { row.why = 'No Class Incharge mark — teacher fills'; }
                 else if (row.inc === 'L') { row.val = 'L'; row.why = 'Leave in Class Incharge' + (dutyOut ? ` (duty ${span(dutyOut)} is outside the class time)` : ''); }
@@ -8104,6 +8147,7 @@ schedule.forEach(slot => {
         async function applyAutoFill() {
             if (!canHandleEditRequests) return alert(EDIT_REQ_MSG);
             const plan = afPlan; if (!plan || !plan.fill.length) return;
+            if (isSundayIso(plan.req.date)) return alert("🔒 Sunday: attendance is locked. Sundays are never marked or counted.");
             const req = plan.req, btn = document.getElementById('af-go');
             if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Saving… (waiting for the server)'; }
             const bySec = {};
@@ -8888,19 +8932,40 @@ async function printLedgerPDF() {
             if (!slots.length) return null;
             return { start: slots.map(t => t.start24).sort()[0], end: slots.map(t => t.end24).sort().pop() };
         }
+        // Exam dates of one section (exam_schedules, read once per page visit). On an exam day the timetable may
+        // have no class slots, so a part-day duty / leave is then accepted at any time of that day (Dec 2026).
+        async function sectionExamDates(className, section) {
+            if (!window.__examSchedulesOnce) {
+                window.__examSchedulesOnce = getCollection("exam_schedules").get().then(sn => sn.docs.map(d => d.data()));
+                window.__examSchedulesOnce.catch(() => { window.__examSchedulesOnce = null; });
+            }
+            let docs = [];
+            try { docs = await window.__examSchedulesOnce; } catch (e) { return new Set(); }
+            const out = new Set();
+            (docs || []).forEach(x => {
+                if (!x || !x.date) return;
+                const own = x.className && normMatch(x.className) === normMatch(className) && (!x.section || normMatch(x.section) === normMatch(section));
+                const tgt = Array.isArray(x.targets) && x.targets.some(t => t && normMatch(t.className || '') === normMatch(className) &&
+                    (!Array.isArray(t.sections) || !t.sections.length || t.sections.some(sec => normMatch(typeof sec === 'object' ? (sec.section || '') : sec) === normMatch(section))));
+                if (own || tgt || (!x.className && !Array.isArray(x.targets))) out.add(x.date);
+            });
+            return out;
+        }
         const to12h = (t) => { if (!t) return ""; let [h, m] = t.split(':').map(Number); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${String(m).padStart(2, '0')} ${ap}`; };
 
         // Show the allowed times for the chosen student and date under the time boxes.
-        function updateLeaveTimeHint() {
+        async function updateLeaveTimeHint() {
             const hint = document.getElementById('spl-time-hint');
             if (!hint) return;
             const stu = studentsData.find(x => x.id === document.getElementById('spl-student-select').value);
             const dateIso = document.getElementById('spl-date').value;
             if (document.getElementById('spl-type').value !== 'PARTIAL' || !stu || !dateIso) { hint.classList.add('hidden'); return; }
             const w = sectionDayWindow(stu.className, stu.section, dateIso);
+            const exam = !w && (await sectionExamDates(stu.className, stu.section)).has(dateIso);
             hint.textContent = w ? `🕘 ${stu.className}-${stu.section} classes on this day: ${to12h(w.start)} to ${to12h(w.end)} — the leave time must be inside this`
-                                 : `⚠️ ${stu.className}-${stu.section} has no classes in the timetable on this day`;
-            hint.className = 'col-span-1 sm:col-span-2 lg:col-span-6 text-[10px] font-black uppercase tracking-widest ' + (w ? 'text-sky-700' : 'text-rose-600');
+                             : exam ? `📝 Exam day for ${stu.className}-${stu.section} — enter the duty / leave time (covers the exam if the times overlap)`
+                                    : `⚠️ ${stu.className}-${stu.section} has no classes in the timetable on this day`;
+            hint.className = 'col-span-1 sm:col-span-2 lg:col-span-6 text-[10px] font-black uppercase tracking-widest ' + (w || exam ? 'text-sky-700' : 'text-rose-600');
         }
         document.addEventListener('change', (e) => {
             if (e.target && ['spl-student-select', 'spl-date', 'spl-type'].includes(e.target.id)) updateLeaveTimeHint();
@@ -8928,6 +8993,7 @@ async function printLedgerPDF() {
             if (type === 'PARTIAL') {
                 if (end && end <= start) return alert("End Time must be after Start Time.");
                 const problems = [];
+                const examDates = await sectionExamDates(stu.className, stu.section);
                 const dC = new Date(startDateStr + "T00:00:00"), dE = new Date(endDateStr + "T00:00:00");
                 const off = dC.getTimezoneOffset() * 60000;
                 for (; dC <= dE; dC.setDate(dC.getDate() + 1)) {
@@ -8935,6 +9001,7 @@ async function printLedgerPDF() {
                     const iso = new Date(dC.getTime() - off).toISOString().split('T')[0];
                     const pretty = new Date(iso + "T00:00:00").toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
                     const w = sectionDayWindow(stu.className, stu.section, iso);
+                    if (!w && examDates.has(iso)) continue;           // exam day with no class slots: any time of the day
                     if (!w) { problems.push(`${pretty}: no classes for ${stu.className}-${stu.section} in the timetable`); continue; }
                     if (start < w.start || start >= w.end) problems.push(`${pretty}: Start Time ${to12h(start)} is outside class hours (${to12h(w.start)} to ${to12h(w.end)})`);
                     if (end && (end <= w.start || end > w.end)) problems.push(`${pretty}: End Time ${to12h(end)} is outside class hours (${to12h(w.start)} to ${to12h(w.end)})`);

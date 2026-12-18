@@ -915,6 +915,7 @@
         let globalStudentsData = []; // cross-branch
         let activeDateGroups = [];
         let activeAttendanceCache = {}; // stuId -> status
+        let activeDutyCache = {};       // stuId -> school duty record on the chosen date
         let activeExistingSubmissions = {}; // groupId_rollNo -> docData
         let activeParsedExcelRows = []; 
         let windowExcelRawData = []; 
@@ -1598,6 +1599,9 @@ let globalSubjectsSet = new Set();
                     Object.keys(rcExamAtt).forEach(d => { attRecordsMap[d] = attRecordsMap[d] || {}; evApplyExamAtt(attRecordsMap[d], rcExamAtt[d]); });
                 } catch(e) { console.warn("Failed to fetch attendance for report card", e); }
                 // -------------------------------------------------------------
+                // school duty on the exam dates: no marks asked, shown as "School duty" (Dec 2026)
+                const rcDuty = await evDutyOnDates(Object.values(groupMetaMap).map(g => g && g.date)).catch(() => ({}));
+                const rcDutyOf = (stu, date) => stu && date ? evDutyFor(rcDuty[date], stu.id, (attRecordsMap[date] || {})[stu.id] || '') : null;
 
                // 4. Process Submissions
             allSubmissions.forEach(sub => {
@@ -1662,6 +1666,14 @@ let globalSubjectsSet = new Set();
                             const numScore = (typeof score === 'number' && !isNaN(score)) ? score : (parseFloat(score) || 0);
                             const isSubAbsent = String(score).toUpperCase().includes('ABSENT');
 
+                            if (isSubAbsent && rcDutyOf(studentsMap[roll], examDate)) {
+                                // missed the paper for school duty: shown as School duty, not counted in the total (like an exemption)
+                                studentsMap[roll].subjects[compositeKey].obt = 'SCHOOL DUTY';
+                                studentsMap[roll].subjects[compositeKey].isAbsent = true;
+                                studentsMap[roll].subjects[compositeKey].isDuty = true;
+                                studentsMap[roll].subjects[compositeKey].max = 0;
+                                return;
+                            }
                             if (isSubAbsent) {
                                 studentsMap[roll].subjects[compositeKey].obt = 'ABSENT';
                                 studentsMap[roll].subjects[compositeKey].isAbsent = true;
@@ -1747,7 +1759,9 @@ if (examTotalMax > 0) {
                         }
 
                         if (!stu.subjects[compositeKey]) {
-                            if (examDate && attRecordsMap[examDate]) {
+                            if (examDate && rcDutyOf(stu, examDate)) {
+                                stu.subjects[compositeKey] = { obt: 'SCHOOL DUTY', max: 0, isAbsent: true, isDuty: true, subjectName: sub };
+                            } else if (examDate && attRecordsMap[examDate]) {
                                 const status = attRecordsMap[examDate][stu.id];
                                 if (status === 'A' || status === 'L') {
                                     stu.subjects[compositeKey] = { obt: 'ABSENT', max: 0, isAbsent: true, subjectName: sub };
@@ -1951,6 +1965,8 @@ const uniqueDates = [...new Set(reportCardSubjects.map(k => k.split('|')[1]))];
                             rowHtml += `<td class="p-3 text-center font-black text-slate-300 text-lg border-b border-slate-100">—</td>`;
                         } else if (!sd) {
                         rowHtml += `<td class="p-3 text-center font-black text-amber-500 text-[9px] uppercase tracking-widest border-b border-slate-100 bg-amber-50/30">Pending</td>`;
+                    } else if (sd.isDuty) {
+                        rowHtml += `<td class="p-3 text-center font-black text-purple-700 text-[9px] uppercase tracking-widest border-b border-slate-100 bg-purple-50/40" title="School duty: no marks">School duty</td>`;
                     } else if (sd.isAbsent) {
                         rowHtml += `<td class="p-3 text-center font-black text-rose-500 text-[9px] uppercase tracking-widest border-b border-slate-100 bg-rose-50/30">Absent</td>`;
                     } else {
@@ -2047,6 +2063,7 @@ const uniqueDates = [...new Set(reportCardSubjects.map(k => k.split('|')[1]))];
                     if (s.isCancelled) v = 'CANCELLED';
                     else if (!sd) v = 'Pending';
                     else if (sd.isUnassignedOpt || sd.isInactiveForExam) v = '—';
+                    else if (sd.isDuty) v = 'School duty';
                     else if (sd.isAbsent) v = 'Absent';
                     else v = sd.obt;
                     if (withAcw) {
@@ -2126,6 +2143,18 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
                                 <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Awaiting Scores</span>
                             </div>
                             <div class="bg-slate-100 h-1.5 w-full"></div>
+                        </div>
+                    `;
+                } else if (sd.isDuty) {
+                    return `
+                        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col opacity-80">
+                            <div class="bg-purple-50 px-4 py-2 border-b border-purple-100 font-black text-purple-700 uppercase tracking-widest text-xs flex justify-between items-center">
+                                <div>${sub} <span class="block text-[8px] text-purple-500 mt-0.5 normal-case tracking-normal">${dateStr}</span></div>
+                                <span class="text-[9px] bg-purple-100 text-purple-800 px-2 py-0.5 rounded border border-purple-200 shadow-sm uppercase tracking-widest">School duty</span>
+                            </div>
+                            <div class="p-4 flex justify-center items-center bg-white flex-1">
+                                <span class="text-[10px] font-black text-purple-400 uppercase tracking-widest">On school duty · no marks</span>
+                            </div>
                         </div>
                     `;
                 } else if (sd.isAbsent) {
@@ -2212,6 +2241,8 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
              if (sd) {
                     if (sd.isUnassignedOpt) {
                         tableHtml += `<tr><td style="font-size:11px; text-align:center;">${dateStr}</td><td style="font-weight: bold; color:#94a3b8;">${sub}</td><td style="color:#94a3b8; font-weight:bold;">—</td><td style="color:#94a3b8;">—</td><td style="color:#94a3b8;">—</td></tr>`;
+                    } else if (sd.isDuty) {
+                        tableHtml += `<tr><td style="font-size:11px; text-align:center;">${dateStr}</td><td style="font-weight: bold;">${sub}</td><td style="color:#6b21a8; font-weight:bold;">School duty</td><td>-</td><td>-</td></tr>`;
                     } else if (sd.isAbsent) {
                         tableHtml += `<tr><td style="font-size:11px; text-align:center;">${dateStr}</td><td style="font-weight: bold;">${sub}</td><td style="color:#ef4444; font-weight:bold;">Absent</td><td>-</td><td>-</td></tr>`;
                     } else {
@@ -2380,6 +2411,34 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
         // exam-register status replaces the usual one; missing ones keep the usual status
         function evApplyExamAtt(target, examDay) {
             Object.entries(examDay || {}).forEach(([stuId, st]) => { target[stuId] = st; });
+        }
+        // SCHOOL DUTY (Dec 2026): a student on an ACTIVE school duty for the exam is not asked for marks and shows
+        // "School duty" (not Absent). Full-day duty, or a part-day duty where the student did not write the paper
+        // (exam attendance not Present: the exam room locks a duty that covers the exam time as SD).
+        // special_leaves of every branch for one date, read once per page visit: { stuId: duty record }
+        const __evDuty = {};
+        function evDutyOn(date) {
+            if (!date) return Promise.resolve({});
+            if (!__evDuty[date]) __evDuty[date] = Promise.all(evBranchCodes().map(c => db.collection(evPrefix(c) + "special_leaves").where("date", "==", date).get().catch(() => ({ docs: [] }))))
+                .then(snaps => {
+                    const m = {};
+                    snaps.forEach(sn => (sn.docs || []).forEach(d => { const x = d.data() || {}; if (x.status === 'ACTIVE' && x.category === 'DUTY' && x.studentId) m[x.studentId] = x; }));
+                    return m;
+                });
+            return __evDuty[date];
+        }
+        // several dates at once: { date: { stuId: duty } }
+        async function evDutyOnDates(dates) {
+            const list = [...new Set((dates || []).filter(Boolean))];
+            const maps = await Promise.all(list.map(d => evDutyOn(d).catch(() => ({}))));
+            const out = {}; list.forEach((d, i) => { out[d] = maps[i] || {}; });
+            return out;
+        }
+        // the duty record when this student missed the paper for school duty (att: exam attendance 'P' / 'L' / 'A' / '')
+        function evDutyFor(dutyMap, stuId, att) {
+            const x = dutyMap && dutyMap[stuId];
+            if (!x) return null;
+            return (x.type === 'FULL' || att !== 'P') ? x : null;
         }
 
    function getInchargeSubject(className, sectionName) {
@@ -3135,6 +3194,7 @@ function switchViewMode(mode) {
                 processAttendance(gAtt);
                 processAttendance(dAtt);
                 evApplyExamAtt(activeAttendanceCache, impExamAtt[date]);
+                activeDutyCache = await evDutyOn(date).catch(() => ({}));     // school duty: no marks asked
 
                 // 3. Fetch Existing Submissions
                 activeExistingSubmissions = {};
@@ -3549,7 +3609,8 @@ function getGroupForStudent(stu, dateStr) {
                             }
                         });
 
-                        const att = activeAttendanceCache[stu.id] || 'U';
+                        const duty = evDutyFor(activeDutyCache, stu.id, activeAttendanceCache[stu.id] || '');
+                        const att = duty ? 'SD' : (activeAttendanceCache[stu.id] || 'U');
                         const existing = activeExistingSubmissions[`${group.id}_${rollNo}`];
                         const ownerClash = resultOwnerClash(existing, stu, targetCenter);
                         if (ownerClash) { activeParsedExcelRows.push({ id: `r_${i}`, rollNo, status: 'ERROR', error: `Not saved: ${ownerClash}. Please tell the admin.`, action: 'SKIP' }); continue; }
@@ -3563,7 +3624,10 @@ function getGroupForStudent(stu, dateStr) {
                         });
 
                         if (!isLegacy) {
-                            if (att === 'A' || att === 'L') {
+                            if (att === 'SD') {
+                                // school duty: no marks are asked (blank = School duty); a mark in the file is shown to check
+                                if (hasMarks && Object.values(scores).some(s => s !== "ABSENT")) { warnings.push('Student was on School duty for this exam'); defaultAction = 'DROP'; }
+                            } else if (att === 'A' || att === 'L') {
                                 if(hasMarks && Object.values(scores).some(s => s !== "ABSENT")) { warnings.push('Student is Absent/Leave in Attendance Hub'); defaultAction = 'DROP'; }
                             } else if (att === 'P') {
                                 if(!hasMarks) warnings.push('Student is Present but no marks found');
@@ -3620,6 +3684,7 @@ function getGroupForStudent(stu, dateStr) {
                 let attStr = "—";
                 if(!isErr) {
                     if(row.attendance === 'P') attStr = `<span class="text-emerald-600 font-black">Present</span>`;
+                    else if(row.attendance === 'SD') attStr = `<span class="text-purple-700 font-black">School duty</span>`;
                     else if(row.attendance === 'A' || row.attendance === 'L') attStr = `<span class="text-rose-600 font-black">Absent/Leave</span>`;
                     else attStr = `<span class="text-slate-400 font-bold">Unmarked</span>`;
                 }
@@ -4415,6 +4480,7 @@ async function loadManualGradingGrid() {
                 processAtt(gAtt);
                 processAtt(dAtt);
                 evApplyExamAtt(localAttCache, manExamAtt[dateStr]);
+                const manDuty = await evDutyOn(dateStr).catch(() => ({}));
 
               const keysDoc = await db.collection("exam_answer_keys").doc(manualActiveGroup.id).get();
                 window._evKeyDoc = keysDoc.exists ? keysDoc.data() : {};
@@ -4447,11 +4513,13 @@ async function loadManualGradingGrid() {
 
               manualActiveStudents.forEach((stu, idx) => {
                     const att = localAttCache[stu.id] || 'U';
-                    const isAbsent = (att === 'A' || att === 'L');
+                    const onDuty = evDutyFor(manDuty, stu.id, att);       // school duty: no marks asked
+                    const isAbsent = !onDuty && (att === 'A' || att === 'L');
                     
                     let attBadge = '<span class="text-slate-400 font-bold">Unmarked</span>';
                     if (att === 'P') attBadge = '<span class="text-emerald-600 font-black">Present</span>';
                     if (isAbsent) attBadge = '<span class="bg-rose-100 text-rose-700 px-2 py-0.5 rounded text-[10px] font-black uppercase">Absent</span>';
+                    if (onDuty) attBadge = '<span class="bg-purple-100 text-purple-700 px-2 py-0.5 rounded text-[10px] font-black uppercase">SD · School duty</span>';
 
                     const roll = String(stu.rollNo || '').trim().toUpperCase();
                     const exData = existingScores[roll];
@@ -4487,7 +4555,10 @@ async function loadManualGradingGrid() {
                     let inputHtml = '';
                     let actionHtml = '';
 
-         if (isAbsent) {
+         if (onDuty) {
+                        inputHtml = `<input type="text" disabled value="SCHOOL DUTY" class="w-full py-1.5 px-2 bg-purple-50 border border-purple-200 rounded text-center font-black text-purple-700 text-[11px] shadow-inner">`;
+                        actionHtml = `<span class="text-[9px] font-bold text-slate-400 uppercase">N/A</span>`;
+                    } else if (isAbsent) {
                         inputHtml = `<input type="text" disabled value="ABSENT" class="w-full py-1.5 px-2 bg-rose-50 border border-rose-200 rounded text-center font-black text-rose-600 text-[11px] shadow-inner">`;
                         actionHtml = `<span class="text-[9px] font-bold text-slate-400 uppercase">N/A</span>`;
                     } else {
@@ -4658,7 +4729,7 @@ function closeManualGradingModal() {
                 const roll = inp.getAttribute('data-roll');
                 const val = inp.value.trim();
                 const row = inp.closest('tr');
-                const isAbsent = row && row.innerText.includes('Absent');
+                const isAbsent = row && (row.innerText.includes('Absent') || row.innerText.includes('School duty'));   // school duty: no marks asked
                 const isUnmarked = row && row.innerHTML.includes('Unmarked');
 
              // Since mobile and desktop duplicate the row, only extract values from the currently visible input wrapper
@@ -5298,6 +5369,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
             };
             attSnapsAll.forEach(processResAttendance);
             evApplyExamAtt(resultsAttendanceMap, resExamAtt[date]);
+            const resDuty = await evDutyOn(date).catch(() => ({}));       // school duty: shown as SD, no marks asked
 
    await evEnsureStudents([...attachedB].map(k => ({ branch: k.split('|')[0], cls: k.split('|')[1] })));
    let pooledStudents = globalStudentsData.filter(s => {
@@ -5432,7 +5504,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                         center: String(stu.actualBranch || stu.center || activeCenter).toUpperCase(),
                         className: stu.className,
                         section: stu.section,
-                        attendanceStatus: resultsAttendanceMap[stu.id] || 'U',
+                        attendanceStatus: (!Object.keys(submissionData).length && evDutyFor(resDuty, stu.id, resultsAttendanceMap[stu.id] || '')) ? 'SD' : (resultsAttendanceMap[stu.id] || 'U'),
                         isDirectImport: isDirectImport,
                         rawResponses: isDirectImport ? directScores : studentResponses, 
                         directStats: isDirectImport ? (submissionData.directStats || null) : null,
@@ -5540,6 +5612,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                 if (stu.attendanceStatus === 'P') attBadge = '<span class="text-emerald-600 font-black" title="Present">P</span>';
                 else if (stu.attendanceStatus === 'A') attBadge = '<span class="bg-rose-100 text-rose-700 px-2 py-0.5 rounded border border-rose-200" title="Absent">A</span>';
                 else if (stu.attendanceStatus === 'L') attBadge = '<span class="bg-amber-100 text-amber-700 px-2 py-0.5 rounded border border-amber-200" title="Leave">L</span>';
+                else if (stu.attendanceStatus === 'SD') attBadge = '<span class="bg-purple-100 text-purple-700 px-2 py-0.5 rounded border border-purple-200" title="School duty">SD</span>';
 
                 html += `
                     <tr class="hover:bg-blue-50/50 transition-colors ${!stu.hasSubmission ? 'opacity-60' : ''}">
@@ -5556,6 +5629,9 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                                 return `<td class="p-3.5 text-center font-black text-rose-600 bg-rose-50 ${tdClass}">CANCELLED</td>`;
                             }
                             
+                            if (!stu.hasSubmission && stu.attendanceStatus === 'SD') {
+                                return `<td class="p-3.5 text-center ${tdClass}"><span class="bg-purple-100 text-purple-700 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="School duty: no marks">School duty</span></td>`;
+                            }
                        const rawScore = stu.hasSubmission && stu.subjectScores[sub] !== undefined ? stu.subjectScores[sub] : '—';
                             const isExemptDisplay = String(rawScore).startsWith('N/A');
                             const score = isExemptDisplay ? `<span class="bg-sky-100 text-sky-800 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="${rawScore}">${rawScore}</span>` : rawScore;
