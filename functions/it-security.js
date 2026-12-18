@@ -363,10 +363,14 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             return { status: 200, seb: buildSeb(cfg, pw), version: cfg.version || 0 };
         }
         const st = liveState(cfg, now());
+        const sec = await secRef(branch).get();
+        const pw = sec.exists ? sec.data().quitPassword : "";
         return {
             status: 200, json: {
                 ok: true, branch, enabled: cfg.enabled === true, active: st.active, until: st.until, next: st.next, manual: st.manual,
                 version: cfg.version || 0, serverTime: now(),
+                // the PC's red screen checks the quit password against this (the .seb file carries the same hash)
+                quitHash: pw ? sha(pw) : "",
                 // for a PC that loses the internet: it keeps following the weekly timings it saw last
                 windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || []
             }
