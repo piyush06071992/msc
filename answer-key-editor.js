@@ -905,7 +905,7 @@ async function akStudentsInfo() {
     }
     return (akRollCache[g.groupKey] = { digits: digits || 10, sample, fromDb: digits > 0 });
 }
-let akPreviewSvg = '';
+let akPreviewSvg = '', akPreviewSheet = null;     // the sheet in the preview: { layout, data, fill } (🖨 Print makes an A4 PDF of it)
 async function akPreviewOmr(filled) {
     const c = akCompute();
     if (!c.questions.length) return alert('No questions to show.');
@@ -921,7 +921,8 @@ async function akPreviewOmr(filled) {
         : { name: s ? (s.name || '') : 'STUDENT NAME', rollNo: s ? String(s.rollNo || '') : '', className: s ? s.className : '', section: s ? s.section : '', seat: '', date: prettyDate, paperCode: code,
             room: 'ROOM [TIMING]', seat: 'R1-S01', dateISO: date, branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
             qrText: MinervaOMR.qrText({ center: activeCenter, keyId: (window._currentAkGroup && window._currentAkGroup.groupKey) || '', roll: s ? String(s.rollNo || '').replace(/[^0-9]/g, '') : '', rollDigits: info.digits }) };
-    akPreviewSvg = MinervaOMR.render(L, data, filled ? { answers: c.answers } : null);
+    akPreviewSheet = { layout: L, data, fill: filled ? { answers: c.answers } : null };
+    akPreviewSvg = MinervaOMR.render(L, data, akPreviewSheet.fill);
     document.getElementById('omr-preview-title').textContent = `${filled ? 'Answer-key OMR' : 'Blank student OMR (sample: ' + (s ? (s.name || s.rollNo) : 'no student found') + ')'} · roll grid ${info.digits} digits${info.fromDb ? '' : ' (default)'}`;
     document.getElementById('omr-preview-body').innerHTML = akPreviewSvg.replace('width="210mm" height="297mm"', 'width="100%" style="display:block"');
     document.getElementById('omr-preview-modal').classList.replace('hidden', 'flex');
@@ -982,9 +983,22 @@ async function akBlankOmrPdf() {
         document.getElementById('ak-blank-modal').remove();
     } catch (e) { alert('Could not make the PDF: ' + e.message); btn.disabled = false; btn.textContent = 'Make PDF'; }
 }
-function akPrintPreview() {
+// 🖨 Print (Dec 2026): the sheet as an A4 PDF, made like the room's OMR sheets (exact A4, "actual size" saved inside).
+// Printing the SVG web page let the browser / printer add its own margins, so the sheet slid right and down and a
+// full-width sheet (JEE Advanced) went off the page. The web page is printed only if the PDF cannot be made.
+async function akPrintPreview() {
     if (!akPreviewSvg) return;
     const w = window.open('', '_blank'); if (!w) return alert('Please allow pop-ups to print.');
+    if (akPreviewSheet && window.PDFLib && MinervaOMR.toPdf) {
+        try {
+            w.document.write('<p style="font:600 14px system-ui,sans-serif;padding:16px">Making the A4 PDF…</p>');
+            const bytes = await MinervaOMR.toPdf([akPreviewSheet]);
+            w.location.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+            if (window.MinervaPrintGuide) MinervaPrintGuide.show('omr');
+            return;
+        } catch (e) { console.warn('OMR preview PDF', e); }
+    }
+    w.document.open();
     w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>OMR</title><style>@page{size:A4;margin:0}html,body{margin:0;padding:0}svg{display:block}</style></head><body>${akPreviewSvg}</body></html>`);
     w.document.close(); w.focus(); setTimeout(() => w.print(), 400);
 }

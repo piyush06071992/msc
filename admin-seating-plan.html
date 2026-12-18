@@ -23,7 +23,7 @@
    <!-- JsBarcode for OMR Barcodes -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=21"></script>
+    <script src="omr-sheet.js?v=22"></script>
     <script src="exam-score.js?v=4"></script>
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
@@ -4230,7 +4230,7 @@ function openPrintRoomModal() {
           ${item('att', '📋 Attendance sheet', 'The attendance sheet of this room')}
           ${item('omr', '📝 OMR sheets', 'OMR sheets of the whole room')}
           <input type="checkbox" id="pr-omr-named" style="display:none" ${window.__prOmrNamed ? 'checked' : ''}>
-          ${item('ak', '🔑 Answer key chits', 'One chit per student in seat order: name, roll no and the key of their own series. Packed on A4, one side (cut apart)')}
+          ${item('ak', '🔑 Answer key chits', 'One chit per student: name, roll no and the key of their own series (no subject). Same-size chits are printed together so the pages stay full. A4, one side (cut apart)')}
           ${item('qpnamesrows', '🪪 Question papers with names, row by row', 'One print per row (Row 1, Row 2 …) in seat order. Each copy shows Row · Seat · Roll no and the name. Half-sheet papers come first as one file for the whole room (no names, cut in two); then each row is one file with the A3 booklet and A4 pages of every student together. A check list comes first')}
           <div class="text-[10px] font-bold text-slate-500 ml-1">Print each row as its own job: if paper gets stuck or the power goes, only that row is printed again.</div>
         </div>
@@ -5398,8 +5398,9 @@ function prBundleRestartPanel(host) {
     });
 }
 
-// 🔑 Answer key chits: one chit per student, in seat order, with the name, roll no and the key of the
-// student's OWN series (from the seating plan). 10 pt text, the whole key on one chit, seat order, packed on A4 (one orientation per room), cut apart.
+// 🔑 Answer key chits: one chit per student, with the name, roll no and the key of the student's OWN series
+// (from the seating plan). 10 pt text, the whole key on one chit, grouped by size (same-size chits together, so no
+// row mixes a tall and a short chit), packed on A4 (one orientation per room), cut apart. No subject is printed.
 // returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
 async function printRoomAnswerKeys(returnDoc) {
     const date = document.getElementById('seating-exam-date').value;
@@ -5446,12 +5447,13 @@ async function printRoomAnswerKeys(returnDoc) {
         const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
         const safe = (s) => String(s == null ? '' : s).replace(/[−–—]/g, '-').replace(/[^\x20-\x7E\xA0-\xFF]/g, '');
         const fit = (s, font, size, w) => { s = safe(s); while (s.length > 1 && font.widthOfTextAtSize(s, size) > w) s = s.slice(0, -2) + '…'; return s; };
-        const multiSub = new Set(items.map(it => it.paper.subject)).size > 1 || items.some(it => omrPapersForStudent(it.stu).papers.length > 1);
         const anySeries = items.some(it => it.ser !== 'A') || Object.keys(seriesById).length > 0;
 
-        // Text like a Word page: 10 pt answers and header. One chit per student (the whole key, never split), in seat order.
-        // One orientation and one chit width for the whole room; each chit is only as tall as its key needs, and chits
-        // of different papers share pages (rows of chits, left to right, top to bottom), so no page is left half empty.
+        // Text like a Word page: 10 pt answers and header. One chit per student (the whole key, never split).
+        // Grouped by size (Dec 2026): chits of the same shape (same number of questions, same answer width) are printed
+        // together, largest first, each group in seat order, so a row never holds a tall chit beside a short one. Each
+        // group has its own number of chits per row (whatever needs the fewest pages); the groups follow one another on
+        // the same page, so no page is left half empty. One orientation for the whole file.
         const margin = 14, gap = 8, FS = 10, LINE = 13, headerHeight = 13 + 12 + 12 + 11 + 5;
         const PAGES = [[595.28, 841.89], [841.89, 595.28]];            // A4 portrait, A4 landscape
         // a header line: the font shrinks to fit the chit (down to 7 pt); only then is the end cut
@@ -5479,28 +5481,45 @@ async function printRoomAnswerKeys(returnDoc) {
             const perCol = Math.ceil(c.qs.length / cols);
             return { cols, perCol, colWidth: (chitW - 6) / cols, h: headerHeight + 6 + perCol * LINE };
         };
-        // place the chits in order: rows of gx chits; a row is as tall as its tallest chit; a new page when the row does not fit
-        const pack = ([W, H], gx) => {
-            const chitW = (W - margin * 2 - gap * (gx - 1)) / gx;
-            if (chitW < 170 || chits.some(c => c.minCol > chitW - 6)) return null;
-            const placed = []; let page = 0, top = H - margin, i = 0;
-            while (i < chits.length) {
-                const row = chits.slice(i, i + gx).map(c => ({ c, s: shape(c, chitW) }));
-                const rowH = Math.max(...row.map(r => r.s.h));
-                if (rowH > H - margin * 2) return null;            // a key too long for this page
-                if (top - rowH < margin) { page++; top = H - margin; }
-                row.forEach((r, k) => placed.push({ ...r, page, x: margin + k * (chitW + gap), y: top, w: chitW, rowH }));
-                top -= rowH + gap; i += gx;
-            }
-            return { W, H, gx, chitW, pages: page + 1, placed };
+        // size groups: chits with the same shape at every width (same question count and column width), largest first;
+        // a group keeps the seat order of its chits
+        const kinds = new Map();
+        chits.forEach(c => { const k = c.qs.length + '|' + c.minCol.toFixed(2); if (!kinds.has(k)) kinds.set(k, []); kinds.get(k).push(c); });
+        const groups = [...kinds.values()].sort((a, b) => b[0].qs.length - a[0].qs.length || b[0].minCol - a[0].minCol);
+        const widthOf = (W, gx) => (W - margin * 2 - gap * (gx - 1)) / gx;
+        const fitsAt = ([W, H], g, gx) => { const w = widthOf(W, gx); return w >= 170 && g[0].minCol <= w - 6 && shape(g[0], w).h <= H - margin * 2; };
+        // place the groups one after another: rows of gx chits (gx of that group), left to right, top to bottom; a new
+        // group starts a new row; a new page when a row does not fit
+        const pack = ([W, H], gxs) => {
+            const placed = []; let page = 0, top = H - margin;
+            groups.forEach((g, gi) => {
+                const gx = gxs[gi], chitW = widthOf(W, gx), s = shape(g[0], chitW), rowH = s.h;
+                for (let i = 0; i < g.length; i += gx) {
+                    if (top - rowH < margin) { page++; top = H - margin; }
+                    g.slice(i, i + gx).forEach((c, k) => placed.push({ c, s, page, x: margin + k * (chitW + gap), y: top, w: chitW, rowH }));
+                    top -= rowH + gap;
+                }
+            });
+            return { W, H, pages: page + 1, cols: gxs.reduce((a, b) => a + b, 0), placed };
         };
         let best = null;
-        for (const pg of PAGES) for (let gx = 1; gx <= 5; gx++) {
-            const t = pack(pg, gx); if (!t) continue;
-            // fewest pages; then portrait; then wider chits (bigger look)
-            if (!best || t.pages < best.pages || (t.pages === best.pages && (t.W < best.W || (t.W === best.W && t.gx < best.gx)))) best = t;
+        for (const pg of PAGES) {
+            const opts = groups.map(g => [1, 2, 3, 4, 5].filter(gx => fitsAt(pg, g, gx)));
+            if (!groups.length || opts.some(o => !o.length)) continue;
+            // every mix of chits-per-row (a room has only a few sizes); with very many sizes: each group's own shortest
+            let combos = [[]];
+            if (opts.reduce((n, o) => n * o.length, 1) <= 3000) opts.forEach(o => { combos = combos.flatMap(cb => o.map(gx => cb.concat(gx))); });
+            else combos = [opts.map((o, gi) => o.reduce((b, gx) => { const h = Math.ceil(groups[gi].length / gx) * (shape(groups[gi][0], widthOf(pg[0], gx)).h + gap); return !b || h < b.h ? { gx, h } : b; }, null).gx)];
+            for (const gxs of combos) {
+                const t = pack(pg, gxs);
+                // fewest pages; then portrait; then fewer chits per row (bigger look)
+                if (!best || t.pages < best.pages || (t.pages === best.pages && (t.W < best.W || (t.W === best.W && t.cols < best.cols)))) best = t;
+            }
         }
-        if (!best) best = pack(PAGES[0], 1) || { W: PAGES[0][0], H: PAGES[0][1], pages: 0, placed: [] };
+        if (!best) {
+            if (chits.length) return fail('Answer key chits: a key is too long to fit on one A4 page as a single chit.');
+            best = { W: PAGES[0][0], H: PAGES[0][1], pages: 0, placed: [] };
+        }
 
         const pages = [];
         let made = 0;
@@ -5514,7 +5533,7 @@ async function printRoomAnswerKeys(returnDoc) {
             let cy = y - 12;
             center(String(it.stu.name || '').toUpperCase(), fontBold, 10, cy, rgb(0.05, 0.05, 0.2)); cy -= 12;
             center(`ROLL ${it.stu.rollNo || '-'}${anySeries ? '  •  SERIES ' + it.ser : ''}`, fontBold, 10, cy, rgb(0.1, 0.1, 0.1)); cy -= 12;
-            center(`CLASS ${it.stu.className} - SEC ${it.stu.section}${multiSub ? '  •  ' + String(it.paper.subject || '').toUpperCase() : ''}`, fontBold, 10, cy, rgb(0.15, 0.15, 0.6)); cy -= 11;
+            center(`CLASS ${it.stu.className} - SEC ${it.stu.section}`, fontBold, 10, cy, rgb(0.15, 0.15, 0.6)); cy -= 11;      // no subject (Dec 2026)
             center(`ROOM ${String(room.name).toUpperCase()}  •  ${date}`, fontReg, 9, cy, rgb(0.35, 0.35, 0.35)); cy -= 5;
             page.drawLine({ start: { x: x + 6, y: cy }, end: { x: x + chitW - 6, y: cy }, thickness: 0.6, color: rgb(0.8, 0.8, 0.8) });
             cy -= lineH - 1;
