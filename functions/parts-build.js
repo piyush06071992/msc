@@ -20,6 +20,9 @@
 const { PDFDocument, StandardFonts, rgb, degrees } = require("pdf-lib");
 const path = require("path"), fsys = require("fs");
 let fontkit = null; try { fontkit = require("@pdf-lib/fontkit"); } catch (e) { }
+// pdf.js reads where the text is on a part's first page (Dec 2026: "Class: 11" is removed; see classMarks)
+let pdfjsP = null;
+const pdfjsLib = () => (pdfjsP = pdfjsP || import("pdfjs-dist/legacy/build/pdf.mjs").catch((e) => { console.warn("pdf.js not loaded", e.message); return null; }));
 // the website's title fonts (Latin only, small): values in Noto Sans, labels in Open Sans Bold
 async function titleFonts(doc) {
     if (!fontkit) return null;
@@ -125,8 +128,55 @@ async function renumber(src, labels, offset, ranges) {
 // ---------- the joined PDF ----------
 // the part has the website's title page: the reader found its boxes ("titled" was not saved with the part before)
 // changes whenever the way papers are joined changes: built papers of today and later are joined again once
-const BUILD_TAG = "t5";   // t5: key + OMR in the paper's option style (1 2 3 4 papers stay 1 2 3 4); t4: title page found from saved title boxes, duration kept, rough-work pages
+const BUILD_TAG = "t6";   // t6: the website's "Class: 11" removed from the title row and from a subject's heading ("Chemistry | Class: 11"); t5: key + OMR in the paper's option style (1 2 3 4 papers stay 1 2 3 4); t4: title page found from saved title boxes, duration kept, rough-work pages
 const hasTitle = (info) => !!info && (info.titled === true || !!(info.titleBoxes && (info.titleBoxes.name || info.titleBoxes.marks || info.titleBoxes.total)));
+// Some paper-website PDFs print the class on a part's first page: "Series: C   Class: 11" on the title row, or
+// "Chemistry | Class: 11" as the subject heading (only some teachers' downloads). The joined paper is for several
+// sections and must not show it. Where it is: [{ x0, x1, y, size, keep, line }] (PDF points of that page).
+//   keep: the text before it in the same line ("Chemistry"), written again (line: centred like the old line)
+async function classMarks(bytes) {
+    const lib = await pdfjsLib(); if (!lib) return [];
+    let doc = null;
+    try {
+        doc = await lib.getDocument({ data: new Uint8Array(bytes), isEvalSupported: false, disableFontFace: true, useSystemFonts: false, verbosity: 0 }).promise;
+        const page = await doc.getPage(1), H = page.view[3] - page.view[1];
+        const items = (await page.getTextContent()).items.filter((it) => it.str && it.str.trim());
+        const sameLine = (o, y) => Math.abs(o.transform[5] - y) < 1.5;
+        const out = [];
+        items.forEach((it, i) => {
+            const y = it.transform[5];
+            if (y < H * 0.72) return;                                       // only the top of the page (title box, heading)
+            const m = /^(.*?)\s*\|?\s*\bClass\s*:\s*(.*)$/i.exec(it.str);
+            if (!m) return;
+            const size = Math.hypot(it.transform[0], it.transform[1]) || it.height || 12, x = it.transform[4];
+            let x0 = x, x1 = x + it.width, val = m[2].trim();
+            if (!val) {                                                     // "Class:" alone: its value is the next word on the line
+                const v = items.slice(i + 1).find((o) => sameLine(o, y) && o.transform[4] >= x1 - 1 && o.transform[4] - x1 < 40);
+                if (v) { val = v.str.trim(); x1 = v.transform[4] + v.width; }
+            }
+            if (!/^([0-9]{1,2}|[IVX]{1,4})(st|nd|rd|th)?\b/i.test(val)) return;   // a class number, not a word in a question
+            const before = m[1].replace(/\s*\|\s*$/, "").trim();
+            if (!before) {                                                  // a "|" just before it on the line goes too
+                const p = items.slice(0, i).reverse().find((o) => sameLine(o, y) && /^\|$/.test(o.str.trim()) && x - (o.transform[4] + o.width) < 12);
+                if (p) x0 = p.transform[4];
+            }
+            out.push({ x0, x1, y, size, keep: before, line: !!before });
+        });
+        return out;
+    } catch (e) { console.warn("class marks", e.message); return []; }
+    finally { if (doc) doc.destroy().catch(() => {}); }
+}
+function dropClass(pg, marks, f, ink, white, map) {
+    const at = map || ((x, y, sz) => ({ x, y, sz }));
+    for (const c of marks || []) {
+        const a = at(c.x0, c.y, c.size), b = at(c.x1, c.y, c.size);
+        pg.drawRectangle({ x: a.x - 1, y: a.y - a.sz * 0.3, width: b.x - a.x + 2, height: a.sz * 1.25, color: white });
+        if (!c.line || !c.keep) continue;
+        const t = latin(c.keep), w = f.widthOfTextAtSize(t, a.sz), W = pg.getWidth(), mid = (a.x + b.x) / 2;
+        // the heading was centred on the page: "Chemistry" centred again; else where the line started
+        pg.drawText(t, { x: Math.abs(mid - W / 2) < 20 ? W / 2 - w / 2 : a.x, y: a.y, size: a.sz, font: f, color: ink });
+    }
+}
 async function joinParts(parts, header) {
     const out = await PDFDocument.create();
     const bold = await out.embedFont(StandardFonts.HelveticaBold), reg = await out.embedFont(StandardFonts.Helvetica);
@@ -145,6 +195,7 @@ async function joinParts(parts, header) {
         const { bytes, info } = parts[k];
         partPages[k] = [];
         const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        const marks = await classMarks(bytes);                      // "Class: 11" on its first page (read before renumbering)
         await renumber(src, info.qLabels, parts[k].offset || 0, info.ranges);
         const nq = Math.max(1, Math.min(info.questionPages || src.getPageCount() - 1, src.getPageCount()));
         const footer = info.footer || DEFAULT_FOOTER;
@@ -159,10 +210,12 @@ async function joinParts(parts, header) {
                 const s = 0.86, bottom = (footer.y || 3) + (footer.size || 6.5) + 3;
                 const emb = await out.embedPage(src.getPage(0), { left: 0, bottom, right: W, top: H });
                 pg.drawPage(emb, { x: (W - W * s) / 2, y: bottom * s, width: W * s, height: (H - bottom) * s });
+                dropClass(pg, marks, (tf && tf.bold) || bold, ink, white, (x, y, sz) => ({ x: (W - W * s) / 2 + x * s, y: bottom * s + (y - bottom) * s, sz: sz * s }));
                 drawHeader(pg, { W, H, top: H - 14, bottomOfHeader: (H - bottom) * s + bottom * s + 4 }, header, bold, reg, ink, fit);
             } else {
                 [pg] = await out.copyPages(src, [i]);
                 out.addPage(pg);
+                if (i === 0) dropClass(pg, marks, (tf && tf.bold) || bold, ink, white);
                 if (k === 0 && i === 0) {                       // the title page: code and totals of the whole paper
                     const b = { ...DEFAULT_BOXES, ...(info.titleBoxes || {}) };
                     if (tf) writeTitle(pg, b, header, tf, ink, white);
