@@ -318,6 +318,45 @@
 
             await fetchConfig();
             await fetchStaff();
+            watchStaffChanges();
+        }
+
+        // LIVE: when any approved staff record changes (e.g. someone's branch is edited here or on
+        // another computer), the server changes ONE small marker (system_metadata/staff_version).
+        // Listening to that one document costs a single read per change, and the list is then
+        // read again, so a person moved to another branch leaves / joins this list within seconds.
+        let staffWatchStop = null, staffWatchTimer = null, staffWatchLast = null;
+        function watchStaffChanges() {
+            if (staffWatchStop) return;
+            try {
+                staffWatchStop = db.collection("system_metadata").doc("staff_version").onSnapshot(doc => {
+                    const v = doc.exists && doc.data() ? String(doc.data().v || '') : '';
+                    if (staffWatchLast === null) { staffWatchLast = v; return; }   // first answer: list already shown
+                    if (v === staffWatchLast) return;
+                    staffWatchLast = v;
+                    clearTimeout(staffWatchTimer);
+                    staffWatchTimer = setTimeout(refreshStaffLive, 700);   // several saves at once -> one refresh
+                }, () => { staffWatchStop = null; });
+            } catch (e) { staffWatchStop = null; }
+        }
+        async function refreshStaffLive() {
+            try {
+                MinervaStaffCache.invalidate();
+                await fetchStaff();
+                try { applyFilters(); } catch (e) {}   // keep the search / filters the user has set
+            } catch (e) { console.warn("Live staff refresh failed:", e); }
+        }
+
+        // The branch names a staff member can be put in (Manage Branches + the two old branches)
+        function branchChoices() {
+            const list = [["GHUMARWIN", "Ghumarwin"], ["DHARAMSHALA", "Dharamshala"]];
+            const seen = new Set(list.map(x => x[0]));
+            (ctxBranches || []).filter(b => b.status !== 'INACTIVE').forEach(b => {
+                const code = MinervaContext.branchCode(b);
+                if (seen.has(code)) return; seen.add(code);
+                list.push([code, b.name || code]);
+            });
+            return list;
         }
 
         function handleBack() {
@@ -1645,7 +1684,26 @@
                 if (Array.isArray(value)) valueArray = value;
                 else if (typeof value === 'string' && value) valueArray = value.split(',').map(v => v.trim());
 
-                if (fieldConfig && fieldConfig.options) {
+                const isCentre = key.toLowerCase().includes('cent') && !Array.isArray(value);
+                if (isCentre) {
+                    // branch list comes from Manage Branches, so new branches can be chosen
+                    const cur = String(value || '');
+                    const e = (x) => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+                    let found = false;
+                    let options = `<option value="">Select...</option>`;
+                    branchChoices().forEach(([code, name]) => {
+                        const sel = !found && cur && (normCode(cur) === code || normCode(cur) === normCode(name));
+                        if (sel) found = true;
+                        options += `<option value="${e(sel ? cur : name)}" ${sel ? 'selected' : ''}>${e(name)}</option>`;
+                    });
+                    if (cur && !found) options += `<option value="${e(cur)}" selected>${e(cur)}</option>`;
+                    area.innerHTML += `
+                        <div class="mb-4">
+                            <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">${e(key)}</label>
+                            <select id="edit-det-${key.replace(/\s+/g, '')}" class="w-full p-4 bg-slate-50 border border-slate-300 rounded-xl font-bold text-sm outline-none focus:border-blue-500 shadow-sm cursor-pointer">${options}</select>
+                        </div>
+                    `;
+                } else if (fieldConfig && fieldConfig.options) {
                     if (isMultiSelect) {
                         let checkboxes = `<div class="grid grid-cols-2 gap-3 mt-2">`;
                         fieldConfig.options.split(',').forEach(opt => {
@@ -1711,8 +1769,9 @@
             try {
                 await getCollection("staff_applications").doc(editingStaffId).update({ mobile: newMobile, details: newDetails });
                 alert("Profile Updated Successfully!");
-                closeModal('edit-modal'); fetchStaff(); 
-            } catch (e) { alert("Error saving changes."); }
+                closeModal('edit-modal');
+            } catch (e) { alert("Error saving changes."); return; }
+            await refreshStaffLive();   // a person moved to another branch leaves this list at once
         }
 
         // --- TIMETABLE MODAL ---
