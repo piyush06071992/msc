@@ -58,6 +58,15 @@ public static class MinervaDesk {
         if ($h -ne [IntPtr]::Zero) { [void][MinervaDesk]::SwitchDesktop($h); [void][MinervaDesk]::CloseDesktop($h) }
     } catch { }
 }
+# SEB runs on the normal desktop and hides the taskbar (Windows Explorer) while it runs. Closed by force,
+# it cannot bring the taskbar back: this starts it again for this signed-in user when SEB is not running.
+function Start-ExplorerIfMissing {
+    try {
+        if (Get-Process -Name $SebNames -ErrorAction SilentlyContinue) { return }
+        $sid = (Get-Process -Id $PID).SessionId
+        if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid })) { Start-Process explorer.exe }
+    } catch { }
+}
 function Reset-SebService {
     try { $s = Get-Service -Name $SebSvc -ErrorAction Stop } catch { return }   # SEB without its service: nothing to do
     try {
@@ -84,9 +93,9 @@ function Get-Sha256Hex([string]$s) {
     $sha = [Security.Cryptography.SHA256]::Create()
     return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)))).Replace('-', '').ToLowerInvariant()
 }
-function Get-State($c) {
+function Get-State($c, [string]$extra = '') {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $u = '{0}?b={1}&k={2}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key)
+    $u = ('{0}?b={1}&k={2}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key)) + $extra
     # 1) straight to the website, ignoring the Windows proxy setting: a student can change that setting
     #    without admin rights so that only our website fails ("offline" = no study browser). Only a real
     #    network problem can stop this direct call.
@@ -220,8 +229,8 @@ if ($Run) {
     $created = $false
     $mutex = New-Object Threading.Mutex($true, 'Local\MinervaStudyLock', [ref]$created)
     if (-not $created) { exit 0 }                        # already running in this session
-    $sebExe = Find-Seb
-    if (-not $sebExe) { $mutex.ReleaseMutex(); exit 0 }
+    $sebExe = Find-Seb                     # looked up again every minute (a missing SEB blocks the PC in study hours)
+    $alertAt = [datetime]::MinValue
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -241,7 +250,7 @@ if ($Run) {
         [void]$f.ShowDialog(); $f.Dispose()
     }
     # full-screen cover while SEB (re)opens; returns $true when the quit password was typed
-    function Show-Cover([int]$seconds, [string]$untilText, [string]$quitHash) {
+    function Show-Cover([int]$seconds, [string]$untilText, [string]$quitHash, [string]$msg = '') {
         $script:paused = $false
         $f = New-Object Windows.Forms.Form
         $f.FormBorderStyle = 'None'; $f.WindowState = 'Maximized'; $f.TopMost = $true; $f.ShowInTaskbar = $false
@@ -263,7 +272,7 @@ if ($Run) {
         $panel.Controls.AddRange(@($hint, $box, $btn))
         $f.Controls.Add($panel); $panel.BringToFront()
         $script:left = $seconds; $script:allowClose = $false
-        $setText = { $lbl.Text = "STUDY HOURS until $untilText`n`nOnly the allowed websites are open.`nSafe Exam Browser opens in $($script:left) s" }
+        $setText = { if ($msg) { $lbl.Text = "$msg`n`nSTUDY HOURS until $untilText" } else { $lbl.Text = "STUDY HOURS until $untilText`n`nOnly the allowed websites are open.`nSafe Exam Browser opens in $($script:left) s" } }
         & $setText
         $timer = New-Object Windows.Forms.Timer; $timer.Interval = 1000
         $timer.Add_Tick({
@@ -292,6 +301,7 @@ if ($Run) {
         for ($i = 0; $i -lt 10 -and (Get-Process -Name $SebNames -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
         Restore-Desktop
         Reset-SebService
+        Start-ExplorerIfMissing
     }
 
     $state = $null; $skew = 0; $nextPoll = [datetime]::MinValue
@@ -301,7 +311,11 @@ if ($Run) {
     $first = $true
     while (Test-Path $Cfg) {
         if ((Get-Date) -ge $nextPoll) {
-            $r = Get-State $c
+            $sebExe = Find-Seb
+            $extra = ''
+            # SEB missing (deleted / uninstalled): tell the website (at most every 30 minutes) -> admin page
+            if (-not $sebExe -and (Get-Date) -ge $alertAt) { $extra = '&alert=noseb&pc=' + [uri]::EscapeDataString($env:COMPUTERNAME); $alertAt = (Get-Date).AddMinutes(30) }
+            $r = Get-State $c $extra
             if ($r) { $state = $r; $skew = [int64]$r.serverTime - (Get-NowMs); $online = $true } else { $online = $false }
             $nextPoll = (Get-Date).AddSeconds(60)
         }
@@ -316,7 +330,10 @@ if ($Run) {
         $seb = Get-Process -Name $SebNames -ErrorAction SilentlyContinue
 
         if ($lockOn) {
-            if (-not $seb) {
+            if (-not $seb -and -not $sebExe -and $online) {
+                # Safe Exam Browser is missing on this PC: block the screen until the quit password (staff)
+                if (Show-Cover 60 (Format-Ist $until) $state.quitHash "SAFE EXAM BROWSER IS MISSING ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until }
+            } elseif (-not $seb) {
                 if (-not $online) {
                     # no internet: SEB cannot load its settings; nothing to protect against either
                 } elseif (-not $openedByUs) {
@@ -335,6 +352,7 @@ if ($Run) {
             if ($seb -and $openedByUs -and $now -lt $pausedUntil) { }        # staff opened the PC: leave SEB as it is
             if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { $openedByUs = $false }
             if ($pausedUntil -and $now -ge $pausedUntil) { $pausedUntil = 0 }
+            if (-not $examOn) { Start-ExplorerIfMissing }                 # taskbar back after SEB
             # 2 minutes before the next lock: save your work
             if ($online -and $state -and $state.enabled -and -not $state.active -and $state.next -and -not $examOn) {
                 $left = [int64]$state.next - $now
