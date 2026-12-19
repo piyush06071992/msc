@@ -211,6 +211,10 @@ function buildSeb(cfg, quitPassword) {
     // everything again at each start. Cookies are still cleared at start and end, so no one stays signed in.
     xml = setKey(xml, "logLevel", "<integer>1</integer>");
     xml = setKey(xml, "removeBrowserProfile", "<false/>");
+    // run on the NORMAL desktop (taskbar hidden) instead of a separate desktop: lighter on 4 GB PCs and no
+    // frozen screen when the lock closes SEB (the PC agent starts the taskbar again afterwards)
+    xml = setKey(xml, "createNewDesktop", "<false/>");
+    xml = setKey(xml, "killExplorerShell", "<true/>");
     // apps: no "please close AnyDesk…" question (an own uploaded .seb keeps its own list)
     if (!/<key>prohibitedProcesses<\/key>/.test(xml)) xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
     return xml;
@@ -273,7 +277,9 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             enabled: cfg.enabled === true, windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || [],
             manual: cfg.manual || null, sites: cfg.sites || [], includePortal: cfg.includePortal !== false, portalHosts: PORTAL_HOSTS,
             startUrl: cfg.startUrl || "", hasBaseSeb: !!cfg.baseSeb, pcKey: cfg.pcKey || "", version: cfg.version || 0,
-            updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "", log: (cfg.log || []).slice(-30)
+            updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "", log: (cfg.log || []).slice(-30),
+            // PCs that reported a problem in the last 24 hours (e.g. Safe Exam Browser missing)
+            alerts: Object.values(cfg.alerts || {}).filter(a => a && a.at > now() - DAY).sort((a, b) => b.at - a.at).slice(0, 50)
         };
         if (acc.admin || acc.rights.delegate) out.delegates = Object.values(cfg.delegates || {}).map(d => ({
             staffId: d.staffId, name: d.name, email: d.email, dept: d.dept || "", rights: cleanRights(d.rights), grantedBy: d.grantedBy || "", at: d.at || 0
@@ -410,6 +416,11 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         const cfg = snap.exists ? snap.data() : null;
         const good = !!(cfg && cfg.pcKey && cfg.pcKey.length === key.length && crypto.timingSafeEqual(Buffer.from(cfg.pcKey), Buffer.from(key)));
         if (!good) return { status: 403, json: { ok: false, message: "Wrong PC key." } };
+        // a PC reports a problem (the agent sends this at most every 30 minutes): shown on the admin page
+        if (q.alert === "noseb") {
+            const pc = clean(q.pc, 40).replace(/[^A-Za-z0-9_-]/g, "_") || "PC";
+            try { await cfgRef(branch).set({ alerts: { [pc]: { pc, problem: "Safe Exam Browser missing", at: now() } } }, { merge: true }); } catch (e) { }
+        }
         if (q.seb) {
             const s = await secRef(branch).get();
             const pw = s.exists ? s.data().quitPassword : "";
