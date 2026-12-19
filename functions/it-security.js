@@ -82,24 +82,19 @@ function periodsOn(cfg, date) {
 }
 // { active, until, next, manual }   until: when the current lock ends; next: when the next lock starts (7 days ahead)
 function liveState(cfg, now) {
+    // only the daily timings, extra dates and no-lock dates (no "lock now" / "unlock now")
     if (!cfg || cfg.enabled !== true) return { active: false, until: 0, next: 0, manual: "" };
-    const m = cfg.manual || {};
-    if ((m.mode === "on" || m.mode === "off") && +m.until > now) {
-        if (m.mode === "on") return { active: true, until: +m.until, next: 0, manual: "on" };
-    }
-    const manualOffUntil = m.mode === "off" && +m.until > now ? +m.until : 0;
     const today = istDate(now);
     let active = false, until = 0, next = 0;
     for (let i = -1; i <= 7 && !next; i++) {
         const date = istDate(Date.parse(today + "T12:00:00+05:30") + i * DAY);
         for (const [s, e] of periodsOn(cfg, date)) {
             if (e <= now) continue;
-            if (s <= now && !manualOffUntil) { active = true; until = Math.max(until, e); continue; }
-            const from = Math.max(s, manualOffUntil);
-            if (from < e && from > now && !next) next = from;
+            if (s <= now) { active = true; until = Math.max(until, e); continue; }
+            if (!next) next = s;
         }
     }
-    return { active, until: active ? until : 0, next, manual: manualOffUntil ? "off" : "" };
+    return { active, until: active ? until : 0, next, manual: "" };
 }
 
 // ---------------------------------- the .seb file ----------------------------------
@@ -259,12 +254,8 @@ function createItSecurity({ admin, now = () => Date.now() }) {
                 if (want("windows")) { upd.windows = cleanWindows(body.windows); notes.push("weekly timings"); }
                 if (want("extra")) { upd.extra = cleanExtra(body.extra); notes.push("extra dates"); }
                 if (want("skip")) { upd.skip = cleanSkip(body.skip); notes.push("no-lock dates"); }
-                if (want("manual")) {
-                    const m = body.manual || {};
-                    const until = Math.min(+m.until || 0, now() + 2 * DAY);
-                    upd.manual = (m.mode === "on" || m.mode === "off") && until > now() ? { mode: m.mode, until, by: by(me) } : null;
-                    notes.push(upd.manual ? (upd.manual.mode === "on" ? "lock now" : "unlock now") + " until " + new Date(until + IST).toISOString().slice(0, 16).replace("T", " ") : "manual cleared");
-                }
+                // "lock now" / "unlock now" are gone: the PCs follow only the timings; an old one is cleared
+                if (want("manual")) upd.manual = admin.firestore.FieldValue.delete();
             }
             if (["sites", "includePortal", "startUrl", "baseSeb"].some(want)) {
                 if (!acc.rights.sites) return fail("You may not change the websites.", 403);
