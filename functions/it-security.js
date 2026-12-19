@@ -24,7 +24,13 @@
 const crypto = require("crypto");
 
 const RIGHTS = ["schedule", "sites", "password", "delegate"];
-const PORTAL_HOSTS = ["minervaacademy.web.app", "shop-portal-bbbbb.firebaseapp.com", "googleapis.com", "gstatic.com"];
+// Pages the study browser may open besides the admin's websites. In SEB a plain "googleapis.com" would allow
+// EVERY address ending in it (storage.googleapis.com hosts anyone's web pages), so Google addresses are exact
+// (leading ".") and limited to our own file store. Scripts/data the portal loads in the background are not
+// page openings and are not affected by this list.
+const BUCKET = "shop-portal-bbbbb.firebasestorage.app";
+const PORTAL_HOSTS = ["minervaacademy.web.app", "shop-portal-bbbbb.firebaseapp.com",
+    `.firebasestorage.googleapis.com/v0/b/${BUCKET}/*`, `.storage.googleapis.com/${BUCKET}/*`];
 const IST = 5.5 * 3600e3;
 const DAY = 86400e3;
 const code = (x) => String(x || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_").slice(0, 60);
