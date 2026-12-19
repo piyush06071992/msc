@@ -56,9 +56,10 @@ service cloud.firestore {
       return examSecret(c) || c.matches('([a-z0-9]+_)*(omr_submissions|omr_print_log|exam_security|exam_presence|results_cache|published_results|published_details|published_boards|student_doubts)')
         || c.matches('([a-z0-9]+_)*mentorship_[a-z_]+');
     }
-    // cheapest checks first: the claims cost nothing, owner / sub admin each read one document
+    // cheapest checks first: the claims cost nothing, owner / sub admin each read one document.
+    // Students are NOT members: they get only the list in "student logins" below.
     function member(c) {
-      return isStaff() || (isStudent() && !studentClosed(c)) || owner() || subAdmin();
+      return isStaff() || owner() || subAdmin();
     }
 
     match /{c}/{doc=**} {
@@ -82,6 +83,56 @@ service cloud.firestore {
       && !target2027(c)
       && !syncInternal(c)
       && member(c);
+    }
+
+    // ---------- student logins: only what the student pages need ----------
+    // (student-portal, student-performance, student-timetable, student-syllabus, student-mentorship)
+    // A student can no longer read other students' records, staff records or staff applications,
+    // and can write only: their own login/notification fields, their own notice answer and
+    // their own syllabus progress. Marks / ranks come from the studentResults server function.
+    function stuPrefix() {
+      return request.auth.token.coll.replace('students$', '');
+    }
+    function ownStudentDoc(c, id) {
+      return isStudent() && c == request.auth.token.coll && id == request.auth.token.sid;
+    }
+    // timetable, holidays, class list, lesson plans and exam dates of the student's own branch + session;
+    // seating plans and paper groups (dates / classes, no papers); notices and the alert inbox
+    function studentReadable(c) {
+      return c in ['admin_paper_groups', 'exam_seating_rooms', 'exam_seating_allocations', 'notices', 'push_log']
+        || c in [stuPrefix() + 'institute_structure', stuPrefix() + 'school_holidays', stuPrefix() + 'timetable',
+                 stuPrefix() + 'timetable_history', stuPrefix() + 'lesson_planners', stuPrefix() + 'exam_schedules'];
+    }
+    match /{c}/{doc=**} {
+      allow read: if isStudent() && studentReadable(c);
+    }
+    // own record: read it (portal, single-device check) and change only the login / notification fields
+    match /{c}/{id} {
+      allow get: if ownStudentDoc(c, id);
+      allow update: if ownStudentDoc(c, id)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['currentSessionToken', 'fcmToken', 'fcmTokens', 'tokenUpdatedAt', 'pushPlatform', 'appVersion', 'appCheckedAt']);
+    }
+    // the exam settings file link (Kiosk & SEB), nothing else in configs
+    match /configs/{id} {
+      allow get: if isStudent() && id.matches('kiosk_setup_[A-Za-z0-9_]+');
+    }
+    // "Seen" on a notice: only the student's own answer
+    match /notices/{id}/acks/{who} {
+      allow create, update: if isStudent() && who == 'su_' + request.auth.token.sid;
+    }
+    // syllabus progress (student-syllabus.html): doc id starts with the student's own roll number
+    function stuRoll() {
+      return string(get(/databases/$(database)/documents/$(request.auth.token.coll)/$(request.auth.token.sid)).data.rollNo)
+        .replace('[^a-zA-Z0-9]', '_');
+    }
+    match /student_mastery/{id} {
+      allow get: if isStudent() && id.matches(stuRoll() + '_.*');
+      allow create: if isStudent() && id.matches(stuRoll() + '_.*')
+        && request.resource.data.keys().hasOnly(['rollNo', 'name', 'className', 'section', 'masteryMap', 'topicFilesMap', 'lastUpdated']);
+      allow update: if isStudent() && id.matches(stuRoll() + '_.*')
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['rollNo', 'name', 'className', 'section', 'masteryMap', 'topicFilesMap', 'lastUpdated']);
     }
 
     // ---------- student: own mentor card only (student-mentorship.html) ----------
