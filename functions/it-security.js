@@ -142,6 +142,48 @@ const TEMPLATE = `<?xml version="1.0" encoding="UTF-8"?>
 </dict>
 </plist>
 `;
+// SEB's built-in "not allowed" apps (seb-win DataValues.LoadDefaultSettings), as executable|originalName.
+// Study lock: remote / IT-admin tools may keep running (they often run as a Windows service, SEB cannot close
+// them and would stop); every other app on the list is closed by SEB silently instead of asking the student.
+const SEB_REMOTE_TOOLS = ("aa.exe AA_v3.exe AeroAdmin.exe AnyDesk.exe barrier.exe beamyourscreen-host.exe chromoting.exe " +
+    "connectwisecontrol.client.exe dwagent.exe g2ax_user.exe g2mcomm.exe g2mlauncher.exe g2mstart.exe islalwayson.exe isllight.exe " +
+    "logmein.exe Mikogo-host.exe moonlight.exe MouseWithoutBorders.exe MouseWithoutBordersHelper.exe mstsc.exe ninjarmmagent.exe " +
+    "nxclient.exe nxplayer.exe parsecd.exe PCMonitorSrv.exe pcmontask.exe quickassist.exe radmin.exe " +
+    "remote_assistance_host.exe|remote_assistance_host.exe remote_assistance_host.exe|remoting_native_messaging_host.exe " +
+    "RemotePCDesktop.exe remoting_host.exe RPCService.exe RPCSuite.exe rfusclient.exe rserver3.exe rustdesk.exe rutserv.exe " +
+    "screenconnect.client.exe screenconnect.service.exe splashtopstreamer.exe SRServer.exe strwinclt.exe supremo.exe " +
+    "supremohelper.exe supremoservice.exe synergyc.exe TeamViewer.exe TeamViewer_Desktop.exe TeamViewer_Service.exe ToDesk.exe " +
+    "tv_w32.exe tv_x64.exe tvnserver.exe tvnviewer.exe UltraViewer_Desktop.exe UltraViewer_Service.exe vncserver.exe vncviewer.exe " +
+    "vncserverui.exe winvnc.exe").split(" ");
+const SEB_CLOSE_APPS = ("CamPlay.exe Camtasia.exe CamtasiaStudio.exe Camtasia_Studio.exe CamRecorder.exe CamtasiaUtl.exe " +
+    "CiscoCollabHost.exe CiscoWebExStart.exe Discord.exe DiscordPTB.exe DiscordCanary.exe Element.exe GotoMeetingWinStore.exe " +
+    "Guilded.exe join.me.exe join.me.sentinel.exe loom.exe Microsoft.Media.player.exe MS-teams.exe|MS-Teams.exe obs32.exe obs64.exe " +
+    "ptoneclk.exe sethc.exe Skype.exe SkypeApp.exe SkypeHost.exe slack.exe spotify.exe Teams.exe Telegram.exe VLC.exe webexmta.exe " +
+    "Zoom.exe").split(" ");
+const procXml = (entry, active) => {
+    const [exe, orig] = entry.includes("|") ? entry.split("|") : [entry, entry];
+    return `        <dict>
+            <key>active</key>
+            <${active ? "true" : "false"}/>
+            <key>currentUser</key>
+            <true/>
+            <key>description</key>
+            <string></string>
+            <key>executable</key>
+            <string>${xmlEsc(exe)}</string>
+            <key>identifier</key>
+            <string></string>
+            <key>originalName</key>
+            <string>${xmlEsc(orig)}</string>
+            <key>os</key>
+            <integer>1</integer>
+            <key>strongKill</key>
+            <true/>
+        </dict>
+`;
+};
+const prohibitedXml = () => "<array>\n" + SEB_REMOTE_TOOLS.map(e => procXml(e, false)).join("") + SEB_CLOSE_APPS.map(e => procXml(e, true)).join("") + "    </array>";
+
 function buildSeb(cfg, quitPassword) {
     let xml = cfg.baseSeb && /<plist[\s>]/.test(cfg.baseSeb) && cfg.baseSeb.includes("</dict>") ? cfg.baseSeb : TEMPLATE;
     xml = setKey(xml, "startURL", `<string>${xmlEsc(startUrlOf(cfg))}</string>`);
@@ -150,6 +192,16 @@ function buildSeb(cfg, quitPassword) {
     xml = setKey(xml, "URLFilterRules", rulesXml(allowList(cfg)));
     xml = setKey(xml, "allowQuit", "<true/>");
     if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
+    // the PC agent closes SEB when study time ends: no red "last session was not terminated properly" screen
+    xml = setKey(xml, "enableSessionVerification", "<false/>");
+    // use the SEB Windows service so Ctrl+Alt+Del offers no Task Manager / lock / switch user / sign out
+    xml = setKey(xml, "sebServiceIgnore", "<false/>");
+    xml = setKey(xml, "sebServicePolicy", "<integer>2</integer>");
+    for (const k of ["insideSebEnableStartTaskManager", "insideSebEnableLockThisComputer", "insideSebEnableChangeAPassword",
+        "insideSebEnableSwitchUser", "insideSebEnableLogOff", "insideSebEnableShutDown", "insideSebEnableEaseOfAccess",
+        "insideSebEnableVmWareClientShade", "insideSebEnableNetworkConnectionSelector"]) xml = setKey(xml, k, "<false/>");
+    // apps: no "please close AnyDesk…" question (an own uploaded .seb keeps its own list)
+    if (!/<key>prohibitedProcesses<\/key>/.test(xml)) xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
     return xml;
 }
 
