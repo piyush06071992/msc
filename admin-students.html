@@ -567,8 +567,14 @@
             
             <div class="p-6 bg-slate-50 flex flex-col gap-5">
                 <input type="hidden" id="approve-stu-id">
-                <input type="hidden" id="approve-stu-class">
-                <input type="hidden" id="approve-stu-sec">
+                <div>
+                    <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">Class &amp; Section</label>
+                    <div class="grid grid-cols-2 gap-2">
+                        <select id="approve-stu-class" onchange="approveLoadSecs()" class="input-field"></select>
+                        <select id="approve-stu-sec" onchange="approveRefreshRoll()" class="input-field"></select>
+                    </div>
+                    <p id="approve-cls-warn" class="hidden text-[10px] font-black text-rose-600 mt-1"></p>
+                </div>
                 
                 <div>
                     <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2">Roll Number Assignment</label>
@@ -1210,12 +1216,18 @@
             if (!stu) return;
 
             document.getElementById('approve-stu-id').value = studentId;
-            document.getElementById('approve-stu-class').value = stu.className;
-            document.getElementById('approve-stu-sec').value = stu.section;
             document.getElementById('approve-stu-details').innerText = `${stu.name} | Class ${stu.className} | Sec ${stu.section}`;
-
-            const nextRoll = calculateNextRoll(stu.className, stu.section);
-            document.getElementById('auto-next-roll-display').innerText = nextRoll;
+            // class + section only from the current class list (an old / renamed class would hide the student)
+            const clsSel = document.getElementById('approve-stu-class');
+            const classes = [...new Set(globalStructureData.map(x => x.className))].sort();
+            const okCls = classes.includes(stu.className);
+            clsSel.innerHTML = '<option value="">Choose class</option>' + classes.map(c => `<option value="${escAttr(c)}">${escHtml(c)}</option>`).join('');
+            clsSel.value = okCls ? stu.className : '';
+            approveLoadSecs(okCls ? stu.section : '');
+            const warn = document.getElementById('approve-cls-warn');
+            const okBoth = okCls && globalStructureData.some(x => x.className === stu.className && x.sectionName === stu.section);
+            warn.textContent = okBoth ? '' : `⚠️ The form says "${stu.className} | ${stu.section}", which is not in the class list now. Choose the right class and section.`;
+            warn.classList.toggle('hidden', okBoth);
 
             if (stu.rollNo && stu.rollNo !== "") {
                 document.querySelector('input[name="roll_type"][value="MANUAL"]').checked = true;
@@ -1228,6 +1240,21 @@
             }
 
             document.getElementById('approve-modal').classList.replace('hidden', 'flex');
+        }
+
+        const escHtml = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const escAttr = escHtml;
+        function approveLoadSecs(pick) {
+            const cls = document.getElementById('approve-stu-class').value;
+            const secs = globalStructureData.filter(x => x.className === cls).map(x => x.sectionName).sort();
+            const sel = document.getElementById('approve-stu-sec');
+            sel.innerHTML = '<option value="">Choose section</option>' + secs.map(c => `<option value="${escAttr(c)}">${escHtml(c)}</option>`).join('');
+            sel.value = typeof pick === 'string' && secs.includes(pick) ? pick : '';
+            approveRefreshRoll();
+        }
+        function approveRefreshRoll() {
+            const cls = document.getElementById('approve-stu-class').value, sec = document.getElementById('approve-stu-sec').value;
+            document.getElementById('auto-next-roll-display').innerText = cls && sec ? calculateNextRoll(cls, sec) : '—';
         }
 
         function closeApproveModal() {
@@ -1255,12 +1282,24 @@
                 if (!rollToAssign) return alert("Please enter a manual roll number.");
             }
 
+            const cls = document.getElementById('approve-stu-class').value, sec = document.getElementById('approve-stu-sec').value;
+            if (!cls || !sec) return alert("Please choose the class and section.");
+            if (!rollToAssign || rollToAssign === '—') return alert("Please choose the class and section first, or type a roll number.");
+            const taken = rollTakenBy(rollToAssign, stuId);
+            if (taken) return alert(rollTakenMsg(rollToAssign.toUpperCase(), taken));
+            const me = globalPendingData.find(s => s.id === stuId) || {};
+            const nm = (x) => String(x || '').trim().toUpperCase();
+            const twin = globalStudentsData.find(s => s.id !== stuId && nm(s.name) && nm(s.name) === nm(me.name) && nm(s.fatherName) === nm(me.fatherName));
+            if (twin && !confirm(`${me.name} (father ${me.fatherName || '?'}) is already enrolled: Roll ${twin.rollNo || '?'}, Class ${twin.className} | Sec ${twin.section}.\n\nThis form may be a repeat. Enroll again anyway?\n(Cancel = keep it pending; you can Reject it.)`)) return;
+
             const btn = document.getElementById('confirm-approve-btn');
             const origHTML = btn.innerHTML;
             btn.innerHTML = "⏳ Processing..."; btn.disabled = true;
 
             try {
              await getCollection("students").doc(stuId).update({
+                    className: cls,
+                    section: sec,
                     rollNo: rollToAssign.toUpperCase(),
                     admissionStatus: "APPROVED",
                     isActive: true
@@ -1304,6 +1343,17 @@
             });
 
             if (filtered.length === 0) return alert("No students to approve in the current view.");
+            // skip forms whose class/section is not in the class list now, or whose roll is already used (open them one by one)
+            const seen = new Set(), skipped = [];
+            filtered = filtered.filter(s => {
+                const okSec = globalStructureData.some(x => x.className === s.className && x.sectionName === s.section);
+                const r = rollKey(s.rollNo);
+                const clash = r && (rollTakenBy(r, s.id) || seen.has(r));
+                if (!okSec || !r || clash) { skipped.push(`${s.name}: ${!okSec ? 'class/section not in list' : !r ? 'no roll number' : 'roll ' + r + ' already used'}`); return false; }
+                seen.add(r); return true;
+            });
+            if (skipped.length) alert(`${skipped.length} form(s) skipped — open each with "Review & Approve":\n\n` + skipped.slice(0, 15).join('\n') + (skipped.length > 15 ? '\n…' : ''));
+            if (filtered.length === 0) return;
 
             if (!confirm(`Are you sure you want to approve and enroll these ${filtered.length} student(s) simultaneously? Their provided Roll Numbers will be safely retained.`)) return;
 
