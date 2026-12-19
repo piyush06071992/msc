@@ -85,12 +85,23 @@ function Get-Sha256Hex([string]$s) {
     return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)))).Replace('-', '').ToLowerInvariant()
 }
 function Get-State($c) {
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $u = '{0}?b={1}&k={2}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key)
-        $r = Invoke-RestMethod -Uri $u -Method Get -TimeoutSec 10 -UseBasicParsing
-        if ($r -and $r.ok) { return $r }
-    } catch { }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $u = '{0}?b={1}&k={2}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key)
+    # 1) straight to the website, ignoring the Windows proxy setting: a student can change that setting
+    #    without admin rights so that only our website fails ("offline" = no study browser). Only a real
+    #    network problem can stop this direct call.
+    # 2) only if that fails: through the PC's proxy setting (for a network that really needs a proxy).
+    foreach ($direct in @($true, $false)) {
+        try {
+            $req = [Net.HttpWebRequest]::Create($u)
+            if ($direct) { $req.Proxy = New-Object Net.WebProxy }
+            $req.Method = 'GET'; $req.Timeout = 10000; $req.ReadWriteTimeout = 10000
+            $resp = $req.GetResponse()
+            try { $txt = (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } finally { $resp.Close() }
+            $r = $txt | ConvertFrom-Json
+            if ($r -and $r.ok) { return $r }
+        } catch { }
+    }
     return $null
 }
 $Epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
