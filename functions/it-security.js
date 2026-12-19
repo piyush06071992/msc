@@ -200,6 +200,11 @@ function buildSeb(cfg, quitPassword) {
     for (const k of ["insideSebEnableStartTaskManager", "insideSebEnableLockThisComputer", "insideSebEnableChangeAPassword",
         "insideSebEnableSwitchUser", "insideSebEnableLogOff", "insideSebEnableShutDown", "insideSebEnableEaseOfAccess",
         "insideSebEnableVmWareClientShade", "insideSebEnableNetworkConnectionSelector"]) xml = setKey(xml, k, "<false/>");
+    // speed on slower lab PCs: write only warnings/errors to SEB's log (default writes everything),
+    // and keep the browser's file cache between sessions so pages (e.g. YouTube) do not download
+    // everything again at each start. Cookies are still cleared at start and end, so no one stays signed in.
+    xml = setKey(xml, "logLevel", "<integer>1</integer>");
+    xml = setKey(xml, "removeBrowserProfile", "<false/>");
     // apps: no "please close AnyDesk…" question (an own uploaded .seb keeps its own list)
     if (!/<key>prohibitedProcesses<\/key>/.test(xml)) xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
     return xml;
