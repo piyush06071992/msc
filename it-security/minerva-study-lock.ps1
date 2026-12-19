@@ -39,6 +39,25 @@ function Set-SebServiceAccess([bool]$allow) {
         if ($new -ne $sd) { & sc.exe sdset $SebSvc $new | Out-Null }
     } catch { }
 }
+# SEB shows itself on its OWN Windows desktop and switches back to the normal one only when it quits
+# normally. Closed by force, the screen stays on SEB's empty desktop and the PC looks frozen. So after
+# closing SEB this switches the screen back to the normal desktop ("Default") itself.
+function Restore-Desktop {
+    try {
+        if (-not ('MinervaDesk' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class MinervaDesk {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr OpenDesktop(string name, uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SwitchDesktop(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr h);
+}
+'@
+        }
+        $h = [MinervaDesk]::OpenDesktop('Default', 0, $false, 0x0100)   # DESKTOP_SWITCHDESKTOP
+        if ($h -ne [IntPtr]::Zero) { [void][MinervaDesk]::SwitchDesktop($h); [void][MinervaDesk]::CloseDesktop($h) }
+    } catch { }
+}
 function Reset-SebService {
     try { $s = Get-Service -Name $SebSvc -ErrorAction Stop } catch { return }   # SEB without its service: nothing to do
     try {
@@ -260,6 +279,7 @@ if ($Run) {
     $stopSeb = {
         Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         for ($i = 0; $i -lt 10 -and (Get-Process -Name $SebNames -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+        Restore-Desktop
         Reset-SebService
     }
 
@@ -293,7 +313,8 @@ if ($Run) {
                     [void](Show-Cover 8 (Format-Ist $until) $state.quitHash)
                     Start-Sleep -Seconds 4
                 } else {
-                    # SEB was closed during study hours
+                    # SEB was closed during study hours (if it crashed, the screen may still be on its desktop)
+                    Restore-Desktop
                     if (Show-Cover 8 (Format-Ist $until) $state.quitHash) { $pausedUntil = $until; $openedByUs = $false }
                     else { & $startSeb; Start-Sleep -Seconds 10 }
                 }
