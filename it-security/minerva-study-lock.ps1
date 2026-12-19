@@ -23,6 +23,33 @@ $Cfg = Join-Path $Dir 'lock.json'
 $TaskName = 'MinervaStudyLock'
 $ExamGuardCfg = Join-Path $env:ProgramData 'MinervaExamGuard\guard.json'
 $SebNames = 'SafeExamBrowser', 'SafeExamBrowser.Client'
+# SEB's Windows service (it locks Ctrl+Alt+Del during a session). When SEB is closed by force at the
+# end of a lock, the service still thinks that session is running and REFUSES the next one
+# ("SEB failed to start a new session"). So this lock restarts the service (which ends the old session
+# cleanly) after closing SEB and before opening it. The setup lets signed-in users start/stop only
+# this one service (nothing else), because the checker runs as the student.
+$SebSvc = 'SafeExamBrowser'
+$SvcAce = '(A;;RPWPLCLORC;;;BU)'
+function Set-SebServiceAccess([bool]$allow) {
+    try {
+        $sd = (& sc.exe sdshow $SebSvc | Out-String).Trim()
+        if (-not $sd -or $sd -notmatch '^D:') { return }
+        $new = $sd.Replace($SvcAce, '')
+        if ($allow) { $i = $new.IndexOf('S:'); if ($i -ge 0) { $new = $new.Substring(0, $i) + $SvcAce + $new.Substring($i) } else { $new += $SvcAce } }
+        if ($new -ne $sd) { & sc.exe sdset $SebSvc $new | Out-Null }
+    } catch { }
+}
+function Reset-SebService {
+    try { $s = Get-Service -Name $SebSvc -ErrorAction Stop } catch { return }   # SEB without its service: nothing to do
+    try {
+        if ($s.Status -ne 'Stopped') { $s.Stop(); $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20)) }
+    } catch { }
+    try {
+        $s.Refresh()
+        if ($s.Status -ne 'Running') { $s.Start(); $s.WaitForStatus('Running', [TimeSpan]::FromSeconds(20)) }
+        Start-Sleep -Seconds 2
+    } catch { }
+}
 
 function Find-Seb {
     $c = @("$env:ProgramFiles\SafeExamBrowser\Application\SafeExamBrowser.exe")
@@ -77,6 +104,7 @@ function Get-OfflineUntil($s, [int64]$nowMs) {
 # ------------------------------------------------------------------ REMOVE
 function Invoke-Remove {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Set-SebServiceAccess $false
     try {
         Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -like '*minerva-study-lock.ps1*-Run*' -and $_.ProcessId -ne $PID } |
@@ -142,6 +170,8 @@ if ($Install) {
     $prin = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
     Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $tLogon, $tEvery -Principal $prin -Settings $set -Force | Out-Null
+    Set-SebServiceAccess $true
+    if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { Reset-SebService }   # clears an old stuck session
     try { Start-ScheduledTask -TaskName $TaskName } catch { }
 
     Write-Host ''
@@ -223,8 +253,15 @@ if ($Run) {
     }
 
     $sebUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
-    $startSeb = { try { Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') } catch { } }
-    $stopSeb = { Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+    # a fresh service session every time: restart the service first (SEB is not running at this point)
+    $startSeb = { Reset-SebService; try { Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') } catch { } }
+    # closing by force leaves the service's session open (Ctrl+Alt+Del stays locked, the next start fails):
+    # restart the service once SEB is gone, so the PC is fully normal again
+    $stopSeb = {
+        Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 10 -and (Get-Process -Name $SebNames -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+        Reset-SebService
+    }
 
     $state = $null; $skew = 0; $nextPoll = [datetime]::MinValue
     $openedByUs = $false        # SEB opened by this lock (only that one is closed at the end)
