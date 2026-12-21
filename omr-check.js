@@ -1087,6 +1087,13 @@
         notprinted: () => ['<span class="oc-pill bg-amber-100 text-amber-800">⚠️ No OMR printed</span>', "left out of this room's OMR print · print one in Seating Plan if needed", 'amber']
     };
 
+    // series the sheet is checked with: what the student bubbled, or what the checker chose by hand
+    function serBadge(sh) {
+        if (sh.seriesMissing) return ` <span class="oc-pill bg-rose-600 text-white">Series ?</span>`;
+        if (!sh.series) return '';
+        const how = sh.seriesSet ? (sh.savedAt && !sh.seriesRead ? '' : ' · by hand') : sh.seriesStatus === 'faint' ? ' · light' : '';
+        return ` <span class="oc-pill ${how ? 'bg-amber-500' : 'bg-indigo-600'} text-white">Series ${esc(sh.series)}${how}</span>`;
+    }
     function renderRoom() {
         const room = curRoom(), R = OC.byRoom[room.id];
         document.getElementById('oc-crumb').innerHTML = room.direct ? '' : `› <b class="text-white">${esc(room.roomName)}</b>`;
@@ -1152,7 +1159,7 @@
                 sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
             } else if (sh) {
                 const sc = sheetScore(sh);
-                sheetCell = `${sh.savedAt ? '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span>' : '<span class="text-emerald-700 font-black">✔ read</span>'}${list.length > 1 ? ' <span class="text-rose-600 font-black">×' + list.length + '</span>' : ''}${(sh.notes || []).length ? `<div class="text-[10px] text-rose-600 font-bold">${esc(sh.notes.join('; '))}</div>` : ''}${sh.matchedByRoll ? '<div class="text-[10px] text-amber-600 font-bold">matched by roll bubbles (QR unreadable)</div>' : ''}`;
+                sheetCell = `${sh.savedAt ? '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span>' : '<span class="text-emerald-700 font-black">✔ read</span>'}${serBadge(sh)}${list.length > 1 ? ' <span class="text-rose-600 font-black">×' + list.length + '</span>' : ''}${(sh.notes || []).length ? `<div class="text-[10px] text-rose-600 font-bold">${esc(sh.notes.join('; '))}</div>` : ''}${sh.matchedByRoll ? '<div class="text-[10px] text-amber-600 font-bold">matched by roll bubbles (QR unreadable)</div>' : ''}`;
                 doubts = sh.doubts.length ? `<span class="oc-pill bg-amber-100 text-amber-800">${sh.doubts.length}</span>` : '<span class="text-slate-300">0</span>';
                 mark = sc ? `<b>${sh.doubts.length ? '≈' : ''}${+sc.obt.toFixed(2)}</b><span class="text-slate-400"> / ${sc.max}</span>` : '<span class="text-slate-300">key?</span>';
                 btn = `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-slate-800 hover:bg-indigo-600 text-white !py-1 !px-2.5">Review</button>`;
