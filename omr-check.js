@@ -565,7 +565,7 @@
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 22 });   // the files the worker loads (raise with omr-sheet.js / omr-reader.js / exam-score.js)
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 23 });   // the files the worker loads (raise with omr-sheet.js / omr-reader.js / exam-score.js)
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
@@ -954,7 +954,9 @@
     function matchSheet(room, sh) {
         if (sh.manual) return;
         sh.notes = []; sh.stuId = ''; sh.other = null;
-        if (sh.oldQr) sh.notes.push("This paper's file was made again after the OMR was printed (answer key edited) — read with the student's current answer key. Check in Review");
+        // old QR (paper made again after printing): fine when the printed sheet matches the corrected key's layout
+        // (only answers changed) — a grey tag; otherwise the questions that differ are listed and must be checked
+        if (sh.oldQr && (sh.layoutMiss || []).length) sh.notes.push(`Old QR: the printed sheet differs from the corrected answer key at Q${sh.layoutMiss.slice(0, 10).join(', Q')}${sh.layoutMiss.length > 10 ? '…' : ''} — read these in Review`);
         if (sh.error && !sh.keyId) return;
         let stu = null;
         if (sh.qr) {
@@ -1134,6 +1136,9 @@
             if (nmWithSheet.length) issues.push(['amber', `${nmWithSheet.length} sheet(s) for students with no attendance marked`, nmWithSheet.map(s => `${s.rollNo} ${s.name}`)]);
             if (unassigned.length) issues.push(['rose', `${unassigned.length} sheet(s) not matched to a student ${room.direct ? 'seated on this date' : 'of this room'}`, unassigned.map(s => `${s.label}: ${s.error || (s.notes || []).join(', ') || 'no match'}`)]);
             if (dup.length) issues.push(['rose', `${dup.length} student(s) with more than one sheet`, dup.map(s => `${s.rollNo} ${s.name}`)]);
+            const oldQ = R.sheets.filter(s => s.oldQr), oldBad = oldQ.filter(s => (s.layoutMiss || []).length);
+            if (oldQ.length) issues.push([oldBad.length ? 'rose' : 'slate', `${oldQ.length} sheet(s) printed before the answer key was corrected (old QR): ${oldQ.length - oldBad.length} match the corrected key${oldBad.length ? `, ${oldBad.length} differ — check them in Review` : ' — nothing to check'}`,
+                oldQ.map(s => `${s.label}: ${(s.layoutMiss || []).length ? 'differs at Q' + s.layoutMiss.slice(0, 10).join(', Q') : 'matches'}`)]);
             if (doubtSheets.length) issues.push(['amber', `${nDoubts} doubtful answer(s) on ${doubtSheets.length} sheet(s) to review`, doubtSheets.map(s => `${s.label}: ${s.doubts.length} doubt(s)`)]);
             const pIn = room.students.filter(s => inScope(s) && attOf(s) === 'P').length;
             const roomNames = [...new Set(room.students.filter(s => inScope(s)).map(s => s._roomName))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
@@ -1168,7 +1173,7 @@
                 sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
             } else if (sh) {
                 const sc = sheetScore(sh);
-                sheetCell = `${sh.savedAt ? '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span>' : '<span class="text-emerald-700 font-black">✔ read</span>'}${serBadge(sh)}${list.length > 1 ? ' <span class="text-rose-600 font-black">×' + list.length + '</span>' : ''}${(sh.notes || []).length ? `<div class="text-[10px] text-rose-600 font-bold">${esc(sh.notes.join('; '))}</div>` : ''}${sh.matchedByRoll ? '<div class="text-[10px] text-amber-600 font-bold">matched by roll bubbles (QR unreadable)</div>' : ''}`;
+                sheetCell = `${sh.savedAt ? '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span>' : '<span class="text-emerald-700 font-black">✔ read</span>'}${serBadge(sh)}${sh.oldQr && !(sh.layoutMiss || []).length ? ' <span class="oc-pill bg-slate-200 text-slate-600" title="This sheet was printed before the answer key was corrected. The printed sheet matches the corrected key question by question, so it is checked with the corrected key.">old QR · checked with the corrected key</span>' : ''}${list.length > 1 ? ' <span class="text-rose-600 font-black">×' + list.length + '</span>' : ''}${(sh.notes || []).length ? `<div class="text-[10px] text-rose-600 font-bold">${esc(sh.notes.join('; '))}</div>` : ''}${sh.matchedByRoll ? '<div class="text-[10px] text-amber-600 font-bold">matched by roll bubbles (QR unreadable)</div>' : ''}`;
                 doubts = sh.doubts.length ? `<span class="oc-pill bg-amber-100 text-amber-800">${sh.doubts.length}</span>` : '<span class="text-slate-300">0</span>';
                 mark = sc ? `<b>${sh.doubts.length ? '≈' : ''}${+sc.obt.toFixed(2)}</b><span class="text-slate-400"> / ${sc.max}</span>` : '<span class="text-slate-300">key?</span>';
                 btn = `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-slate-800 hover:bg-indigo-600 text-white !py-1 !px-2.5">Review</button>`;
@@ -1332,7 +1337,7 @@
         const sheetByStu = {}; R.sheets.forEach(x => { if (x.stuId && !sheetByStu[x.stuId]) sheetByStu[x.stuId] = x; });
         const navOpts = (sh.stuId ? '' : `<option value="" selected>— this sheet (not matched) —</option>`) + room.students.map(st => `<option value="${esc(st.id)}" ${st.id === sh.stuId ? 'selected' : ''}>${esc(st.rollNo)} · ${esc(st.name)} · ${esc(classLabel(st))}${sheetByStu[st.id] ? '' : '  — no sheet'}</option>`).join('');
         const doubtRows = sh.doubts.map(d => {
-            const why = { multi: 'more than one mark', faint: 'very light mark', gap: 'digits with a gap', blank: 'blank', written: '🔴 WRITTEN IN THE BOXES, NOT BUBBLED — read the boxes and type it', design: '🔴 sheet printed for another series — this question is of another kind: read what the student marked' }[d.reason] || d.reason;
+            const why = { multi: 'more than one mark', faint: 'very light mark', gap: 'digits with a gap', blank: 'blank', written: '🔴 WRITTEN IN THE BOXES, NOT BUBBLED — read the boxes and type it', oldqr: '🔴 printed sheet differs from the corrected answer key here — read the sheet and type the answer', design: '🔴 sheet printed for another series — this question is of another kind: read what the student marked' }[d.reason] || d.reason;
             // a question of a pattern key (one or more correct / decimal / matrix): typed, e.g. ACD · -1.25 · A:PQ,B:R
             const pt = ((key && key.omr && key.omr.types) || {})[d.q];
             const input = pt ? `<input id="ocd-${d.q}" data-pt="${esc(pt.t)}" value="${esc(d.suggestion)}" class="w-28 border rounded px-2 py-1 text-xs font-mono" placeholder="${{ MULTI: 'e.g. ACD', MATRIX: 'e.g. A:PQ,B:R', DEC: 'e.g. -1.25', INT: 'e.g. 25' }[pt.t] || 'blank'}"> <span class="text-[10px] text-slate-400">empty = blank</span>`
@@ -1439,7 +1444,11 @@
         if (!res || !res.layout) { if (!oldQr) alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
         if (oldQr) {
             Object.assign(sh, { error: '', keyId: res.keyId, seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
-                printedAs: res.printedAs || '', designDiff: res.designDiff || {}, oldQr: true, warnings: (res.warnings || []).slice() });
+                printedAs: res.printedAs || '', designDiff: res.designDiff || {}, oldQr: true, layoutMiss: (res.layoutMiss || []).slice(), warnings: (res.warnings || []).slice() });
+            // questions printed differently from the corrected key's layout: each one is a doubt the checker reads by eye
+            const ko = (res.key && res.key.omr) || {}, tK = ko.types || {}, numK = new Set((ko.numericQuestions || []).map(Number));
+            const kindOf = (q) => tK[q] ? (tK[q].t === 'INT' || tK[q].t === 'DEC' ? 'NUM' : tK[q].t === 'MATRIX' ? 'MATRIX' : 'MCQ') : numK.has(q) ? 'NUM' : 'MCQ';
+            sh.layoutMiss.forEach(q => { sh.doubts = sh.doubts.filter(d => d.q !== q); sh.doubts.push({ q, type: kindOf(q), reason: 'oldqr', suggestion: '' }); delete sh.answers[q]; });
             applyAutoWrong(sh);
             return true;
         }

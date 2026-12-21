@@ -281,6 +281,13 @@
         }
         return n ? sum / n : 0;
     }
+    // questions whose bubbles are NOT printed on the sheet where this layout puts them (share of each bubble's
+    // circle outline that is inked, as designScore; a printed question scores ~0.8+, an empty spot ~0)
+    function layoutMiss(G, map, pxmm, lay) {
+        const miss = [];
+        (lay.items || []).forEach(it => { const s = designScore(G, map, pxmm, { items: [it] }); if (s < 0.45) miss.push(it.q); });
+        return miss;
+    }
     // the reader's layout of a saved OMR spec (same as readOnce makes it)
     function layoutOfSpec(spec, rollDigits, version) {
         return global.MinervaOMR.layout({ questions: questionsOfSpec(spec), numericDigits: spec.numericDigits, rollDigits, mcqLabels: spec.mcqLabels, version: version || 3 });
@@ -541,6 +548,9 @@
         // decides the answer key (OMR Checking); the layout the sheet is PRINTED with decides where the answers are.
         // They differ on sheets printed for the wrong series (Dec 2026: Series A sheets given to Series B/C students),
         // so the printed design is found from where the printed circles really are, never from the series box.
+        // read with another key than the QR's own (qrKey: the QR's key is gone — paper made again after printing):
+        // every question's bubbles must be printed where this key's layout expects them; questions that are not are listed
+        if (guess && guess.qrKey && res.layout && !res.error) res.layoutMiss = layoutMiss(G, map, pxmm, res.layout);
         const specs = !force && res.key && res.key.omr && res.key.omr.seriesSpecs;
         // the same layout? (a key's own omr also carries the list of every series' layout: left out of the comparison)
         const lay1 = (o) => { const c = { ...(o || {}) }; delete c.seriesSpecs; return JSON.stringify(c); };
@@ -650,7 +660,7 @@
         return { error: res.error || '', warnings: res.warnings || [], doubts: res.doubts || [], answers: res.answers || {}, roll: res.roll || '',
             rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', qr: res.qr || null, keyId: res.keyId || '',
             series: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '',
-            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout, ...(res.printedAs ? { printedAs: res.printedAs, designDiff: res.designDiff || {} } : {}) };
+            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout, ...(res.printedAs ? { printedAs: res.printedAs, designDiff: res.designDiff || {} } : {}), ...(res.layoutMiss ? { layoutMiss: res.layoutMiss } : {}) };
     }
     // a page picture (ImageBitmap) -> canvas the reader can use
     function bitmapCanvas(bmp) {
