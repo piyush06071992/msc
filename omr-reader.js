@@ -273,7 +273,8 @@
     }
     // How well a layout fits the PRINTED circles of a sheet: the share of circle outlines that are inked where the
     // layout puts its bubbles (a wrong layout puts many of them on white paper or on text).
-    function designScore(G, map, pxmm, lay) {
+    function designScore(G, map, pxmm, lay, off) {
+        const ox = (off && off.dx) || 0, oy = (off && off.dy) || 0;
         const { grey, W, H } = G;
         const all = []; (lay.items || []).forEach(it => it.bubbles.forEach(b => all.push(b)));
         if (!all.length) return 0;
@@ -281,7 +282,7 @@
         let sum = 0, n = 0;
         const px = (x, y) => { const ix = Math.round(x), iy = Math.round(y); return ix >= 0 && iy >= 0 && ix < W && iy < H ? grey[iy * W + ix] : 255; };
         for (let i = 0; i < all.length; i += stepN) {
-            const b = all[i], [cx, cy] = map(b.cx, b.cy), r = b.r * pxmm;
+            const b = all[i], [cx, cy] = map(b.cx + ox, b.cy + oy), r = b.r * pxmm;
             const out = [], ring = [];
             for (let a = 0; a < 24; a++) {
                 const c = Math.cos(a * Math.PI / 12), s = Math.sin(a * Math.PI / 12);
@@ -296,10 +297,21 @@
     }
     // questions whose bubbles are NOT printed on the sheet where this layout puts them (share of each bubble's
     // circle outline that is inked, as designScore; a printed question scores ~0.8+, an empty spot ~0)
-    function layoutMiss(G, map, pxmm, lay) {
-        const miss = [];
-        (lay.items || []).forEach(it => { const s = designScore(G, map, pxmm, { items: [it] }); if (s < 0.45) miss.push(it.q); });
-        return miss;
+    // The scan can be a little off in one part of the page (a corner marker cut off and worked out, a crooked
+    // page): each column of questions is first lined up with its printed circles (one offset for the whole column,
+    // up to ±1 mm, so a single question of another kind cannot pull it), then every question is scored there.
+    function layoutMiss(G, map, pxmm, lay, scores) {
+        const miss = [], cols = {};
+        (lay.items || []).forEach(it => { const k = Math.round(it.x); (cols[k] = cols[k] || []).push(it); });
+        Object.values(cols).forEach(items => {
+            let best = { s: -1, dx: 0, dy: 0 };
+            for (let dy = -1; dy <= 1.001; dy += 0.25) for (let dx = -1; dx <= 1.001; dx += 0.25) {
+                const s = designScore(G, map, pxmm, { items }, { dx, dy });
+                if (s > best.s + 1e-9 || (Math.abs(s - best.s) < 1e-9 && Math.abs(dx) + Math.abs(dy) < Math.abs(best.dx) + Math.abs(best.dy))) best = { s, dx, dy };
+            }
+            items.forEach(it => { const s = designScore(G, map, pxmm, { items: [it] }, best); if (scores) scores[it.q] = +s.toFixed(2); if (s < 0.45) miss.push(it.q); });
+        });
+        return miss.sort((a, b) => a - b);
     }
     // the reader's layout of a saved OMR spec (same as readOnce makes it)
     function layoutOfSpec(spec, rollDigits, version) {
@@ -563,7 +575,7 @@
         // so the printed design is found from where the printed circles really are, never from the series box.
         // read with another key than the QR's own (qrKey: the QR's key is gone — paper made again after printing):
         // every question's bubbles must be printed where this key's layout expects them; questions that are not are listed
-        if (guess && guess.qrKey && res.layout && !res.error) res.layoutMiss = layoutMiss(G, map, pxmm, res.layout);
+        if (guess && guess.qrKey && res.layout && !res.error) res.layoutMiss = layoutMiss(G, map, pxmm, res.layout, (res.layoutScores = {}));
         const specs = !force && res.key && res.key.omr && res.key.omr.seriesSpecs;
         // the same layout? (a key's own omr also carries the list of every series' layout: left out of the comparison)
         const lay1 = (o) => { const c = { ...(o || {}) }; delete c.seriesSpecs; return JSON.stringify(c); };
