@@ -527,7 +527,38 @@ async function buildGroup(admin, date, groupKey) {
         return status({ ...base, status: "waiting", missing, clash, reason: clash.length ? "Question numbers clash: " + clash.join("; ") : "Parts missing" });
     }
     const prev = await buildRef.get();
-    if (prev.exists && prev.data().sig === sig && prev.data().status === "ready") return null;   // nothing changed
+    // answer-key edits of the series uploads (their files are in the sig, their key edits are not)
+    const serKeySig = Object.keys(serParts).sort().map((L) => `${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}@${serParts[L][k].keyEditedAt || 0}`).join(",")).join("|");
+    const P = prev.exists ? prev.data() : null;
+    if (P && P.sig === sig && P.status === "ready" && (P.serKeySig === undefined || P.serKeySig === serKeySig)) return null;   // nothing changed
+    // ONLY AN ANSWER KEY WAS EDITED (Dec 2026): the papers stay exactly as they are — same files, same ids, so OMR
+    // sheets and answer-key chits already printed keep pointing at them. Only the keys are written again, in place.
+    // (Making new files gave the paper a new id and deleted the old key: printed OMR sheets found no answer key.)
+    const noK = (x) => String(x || "").replace(/@k\d+/g, "");
+    if (P && P.status === "ready" && P.printPath && noK(P.sig) === noK(sig)) {
+        const stamp = Date.now(), total = Math.max(...rows.map((r) => r.end));
+        const fileKeyId = (path) => Buffer.from(encodeURIComponent((path || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
+        const writeKey = async (L, k, printPath) => {
+            const id = L === "A" ? pgId : `${pgId}__S${L}`, ref = fs.collection("exam_answer_keys").doc(id), old = await ref.get();
+            const mk = keepAdmin(k, styled(old.exists ? old.data() : null, k.style));
+            const omr = omrOfKey(k, total);
+            await ref.set({ groupKey, combinedCode: pg.combinedCode, date, ...(L === "A" ? {} : { series: L, paperGroupId: pgId }), structure: k.structure, omr, answers: mk.answers, answerOverrides: mk.answerOverrides, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: id, updatedAt: stamp, updatedBy: "Parts (answer key edited)" });
+            for (const b of branches) {
+                await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(printPath)).set({ groupKey: fileKeyId(printPath), date, answers: mk.answers, structure: k.structure, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, ...(L === "A" ? {} : { series: L }),
+                    omr, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (answer key edited)" });
+            }
+            return mk.kept ? `saved · ${mk.kept}` : "saved";
+        };
+        const keyState = await writeKey("A", joinedKey(rows, rows.map((r) => ({ info: parts[r.subject] })), pattern), P.printPath);
+        const series = [];
+        for (const o of (P.series || [])) {
+            const sp = serParts[o.series] || {};
+            const st = o.printPath ? await writeKey(o.series, joinedKey(rows, rows.map((r) => ({ info: sp[r.subject] || parts[r.subject] })), pattern), o.printPath) : o.keyState;
+            series.push({ ...o, keyState: st });
+        }
+        await buildRef.set({ sig, serKeySig, keyState, series, keyUpdatedAt: stamp, updatedAt: stamp }, { merge: true });
+        return null;
+    }
 
     const ordered = rows.map((r) => parts[r.subject]);
     const loaded = [];
@@ -638,7 +669,7 @@ async function buildGroup(admin, date, groupKey) {
     }
     if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath, ...(prev.data().order || []).map((o) => o.partPath)]) if (p) await bucket.file(p).delete().catch(() => {});
     base.order = base.order.map((o, i) => (partSaved[i] ? { ...o, partUrl: partSaved[i].url, partPath: partSaved[i].path } : o));
-    return status({ ...base, status: "ready", sig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp,
+    return status({ ...base, status: "ready", sig, serKeySig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp,
         series: seriesOut, seriesWarnings });
 }
 

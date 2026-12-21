@@ -438,7 +438,8 @@
         res.qr = parseQR(qrText);
         if (qrText && !res.qr) res.warnings.push('QR is not from a Minerva OMR sheet');
         let attempts = [];
-        if (res.qr) attempts = [{ keyId: res.qr.keyId, rollDigits: res.qr.rollDigits, version: res.qr.version }];
+        // qrKey: the QR's own key is gone (the paper was made again after the sheet was printed) — the student's current key
+        if (res.qr) attempts = [{ keyId: (guess && guess.qrKey) || res.qr.keyId, rollDigits: res.qr.rollDigits, version: res.qr.version }];
         else {
             res.warnings.push('QR could not be read');
             if (!markersOk) { res.error = 'Not our OMR sheet (no QR and the corner marks do not match our sheet) — check the page'; res.notOurSheet = true; return res; }

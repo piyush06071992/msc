@@ -565,7 +565,7 @@
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 21 });   // the files the worker loads (raise with omr-sheet.js / omr-reader.js / exam-score.js)
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 22 });   // the files the worker loads (raise with omr-sheet.js / omr-reader.js / exam-score.js)
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
@@ -754,7 +754,7 @@
             rolls: roomRolls(room, cands),
             onSheet: async (meta, res, img) => {
                 done++; say(`Reading sheet ${done} of ${expected} · ${meta.label}`, Math.round(done / expected * 100));
-                addSheet(R, meta, res, img);
+                await rescueOldQr(room, addSheet(R, meta, res, img));
             },
             onFail: (meta, why) => { done++; R.failed.push({ file: meta.file, page: meta.page, label: meta.label, why }); }
         });
@@ -846,6 +846,7 @@
                         R.sheets = R.sheets.filter(x => !(x.fid === fid && x.page === meta.page));     // same page read again: replace, never duplicate
                         const sh = addSheet(R, meta, res, imgUrl);
                         sh.fid = fid;
+                        await rescueOldQr(room, sh);
                         matchSheet(room, sh);
                         await resolveOne(room, sh);
                         await applySeries(sh);
@@ -942,10 +943,18 @@
         return sh;
     }
 
+    // QR read, but its answer key no longer exists (the paper was made again after the OMR sheets were printed):
+    // the QR's roll / student id finds the student in this room and the sheet is read with that student's current key
+    async function rescueOldQr(room, sh) {
+        if (!sh || sh.keyId || !sh.qr || !sh.file || !/^Answer key .* not found/.test(sh.error || '')) return;
+        const st = room.students.find(s => (sh.qr.studentId && s.id === sh.qr.studentId) || (digits(sh.qr.roll) && digits(s.rollNo) === digits(sh.qr.roll)));
+        if (st) { try { await rereadFor(sh, st, true); } catch (e) { } }
+    }
     // sheet -> student of this room (QR first, then the bubbled roll number)
     function matchSheet(room, sh) {
         if (sh.manual) return;
         sh.notes = []; sh.stuId = ''; sh.other = null;
+        if (sh.oldQr) sh.notes.push("This paper's file was made again after the OMR was printed (answer key edited) — read with the student's current answer key. Check in Review");
         if (sh.error && !sh.keyId) return;
         let stu = null;
         if (sh.qr) {
@@ -1410,19 +1419,30 @@
     };
     // a sheet nobody could read (no QR, roll not matched) given to a student by hand: read it again with
     // that student's paper (their roll length, their answer key) so the answers can be checked and marked
-    async function rereadFor(sh, st) {
+    // oldQr: the sheet's QR names a key that no longer exists (paper made again after the OMR was printed); the QR's roll
+    // found the student, so the sheet is read with that student's current answer key — no messages, a note for Review
+    async function rereadFor(sh, st, oldQr) {
         await ensureLibs();
         const keys = [];
         await loadPaperKeys();
         for (const k of dateKeyIds()) { const key = await getKey(k); if (key && await groupFor(key, st)) keys.push(k); }
-        if (!keys.length) { alert(`No answer key of this date is for ${st.name}'s paper (${classLabel(st)}). Save the answer key first, or check the sheet by hand.`); return false; }
+        if (!keys.length) { if (!oldQr) alert(`No answer key of this date is for ${st.name}'s paper (${classLabel(st)}). Save the answer key first, or check the sheet by hand.`); return false; }
         let res = null;
         await MinervaOMRReader.fileToImages(sh.file, async (img) => {
-            res = await MinervaOMRReader.readSheet(img.canvas, getKey, { candidates: candTry(keys, [digits(st.rollNo).length || 10]), anyRoll: true });
+            for (const k of (oldQr || sh.qr ? keys : [null])) {
+                res = await MinervaOMRReader.readSheet(img.canvas, getKey, oldQr || sh.qr ? { qrKey: k } : { candidates: candTry(keys, [digits(st.rollNo).length || 10]), anyRoll: true });
+                if (res && res.layout) break;
+            }
             if (res && res.layout) sh.img = MinervaOMRReader.annotate(res, 1000) || sh.img;
             img.canvas.width = img.canvas.height = 0;
         }, [sh.page || 1]);
-        if (!res || !res.layout) { alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
+        if (!res || !res.layout) { if (!oldQr) alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
+        if (oldQr) {
+            Object.assign(sh, { error: '', keyId: res.keyId, seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
+                printedAs: res.printedAs || '', designDiff: res.designDiff || {}, oldQr: true, warnings: (res.warnings || []).slice() });
+            applyAutoWrong(sh);
+            return true;
+        }
         Object.assign(sh, { error: '', keyId: res.keyId, seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
             printedAs: res.printedAs || '', designDiff: res.designDiff || {}, matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
         applyAutoWrong(sh);
