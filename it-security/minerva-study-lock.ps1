@@ -12,8 +12,12 @@
 #                       2 minutes before a lock: a notice to save work
 #                       SEB closed during a lock: a red screen; it reopens SEB, unless the quit
 #                       password is typed (then this PC stays open until the end of this lock)
-#                       no internet: nothing new opens; a lock still ends on time (last timings seen)
-#                       an exam lock (Minerva exam guard) on this PC: this lock does nothing
+#                       a Safe Exam Browser started with OTHER settings (e.g. made in the SEB Configuration
+#                       Tool): closed in study hours, and the branch's own settings open instead
+#                       no internet in study hours: the PC stays blocked (last timings seen) until the quit password
+#                       time: the website's clock + Windows' running counter (the PC's date / time is not used)
+#                       an exam lock (Minerva exam guard) running its exam on this PC: this lock does nothing
+#   Nothing is logged; the only file written is the last timings seen (this user's own folder).
 #   -Remove   (admin)   undo: task + files
 # =====================================================================================
 param([switch]$Install, [switch]$Run, [switch]$Remove, [string]$PresetCmd)
@@ -114,12 +118,31 @@ function Get-State($c, [string]$extra = '') {
     return $null
 }
 $Epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-function Get-NowMs { return [int64](([DateTime]::UtcNow - $Epoch).TotalMilliseconds) }
+function Get-NowMs { return [int64](([DateTime]::UtcNow - $Epoch).TotalMilliseconds) }   # the PC clock (only before the first answer)
+# Windows' "milliseconds since start" counter: changing the PC's date / time does not move it. It is 32-bit and wraps
+# every 49.7 days; only differences of minutes are used, so the wrap is simply added back.
+function Get-Tick { return [int64][Environment]::TickCount }
+function Get-TickSince([int64]$t0) { $d = (Get-Tick) - $t0; if ($d -lt 0) { $d += 4294967296 }; return $d }
+# the Minerva exam guard's end time (ms), or 0. Trusted only when the guard's setup wrote it: only Administrators /
+# SYSTEM may change the file (a file a student makes, or changes, does not count).
+function Get-ExamGuardEnd {
+    try {
+        if (-not (Test-Path $ExamGuardCfg)) { return 0 }
+        $writeBits = 0x2 -bor 0x4 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000   # write / append / permissions / owner / generic all / generic write
+        foreach ($r in (Get-Acl $ExamGuardCfg).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($r.AccessControlType -ne 'Allow') { continue }
+            if ((([int64]$r.FileSystemRights) -band $writeBits) -eq 0) { continue }
+            if (@('S-1-5-32-544', 'S-1-5-18') -notcontains $r.IdentityReference.Value) { return 0 }
+        }
+        $g = Get-Content $ExamGuardCfg -Raw | ConvertFrom-Json
+        return [DateTimeOffset]::Parse([string]$g.end, [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeMilliseconds()
+    } catch { return 0 }
+}
 function Format-Ist([int64]$ms) { return $Epoch.AddMilliseconds($ms).AddHours(5.5).ToString('HH:mm') }
 # the lock periods of today (India time) from the last timings seen: used only when the website cannot be reached
 function Get-OfflineUntil($s, [int64]$nowMs) {
     if (-not $s -or -not $s.enabled) { return 0 }
-    $ist = [DateTime]::UtcNow.AddHours(5.5)
+    $ist = $Epoch.AddMilliseconds($nowMs).AddHours(5.5)     # the trusted time, not the PC clock
     $date = $ist.ToString('yyyy-MM-dd'); $wd = [int]$ist.DayOfWeek
     if (@($s.skip) -contains $date) { return 0 }
     $day0 = [int64](($ist.Date - $Epoch).TotalMilliseconds) - [int64](5.5 * 3600000)
@@ -293,7 +316,27 @@ if ($Run) {
 
     $sebUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
     # a fresh service session every time: restart the service first (SEB is not running at this point)
-    $startSeb = { Reset-SebService; try { Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') } catch { } }
+    $startSeb = { Reset-SebService; try { $p = Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') -PassThru; $script:sebSeen[$p.Id] = $true } catch { } }
+    # is the running Safe Exam Browser ours (this branch's settings link, nothing else)? One started with other
+    # settings (a .seb made in the SEB Configuration Tool, another link) is not. Checked once per SEB start.
+    $sebSeen = @{}
+    function Test-OurSeb {
+        $list = @(Get-Process -Name 'SafeExamBrowser' -ErrorAction SilentlyContinue)
+        if (-not $list.Count) { $script:sebSeen.Clear(); return $true }
+        foreach ($p in $list) {
+            if (-not $script:sebSeen.ContainsKey($p.Id)) {
+                $ok = $false
+                try {
+                    $cl = [string](Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.Id) -ErrorAction Stop).CommandLine
+                    $i = $cl.IndexOf($sebUrl)
+                    if ($i -ge 0) { $ok = -not ($cl.Remove($i, $sebUrl.Length) -match '(?i)\.seb\b|sebs?://|https?://|file:|\.xml\b') }
+                } catch { }
+                $script:sebSeen[$p.Id] = $ok
+            }
+            if (-not $script:sebSeen[$p.Id]) { return $false }
+        }
+        return $true
+    }
     # closing by force leaves the service's session open (Ctrl+Alt+Del stays locked, the next start fails):
     # restart the service once SEB is gone, so the PC is fully normal again
     $stopSeb = {
@@ -304,23 +347,38 @@ if ($Run) {
         Start-ExplorerIfMissing
     }
 
-    $state = $null; $skew = 0; $nextPoll = [datetime]::MinValue
+    # the last timings seen, kept for a start without internet (this user's own folder; the only file written)
+    $cacheFile = Join-Path $env:LOCALAPPDATA 'MinervaStudyLock\state.json'
+    $state = $null; $cached = ''
+    try { if (Test-Path $cacheFile) { $state = Get-Content $cacheFile -Raw | ConvertFrom-Json; if (-not $state.ok) { $state = $null } } } catch { $state = $null }
+    # time = the website's time at its last answer + Windows' running counter since then (the PC's date / time is
+    # not used). Only before the first answer since sign-in (no internet at all) is the PC clock used.
+    $baseMs = 0; $baseTick = 0
+    $online = $false; $fails = 0; $pollTick = $null; $examEnd = 0
     $openedByUs = $false        # SEB opened by this lock (only that one is closed at the end)
     $pausedUntil = 0            # quit password typed: this PC stays open until then (this lock only)
     $noticeFor = 0              # the lock start already announced
     $first = $true
     while (Test-Path $Cfg) {
-        if ((Get-Date) -ge $nextPoll) {
+        if ($null -eq $pollTick -or (Get-TickSince $pollTick) -ge 60000) {
+            $pollTick = Get-Tick
             $sebExe = Find-Seb
             $extra = ''
             # SEB missing (deleted / uninstalled): tell the website (at most every 30 minutes) -> admin page
             if (-not $sebExe -and (Get-Date) -ge $alertAt) { $extra = '&alert=noseb&pc=' + [uri]::EscapeDataString($env:COMPUTERNAME); $alertAt = (Get-Date).AddMinutes(30) }
             $r = Get-State $c $extra
-            if ($r) { $state = $r; $skew = [int64]$r.serverTime - (Get-NowMs); $online = $true } else { $online = $false }
-            $nextPoll = (Get-Date).AddSeconds(60)
+            if ($r) {
+                $state = $r; $baseMs = [int64]$r.serverTime; $baseTick = Get-Tick; $online = $true; $fails = 0
+                $js = [pscustomobject]@{ ok = $true; enabled = $r.enabled; windows = @($r.windows); extra = @($r.extra); skip = @($r.skip); quitHash = $r.quitHash } | ConvertTo-Json -Depth 6 -Compress
+                if ($js -ne $cached) {
+                    try { New-Item -ItemType Directory -Force -Path (Split-Path $cacheFile) | Out-Null; [IO.File]::WriteAllText($cacheFile, $js); $cached = $js } catch { }
+                }
+            } else { $online = $false; $fails++ }
+            $examEnd = Get-ExamGuardEnd
         }
-        $now = (Get-NowMs) + $skew
-        $examOn = Test-Path $ExamGuardCfg                 # the exam lock is in charge of SEB now
+        $now = $(if ($baseMs) { $baseMs + (Get-TickSince $baseTick) } else { Get-NowMs })
+        # the exam lock is in charge of SEB only while its exam runs (a left-over file does not stop this lock)
+        $examOn = ($examEnd -gt $now) -and ($examEnd -lt $now + 12 * 3600000)
         $until = 0
         if ($state) {
             if ($online) { if ($state.active -and $now -lt [int64]$state.until) { $until = [int64]$state.until } }
@@ -330,12 +388,21 @@ if ($Run) {
         $seb = Get-Process -Name $SebNames -ErrorAction SilentlyContinue
 
         if ($lockOn) {
-            if (-not $seb -and -not $sebExe -and $online) {
+            if ($seb -and -not (Test-OurSeb)) {
+                # Safe Exam Browser with OTHER settings (e.g. websites changed in the SEB Configuration Tool): close it;
+                # the branch's own settings open next
+                & $stopSeb; $openedByUs = $false; $seb = $null
+            } elseif ($seb) { $openedByUs = $true }      # ours (also after this checker restarted): closed at the end
+            if (-not $seb -and -not $sebExe) {
                 # Safe Exam Browser is missing on this PC: block the screen until the quit password (staff)
                 if (Show-Cover 60 (Format-Ist $until) $state.quitHash "SAFE EXAM BROWSER IS MISSING ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until }
             } elseif (-not $seb) {
                 if (-not $online) {
-                    # no internet: SEB cannot load its settings; nothing to protect against either
+                    # no internet (or the website blocked on this PC) for 2 checks: SEB cannot load its settings, so
+                    # the screen stays blocked until the end of study hours, or the quit password (staff)
+                    if ($fails -ge 2) {
+                        if (Show-Cover 60 (Format-Ist $until) $state.quitHash "NO INTERNET ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until; $openedByUs = $false }
+                    } else { Start-Sleep -Seconds 5 }
                 } elseif (-not $openedByUs) {
                     & $startSeb; $openedByUs = $true
                     [void](Show-Cover 8 (Format-Ist $until) $state.quitHash)
@@ -348,6 +415,8 @@ if ($Run) {
                 }
             } else { Start-Sleep -Seconds 3 }
         } else {
+            # our settings still open after study hours (e.g. this checker restarted meanwhile): closed like ours
+            if ($seb -and -not $openedByUs -and -not $examOn -and $now -ge $pausedUntil -and (Test-OurSeb)) { $openedByUs = $true }
             if ($seb -and $openedByUs -and -not $examOn -and $now -ge $pausedUntil) { & $stopSeb; Start-Sleep -Seconds 2 }
             if ($seb -and $openedByUs -and $now -lt $pausedUntil) { }        # staff opened the PC: leave SEB as it is
             if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { $openedByUs = $false }

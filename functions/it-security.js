@@ -6,7 +6,9 @@
 //                                extra [{date, start, end}], skip [date], manual {mode:'on'|'off', until},
 //                                sites [host], includePortal, startUrl, baseSeb (XML, optional),
 //                                pcKey, version (raises when the .seb changes), delegates {staffId: {...}}, log
-//   it_security_secret/{BRANCH}  quitPassword (plain: the admin must be able to see it)
+//   it_security_secret/{BRANCH}  quitPassword, adminPassword (plain: the admin must be able to see them)
+//                                adminPassword = SEB's settings password: our .seb cannot be opened / changed in the
+//                                SEB Configuration Tool without it
 //
 // POST (header Authorization: Bearer <Firebase ID token>), JSON { action, branch, ... }:
 //   mine                      -> { role: 'admin' | 'staff', branches: [{branch, rights}] (staff) }
@@ -190,7 +192,7 @@ const procXml = (entry, active) => {
 };
 const prohibitedXml = () => "<array>\n" + SEB_REMOTE_TOOLS.map(e => procXml(e, false)).join("") + SEB_CLOSE_APPS.map(e => procXml(e, true)).join("") + "    </array>";
 
-function buildSeb(cfg, quitPassword) {
+function buildSeb(cfg, quitPassword, adminPassword) {
     let xml = cfg.baseSeb && /<plist[\s>]/.test(cfg.baseSeb) && cfg.baseSeb.includes("</dict>") ? cfg.baseSeb : TEMPLATE;
     xml = setKey(xml, "startURL", `<string>${xmlEsc(startUrlOf(cfg))}</string>`);
     xml = setKey(xml, "URLFilterEnable", "<true/>");
@@ -198,6 +200,8 @@ function buildSeb(cfg, quitPassword) {
     xml = setKey(xml, "URLFilterRules", rulesXml(allowList(cfg)));
     xml = setKey(xml, "allowQuit", "<true/>");
     if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
+    // settings password: needed to open / change these settings in the SEB Configuration Tool (starting SEB never asks it)
+    if (adminPassword) xml = setKey(xml, "hashedAdminPassword", `<string>${sha(adminPassword)}</string>`);
     // the PC agent closes SEB when study time ends: no red "last session was not terminated properly" screen
     xml = setKey(xml, "enableSessionVerification", "<false/>");
     // use the SEB Windows service so Ctrl+Alt+Del offers no Task Manager / lock / switch user / sign out
@@ -309,7 +313,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
 
         if (action === "load") {
             const out = { config: publicCfg(cfg, acc), rights: acc.rights, isAdmin: acc.admin, state: liveState(cfg, now()), serverTime: now() };
-            if (acc.rights.password) { const s = await secRef(branch).get(); out.quitPassword = s.exists ? (s.data().quitPassword || "") : ""; }
+            if (acc.rights.password) { const s = await secRef(branch).get(); out.quitPassword = s.exists ? (s.data().quitPassword || "") : ""; out.adminPassword = s.exists ? (s.data().adminPassword || "") : ""; }
             return ok(out);
         }
 
@@ -346,8 +350,15 @@ function createItSecurity({ admin, now = () => Date.now() }) {
                 if (!acc.rights.password) return fail("You may not change the quit password.", 403);
                 const pw = String(body.quitPassword || "");
                 if (pw.length < 4 || pw.length > 64) return fail("The quit password needs 4 to 64 characters.");
-                await secRef(branch).set({ quitPassword: pw, updatedAt: now(), updatedBy: by(me) });
+                await secRef(branch).set({ quitPassword: pw, updatedAt: now(), updatedBy: by(me) }, { merge: true });
                 sebChanged = true; notes.push("quit password");
+            }
+            if (want("adminPassword")) {
+                if (!acc.rights.password) return fail("You may not change the settings password.", 403);
+                const pw = String(body.adminPassword || "");
+                if (pw && (pw.length < 6 || pw.length > 64)) return fail("The settings password needs 6 to 64 characters.");
+                await secRef(branch).set({ adminPassword: pw || admin.firestore.FieldValue.delete(), updatedAt: now(), updatedBy: by(me) }, { merge: true });
+                sebChanged = true; notes.push(pw ? "settings password" : "settings password removed");
             }
             if (body.newKey === true) {
                 if (!acc.admin) return fail("Only the admin can make a new PC key.", 403);
@@ -425,7 +436,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             const s = await secRef(branch).get();
             const pw = s.exists ? s.data().quitPassword : "";
             if (!pw) return { status: 409, json: { ok: false, message: "Set the quit password first." } };
-            return { status: 200, seb: buildSeb(cfg, pw), version: cfg.version || 0 };
+            return { status: 200, seb: buildSeb(cfg, pw, s.data().adminPassword || ""), version: cfg.version || 0 };
         }
         const st = liveState(cfg, now());
         const sec = await secRef(branch).get();
