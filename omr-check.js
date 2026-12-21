@@ -153,7 +153,7 @@
         const body = document.getElementById('oc-body');
         body.innerHTML = `<div class="text-center py-16 text-slate-400 font-bold text-xs uppercase tracking-widest">Loading rooms, attendance and checkers…</div>`;
         try {
-            if (OC.date !== date) { OC.byRoom = {}; }
+            if (OC.date !== date) { OC.byRoom = {}; OC._dateKeysLoaded = false; }
             OC.date = date; OC.roomId = null;
             OC._structs = await structs();
             const [snap, asg] = await Promise.all([
@@ -409,6 +409,9 @@
                 try { (await getCollection('answer_keys').where('date', '==', OC.date).get()).forEach(d => { OC.keys[d.id] = d.data(); }); } catch (e) { }
                 full = find();
             }
+            // a key saved without this date (or with another one): the seating print reads it by the paper's id,
+            // so look it up the same way here — by the ids of this date's uploaded papers
+            if (!full && OC.date) { await loadPaperKeys(); full = find(); }
             if (!full) return null;
             return withMaster(full);
         }
@@ -416,6 +419,20 @@
             try { const d = await getCollection('answer_keys').doc(id).get(); OC.keys[id] = d.exists ? d.data() : null; } catch (e) { OC.keys[id] = null; }
         }
         return withMaster(id);
+    }
+    // answer keys of this date's uploaded papers, read by id (the id the seating page prints in the QR)
+    async function loadPaperKeys() {
+        if (OC._paperKeysDate === OC.date) return;
+        OC._paperKeysDate = OC.date; OC.paperKeyIds = new Set();
+        try {
+            const qp = await getCollection('question_papers').where('date', '==', OC.date).get();
+            const ids = [...new Set(qp.docs.map(d => d.data()).filter(x => x.storagePath || x.url)
+                .map(x => btoa(encodeURIComponent((x.storagePath || 'NO_QP') + '|||' + (x.omrStoragePath || 'NO_OMR'))).replace(/=/g, '')))];
+            await Promise.all(ids.map(async (id) => {
+                if (OC.keys[id] === undefined) { try { const d = await getCollection('answer_keys').doc(id).get(); OC.keys[id] = d.exists ? d.data() : null; } catch (e) { OC.keys[id] = null; } }
+                if (OC.keys[id]) OC.paperKeyIds.add(id);
+            }));
+        } catch (e) { }
     }
     // one key per paper group: the paper group's saved key (exam_answer_keys) is laid over the upload's copy
     async function withMaster(id) {
@@ -509,7 +526,7 @@
     };
 
     // answer keys of this date's papers (used only for sheets whose QR can't be read)
-    function dateKeyIds() { return Object.keys(OC.keys).filter(k => !k.includes('#') && OC.keys[k] && OC.keys[k].date === OC.date && OC.keys[k].omr && OC.keys[k].omr.version >= 2); }
+    function dateKeyIds() { return Object.keys(OC.keys).filter(k => !k.includes('#') && OC.keys[k] && (OC.keys[k].date === OC.date || (OC._paperKeysDate === OC.date && OC.paperKeyIds.has(k))) && OC.keys[k].omr && OC.keys[k].omr.version >= 2); }
 
     // ---------------- upload + read (one page at a time; failed pages listed for retry) ----------------
     window.ocUpload = async function (input) {
@@ -1389,6 +1406,7 @@
     async function rereadFor(sh, st) {
         await ensureLibs();
         const keys = [];
+        await loadPaperKeys();
         for (const k of dateKeyIds()) { const key = await getKey(k); if (key && await groupFor(key, st)) keys.push(k); }
         if (!keys.length) { alert(`No answer key of this date is for ${st.name}'s paper (${classLabel(st)}). Save the answer key first, or check the sheet by hand.`); return false; }
         let res = null;
