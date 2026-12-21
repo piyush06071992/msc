@@ -1548,10 +1548,16 @@
         m.innerHTML = `<div class="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"><div class="bg-indigo-700 text-white px-4 py-3 font-black text-sm uppercase tracking-widest">💾 Save results · ${esc(room.roomName)}</div>
           <div class="p-4 space-y-3 text-xs font-bold text-slate-700 overflow-y-auto">
             <div class="text-sm"><b>${ready.length}</b> sheet(s) will be saved to the students' results.</div>
-            ${doubts ? `<div class="bg-amber-50 border border-amber-200 rounded-xl p-3"><div class="font-black text-amber-800 mb-2">⚠️ ${doubts} doubtful answer(s) are not fixed yet</div>
-              <label class="block mb-1"><input type="radio" name="oc-dbt" value="fix" checked> Fix them first (open Review) — <i>recommended</i></label>
-              <label class="block mb-1"><input type="radio" name="oc-dbt" value="wrong"> Count them as <b>wrong</b> (negative marking applies)</label>
-              <label class="block"><input type="radio" name="oc-dbt" value="zero"> Count them as <b>not attempted</b> (0)</label></div>` : '<div class="text-emerald-700">✓ No doubtful answers left.</div>'}
+            ${doubts ? `<div class="bg-amber-50 border border-amber-200 rounded-xl p-3"><div class="font-black text-amber-800 mb-1">⚠️ ${doubts} doubtful answer(s) on ${ready.filter(s => s.doubts.length).length} sheet(s) are not fixed yet</div>
+              <div class="text-[11px] text-amber-900 mb-2">Saving is blocked until they are fixed in Review — or exempted below with a reason (recorded with your name, email, date and time).</div>
+              <label class="block mb-1"><input type="radio" name="oc-dbt" value="fix" checked onchange="ocExemptShow()"> Fix them first (open Review) — <i>recommended</i></label>
+              <label class="block"><input type="radio" name="oc-dbt" value="exempt" onchange="ocExemptShow()"> Exempt them and save anyway</label>
+              <div id="oc-exempt" class="hidden mt-2 pl-5 space-y-1">
+                <label class="block"><input type="radio" name="oc-exq" value="wrong" checked> count them as <b>wrong</b> (negative marking applies)</label>
+                <label class="block"><input type="radio" name="oc-exq" value="zero"> count them as <b>not attempted</b> (0)</label>
+                <textarea id="oc-exempt-why" rows="2" class="w-full border rounded-lg p-2 text-xs font-bold" placeholder="Reason (required) — e.g. student filled two bubbles on these questions, checked on the sheet"></textarea>
+                <div class="text-[10px] text-slate-500">Recorded on each result: ${esc(exemptWho().name)} · ${esc(exemptWho().email)} · date and time of saving</div>
+              </div></div>` : '<div class="text-emerald-700">✓ No doubtful answers left.</div>'}
             ${others.length ? `<div class="bg-sky-50 border border-sky-200 rounded-xl p-3"><div class="font-black text-sky-800 mb-1">Sheets of students seated in another room</div>${others.map(s => `<label class="block"><input type="checkbox" class="oc-other" value="${esc(s.id)}"> Save to <b>${esc(s.other.stu.name)}</b> (${esc(s.other.stu.rollNo)}, seated in ${esc(s.other.roomName)})</label>`).join('')}<div class="text-[10px] text-slate-500 mt-1">Unticked ones are not saved.</div></div>` : ''}
             ${unmatched.length ? `<div class="text-rose-700">${unmatched.length} unmatched / unreadable sheet(s) will NOT be saved.</div>` : ''}
             ${noKey.length ? `<div class="text-rose-700">${noKey.length} sheet(s) have no answer key and will NOT be saved.</div>` : ''}
@@ -1627,7 +1633,7 @@
         return ex.updatedAt < lim && !(ex.unlockedAt && ex.unlockedAt >= lim);
     };
 
-    function resultData(it, room, who, dbt) {
+    function resultData(it, room, who, dbt, exemption) {
         const responses = { ...it.sh.answers };
         if (dbt === 'wrong') it.sh.doubts.forEach(d => { responses[d.q] = '?'; });          // never equals the key -> wrong
         const ovr = it.sh.overrides || {};
@@ -1641,6 +1647,8 @@
             studentId: it.stu.id || '', studentName: it.stu.name || '', className: it.stu.className || '', section: it.stu.section || '',
             center, examDate: date, omrRoomId: `${center}_${date}_${it.roomId}`, roomName: it.roomName, checkedInRoom: room.direct ? 'Direct upload' : room.roomName, seatId: it.stu.seatId || '',
             doubtsLeft: it.sh.doubts.length, doubtRule: it.sh.doubts.length ? dbt : '', omrStats, scanPath,
+            // doubts saved without fixing them: who allowed it, why, when — and which questions / what was doubtful
+            ...(exemption && it.sh.doubts.length ? { exemption: { ...exemption, questions: it.sh.doubts.map(d => ({ q: d.q, why: d.reason || '' })) } } : {}),
             autoWrong: (it.sh.autoWrong || []).filter(a => it.sh.answers[a.q] === '?'),
             ...(Object.keys(ovr).length ? { marksOverride: ovr, marksOverrideBy: who.name } : {}),
             ...(it.auto ? { autoSaved: true } : {}),
@@ -1648,12 +1656,33 @@
             checkedBy: who.name, checkedByEmail: who.email, updatedAt: Date.now() } };
     }
 
+    // who exempts doubts: the signed-in staff member, else the admin's sign-in email
+    function exemptWho() {
+        const w = me();
+        let email = w.email;
+        if (!email || email === 'admin') { try { const u = firebase.auth().currentUser; email = (u && u.email) || 'admin'; } catch (e) { email = 'admin'; } }
+        return { name: w.name || 'Admin', email };
+    }
+    window.ocExemptShow = function () {
+        const on = ((document.querySelector('input[name="oc-dbt"]:checked') || {}).value) === 'exempt';
+        const box = document.getElementById('oc-exempt'); if (box) box.classList.toggle('hidden', !on);
+    };
     window.ocSaveGo = async function () {
         const room = curRoom(), R = OC.byRoom[room.id];
         const msg = (t) => { const e = document.getElementById('oc-save-msg'); if (e) e.innerHTML = t; };
         const go = document.getElementById('oc-save-go');
-        const dbt = (document.querySelector('input[name="oc-dbt"]:checked') || {}).value || 'none';
-        if (dbt === 'fix') { document.getElementById('oc-save').remove(); return alert('Open Review on the sheets with doubts (orange numbers) and choose the answers, then save again.'); }
+        let dbt = (document.querySelector('input[name="oc-dbt"]:checked') || {}).value || 'none';
+        if (dbt === 'fix') { document.getElementById('oc-save').remove(); return alert('Saving is blocked until the doubtful answers are fixed.\n\nOpen Review on the sheets with doubts (orange numbers) and choose the answers, then save again — or choose "Exempt them and save anyway" and give a reason.'); }
+        // doubts left as they are: only with a reason, recorded on every result that has them (name, email, date, time)
+        let exemption = null;
+        if (dbt === 'exempt') {
+            const why = String((document.getElementById('oc-exempt-why') || {}).value || '').trim();
+            if (why.length < 10) { msg('<span class="text-rose-700">Write the reason for the exemption (at least 10 letters).</span>'); const t = document.getElementById('oc-exempt-why'); if (t) t.focus(); return; }
+            dbt = (document.querySelector('input[name="oc-exq"]:checked') || {}).value || 'wrong';
+            const w = exemptWho(), now = Date.now();
+            exemption = { reason: why, treatment: dbt, byName: w.name, byEmail: w.email, at: now,
+                atText: new Date(now).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) };
+        }
         const otherIds = new Set([...document.querySelectorAll('.oc-other:checked')].map(x => x.value));
         const items = [];
         R.sheets.forEach(sh => {
@@ -1718,7 +1747,7 @@
                 msg(`Saving results ${i + 1}–${i + part.length} of ${toSave.length}…`);
                 const batch = db.batch();
                 part.forEach(it => {
-                    const r = resultData(it, room, who, dbt);
+                    const r = resultData(it, room, who, dbt, exemption);
                     it.scanPath = r.scanPath;
                     batch.set(db.collection('omr_submissions').doc(it.docId), r.data);
                 });
