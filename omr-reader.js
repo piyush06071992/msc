@@ -243,19 +243,32 @@
     // Is a numeric answer WRITTEN in its boxes? Ink inside the boxes (borders left out) of any digit column.
     function boxesWritten(G, map, pxmm, it) {
         const { grey, W, H } = G;
-        return (it.boxes || []).some(bx => {
-            if (bx.sign) return false;
-            const m = Math.min(0.7, bx.w * 0.18), vals = [];
-            const x0 = bx.x + m, x1 = bx.x + bx.w - m, y0 = bx.y + m, y1 = bx.y + bx.h - m;
-            const step = 0.18;
-            for (let y = y0; y <= y1; y += step) for (let x = x0; x <= x1; x += step) {
-                const [px, py] = map(x, y), ix = Math.round(px), iy = Math.round(py);
-                if (ix >= 0 && iy >= 0 && ix < W && iy < H) vals.push(grey[iy * W + ix]);
+        const boxes = (it.boxes || []).filter(bx => !bx.sign);
+        if (!boxes.length) return false;
+        const px = (x, y) => { const [a, b] = map(x, y), ix = Math.round(a), iy = Math.round(b); return ix >= 0 && iy >= 0 && ix < W && iy < H ? grey[iy * W + ix] : 255; };
+        // the scan can be a little off (crooked page, paper slip): find where the printed box borders really are — the
+        // offset (up to ±1.2 mm) at which the box outlines are darkest — and look inside the boxes from there
+        const edge = [];
+        boxes.forEach(bx => {
+            for (let t = 0.1; t <= 0.9; t += 0.1) {
+                edge.push([bx.x + bx.w * t, bx.y], [bx.x + bx.w * t, bx.y + bx.h]);
+                edge.push([bx.x, bx.y + bx.h * t], [bx.x + bx.w, bx.y + bx.h * t]);
             }
+        });
+        let best = { d: Infinity, dx: 0, dy: 0 };
+        for (let dy = -1.2; dy <= 1.2001; dy += 0.15) for (let dx = -1.2; dx <= 1.2001; dx += 0.15) {
+            let sum = 0; for (const [x, y] of edge) sum += px(x + dx, y + dy);
+            if (sum < best.d) best = { d: sum, dx, dy };
+        }
+        return boxes.some(bx => {
+            // inside the box, clear of its border (0.6 mm) and of the printed decimal point under it (0.9 mm)
+            const vals = [];
+            const x0 = bx.x + best.dx + 0.6, x1 = bx.x + best.dx + bx.w - 0.6, y0 = bx.y + best.dy + 0.6, y1 = bx.y + best.dy + bx.h - 0.9;
+            for (let y = y0; y <= y1; y += 0.15) for (let x = x0; x <= x1; x += 0.15) vals.push(px(x, y));
             if (vals.length < 20) return false;
             const sorted = vals.slice().sort((a, b) => a - b), paper = Math.max(60, sorted[Math.floor(sorted.length * 0.9)]);
             const dark = vals.filter(v => v < paper * 0.55).length;
-            return dark / vals.length > 0.05;
+            return dark / vals.length > 0.06;
         });
     }
     // How well a layout fits the PRINTED circles of a sheet: the share of circle outlines that are inked where the
