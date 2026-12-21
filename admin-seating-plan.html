@@ -3956,6 +3956,15 @@ async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named:
     const newCount = offline.filter(it => omrIsNewKey(keys[it.paper.groupKey])).length;
     if (offline.length && newCount === 0) return { sheets: [], problems, warnings, useOld: true };
     offline.forEach(it => { if (!omrIsNewKey(keys[it.paper.groupKey])) problems.push(`Class ${it.stu.className} ${it.stu.section} (${it.paper.subject}): answer key with OMR settings not saved yet (admin-exam → Manage Uploads → Answer Key)`); });
+    // ONE SERIES SOURCE (Dec 2026): a sheet with the student's name carries the series saved in the seating plan (the
+    // question paper print uses the same). A missing series is never guessed as "A": worked out once, then the print stops.
+    // Sheets without names need it only when the series have their own sheet designs (the design printed is the series').
+    {
+        const needs = (it) => { const k = keys[it.paper.groupKey]; return omrIsNewKey(k) && (named ? multiSer[it.paper.groupKey] : omrSeriesOf(k, null) !== ''); };
+        const noSer = () => offline.filter(it => needs(it) && !(it.stu.id && /^[A-D]$/.test(String(seriesById[it.stu.id] || '').toUpperCase())));
+        if (noSer().length) await seriesRefresh(date, true);
+        noSer().forEach(it => problems.push(`Seat ${it.seatId}: Roll ${it.stu.rollNo || '-'} (${it.stu.className} ${it.stu.section}, ${it.paper.subject}) — series not saved in the seating plan (never guessed). Check the seating / series of this room, then print again`));
+    }
     // Sheets are printed by COPY, not by student: for each class + section + paper of this room, N identical sheets
     // "Copy 1 / N". No name, roll, seat, date or QR — the student bubbles the roll (grid as wide as the section's rolls)
     // and OMR Checking finds them by it in this branch, then uses their own paper's key.
@@ -5409,18 +5418,36 @@ async function printRoomAnswerKeys(returnDoc) {
     const fail = (msg) => { if (returnDoc) throw new Error(msg); alert(msg); return null; };
 
     // every student of the room, seat order, and each answer-key paper they write (common + optional subject)
-    const items = [];
-    prRoomSeats(room).forEach(({ seatId, stu }) => {
-        if (!stu || !stu.className) return;
-        const ser = String((stu.id && seriesById[stu.id]) || 'A').toUpperCase();
-        omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective) items.push({ seatId, stu, paper: p, ser: /^[A-D]$/.test(ser) ? ser : 'A' }); });
-    });
+    // ONE SERIES SOURCE (Dec 2026): the chit uses the series saved in the seating plan — the same one the question
+    // paper print uses. A student of a paper with more than one series whose series is not saved is never guessed
+    // as "A" any more (that printed Series A keys for Series B/C papers): the series are worked out once, then the
+    // print stops with the list if any is still missing.
+    const collect = () => {
+        const out = [];
+        prRoomSeats(room).forEach(({ seatId, stu }) => {
+            if (!stu || !stu.className) return;
+            const ser = String((stu.id && seriesById[stu.id]) || '').toUpperCase();
+            omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective) out.push({ seatId, stu, paper: p, ser: /^[A-D]$/.test(ser) ? ser : '' }); });
+        });
+        return out;
+    };
+    let items = collect();
     if (!items.length) return fail("Answer keys: no valid subjects mapped for students in this room.");
 
     try {
         Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);      // a key changed after this page was opened is used at once
-        const base = {}, keyOf = {}, missing = new Set();
+        const base = {}, keyOf = {}, missing = new Set(), multi = {};
         for (const it of items) if (base[it.paper.groupKey] === undefined) base[it.paper.groupKey] = await omrGetKey(it.paper.groupKey);
+        if (window.PaperPublish && PaperPublish.clearCache) PaperPublish.clearCache();
+        for (const gk of Object.keys(base)) { try { multi[gk] = base[gk] && window.PaperPublish && PaperPublish.multiSeries ? !!(await PaperPublish.multiSeries(db, base[gk])) : false; } catch (e) { multi[gk] = true; } }
+        const noSeries = () => items.filter(it => multi[it.paper.groupKey] && !it.ser);
+        if (noSeries().length) { await seriesRefresh(date, true); items = collect(); }
+        const still = noSeries();
+        if (still.length) {
+            const list = [...new Set(still.map(it => `Seat ${it.seatId.replace(/^.*-(R\d+-S\d+)$/, '$1')} · Roll ${it.stu.rollNo || '-'} · ${it.stu.className} ${it.stu.section} (${it.paper.subject})`))];
+            return fail(`🚨 CANNOT PRINT ANSWER KEY CHITS\n\nThese students write a paper with more than one series, but their series is not saved in the seating plan:\n\n- ${list.slice(0, 20).join('\n- ')}${list.length > 20 ? `\n…and ${list.length - 20} more` : ''}\n\nTheir series is never guessed. Check the seating of this room (seat lock / series), then print again.`);
+        }
+        items.forEach(it => { if (!it.ser) it.ser = 'A'; it.multi = !!multi[it.paper.groupKey]; });
         for (const it of items) {
             const b = base[it.paper.groupKey], label = `Class ${it.stu.className} Sec ${it.stu.section} (${it.paper.subject})`;
             if (!b) { missing.add(label); continue; }
@@ -5532,7 +5559,7 @@ async function printRoomAnswerKeys(returnDoc) {
             const center = (t, font, size, yy, color) => { const f = shrink(t, font, size, chitW - 10); page.drawText(f.t, { x: x + (chitW - font.widthOfTextAtSize(f.t, f.size)) / 2, y: yy, font, size: f.size, color }); };
             let cy = y - 12;
             center(String(it.stu.name || '').toUpperCase(), fontBold, 10, cy, rgb(0.05, 0.05, 0.2)); cy -= 12;
-            center(`ROLL ${it.stu.rollNo || '-'}${anySeries ? '  •  SERIES ' + it.ser : ''}`, fontBold, 10, cy, rgb(0.1, 0.1, 0.1)); cy -= 12;
+            center(`ROLL ${it.stu.rollNo || '-'}${it.multi || anySeries ? '  •  SERIES ' + it.ser : ''}`, fontBold, 10, cy, rgb(0.1, 0.1, 0.1)); cy -= 12;
             center(`CLASS ${it.stu.className} - SEC ${it.stu.section}`, fontBold, 10, cy, rgb(0.15, 0.15, 0.6)); cy -= 11;      // no subject (Dec 2026)
             center(`ROOM ${String(room.name).toUpperCase()}  •  ${date}`, fontReg, 9, cy, rgb(0.35, 0.35, 0.35)); cy -= 5;
             page.drawLine({ start: { x: x + 6, y: cy }, end: { x: x + chitW - 6, y: cy }, thickness: 0.6, color: rgb(0.8, 0.8, 0.8) });
