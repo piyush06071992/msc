@@ -1120,6 +1120,12 @@ function seriesPrintNote0() {
     if (seatLock.pastLock) return `<div class="mt-3 p-3 rounded-2xl border-2 border-emerald-300 bg-emerald-50 text-[11px] font-bold text-emerald-900">✅ Final copies. Each copy carries the student's series from the seating plan (the letter on every seat). If you change seats now, the red bar lists the rooms to print again. Printing saves nothing: print as many times as you like.</div>`;
     return `<div class="mt-3 p-3 rounded-2xl border-2 border-amber-300 bg-amber-50 text-[11px] font-bold text-amber-900">📝 Draft: series can still change (a new series uploaded, seats changed). Copies printed ${seatLock.lastDay ? 'until ' + new Date(seatLock.lastDay + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) : 'now'} say <b>DRAFT: SERIES NOT FINAL</b>. Print the final copies after that. Printing saves nothing.</div>`;
 }
+// the student's saved series, only when it is one used on the date (a letter outside "Series used on this date" is
+// not given: the question paper print never uses it either)
+function savedSeriesOf(stu, date) {
+    const L = String((stu && stu.id && seriesById[stu.id]) || '').toUpperCase();
+    return /^[A-D]$/.test(L) && 'ABCD'.indexOf(L) < (+seriesUse[date] || 4) ? L : '';
+}
 async function loadSeries(date) {
     seriesById = {}; seriesState = null;
     if (!date) return;
@@ -3924,7 +3930,7 @@ function omrQuestions(k, spec) {
 function omrSeriesOf(k, stu) {
     const sp = k && k.omr && k.omr.seriesSpecs; if (!sp || !sp.A) return '';
     if (!Object.keys(sp).some(L => JSON.stringify(sp[L]) !== JSON.stringify(sp.A))) return '';
-    const L = String((stu && stu.id && seriesById[stu.id]) || 'A').toUpperCase();
+    const L = savedSeriesOf(stu, (document.getElementById('seating-exam-date') || {}).value || '') || 'A';
     return sp[L] ? L : 'A';
 }
 function omrSeatOrder(a, b) {
@@ -3935,6 +3941,7 @@ function omrSeatOrder(a, b) {
 async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named: one sheet per seat with name, roll and QR; forcePaper: seat ids of online students switched to paper
     // every print reads the answer keys again: a key changed after this page was opened (digits, answers…) is used at once
     Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);
+    await loadSeries(date);         // and the series, fresh (same as the question papers made on the server)
     const problems = [], plan = [], warnings = [];
     for (const seatId of seatIds) {
         const stu = currentAllocations[seatId]; if (!stu || !stu.className) continue;
@@ -3961,7 +3968,7 @@ async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named:
     // Sheets without names need it only when the series have their own sheet designs (the design printed is the series').
     {
         const needs = (it) => { const k = keys[it.paper.groupKey]; return omrIsNewKey(k) && (named ? multiSer[it.paper.groupKey] : omrSeriesOf(k, null) !== ''); };
-        const noSer = () => offline.filter(it => needs(it) && !(it.stu.id && /^[A-D]$/.test(String(seriesById[it.stu.id] || '').toUpperCase())));
+        const noSer = () => offline.filter(it => needs(it) && !savedSeriesOf(it.stu, date));
         if (noSer().length) await seriesRefresh(date, true);
         noSer().forEach(it => problems.push(`Seat ${it.seatId}: Roll ${it.stu.rollNo || '-'} (${it.stu.className} ${it.stu.section}, ${it.paper.subject}) — series not saved in the seating plan (never guessed). Check the seating / series of this room, then print again`));
     }
@@ -4022,7 +4029,7 @@ async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named:
             list.push({ seatId: it.seatId, layout: lay, data: { name: it.stu.name || '', rollNo: String(it.stu.rollNo || ''), className: it.stu.className, section: it.stu.section, classLabel,
                 room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date,
                 paperCode: ((k.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.subject,
-                seriesFill: lay && lay.series ? String((it.stu.id && seriesById[it.stu.id]) || '').toUpperCase() : '',     // the seat's series, pre-filled
+                seriesFill: lay && lay.series ? savedSeriesOf(it.stu, date) : '',     // the seat's series, pre-filled
                 seriesCount: +seriesUse[date] || 4,       // series used on the date: only those bubbles are printed
                 branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
                 qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll: omrNum(it.stu.rollNo), rollDigits: rd }) } });
@@ -5426,11 +5433,14 @@ async function printRoomAnswerKeys(returnDoc) {
         const out = [];
         prRoomSeats(room).forEach(({ seatId, stu }) => {
             if (!stu || !stu.className) return;
-            const ser = String((stu.id && seriesById[stu.id]) || '').toUpperCase();
-            omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective) out.push({ seatId, stu, paper: p, ser: /^[A-D]$/.test(ser) ? ser : '' }); });
+            const ser = savedSeriesOf(stu, date);
+            omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective) out.push({ seatId, stu, paper: p, ser }); });
         });
         return out;
     };
+    // fresh from the database at every print (the question papers are made on the server from the saved series at
+    // print time; a page opened before "A, B, C only" was chosen still held the old A–D series: Dec 2026 chits bug)
+    await loadSeries(date);
     let items = collect();
     if (!items.length) return fail("Answer keys: no valid subjects mapped for students in this room.");
 
