@@ -237,11 +237,15 @@
             const qp = await getCollection('question_papers').where('date', '==', date).get();
             const none = [], old = [];
             const docs = qp.docs.map(d => d.data()).filter(x => x.storagePath || x.url);
+            const types = window.MinervaPaperType ? await MinervaPaperType.load().catch(() => ({})) : {};
             for (const x of docs) {
+                // written (subjective) papers have no answer key and no OMR: not missing
+                const g = x.paperGroupId ? await paperGroup(x.paperGroupId) : null;
+                if (g && (window.MinervaPaperType ? MinervaPaperType.written(g, types) : g.paperType === 'SUBJECTIVE')) continue;
                 const gk = btoa(encodeURIComponent((x.storagePath || 'NO_QP') + '|||' + (x.omrStoragePath || 'NO_OMR'))).replace(/=/g, '');
                 let k = OC.keys[gk];
                 if (k === undefined) k = await getKey(gk);           // key saved without a date: read it once
-                const label = `${x.className} ${x.section} ${x.subject || ''}`.trim();
+                const label = `${x.className} ${x.section} ${x.subject && x.subject !== 'FULL PAPER' ? x.subject : (x.fileName || x.subject || '')}`.trim();
                 if (!k) none.push(label);
                 else if (!(k.omr && k.omr.version >= 2)) old.push(label);
             }
