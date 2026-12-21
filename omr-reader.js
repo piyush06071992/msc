@@ -240,6 +240,64 @@
         return Math.max(0, Math.min(1, 1 - (s / n) / paper));
     }
 
+    // Is a numeric answer WRITTEN in its boxes? Ink inside the boxes (borders left out) of any digit column.
+    function boxesWritten(G, map, pxmm, it) {
+        const { grey, W, H } = G;
+        return (it.boxes || []).some(bx => {
+            if (bx.sign) return false;
+            const m = Math.min(0.7, bx.w * 0.18), vals = [];
+            const x0 = bx.x + m, x1 = bx.x + bx.w - m, y0 = bx.y + m, y1 = bx.y + bx.h - m;
+            const step = 0.18;
+            for (let y = y0; y <= y1; y += step) for (let x = x0; x <= x1; x += step) {
+                const [px, py] = map(x, y), ix = Math.round(px), iy = Math.round(py);
+                if (ix >= 0 && iy >= 0 && ix < W && iy < H) vals.push(grey[iy * W + ix]);
+            }
+            if (vals.length < 20) return false;
+            const sorted = vals.slice().sort((a, b) => a - b), paper = Math.max(60, sorted[Math.floor(sorted.length * 0.9)]);
+            const dark = vals.filter(v => v < paper * 0.55).length;
+            return dark / vals.length > 0.05;
+        });
+    }
+    // How well a layout fits the PRINTED circles of a sheet: the share of circle outlines that are inked where the
+    // layout puts its bubbles (a wrong layout puts many of them on white paper or on text).
+    function designScore(G, map, pxmm, lay) {
+        const { grey, W, H } = G;
+        const all = []; (lay.items || []).forEach(it => it.bubbles.forEach(b => all.push(b)));
+        if (!all.length) return 0;
+        const stepN = Math.max(1, Math.floor(all.length / 500));
+        let sum = 0, n = 0;
+        const px = (x, y) => { const ix = Math.round(x), iy = Math.round(y); return ix >= 0 && iy >= 0 && ix < W && iy < H ? grey[iy * W + ix] : 255; };
+        for (let i = 0; i < all.length; i += stepN) {
+            const b = all[i], [cx, cy] = map(b.cx, b.cy), r = b.r * pxmm;
+            const out = [], ring = [];
+            for (let a = 0; a < 24; a++) {
+                const c = Math.cos(a * Math.PI / 12), s = Math.sin(a * Math.PI / 12);
+                ring.push(Math.min(px(cx + c * r * 0.88, cy + s * r * 0.88), px(cx + c * r, cy + s * r), px(cx + c * r * 1.12, cy + s * r * 1.12)));
+                out.push(px(cx + c * r * 1.75, cy + s * r * 1.75));
+            }
+            out.sort((x, y) => x - y);
+            const paper = Math.max(60, out[Math.floor(out.length * 0.8)]);
+            sum += ring.filter(v => v < paper * 0.6).length / ring.length; n++;
+        }
+        return n ? sum / n : 0;
+    }
+    // the reader's layout of a saved OMR spec (same as readOnce makes it)
+    function layoutOfSpec(spec, rollDigits, version) {
+        return global.MinervaOMR.layout({ questions: questionsOfSpec(spec), numericDigits: spec.numericDigits, rollDigits, mcqLabels: spec.mcqLabels, version: version || 3 });
+    }
+    function questionsOfSpec(spec) {
+        if (spec.types && global.MinervaOMR.questionsOf) return global.MinervaOMR.questionsOf(spec);
+        const num = new Set((spec.numericQuestions || []).map(Number)), qs = [];
+        for (let q = 1; q <= (spec.total || 0); q++) qs.push({ q, type: num.has(q) ? 'NUM' : 'MCQ' });
+        return qs;
+    }
+    // question numbers whose kind (MCQ / one-or-more / numeric digits / matrix size) differs between two specs
+    function qTypeDiff(a, b) {
+        const sig = (spec) => { const m = {}; questionsOfSpec(spec).forEach(x => { m[x.q] = JSON.stringify([x.type, !!x.multi, x.digits || 0, x.decimals || 0, !!x.neg, x.rows || 0, x.cols || 0]); }); return m; };
+        const A = sig(a), B = sig(b);
+        return [...new Set(Object.keys(A).concat(Object.keys(B)))].map(Number).filter(q => A[q] !== B[q]).sort((x, y) => x - y);
+    }
+
     // one choice from several bubbles; returns { value, status: 'ok' | 'blank' | 'multi' | 'faint', suggestion }
     function decide(scores, values, T) {
         const order = scores.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0]);
@@ -346,7 +404,7 @@
         if (!used.length) return neg ? { value: '', status: 'faint', suggestion: '-' } : { value: '', status: 'blank' };
         const intUsed = used.filter(i => i < ip);
         if (intUsed.length && intUsed[intUsed.length - 1] - intUsed[0] + 1 !== intUsed.length) return { value: '', status: 'gap', suggestion: (neg ? '-' : '') + show() };
-        if (intUsed.length && intUsed[intUsed.length - 1] !== ip - 1 && used.some(i => i >= ip)) return { value: '', status: 'gap', suggestion: (neg ? '-' : '') + show() };
+        // the whole number need not touch the printed point: "4 _ _ . 0 0" is 4.00 (Dec 2026: students write it both ways)
         const a = dig.slice(0, ip).map(x => x.value).join('') || '0', b = dig.slice(ip).map(x => x.value || '0').join('');
         const v = Number(a + (b ? '.' + b : ''));
         return { value: (neg && v !== 0 ? '-' : '') + String(v), status: 'ok' };
@@ -472,28 +530,41 @@
                     if (r.light) { (res.lightQs = res.lightQs || []).push(it.q); const b = it.bubbles[lay.labels.indexOf(r.value)]; if (b) res.filled.push(b); }   // ringed in the picture too
                 }
                 else if (r.status !== 'blank') res.doubts.push({ q: it.q, type: it.type, reason: r.status, suggestion: r.suggestion || '' });
+                // numeric answer written in the boxes but no digit bubbled: the checker reads the boxes and types it
+                else if (it.type === 'NUM' && boxesWritten(G, map, pxmm, it)) res.doubts.push({ q: it.q, type: 'NUM', reason: 'written', suggestion: '' });
             });
             if (res.lightQs && res.lightQs.length) res.warnings.push(`${res.lightQs.length} answer(s) filled lightly (pencil / light pen) were taken as marked: Q${res.lightQs.slice(0, 12).join(', Q')}${res.lightQs.length > 12 ? '…' : ''}`);
             break;
         }
-        // a paper made from an Exam Pattern: each series has its own OMR layout. The series box is in the same place on
-        // every layout, so it is read first; a sheet of another series is read again with that series' layout.
+        // a paper made from an Exam Pattern: each series can have its own OMR layout. The SERIES the student bubbled
+        // decides the answer key (OMR Checking); the layout the sheet is PRINTED with decides where the answers are.
+        // They differ on sheets printed for the wrong series (Dec 2026: Series A sheets given to Series B/C students),
+        // so the printed design is found from where the printed circles really are, never from the series box.
         const specs = !force && res.key && res.key.omr && res.key.omr.seriesSpecs;
         // the same layout? (a key's own omr also carries the list of every series' layout: left out of the comparison)
         const lay1 = (o) => { const c = { ...(o || {}) }; delete c.seriesSpecs; return JSON.stringify(c); };
-        if (specs && res.series && specs[res.series] && lay1(specs[res.series]) !== lay1(res.specUsed)) {
-            const again = await readOnce(canvas, getKey, guess, { spec: specs[res.series] });
-            if (!again.error) { again.warnings.push(`Read with the Series ${res.series} layout`); return again; }
-        }
-        // series box blank / light / double: the answers of every series layout are kept, and OMR Checking takes the ones
-        // of the series it settles on (seating plan, light mark, chosen by hand)
-        if (specs && !res.series && !res.error && Object.keys(specs).some(L => lay1(specs[L]) !== lay1(res.specUsed))) {
-            res.seriesReads = {};
+        if (specs && res.layout && !res.error && Object.keys(specs).some(L => lay1(specs[L]) !== lay1(res.specUsed))) {
+            const rd = res.layout.roll.digits, ver = res.layout.version || 3;
+            const cur = { spec: res.specUsed, s: designScore(G, map, pxmm, res.layout) };
+            let best = cur; const seen = new Set([lay1(res.specUsed)]);
             for (const L of Object.keys(specs).sort()) {
-                if (lay1(specs[L]) === lay1(res.specUsed)) { res.seriesReads[L] = { answers: { ...res.answers }, doubts: (res.doubts || []).slice() }; continue; }
-                const r = await readOnce(canvas, getKey, guess, { spec: specs[L] });
-                if (!r.error) res.seriesReads[L] = { answers: r.answers, doubts: r.doubts || [] };
+                const k = lay1(specs[L]); if (seen.has(k)) continue; seen.add(k);
+                const lay = layoutOfSpec(specs[L], rd, ver); if (!lay.fits) continue;
+                const s = designScore(G, map, pxmm, lay);
+                if (s > best.s) best = { spec: specs[L], s };
             }
+            let out = res;
+            if (best !== cur && best.s - cur.s > 0.12) {
+                const again = await readOnce(canvas, getKey, guess, { spec: best.spec });
+                if (!again.error) out = again;
+            }
+            const printed = lay1(out.specUsed);
+            out.printedAs = Object.keys(specs).sort().find(L => lay1(specs[L]) === printed) || 'A';
+            if (out !== res) out.warnings.push(`Sheet printed with the Series ${out.printedAs} design — read with that design`);
+            // questions whose kind differs between the printed design and each other series (checked once the series is known)
+            out.designDiff = {};
+            Object.keys(specs).forEach(L => { if (lay1(specs[L]) !== printed) { const d = qTypeDiff(out.specUsed, specs[L]); if (d.length) out.designDiff[L] = d; } });
+            return out;
         }
         return res;
     }
@@ -578,7 +649,7 @@
         return { error: res.error || '', warnings: res.warnings || [], doubts: res.doubts || [], answers: res.answers || {}, roll: res.roll || '',
             rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', qr: res.qr || null, keyId: res.keyId || '',
             series: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '',
-            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout, ...(res.seriesReads ? { seriesReads: res.seriesReads } : {}) };
+            matchedByRoll: !!res.matchedByRoll, colourScan: !!res.colourScan, hasLayout: !!res.layout, ...(res.printedAs ? { printedAs: res.printedAs, designDiff: res.designDiff || {} } : {}) };
     }
     // a page picture (ImageBitmap) -> canvas the reader can use
     function bitmapCanvas(bmp) {

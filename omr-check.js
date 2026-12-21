@@ -468,26 +468,36 @@
         if (!sh || !sh.keyId || sh.manual) return;
         const base = baseKeyId(sh.keyId);
         const k0 = await getKey(base), pgId = k0 && (k0.paperGroupIds || [])[0];
-        sh.notes = (sh.notes || []).filter(n => !/^Series /.test(n));
+        sh.notes = (sh.notes || []).filter(n => !/^(Series |More than one series|Sheet printed with)/.test(n));
         const have = await seriesOfPaper(pgId);
+        // Dec 2026: the series is ONLY what the student bubbled (or what the checker chooses by hand from the student's
+        // question paper). The seating plan is never used: students checked their paper and filled the series themselves.
         let S = '', how = '';
         if (sh.seriesSet) { S = sh.seriesSet; how = 'set'; }
         else if (sh.seriesStatus === 'ok' && sh.seriesRead) { S = sh.seriesRead; how = 'box'; }
         else if (sh.seriesStatus === 'faint' && sh.seriesSuggestion) { S = sh.seriesSuggestion; how = 'light'; }
-        else { const seat = await seatSeriesOf(sh.stuId); if (seat) { S = seat; how = 'seat'; } else { S = 'A'; how = 'none'; } }
+        sh.seriesMissing = false;
+        sh.doubts = (sh.doubts || []).filter(d => d.reason !== 'design');
+        if (have.length < 2 && (!S || SER(S) === 'A')) { sh.keyId = base; sh.series = ''; return; }        // one series only: as before
+        if (!S) {
+            // no series bubbled (blank / two bubbles): never guessed. Marks wait until the checker chooses it in Review.
+            sh.seriesMissing = true; sh.series = ''; sh.keyId = base;
+            sh.notes.push(`${sh.seriesStatus === 'multi' ? 'More than one series filled' : 'Series not filled'} — look at the student's question paper and choose the series in Review`);
+            return;
+        }
         S = SER(S);
-        if (have.length < 2 && S === 'A') { sh.keyId = base; sh.series = ''; return; }        // one series only: as before
         sh.series = S; sh.keyId = base + '#S' + S;
-        // a pattern paper whose series have their own OMR layouts: the answers read with this series' layout
-        if (sh.seriesReads && sh.seriesReads[S] && sh.seriesReadAs !== S) { sh.answers = { ...sh.seriesReads[S].answers }; sh.doubts = (sh.seriesReads[S].doubts || []).slice(); sh.seriesReadAs = S; applyAutoWrong(sh); }
-        await getKey(sh.keyId);
-        if (!have.includes(S)) { sh.notes.push(`Series ${S} ${how === 'box' || how === 'light' ? 'is filled on the sheet' : how === 'seat' ? 'was given to this seat' : 'chosen'}, but no Series ${S} answer key is saved. Save it in Manage Uploads, then check this sheet again`); return; }
-        const blank = sh.seriesStatus === 'multi' ? 'More than one series filled' : 'Series box blank';
-        // the series filled on the sheet differs from the series this student was given in the seating plan: check the paper
-        if (how === 'box' || how === 'light') { const given = SER(await seatSeriesOf(sh.stuId) || ''); if (sh.stuId && (await seatSeriesOf(sh.stuId)) && given !== S) sh.notes.push(`Series box says ${S}, but the seating plan gave this student Series ${given}. Check the series on the student's question paper`); }
+        // printed for another series' design: questions whose kind differs (e.g. MCQ printed, numeric asked) are doubts
+        const kS = await getKey(sh.keyId);
+        const diff = (sh.designDiff || {})[S] || [];
+        if (diff.length) {
+            const tS = (kS && kS.omr && kS.omr.types) || {}, numS = new Set(((kS && kS.omr && kS.omr.numericQuestions) || []).map(Number));
+            diff.forEach(q => sh.doubts.push({ q, type: tS[q] ? (tS[q].t === 'INT' || tS[q].t === 'DEC' ? 'NUM' : tS[q].t === 'MATRIX' ? 'MATRIX' : 'MCQ') : numS.has(q) ? 'NUM' : 'MCQ', reason: 'design',
+                suggestion: sh.answers[q] !== undefined && sh.answers[q] !== '?' ? String(sh.answers[q]) : '' }));
+            sh.notes.push(`Sheet printed with the Series ${sh.printedAs || 'A'} design, student wrote Series ${S}: ${diff.length} question(s) of another kind — check them in Review`);
+        }
+        if (!have.includes(S)) { sh.notes.push(`Series ${S} ${how === 'set' ? 'chosen' : 'is filled on the sheet'}, but no Series ${S} answer key is saved. Save it in Manage Uploads, then check this sheet again`); return; }
         if (how === 'light') sh.notes.push(`Series box filled lightly — read as Series ${S}. Check`);
-        else if (how === 'seat') sh.notes.push(`${blank} — taken as Series ${S} from the seating plan. Check the series on the student's question paper`);
-        else if (how === 'none' && have.length > 1) sh.notes.push(`${blank} — taken as Series A (this paper has Series ${have.join(', ')}). Check`);
     }
     window.ocSetSeries = async function (id, v) {
         const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
@@ -538,7 +548,7 @@
                 const to = setTimeout(() => rej(new Error('reader worker did not start')), 20000);
                 w.onmessage = (e) => { if (e.data.t === 'ready') { clearTimeout(to); res({ w, busy: 0 }); } else if (e.data.t === 'broken') { clearTimeout(to); rej(new Error(e.data.why)); } };
                 w.onerror = (e) => { clearTimeout(to); rej(new Error(e.message || 'reader worker failed')); };
-                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 20 });   // the files the worker loads (raise with omr-sheet.js / omr-reader.js / exam-score.js)
+                w.postMessage({ t: 'init', jsqr: LIBS.jsqr, v: 21 });   // the files the worker loads (raise with omr-sheet.js / omr-reader.js / exam-score.js)
             })));
         } catch (e) { console.warn('Reading on the page (no background workers):', e); (OCP.workers || []).forEach(x => x.w.terminate()); OCP.workers = null; OCP.broken = true; }
         return OCP.workers;
@@ -909,7 +919,7 @@
         const sh = { id: 'S' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), label: meta.label, error: res.error || '', warnings: res.warnings || [],
             qr: res.qr, roll: res.roll || '', rollStatus: res.rollStatus, rollSuggestion: res.rollSuggestion || '', keyId: res.keyId || '', answers: { ...(res.answers || {}) }, doubts: (res.doubts || []).slice(), matchedByRoll: !!res.matchedByRoll,
             img: imgUrl || '', stuId: '', file: meta.file, page: meta.page,
-            seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', ...(res.seriesReads ? { seriesReads: res.seriesReads } : {}) };
+            seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', ...(res.printedAs ? { printedAs: res.printedAs, designDiff: res.designDiff || {} } : {}) };
         applyAutoWrong(sh);
         R.sheets.push(sh);
         return sh;
@@ -1279,8 +1289,8 @@
         const k0 = sh.keyId ? await getKey(baseKeyId(sh.keyId)) : null;
         const serHave = await seriesOfPaper(k0 && (k0.paperGroupIds || [])[0]);
         const serRow = serHave.length > 1 || sh.series ? `<div class="mb-2 flex items-center gap-2 text-xs font-bold bg-indigo-50 border border-indigo-200 rounded p-2"><span class="text-indigo-800 font-black uppercase text-[10px]">Series</span>
-            <select ${!canEdit() ? 'disabled' : ''} onchange="ocSetSeries('${sh.id}', this.value)" class="border rounded px-2 py-1 font-black">${['A', 'B', 'C', 'D'].map(x => `<option value="${x}" ${SER(sh.series) === x ? 'selected' : ''}>${x}${serHave.includes(x) ? '' : ' (no key)'}</option>`).join('')}</select>
-            <span class="text-[10px] text-slate-500">${sh.seriesSet ? 'chosen by hand' : sh.seriesStatus === 'ok' ? 'read from the series box' : 'series box not read'} · marks use this series' answer key</span></div>` : '';
+            <select ${!canEdit() ? 'disabled' : ''} onchange="ocSetSeries('${sh.id}', this.value)" class="border rounded px-2 py-1 font-black ${sh.seriesMissing ? 'border-rose-500 bg-rose-50' : ''}">${sh.seriesMissing ? '<option value="" selected>— choose —</option>' : ''}${['A', 'B', 'C', 'D'].map(x => `<option value="${x}" ${!sh.seriesMissing && SER(sh.series) === x ? 'selected' : ''}>${x}${serHave.includes(x) ? '' : ' (no key)'}</option>`).join('')}</select>
+            <span class="text-[10px] text-slate-500">${sh.seriesSet ? 'chosen by hand' : sh.seriesStatus === 'ok' ? 'read from the series box' : '<b class="text-rose-700">series not filled — choose it from the student\'s question paper</b>'} · marks use this series' answer key</span></div>` : '';
         const labels = key && key.omr && key.omr.mcqLabels === '1234' ? ['1', '2', '3', '4'] : ['A', 'B', 'C', 'D'];
         const numSet = new Set(((key && key.omr && key.omr.numericQuestions) || []).map(Number));
         const stu = room.students.find(s => s.id === sh.stuId);
@@ -1289,7 +1299,7 @@
         const sheetByStu = {}; R.sheets.forEach(x => { if (x.stuId && !sheetByStu[x.stuId]) sheetByStu[x.stuId] = x; });
         const navOpts = (sh.stuId ? '' : `<option value="" selected>— this sheet (not matched) —</option>`) + room.students.map(st => `<option value="${esc(st.id)}" ${st.id === sh.stuId ? 'selected' : ''}>${esc(st.rollNo)} · ${esc(st.name)} · ${esc(classLabel(st))}${sheetByStu[st.id] ? '' : '  — no sheet'}</option>`).join('');
         const doubtRows = sh.doubts.map(d => {
-            const why = { multi: 'more than one mark', faint: 'very light mark', gap: 'digits with a gap', blank: 'blank' }[d.reason] || d.reason;
+            const why = { multi: 'more than one mark', faint: 'very light mark', gap: 'digits with a gap', blank: 'blank', written: '🔴 WRITTEN IN THE BOXES, NOT BUBBLED — read the boxes and type it', design: '🔴 sheet printed for another series — this question is of another kind: read what the student marked' }[d.reason] || d.reason;
             // a question of a pattern key (one or more correct / decimal / matrix): typed, e.g. ACD · -1.25 · A:PQ,B:R
             const pt = ((key && key.omr && key.omr.types) || {})[d.q];
             const input = pt ? `<input id="ocd-${d.q}" data-pt="${esc(pt.t)}" value="${esc(d.suggestion)}" class="w-28 border rounded px-2 py-1 text-xs font-mono" placeholder="${{ MULTI: 'e.g. ACD', MATRIX: 'e.g. A:PQ,B:R', DEC: 'e.g. -1.25', INT: 'e.g. 25' }[pt.t] || 'blank'}"> <span class="text-[10px] text-slate-400">empty = blank</span>`
@@ -1389,7 +1399,7 @@
         }, [sh.page || 1]);
         if (!res || !res.layout) { alert('This sheet still cannot be read (corner markers not found). Check it by hand.'); return false; }
         Object.assign(sh, { error: '', keyId: res.keyId, seriesRead: res.series || '', seriesStatus: res.seriesStatus || 'none', seriesSuggestion: res.seriesSuggestion || '', answers: { ...res.answers }, doubts: (res.doubts || []).slice(), roll: res.roll || '', rollStatus: res.rollStatus,
-            seriesReads: res.seriesReads || null, seriesReadAs: '', matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
+            printedAs: res.printedAs || '', designDiff: res.designDiff || {}, matchedByRoll: true, warnings: (res.warnings || []).filter(w => w !== 'QR could not be read').concat([`QR could not be read — read again with ${st.name}'s paper (student chosen by hand). Check the answers.`]) });
         applyAutoWrong(sh);
         return true;
     }
@@ -1469,6 +1479,8 @@
         const unmatched = R.sheets.filter(s => !s.stuId && !s.other);
         const others = R.sheets.filter(s => !s.stuId && s.other && s.keyId);
         const noKey = R.sheets.filter(s => s.stuId && !s.keyId);
+        const noSer = ready.filter(s => s.seriesMissing);
+        if (noSer.length) return alert(`${noSer.length} sheet(s) have no series filled (or two series filled):\n${noSer.slice(0, 15).map(s => '- ' + s.label).join('\n')}\n\nOpen each in Review, look at the student's question paper and choose the series first. Marks need the right series' answer key.`);
         const dupStu = Object.entries(ready.reduce((a, s) => { a[s.stuId] = (a[s.stuId] || 0) + 1; return a; }, {})).filter(([, n]) => n > 1);
         if (dupStu.length) return alert(`${dupStu.length} student(s) have more than one sheet. Open Review and remove or re-assign the wrong one first.`);
         // nothing new: the sheets were saved as they were read (⚡ Save sure sheets automatically)
