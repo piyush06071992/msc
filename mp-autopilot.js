@@ -5,7 +5,8 @@
 //   Exams -> search the paper code -> the row of the teacher's subject -> Download ->
 //   sets (SET-A.., as many series as asked; "Generate SET-X" for a set not generated yet) -> Question Paper + Answer Key -> template (Classic for the first
 //   subject: title page; Minimal for the others) ->
-//   option style -> question start number -> 3-second countdown (Stop) -> Confirm & Download.
+//   option style -> question start number -> 3-second countdown (Stop) -> Confirm & Download; then the next set
+//   (mp makes one set per download).
 // The app then catches the PDF / ZIP and takes the teacher back to the card (as before).
 // Anything not found: a bar on top tells the teacher to go on by hand (the download is still caught).
 // window.__mnPlan = { id, tail, subject, sets: ['A'..], start, style: 'A) B) C) D)', withKey }
@@ -17,6 +18,16 @@
     try { if (sessionStorage.getItem('mnAutoDone') === String(plan.id)) return; } catch (e) { }
     window.__mnAuto = plan.id;
     var stopped = false;
+    // one count per file the page makes for a download (a PDF / ZIP blob, or a link with "download")
+    if (!window.__mnCount) {
+        window.__mnCount = 1;
+        var mk = URL.createObjectURL;
+        URL.createObjectURL = function (b) {
+            try { if (b && b.size > 1000 && /pdf|zip|octet/i.test(b.type || 'pdf')) window.__mnMade = (window.__mnMade || 0) + 1; } catch (e) { }
+            return mk.apply(URL, arguments);
+        };
+        document.addEventListener('click', function (e) { var a = e.target && e.target.closest && e.target.closest('a[download]'); if (a && !/^blob:/.test(a.href)) window.__mnMade = (window.__mnMade || 0) + 1; }, true);
+    }
 
     // ---------- small helpers ----------
     var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
@@ -131,100 +142,111 @@
         if (!pick) return fail('Paper ' + plan.tail + ' was not found in Exams.');
         if (pick.many) return fail(pick.many + ' papers match ' + plan.tail + ': press Download on the ' + plan.subject + ' one.');
 
-        say('Opening Download…');
-        press(pick.b);
-        if (!(await waitFor(panel, 20000).catch(function () { return null; }))) return fail('The Download window did not open.');
-        await sleep(800);
-
-        // template: the first subject has the title page (Classic); the others continue the numbering (Minimal,
-        // which has "Question start")
+        var rowBtn = pick.b;
         var tplName = plan.title ? 'Classic' : 'Minimal';
-        var tpl = buttons(document).find(function (b) {
-            return Array.prototype.slice.call(b.querySelectorAll('*')).some(function (e) { return !e.children.length && U(txt(e)) === U(tplName); });
-        });
-        if (!tpl) return fail('Could not find the "' + tplName + '" template.');
-        if (!tpl.classList.contains('selected')) { press(tpl); await sleep(600); }
-
-        // sets: exactly the asked ones
-        say('Choosing set ' + plan.sets.map(function (s) { return 'SET-' + s; }).join(', ') + ' …');
-        var setBtns = buttons(document).filter(function (b) { return b.querySelector('.series-sets__name'); });
         var letter = function (b) { return U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0); };
         var setBtn = function (L) { return buttons(document).find(function (b) { return b.querySelector('.series-sets__name') && letter(b) === L; }); };
-        if (setBtns.length) {
-            // a needed set not generated yet: click it, then "Generate SET-X" under the sets (one at a time).
-            // Sets made before (Ready) are left as they are.
-            for (var g = 0; g < plan.sets.length; g++) {
-                var GL = plan.sets[g], gb = setBtn(GL);
-                if (!gb) return fail('SET-' + GL + ' is not on this paper.');
-                if (!/not generated/i.test(txt(gb))) continue;
-                say('Generating SET-' + GL + ' …');
-                if (!gb.classList.contains('is-selected')) { press(gb); await sleep(500); }
-                var genRe = new RegExp('generate\\s*set-?' + GL + '\\b', 'i');
-                var gen = await waitFor(function () {
-                    return buttons(document).find(function (b) { return genRe.test((b.getAttribute('aria-label') || '') + ' ' + txt(b)); });
-                }, 8000).catch(function () { return null; });
-                if (!gen) return fail('Could not find "Generate SET-' + GL + '".');
-                press(gen);
-                var made = await waitFor(function () { var x = setBtn(GL); return x && !/not generated/i.test(txt(x)); }, 120000).catch(function () { return false; });
-                if (!made) return fail('SET-' + GL + ' did not finish generating.');
+
+        // mp makes one set per download (each with its own template and question start): SET-A, then SET-B …
+        for (var n = 0; n < plan.sets.length; n++) {
+            var L = plan.sets[n], tag = plan.sets.length > 1 ? 'SET-' + L + ' (' + (n + 1) + ' of ' + plan.sets.length + '): ' : '';
+            // the Download window (it may close after each download)
+            if (!panel()) {
+                say(tag + 'opening Download…');
+                if (!rowBtn || !rowBtn.isConnected) {
+                    var again = downloadButtons().map(function (b) { return { b: b, row: rowOf(b) }; }).filter(function (x) { return x.row && (' ' + U(txt(x.row)) + ' ').split(/\s+/).indexOf(U(plan.tail)) >= 0; });
+                    rowBtn = again.length ? again[0].b : (downloadButtons().length === 1 ? downloadButtons()[0] : null);
+                }
+                if (!rowBtn) return fail('Could not find the Download button of ' + plan.tail + ' again.');
+                press(rowBtn);
+                if (!(await waitFor(panel, 20000).catch(function () { return null; }))) return fail('The Download window did not open.');
                 await sleep(800);
             }
-            say('Choosing set ' + plan.sets.map(function (s) { return 'SET-' + s; }).join(', ') + ' …');
-            setBtns = buttons(document).filter(function (b) { return b.querySelector('.series-sets__name'); });
-            for (var i = 0; i < setBtns.length; i++) {
-                var b = setBtns[i], L = letter(b);
-                var want = plan.sets.indexOf(L) >= 0;
-                if (want !== b.classList.contains('is-selected')) { press(b); await sleep(350); }
-            }
-            var wrong = setBtns.filter(function (b) {
-                var L = U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0);
-                return (plan.sets.indexOf(L) >= 0) !== b.classList.contains('is-selected');
+
+            // the set: generate it first when it is not generated yet (sets made before are kept as they are)
+            var sb = setBtn(L);
+            if (sb) {
+                if (!sb.classList.contains('is-selected')) { press(sb); await sleep(500); sb = setBtn(L); }
+                if (/not generated/i.test(txt(sb))) {
+                    say(tag + 'generating…');
+                    var genRe = new RegExp('generate\\s*set-?' + L + '\\b', 'i');
+                    var gen = await waitFor(function () {
+                        return buttons(document).find(function (b) { return genRe.test((b.getAttribute('aria-label') || '') + ' ' + txt(b)); });
+                    }, 8000).catch(function () { return null; });
+                    if (!gen) return fail('Could not find "Generate SET-' + L + '".');
+                    press(gen);
+                    var made = await waitFor(function () { var x = setBtn(L); return x && !/not generated/i.test(txt(x)); }, 180000).catch(function () { return false; });
+                    if (!made) return fail('SET-' + L + ' did not finish generating.');
+                    await sleep(800);
+                    sb = setBtn(L);
+                    if (!sb.classList.contains('is-selected')) { press(sb); await sleep(500); sb = setBtn(L); }
+                }
+                if (!sb || !sb.classList.contains('is-selected')) return fail('Could not choose SET-' + L + '.');
+            } else if (L !== 'A' || plan.sets.length > 1) return fail('SET-' + L + ' is not on this paper.');
+
+            // template: the first subject has the title page (Classic); the others continue the numbering (Minimal,
+            // which has "Question start")
+            var tpl = buttons(document).find(function (b) {
+                return Array.prototype.slice.call(b.querySelectorAll('*')).some(function (e) { return !e.children.length && U(txt(e)) === U(tplName); });
             });
-            if (wrong.length) return fail('Could not choose the sets.');
-        } else if (plan.sets.length > 1 || plan.sets[0] !== 'A') return fail('No sets to choose here.');
+            if (!tpl) return fail('Could not find the "' + tplName + '" template.');
+            if (!tpl.classList.contains('selected')) { press(tpl); await sleep(600); }
 
-        // Question Paper + Answer Key
-        if (plan.withKey) {
-            var sel = Array.prototype.slice.call(document.querySelectorAll('.download-options-panel .ant-select, .download-body .ant-select')).filter(visible)
-                .find(function (s) { return /question paper/i.test(txt(s)); });
-            if (sel && !/answer key/i.test(txt(sel))) {
-                press(sel.querySelector('.ant-select-selector') || sel);
-                var opt = await waitFor(function () {
-                    var o = Array.prototype.slice.call(document.querySelectorAll('.ant-select-item-option')).filter(visible);
-                    return o.find(function (x) { return /question/i.test(txt(x)) && /answer key/i.test(txt(x)); }) || o.find(function (x) { return /answer key/i.test(txt(x)); });
-                }, 8000).catch(function () { return null; });
-                if (!opt) return fail('Could not choose "Question Paper + Answer Key".');
-                press(opt); await sleep(500);
+            // Question Paper + Answer Key
+            if (plan.withKey) {
+                var sel = Array.prototype.slice.call(document.querySelectorAll('.download-options-panel .ant-select, .download-body .ant-select')).filter(visible)
+                    .find(function (x) { return /question paper/i.test(txt(x)); });
+                if (sel && !/answer key/i.test(txt(sel))) {
+                    press(sel.querySelector('.ant-select-selector') || sel);
+                    var opt = await waitFor(function () {
+                        var o = Array.prototype.slice.call(document.querySelectorAll('.ant-select-item-option')).filter(visible);
+                        return o.find(function (x) { return /question/i.test(txt(x)) && /answer key/i.test(txt(x)); }) || o.find(function (x) { return /answer key/i.test(txt(x)); });
+                    }, 8000).catch(function () { return null; });
+                    if (!opt) return fail('Could not choose "Question Paper + Answer Key".');
+                    press(opt); await sleep(500);
+                }
             }
-        }
 
-        // option style A) B) C) D) / 1) 2) 3) 4)
-        var style = String(plan.style || 'A) B) C) D)').replace(/\s+/g, '');
-        var radio = Array.prototype.slice.call(document.querySelectorAll('#optionsFormat label, .download-options-radio-group label')).filter(visible)
-            .find(function (l) { return txt(l).replace(/\s+/g, '') === style; });
-        if (radio && !radio.classList.contains('ant-radio-wrapper-checked')) { press(radio); await sleep(300); }
+            // option style A) B) C) D) / 1) 2) 3) 4)
+            var style = String(plan.style || 'A) B) C) D)').replace(/\s+/g, '');
+            var radio = Array.prototype.slice.call(document.querySelectorAll('#optionsFormat label, .download-options-radio-group label')).filter(visible)
+                .find(function (l) { return txt(l).replace(/\s+/g, '') === style; });
+            if (radio && !radio.classList.contains('ant-radio-wrapper-checked')) { press(radio); await sleep(300); }
 
-        // question start number
-        if (!plan.title && Number(plan.start) > 0) {
-            var qs = await waitFor(function () { return document.getElementById('questionStartNo'); }, 6000).catch(function () { return null; });
-            if (!qs) return fail('Could not find "Question start".');
-            type(qs, plan.start);
-            qs.dispatchEvent(new Event('blur', { bubbles: true }));
-            await sleep(400);
-            if (String(qs.value) !== String(plan.start)) return fail('Could not set "Question start" to ' + plan.start + '.');
-        }
+            // question start number
+            if (!plan.title && Number(plan.start) > 0) {
+                var qs = await waitFor(function () { return document.getElementById('questionStartNo'); }, 6000).catch(function () { return null; });
+                if (!qs) return fail('Could not find "Question start".');
+                if (String(qs.value) !== String(plan.start)) { type(qs, plan.start); qs.dispatchEvent(new Event('blur', { bubbles: true })); await sleep(400); }
+                if (String(qs.value) !== String(plan.start)) return fail('Could not set "Question start" to ' + plan.start + '.');
+            }
+            // the set must still be the chosen one
+            var still = setBtn(L);
+            if (still && !still.classList.contains('is-selected')) return fail('SET-' + L + ' is no longer chosen.');
 
-        // last look, then download
-        for (var s = 3; s > 0; s--) {
-            say('Downloading in ' + s + ' s: ' + plan.sets.map(function (x) { return 'SET-' + x; }).join(', ') + (plan.withKey ? ' · paper + key' : '') + ' · ' + tplName + (!plan.title && plan.start > 0 ? ' · starts at Q' + plan.start : '') + '. Press Stop to change something.');
-            await sleep(1000);
-            if (stopped) return;
+            // a short look, then download
+            for (var c = (n === 0 ? 3 : 1); c > 0; c--) {
+                say(tag + 'downloading in ' + c + ' s · ' + tplName + (plan.withKey ? ' · paper + key' : '') + (!plan.title && plan.start > 0 ? ' · starts at Q' + plan.start : '') + '. Press Stop to change something.');
+                await sleep(1000);
+                if (stopped) return;
+            }
+            var go = buttons(document).find(function (b) { return /confirm\s*&\s*download/i.test(txt(b)); });
+            if (!go) return fail('Could not find "Confirm & Download".');
+            var before = window.__mnMade || 0;
+            press(go);
+            say(tag + 'mp.minerva.academy is making the PDF… keep the app open.');
+            // done when the page has made the file (or the window closed and nothing is loading any more)
+            var done = await waitFor(function () {
+                if ((window.__mnMade || 0) > before) return true;
+                var g2 = buttons(document).find(function (b) { return /confirm\s*&\s*download/i.test(txt(b)); });
+                var busy = document.querySelector('.ant-btn-loading, .ant-spin-spinning');
+                return !panel() && !busy && !g2 ? 'closed' : false;
+            }, 5 * 60 * 1000).catch(function () { return false; });
+            if (!done) return fail('SET-' + L + ' took too long to make.');
+            await sleep(2500);       // the app takes the file
         }
-        var go = buttons(document).find(function (b) { return /confirm\s*&\s*download/i.test(txt(b)); });
-        if (!go) return fail('Could not find "Confirm & Download".');
         try { sessionStorage.setItem('mnAutoDone', String(plan.id)); } catch (e) { }
-        press(go);
-        say('Downloading… the app brings the paper back to your upload card.');
+        say((plan.sets.length > 1 ? 'All ' + plan.sets.length + ' sets downloaded' : 'Downloaded') + ': the app brings them back to your upload card.');
         stopBtn.style.display = 'none';
     }
 
