@@ -119,6 +119,9 @@
         var pick = await waitFor(function () {
             var rows = downloadButtons().map(function (b) { return { b: b, row: rowOf(b) }; }).filter(function (x) { return x.row; });
             if (!rows.length) return null;
+            // the exact short code first (MATH/D12J1/…/2112), then the subject's row
+            var exact = rows.filter(function (x) { return (' ' + U(txt(x.row)) + ' ').split(/\s+/).indexOf(U(plan.tail)) >= 0; });
+            if (exact.length === 1) return exact[0];
             var mine = rows.filter(function (x) { return subjectFits(txt(x.row)); });
             if (mine.length === 1) return mine[0];
             if (rows.length === 1 && !mine.length) return rows[0];
