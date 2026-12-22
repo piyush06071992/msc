@@ -182,14 +182,16 @@
         await DB().collection('exam_settings').doc(unlockDocId(date, center)).set({ date, center: norm(center), until: Date.now() + hours * 3600e3, by: who || 'Admin', at: Date.now() }, { merge: true });
     }
 
-    // teachers correct their own answers (not the paper) from the upload deadline until the end of the first
+    // teachers correct their own answers (not the paper) from the upload deadline until 6 PM (IST) of the first
     // working day after the exam; after that only the exam office (Exam Manager page) can
+    const KEY_FIX_HOUR = '18:00';
     async function keyFixInfo(examDateIso) {
         const [s, hol] = await Promise.all([getSettings(), holidays()]);
         const d = new Date(examDateIso + 'T00:00:00');
         for (let guard = 0; guard < 60; guard++) { d.setDate(d.getDate() + 1); if (isWorkingDay(iso(d), hol, s.skipSundays)) break; }
-        const lastDay = iso(d), today = iso(new Date());
-        return { lastDay, open: today <= lastDay };
+        const lastDay = iso(d), until = Date.parse(lastDay + 'T' + KEY_FIX_HOUR + ':00+05:30');
+        const untilText = new Date(lastDay + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' }) + ', 6 PM';
+        return { lastDay, until, untilText, open: Date.now() < until };
     }
 
     // ---------- reading an uploaded part (website PDF "Question paper + Answer key") ----------
