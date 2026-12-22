@@ -309,7 +309,22 @@
                 const s = designScore(G, map, pxmm, { items }, { dx, dy });
                 if (s > best.s + 1e-9 || (Math.abs(s - best.s) < 1e-9 && Math.abs(dx) + Math.abs(dy) < Math.abs(best.dx) + Math.abs(best.dy))) best = { s, dx, dy };
             }
-            items.forEach(it => { const s = designScore(G, map, pxmm, { items: [it] }, best); if (scores) scores[it.q] = +s.toFixed(2); if (s < 0.45) miss.push(it.q); });
+            // a page a little stretched or bent (Dec 2026 Dharamshala scans): one offset for the whole column is then
+            // off by a mm or more in its last rows. Each block of 8 rows is lined up again, up or down by up to ±1.25 mm from
+            // the column's offset; a block is lined up by all its questions together, so one question of another kind
+            // (no printed circles where this layout puts them) cannot pull it and is still listed.
+            const byY = items.slice().sort((a, b) => a.y - b.y), blocks = [];
+            for (let i = 0; i < byY.length; i += 8) blocks.push(byY.slice(i, i + 8));
+            if (blocks.length > 1 && blocks[blocks.length - 1].length < 4) blocks[blocks.length - 2].push(...blocks.pop());
+            blocks.forEach(bl => {
+                let bb = { s: designScore(G, map, pxmm, { items: bl }, best), dx: best.dx, dy: best.dy };
+                for (let dy = -1.25; dy <= 1.251; dy += 0.25) {      // up and down only: a stretched page moves rows, not columns
+                    if (!dy) continue;
+                    const s = designScore(G, map, pxmm, { items: bl }, { dx: best.dx, dy: best.dy + dy });
+                    if (s > bb.s + 1e-9) bb = { s, dx: best.dx, dy: best.dy + dy };
+                }
+                bl.forEach(it => { const s = Math.max(designScore(G, map, pxmm, { items: [it] }, best), designScore(G, map, pxmm, { items: [it] }, bb)); if (scores) scores[it.q] = +s.toFixed(2); if (s < 0.45) miss.push(it.q); });
+            });
         });
         return miss.sort((a, b) => a - b);
     }
