@@ -1496,7 +1496,7 @@
         if (sel !== sh.stuId) {
             const other = R.sheets.find(s => s.id !== sh.id && s.stuId === sel);
             if (sel && other && !confirm('This student already has a sheet. Give this sheet to them as well? (Remove the wrong one afterwards.)')) return;
-            sh.stuId = sel; sh.manual = true; sh.other = null;
+            sh.stuId = sel; sh.manual = true; sh.other = null; sh.notes = [];      // the old matching notes no longer apply once a person chose the student
         }
         // marks typed for a doubtful question (admin / exam editors): kept as marks set by hand
         const doubtMarks = {};
