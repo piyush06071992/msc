@@ -17,9 +17,11 @@
 #                       no internet in study hours: the PC stays blocked (last timings seen) until the quit password
 #                       time: the website's clock + Windows' running counter (the PC's date / time is not used)
 #                       an exam lock (Minerva exam guard) running its exam on this PC: this lock does nothing
-#                       switch-off ON (website): 10 minutes after the day's last study hours a PC that was on
-#                       before then switches itself off (10-minute countdown; the quit password keeps it on
-#                       today). A PC switched on after the study hours stays on.
+#                       switch-off ON (website): when the day's last study hours end, a PC that was on before
+#                       then switches itself off (1-minute notice; the quit password keeps it on today).
+#                       A PC switched on after the study hours stays on.
+#                       websites / quit password changed on the website: the study browser restarts with the
+#                       new settings within a minute (not only at the next lock)
 #   -System   (SYSTEM, every 15 minutes and at start, hidden):
 #                       updates this program from the website (only a newer, complete script; at most every
 #                       6 hours), and switches off a PC that nobody is signed in to after the study hours
@@ -30,7 +32,7 @@
 param([switch]$Install, [switch]$Run, [switch]$Remove, [switch]$System, [string]$PresetCmd)
 
 # raise by 1 with every change: installed PCs update themselves to a higher number (also in minerva-study-lock.version)
-$ScriptVersion = 7
+$ScriptVersion = 8
 $TaskLayout = 2                 # raise when the scheduled tasks change: the SYSTEM task registers them again
 $SiteUrl = 'https://minervaacademy.web.app'
 
@@ -327,9 +329,9 @@ if ($System) {
     $c = Get-Content $Cfg -Raw | ConvertFrom-Json
     $ss = Read-SysState
     $pcNow = [int64](([DateTime]::UtcNow - $Epoch).TotalMilliseconds)
-    # 1) the tasks of a newer layout (after an update), and an update at most every 6 hours
+    # 1) the tasks of a newer layout (after an update), and an update at most every hour
     if ([int]$ss.layout -ne $TaskLayout) { try { Register-LockTasks; $ss.layout = $TaskLayout } catch { } }
-    if ($pcNow - [int64]$ss.checkedAt -ge 6 * 3600000 -or $pcNow -lt [int64]$ss.checkedAt) {
+    if ($pcNow - [int64]$ss.checkedAt -ge 3600000 -or $pcNow -lt [int64]$ss.checkedAt) {
         $ss.checkedAt = $pcNow; Save-SysState $ss
         Update-Self
     }
@@ -346,13 +348,13 @@ if ($System) {
         if ($r -and $r.shutdown -and [int64]$r.dayEnd -gt [int64]$r.serverTime) { $ss.dayEnd = [int64]$r.dayEnd; $ss.shutdown = $true }
     }
     $ss.lastRun = $pcNow
-    if ($ss.shutdown -and [int64]$ss.dayEnd -gt 0 -and $pcNow -ge [int64]$ss.dayEnd + 10 * 60000) {
+    if ($ss.shutdown -and [int64]$ss.dayEnd -gt 0 -and $pcNow -ge [int64]$ss.dayEnd + 60000) {
         $user = $null
         try { $user = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch { $user = 'unknown' }
         if (-not $user) {
             # ask once more (timings / switch may have changed today), then switch off
             $r = Get-State $c
-            if ($r -and $r.shutdown -and [int64]$r.dayEnd -gt 0 -and [int64]$r.serverTime -ge [int64]$r.dayEnd + 10 * 60000) {
+            if ($r -and $r.shutdown -and [int64]$r.dayEnd -gt 0 -and [int64]$r.serverTime -ge [int64]$r.dayEnd + 60000) {
                 $ss.shutdown = $false; Save-SysState $ss
                 Invoke-Shutdown
                 exit 0
@@ -481,7 +483,8 @@ if ($Run) {
 
     $sebUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
     # a fresh service session every time: restart the service first (SEB is not running at this point)
-    $startSeb = { Reset-SebService; try { $p = Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') -PassThru; $script:sebSeen[$p.Id] = $true } catch { } }
+    $sebVer = -1               # the settings version the open study browser was started with
+    $startSeb = { if ($state) { $script:sebVer = [int]$state.version }; Reset-SebService; try { $p = Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') -PassThru; $script:sebSeen[$p.Id] = $true } catch { } }
     # is the running Safe Exam Browser ours (this branch's settings link, nothing else)? One started with other
     # settings (a .seb made in the SEB Configuration Tool, another link) is not. Checked once per SEB start.
     $sebSeen = @{}
@@ -563,7 +566,15 @@ if ($Run) {
                 # Safe Exam Browser with OTHER settings (e.g. websites changed in the SEB Configuration Tool): close it;
                 # the branch's own settings open next
                 & $stopSeb; $openedByUs = $false; $seb = $null
-            } elseif ($seb) { $openedByUs = $true }      # ours (also after this checker restarted): closed at the end
+            } elseif ($seb) {
+                $openedByUs = $true                       # ours (also after this checker restarted): closed at the end
+                # websites / quit password changed on the website: restart the study browser with the new settings
+                if ($online -and $sebVer -ge 0 -and [int]$state.version -ne $sebVer) {
+                    Show-Notice "The allowed websites were changed.`nThe study browser restarts now." 6
+                    & $stopSeb; $seb = $null; $openedByUs = $false
+                }
+                elseif ($sebVer -lt 0 -and $state) { $sebVer = [int]$state.version }
+            }
             if (-not $seb -and -not $sebExe) {
                 # Safe Exam Browser is missing on this PC: block the screen until the quit password (staff)
                 if (Show-Cover 60 (Format-Ist $until) $state.quitHash "SAFE EXAM BROWSER IS MISSING ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until }
@@ -597,7 +608,7 @@ if ($Run) {
             if ($armedEnd -and $now -ge $armedEnd) {
                 $endWas = $armedEnd; $armedEnd = 0
                 if (-not $examOn -and $now -lt $endWas + 2 * 3600000 -and -not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) {
-                    if (-not (Show-Shutdown 600 $state.quitHash)) { Invoke-Shutdown }
+                    if (-not (Show-Shutdown 60 $state.quitHash)) { Invoke-Shutdown }
                 }
             }
             # 2 minutes before the next lock: save your work
