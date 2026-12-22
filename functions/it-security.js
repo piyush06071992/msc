@@ -113,16 +113,23 @@ function dayEndOf(cfg, now) {
 }
 
 // ---------------------------------- the .seb file ----------------------------------
+// two or more websites: the study browser starts on a page with one button per website; each opens in its own
+// window (SEB shows the windows in its taskbar), so all the websites can be open at the same time
+const START_PAGE = "minervaacademy.web.app/study-start.html";
+const sitesOf = (cfg) => [...new Set((cfg.sites || []).map(cleanHost).filter(Boolean))];
 function allowList(cfg) {
-    const set = new Set((cfg.sites || []).map(cleanHost).filter(Boolean));
+    const set = new Set(sitesOf(cfg));
     if (cfg.includePortal !== false) PORTAL_HOSTS.forEach(h => set.add(h));
+    if (sitesOf(cfg).length > 1 && !customStart(cfg)) set.add(START_PAGE);
     return [...set];
 }
+const customStart = (cfg) => { const u = clean(cfg.startUrl, 500); return /^https?:\/\/[^\s<>"]+$/i.test(u) ? u : ""; };
 function startUrlOf(cfg) {
-    const u = clean(cfg.startUrl, 500);
-    if (/^https?:\/\/[^\s<>"]+$/i.test(u)) return u;
-    const first = (cfg.sites || []).map(cleanHost).find(Boolean);
-    return first ? "https://" + first : "https://minervaacademy.web.app";
+    const u = customStart(cfg);
+    if (u) return u;
+    const list = sitesOf(cfg);
+    if (list.length > 1) return "https://" + START_PAGE + "?s=" + encodeURIComponent(list.join(","));
+    return list.length ? "https://" + list[0] : "https://minervaacademy.web.app";
 }
 const rulesXml = (hosts) => "<array>\n" + hosts.map(h =>
     `        <dict>\n            <key>action</key>\n            <integer>1</integer>\n            <key>active</key>\n            <true/>\n` +
@@ -206,6 +213,9 @@ function buildSeb(cfg, quitPassword, adminPassword) {
     xml = setKey(xml, "URLFilterEnableContentFilter", "<false/>");
     xml = setKey(xml, "URLFilterRules", rulesXml(allowList(cfg)));
     xml = setKey(xml, "allowQuit", "<true/>");
+    // links may open new windows (the start page opens each website in its own window), also to other websites
+    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>2</integer>");
+    xml = setKey(xml, "newBrowserWindowByLinkBlockForeign", "<false/>");
     if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
     // settings password: needed to open / change these settings in the SEB Configuration Tool (starting SEB never asks it)
     if (adminPassword) xml = setKey(xml, "hashedAdminPassword", `<string>${sha(adminPassword)}</string>`);
