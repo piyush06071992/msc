@@ -49,6 +49,9 @@
                     <option value="GHUMARWIN">📍 Ghumarwin</option>
                     <option value="DHARAMSHALA">📍 Dharamshala</option>
                 </select>
+                <select id="session-switch" onchange="switchSession(this.value)" title="Academic session" class="text-[10px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 outline-none rounded px-2 py-0.5 mt-1 ml-1 cursor-pointer uppercase tracking-widest shadow-sm">
+                    <option value="">📅 Loading sessions…</option>
+                </select>
             </div>
         </div>
 
@@ -89,6 +92,7 @@
     </header>
 
   <main class="max-w-7xl mx-auto p-4 sm:p-8 relative z-10">
+        <div id="session-banner" class="hidden"></div>
         <details data-owner-only style="display:none" class="bg-white border border-sky-200 rounded-2xl p-4 mb-6 shadow-sm" id="erp27-student-view">
             <summary class="cursor-pointer font-black text-sky-800">ERP Students · 2027–28 (read-only)</summary>
             <p class="text-sm text-slate-600 my-3">Expand to see synchronized students, pending rolls/sections and recent ERP changes. Existing student directories below remain in their original session. ERP-managed profiles must be changed in ERP.</p>
@@ -792,19 +796,124 @@
             }
         }
 
+        // ---------------- BRANCH + SESSION (minerva-context.js, from Manage Branches) ----------------
+        let ctxBranches = [], activeBranchObj = null, activeSession = null, activeSessionWarning = "";
+        const MCX = window.MinervaContext;
+
+        // a session other than today's 2026-27 data (it has its own collections)
+        function isNewSession() {
+            return !!(MCX && activeBranchObj && activeSession && !activeSession.isStub &&
+                      !MCX.isLegacySession(activeBranchObj, activeSession) &&
+                      MCX.sessionDataPrefix(activeBranchObj, activeSession) !== MCX.LEGACY_PREFIX[activeCenter]);
+        }
+
         function getCollection(name) {
             const globalCollections = ['configs', 'staff_applications'];
             if (globalCollections.includes(name)) return db.collection(name);
+            // another session (e.g. 2027-28): its own collections, e.g. ghumarwin_2027_28_students
+            if (isNewSession()) return db.collection(MCX.collectionName(name, activeBranchObj, activeSession));
+            // today's session: exactly as before
             return activeCenter === "GHUMARWIN" ? db.collection(name) : db.collection(`${activeCenter.toLowerCase()}_${name}`);
         }
 
-        function getStudentsCollectionName(center) {
-            return center === "GHUMARWIN" ? "students" : `${center.toLowerCase()}_students`;
+        // a collection of ANOTHER branch (transfer): that branch's current session
+        function branchCollectionName(name, center) {
+            if (center === activeCenter) return getCollection(name).id;
+            const b = MCX && MCX.findBranch(ctxBranches, center);
+            if (b) {
+                const se = MCX.currentSession(b).session;
+                if (se) return MCX.collectionName(name, b, se);
+            }
+            return center === "GHUMARWIN" ? name : `${center.toLowerCase()}_${name}`;
         }
+        function getStudentsCollectionName(center) { return branchCollectionName("students", center); }
 
         function switchAdminCenter(centerName) {
             sessionStorage.setItem('minervaAdminCenter', centerName);
+            if (MCX) MCX.setAdminSelectedSession(null);   // open the new branch on its current session
             window.location.reload();
+        }
+
+        function currentDataKey() { return isNewSession() ? MCX.sessionDataPrefix(activeBranchObj, activeSession) : '(today)'; }
+
+        function applyContext() {
+            if (!MCX) return;
+            activeBranchObj = MCX.findBranch(ctxBranches, activeCenter);
+            // staff always work in the current session; the admin may switch
+            const sel = !activeBranchObj ? { session: null, warning: "" }
+                : (isAdmin ? MCX.adminSelectedSession(activeBranchObj) : MCX.currentSession(activeBranchObj));
+            activeSession = sel.session;
+            activeSessionWarning = sel.warning || "";
+            renderBranchAndSessionSwitchers();
+            renderSessionBanner();
+        }
+
+        function branchOptions(includeCode) {
+            const codes = new Map([["GHUMARWIN", "Ghumarwin"], ["DHARAMSHALA", "Dharamshala"]]);
+            ctxBranches.filter(b => b.status !== 'INACTIVE' || MCX.branchCode(b) === includeCode)
+                .forEach(b => codes.set(MCX.branchCode(b), b.name || MCX.branchCode(b)));
+            return [...codes];
+        }
+
+        function renderBranchAndSessionSwitchers() {
+            const bSel = document.getElementById('global-center-switch');
+            if (bSel && ctxBranches.length) {
+                const wasDisabled = bSel.disabled;
+                bSel.innerHTML = branchOptions(activeCenter).map(([code, name]) => `<option value="${code}">📍 ${name}</option>`).join('');
+                bSel.value = activeCenter;
+                bSel.disabled = wasDisabled;
+            }
+            // transfer: every active branch
+            const tSel = document.getElementById('sp-transfer-branch');
+            if (tSel && ctxBranches.length) {
+                const keep = tSel.value;
+                tSel.innerHTML = branchOptions(activeCenter).map(([code]) => `<option value="${code}">${code}</option>`).join('');
+                if ([...tSel.options].some(o => o.value === keep)) tSel.value = keep;
+            }
+            const sSel = document.getElementById('session-switch');
+            if (!sSel) return;
+            if (!activeBranchObj) { sSel.innerHTML = '<option value="">📅 No sessions</option>'; return; }
+            const current = MCX.currentSession(activeBranchObj).session;
+            const list = isAdmin ? MCX.sessionsForSwitcher(activeBranchObj) : (activeSession ? [activeSession] : []);
+            sSel.innerHTML = list.map(se => {
+                const tags = [];
+                if (current && current.id === se.id) tags.push('current');
+                if (se.status === 'INACTIVE') tags.push('inactive');
+                return `<option value="${se.id}">📅 ${se.name}${tags.length ? ' • ' + tags.join(', ') : ''}</option>`;
+            }).join('') || '<option value="">📅 No sessions</option>';
+            if (activeSession) sSel.value = activeSession.id;
+            sSel.disabled = !isAdmin;
+        }
+
+        function renderSessionBanner() {
+            const el = document.getElementById('session-banner');
+            if (!el) return;
+            const current = activeBranchObj ? MCX.currentSession(activeBranchObj).session : null;
+            const viewingOther = activeSession && current && activeSession.id !== current.id;
+            let html = '';
+            if (activeSessionWarning) html += `<div class="mb-4 p-3 rounded-2xl bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-800">⚠️ ${activeSessionWarning}</div>`;
+            if (viewingOther) html += `<div class="mb-4 p-3 rounded-2xl bg-indigo-50 border border-indigo-200 text-[11px] font-bold text-indigo-800">📅 You are viewing session <b>${activeSession.name}</b>${activeSession.startDate ? ` (${activeSession.startDate} to ${activeSession.endDate})` : ''}, not today's session. Students added or changed here do not affect the current session.</div>`;
+            el.className = html ? '' : 'hidden';
+            el.innerHTML = html;
+        }
+
+        function switchSession(sessionId) {
+            if (!sessionId || !MCX) return;
+            MCX.setAdminSelectedSession(sessionId);
+            window.location.reload();          // the live lists start again on the chosen session
+        }
+
+        async function setupContext() {
+            if (!MCX) return;
+            try { ctxBranches = await MCX.loadBranches(db); } catch (e) { console.warn("Branches not loaded; using today's data", e); ctxBranches = []; }
+            applyContext();
+            // live with Manage Branches (new branches, sessions, dates, names)
+            MCX.listenBranches(db, list => {
+                const before = currentDataKey();
+                ctxBranches = list;
+                applyContext();
+                if (currentDataKey() !== before) window.location.reload();
+            });
         }
 
         const THEMES = [
@@ -976,6 +1085,7 @@
 
         async function init() {
             await checkPermission();
+            await setupContext();
             await Promise.all([fetchDepartmentsFromForm(), fetchTeachers()]);
             startLiveSync();
         }
@@ -2244,7 +2354,7 @@ document.getElementById('sp-class').innerText = stu.className || "N/A";
             secSelect.disabled = true;
 
             try {
-                const collectionName = branch === "GHUMARWIN" ? "institute_structure" : `${branch.toLowerCase()}_institute_structure`;
+                const collectionName = branchCollectionName("institute_structure", branch);
                 const snap = await db.collection(collectionName).get();
                 transferStructureData = snap.docs.map(d => d.data());
 
