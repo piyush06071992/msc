@@ -226,6 +226,8 @@ function buildSeb(cfg, quitPassword, adminPassword) {
     // frozen screen when the lock closes SEB (the PC agent starts the taskbar again afterwards)
     xml = setKey(xml, "createNewDesktop", "<false/>");
     xml = setKey(xml, "killExplorerShell", "<true/>");
+    // Wi-Fi button in the study browser's taskbar (pick / reconnect a network without the quit password)
+    xml = setKey(xml, "allowWlan", "<true/>");
     // apps: no "please close AnyDesk…" question (an own uploaded .seb keeps its own list)
     if (!/<key>prohibitedProcesses<\/key>/.test(xml)) xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
     return xml;
