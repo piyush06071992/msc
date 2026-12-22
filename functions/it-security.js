@@ -5,7 +5,8 @@
 //   it_security/{BRANCH}         enabled, windows [{days:[0-6], start:"17:00", end:"18:15", from, to}],
 //                                extra [{date, start, end}], skip [date], manual {mode:'on'|'off', until},
 //                                sites [host], includePortal, startUrl, baseSeb (XML, optional),
-//                                pcKey, version (raises when the .seb changes), delegates {staffId: {...}}, log
+//                                pcKey, version (raises when the .seb changes), delegates {staffId: {...}}, log,
+//                                shutdownAfter (PCs switch off after the day's last study hours)
 //   it_security_secret/{BRANCH}  quitPassword, adminPassword (plain: the admin must be able to see them)
 //                                adminPassword = SEB's settings password: our .seb cannot be opened / changed in the
 //                                SEB Configuration Tool without it
@@ -103,6 +104,12 @@ function liveState(cfg, now) {
         }
     }
     return { active, until: active ? until : 0, next, manual: "" };
+}
+// the end of today's last study period (India date of now), or 0 when today has none
+function dayEndOf(cfg, now) {
+    if (!cfg || cfg.enabled !== true) return 0;
+    const per = periodsOn(cfg, istDate(now));
+    return per.length ? Math.max(...per.map(p => p[1])) : 0;
 }
 
 // ---------------------------------- the .seb file ----------------------------------
@@ -279,7 +286,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
     function publicCfg(cfg, acc) {
         const out = {
             enabled: cfg.enabled === true, windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || [],
-            manual: cfg.manual || null, sites: cfg.sites || [], includePortal: cfg.includePortal !== false, portalHosts: PORTAL_HOSTS,
+            manual: cfg.manual || null, shutdownAfter: cfg.shutdownAfter === true, sites: cfg.sites || [], includePortal: cfg.includePortal !== false, portalHosts: PORTAL_HOSTS,
             startUrl: cfg.startUrl || "", hasBaseSeb: !!cfg.baseSeb, pcKey: cfg.pcKey || "", version: cfg.version || 0,
             updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "", log: (cfg.log || []).slice(-30),
             // PCs that reported a problem in the last 24 hours (e.g. Safe Exam Browser missing)
@@ -321,9 +328,10 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             const upd = {}, notes = [];
             let sebChanged = false;
             const want = (k) => Object.prototype.hasOwnProperty.call(body, k);
-            if (["enabled", "windows", "extra", "skip", "manual"].some(want)) {
+            if (["enabled", "windows", "extra", "skip", "manual", "shutdownAfter"].some(want)) {
                 if (!acc.rights.schedule) return fail("You may not change the timings.", 403);
                 if (want("enabled")) { upd.enabled = body.enabled === true; notes.push(upd.enabled ? "switched ON" : "switched OFF"); }
+                if (want("shutdownAfter")) { upd.shutdownAfter = body.shutdownAfter === true; notes.push(upd.shutdownAfter ? "auto switch-off ON" : "auto switch-off OFF"); }
                 if (want("windows")) { upd.windows = cleanWindows(body.windows); notes.push("weekly timings"); }
                 if (want("extra")) { upd.extra = cleanExtra(body.extra); notes.push("extra dates"); }
                 if (want("skip")) { upd.skip = cleanSkip(body.skip); notes.push("no-lock dates"); }
@@ -445,6 +453,8 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             status: 200, json: {
                 ok: true, branch, enabled: cfg.enabled === true, active: st.active, until: st.until, next: st.next, manual: st.manual,
                 version: cfg.version || 0, serverTime: now(),
+                // switch the PC off after the day's last study hours (the PC agent decides; only PCs that were on before then)
+                shutdown: cfg.enabled === true && cfg.shutdownAfter === true, dayEnd: dayEndOf(cfg, now()),
                 // the PC's red screen checks the quit password against this (the .seb file carries the same hash)
                 quitHash: pw ? sha(pw) : "",
                 // for a PC that loses the internet: it keeps following the weekly timings it saw last
@@ -456,4 +466,4 @@ function createItSecurity({ admin, now = () => Date.now() }) {
     return { post, get };
 }
 
-module.exports = { createItSecurity, liveState, buildSeb, cleanHost, cleanWindows, cleanExtra, periodsOn, PORTAL_HOSTS };
+module.exports = { createItSecurity, liveState, dayEndOf, buildSeb, cleanHost, cleanWindows, cleanExtra, periodsOn, PORTAL_HOSTS };
