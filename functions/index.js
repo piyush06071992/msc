@@ -232,11 +232,20 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             try {
                 const col = admin.firestore().collection(`${prefix}students`);
                 const docs = await admin.firestore().getAll(...need.map(id => col.doc(id)));
-                docs.forEach(d => { if (d.exists) tickById[d.id] = (d.data() || {}).optionalPaper === true; });
+                docs.forEach(d => { if (d.exists) tickById[d.id] = tickedOn(d.data() || {}, date); });     // the tick in force on this date
             } catch (e) {
                 console.warn(`[optional paper] Students Manager tick not read for ${need.length} seat(s): ${e.message}`);
             }
         }
+    }
+    // the tick has a w.e.f. date: same rule as optional-paper-rule.js tickedOn (keep the two the same)
+    function tickedOn(stu, d) {
+        const day = (x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x || ''));
+        const ist = (ms) => new Date(Number(ms) + 5.5 * 3600000).toISOString().slice(0, 10);
+        let log = Array.isArray(stu.optionalPaperLog) ? stu.optionalPaperLog.filter(e => e && day(e.from)) : [];
+        if (!log.length && stu.optionalPaper === true) log = [{ from: stu.optionalPaperAt ? ist(stu.optionalPaperAt) : '2000-01-01', on: true, at: 0 }];
+        const past = log.filter(e => e.from <= d).sort((a, b) => a.from.localeCompare(b.from) || ((a.at || 0) - (b.at || 0)));
+        return past.length ? past[past.length - 1].on === true : false;
     }
     const writesFullOptional = (stu) => {
         if (stu.id && tickById[String(stu.id)] !== undefined) return tickById[String(stu.id)];

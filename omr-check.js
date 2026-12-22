@@ -1079,6 +1079,8 @@
                     try { const d = await db.collection('omr_submissions').doc(`${g.id}_${ROLL(st.rollNo)}`).get(); if (d.exists) { saved = d.data(); break; } } catch (e) { }
                 }
                 if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')) }); continue; }
+                // on the optional paper this date (Students Manager tick, w.e.f.): no normal OMR expected, even if one was printed
+                if (upGroups.size && !own.some(g => upGroups.has(g.id)) && own.some(g => g.optionalSubject || g.isOptionalPaper) && await tickOf(st)) { out.set(st.id, { kind: 'optional' }); continue; }
                 if (printed[st.id]) continue;                                                   // OMR printed for them: sheet expected
                 if (onl[st.id] || (own.length && own.every(g => g.mode === 'Online'))) { out.set(st.id, { kind: 'online' }); continue; }
                 if (!own.length) { out.set(st.id, { kind: 'nopaper' }); continue; }
@@ -1587,12 +1589,16 @@
     // Students Manager "📝 Optional paper" tick: the live student record (read once per student, only when a paper
     // of the date depends on it); the seat copy when it cannot be read
     function liveOf(stu) {
-        const seat = { optionalPaper: !!(stu && stu.optionalPaper === true), optionalSubject: (stu && stu.optionalSubject) || '' };
+        // the tick in force on this exam date (it has a w.e.f. date: optional-paper-rule.js tickedOn)
+        const R = window.OptPaperRule;
+        const on = (x) => R ? R.tickedOn(x, OC.date) : !!(x && x.optionalPaper === true);
+        const seat = { optionalPaper: on(stu), optionalSubject: (stu && stu.optionalSubject) || '' };
         if (!stu || !stu.id) return Promise.resolve(seat);
+        if (OC._tickDate !== OC.date) { OC._tick = {}; OC._tickDate = OC.date; }
         OC._tick = OC._tick || {};
         if (OC._tick[stu.id] === undefined) {
             OC._tick[stu.id] = getCollection('students').doc(stu.id).get()
-                .then(d => d.exists ? { optionalPaper: d.data().optionalPaper === true, optionalSubject: d.data().optionalSubject || seat.optionalSubject } : seat).catch(() => seat);
+                .then(d => d.exists ? { optionalPaper: on(d.data()), optionalSubject: d.data().optionalSubject || seat.optionalSubject } : seat).catch(() => seat);
         }
         return OC._tick[stu.id];
     }

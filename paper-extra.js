@@ -19,6 +19,8 @@
     const U = (v) => String(v == null ? '' : v).trim().toUpperCase();
     const rollOf = (s) => String(s.rollNo || '').replace(/[^0-9]/g, '');   // digits only, as on the OMR sheet
     const PX = { date: '', secs: [], students: {}, edit: null, list: [] };
+    // the 📝 Optional paper tick in force on this paper's date (it has a w.e.f. date: optional-paper-rule.js tickedOn)
+    const tickOn = (x) => window.OptPaperRule ? OptPaperRule.tickedOn(x, PX.date) : x.optionalPaper === true;
     const LABEL = 'Optional paper';
 
     const nameOf = (t) => { const k = Object.keys(t.details || {}).find(x => x.toLowerCase().includes('name')); return k ? t.details[k] : t.email; };
@@ -97,7 +99,7 @@
         // only sections with at least one student ticked for the optional paper (Students Manager)
         const secKeys = [...new Set(PX.secs.map(x => `${x.branch}|${x.cls}|${x.sec}`))];
         const flagged = new Set();
-        await Promise.all(secKeys.map(async k => { const [b, c, s] = k.split('|'); if ((await studentsOf(b, c, s)).some(x => x.optionalPaper === true)) flagged.add(k); }));
+        await Promise.all(secKeys.map(async k => { const [b, c, s] = k.split('|'); if ((await studentsOf(b, c, s)).some(tickOn)) flagged.add(k); }));
         PX.secs = PX.secs.filter(x => flagged.has(`${x.branch}|${x.cls}|${x.sec}`) || (PX.edit && (PX.edit.sectionKeys || []).map(U).includes(U(`${x.branch}|${x.cls}|${x.sec}`))));
         if (!PX.secs.length) {
             body.innerHTML = `<div class="text-center py-16 text-slate-500 font-bold text-sm">No section writing an exam on this date has students ticked for the optional paper.<br><span class="text-xs text-slate-400">Tick them in Students Manager → 📝 Optional paper.</span></div>`;
@@ -167,8 +169,8 @@
         const shown = new Set([...document.querySelectorAll('.px-stu')].map(c => c.value));          // keep earlier choices
         const prev = new Set([...document.querySelectorAll('.px-stu:checked')].map(c => c.value));
         box.innerHTML = '<span class="font-bold text-slate-400">Loading students…</span>';
-        const groups = await Promise.all(secs.map(([b, c, s]) => studentsOf(b, c, s).then(list => ({ b, c, s, list: list.filter(x => x.optionalPaper === true || (ticked && ticked.has(x.id))) }))));
-        const on = (x) => ticked ? ticked.has(x.id) : (shown.has(x.id) ? prev.has(x.id) : x.optionalPaper === true);
+        const groups = await Promise.all(secs.map(([b, c, s]) => studentsOf(b, c, s).then(list => ({ b, c, s, list: list.filter(x => tickOn(x) || (ticked && ticked.has(x.id))) }))));
+        const on = (x) => ticked ? ticked.has(x.id) : (shown.has(x.id) ? prev.has(x.id) : tickOn(x));
         box.innerHTML = groups.map(g => `<div class="mb-2"><div class="font-black text-slate-700 mb-1">${esc(g.c)} ${esc(g.s)} <span class="text-slate-400 font-bold">(${g.list.length})</span></div>
             <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-1">${g.list.map(s => `<label class="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-teal-50 cursor-pointer"><input type="checkbox" class="px-stu" data-roll="${esc(rollOf(s))}" data-branch="${esc(g.b)}" value="${esc(s.id)}" ${on(s) ? 'checked' : ''} onchange="pxCount()"><span class="font-mono text-slate-500">${esc(s.rollNo)}</span> <span class="font-bold truncate">${esc(s.name)}</span></label>`).join('') || '<span class="text-slate-400 font-bold">none ticked in Students Manager</span>'}</div></div>`).join('');
         pxCount();
