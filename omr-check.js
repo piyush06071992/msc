@@ -1703,9 +1703,23 @@
         try {
             // 1. which paper group (evaluator) each result belongs to
             msg('Finding paper groups…');
-            const noGroup = [];
+            const noGroup = [], linked = {};
             for (const it of items) {
-                const key = await getKey(it.sh.keyId);
+                let key = await getKey(it.sh.keyId);
+                // a paper uploaded straight to sections (no mapping) has no paper group: give it one now (paper-publish.js)
+                if (key && !(key.paperGroupIds || []).length && window.PaperPublish && PaperPublish.ensureUploadGroup) {
+                    const up = String(key.__id || key.groupKey || it.sh.keyId).replace(/#S[A-D]$/, '');       // the upload's own key id
+                    if (!linked[up]) {
+                        msg('Linking the uploaded paper to a paper group…');
+                        linked[up] = PaperPublish.ensureUploadGroup(db, { date: OC.date, branch: activeCenter, uploadKey: up, by: who.name || who.email || '' }).catch(e => { console.warn('paper group not made', e); return []; });
+                    }
+                    const ids = await linked[up];
+                    if (ids.length) {
+                        [it.sh.keyId, up, up + '#SB', up + '#SC', up + '#SD'].forEach(k => { delete OC.keys[k]; });
+                        ids.forEach(id => { delete OC.groups[id]; }); OC._dg = null;
+                        key = await getKey(String(it.sh.keyId).length <= 8 ? up : it.sh.keyId);      // a short QR id: read by the full id
+                    }
+                }
                 it.key = key;
                 it.groupId = key ? await groupFor(key, it.stu) : null;
                 if (!it.groupId) noGroup.push(`${it.stu.rollNo} ${it.stu.name}`);

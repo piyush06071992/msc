@@ -1092,6 +1092,11 @@ async function saveAnswerKey() {
             updatedBy: who
         };
         for (const coll of keyColls) await coll.doc(group.groupKey).set(keyDoc);
+        // a paper uploaded straight to sections (no mapping) gets its own paper group, so its OMR results can be saved
+        if (!pgs.length && window.PaperPublish && PaperPublish.ensureUploadGroup) {
+            try { await PaperPublish.ensureUploadGroup(db, { date: examDate, branch: akBranches(group)[0] || activeCenter, uploadKey: group.groupKey, by: who }); }
+            catch (e) { console.warn('paper group not made for this upload', e); }
+        }
         if (mirror) {
             for (const pg of pgs) {
                 const ref = db.collection("exam_answer_keys").doc(pg._masterId);
