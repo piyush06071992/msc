@@ -3,7 +3,8 @@
 // The teacher's upload card (teacher-exam.html) hands this script and a plan to the Android app, which runs
 // it on mp.minerva.academy while a paper is awaited. It does what the teacher would do by hand:
 //   Exams -> search the paper code -> the row of the teacher's subject -> Download ->
-//   sets (SET-A.., as many series as asked) -> Question Paper + Answer Key -> "Logo + detailed" ->
+//   sets (SET-A.., as many series as asked) -> Question Paper + Answer Key -> template (Classic for the first
+//   subject: title page; Minimal for the others) ->
 //   option style -> question start number -> 3-second countdown (Stop) -> Confirm & Download.
 // The app then catches the PDF / ZIP and takes the teacher back to the card (as before).
 // Anything not found: a bar on top tells the teacher to go on by hand (the download is still caught).
@@ -135,9 +136,14 @@
         if (!(await waitFor(panel, 20000).catch(function () { return null; }))) return fail('The Download window did not open.');
         await sleep(800);
 
-        // template "Logo + detailed"
-        var tpl = buttons(document).find(function (b) { return /logo \+ detailed/i.test(txt(b)); });
-        if (tpl && !tpl.classList.contains('selected')) { press(tpl); await sleep(400); }
+        // template: the first subject has the title page (Classic); the others continue the numbering (Minimal,
+        // which has "Question start")
+        var tplName = plan.title ? 'Classic' : 'Minimal';
+        var tpl = buttons(document).find(function (b) {
+            return Array.prototype.slice.call(b.querySelectorAll('*')).some(function (e) { return !e.children.length && U(txt(e)) === U(tplName); });
+        });
+        if (!tpl) return fail('Could not find the "' + tplName + '" template.');
+        if (!tpl.classList.contains('selected')) { press(tpl); await sleep(600); }
 
         // sets: exactly the asked ones
         say('Choosing set ' + plan.sets.map(function (s) { return 'SET-' + s; }).join(', ') + ' …');
@@ -146,6 +152,7 @@
             for (var i = 0; i < setBtns.length; i++) {
                 var b = setBtns[i], L = U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0);
                 var want = plan.sets.indexOf(L) >= 0;
+                if (want && /not generated/i.test(txt(b))) return fail('SET-' + L + ' is not generated yet on mp.minerva.academy.');
                 if (want !== b.classList.contains('is-selected')) { press(b); await sleep(350); }
             }
             var wrong = setBtns.filter(function (b) {
@@ -177,8 +184,8 @@
         if (radio && !radio.classList.contains('ant-radio-wrapper-checked')) { press(radio); await sleep(300); }
 
         // question start number
-        if (Number(plan.start) > 0) {
-            var qs = document.getElementById('questionStartNo');
+        if (!plan.title && Number(plan.start) > 0) {
+            var qs = await waitFor(function () { return document.getElementById('questionStartNo'); }, 6000).catch(function () { return null; });
             if (!qs) return fail('Could not find "Question start".');
             type(qs, plan.start);
             qs.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -188,7 +195,7 @@
 
         // last look, then download
         for (var s = 3; s > 0; s--) {
-            say('Downloading in ' + s + ' s: ' + plan.sets.map(function (x) { return 'SET-' + x; }).join(', ') + (plan.withKey ? ' · paper + key' : '') + (plan.start > 0 ? ' · starts at Q' + plan.start : '') + '. Press Stop to change something.');
+            say('Downloading in ' + s + ' s: ' + plan.sets.map(function (x) { return 'SET-' + x; }).join(', ') + (plan.withKey ? ' · paper + key' : '') + ' · ' + tplName + (!plan.title && plan.start > 0 ? ' · starts at Q' + plan.start : '') + '. Press Stop to change something.');
             await sleep(1000);
             if (stopped) return;
         }
