@@ -17,14 +17,28 @@
 #                       no internet in study hours: the PC stays blocked (last timings seen) until the quit password
 #                       time: the website's clock + Windows' running counter (the PC's date / time is not used)
 #                       an exam lock (Minerva exam guard) running its exam on this PC: this lock does nothing
-#   Nothing is logged; the only file written is the last timings seen (this user's own folder).
-#   -Remove   (admin)   undo: task + files
+#                       switch-off ON (website): 10 minutes after the day's last study hours a PC that was on
+#                       before then switches itself off (10-minute countdown; the quit password keeps it on
+#                       today). A PC switched on after the study hours stays on.
+#   -System   (SYSTEM, every 15 minutes and at start, hidden):
+#                       updates this program from the website (only a newer, complete script; at most every
+#                       6 hours), and switches off a PC that nobody is signed in to after the study hours
+#   Nothing is logged; the only files written are the last timings seen (this user's own folder) and the
+#   SYSTEM task's small state file (program folder, only Administrators / SYSTEM may change it).
+#   -Remove   (admin)   undo: tasks + files
 # =====================================================================================
-param([switch]$Install, [switch]$Run, [switch]$Remove, [string]$PresetCmd)
+param([switch]$Install, [switch]$Run, [switch]$Remove, [switch]$System, [string]$PresetCmd)
+
+# raise by 1 with every change: installed PCs update themselves to a higher number (also in minerva-study-lock.version)
+$ScriptVersion = 7
+$TaskLayout = 2                 # raise when the scheduled tasks change: the SYSTEM task registers them again
+$SiteUrl = 'https://minervaacademy.web.app'
 
 $Dir = Join-Path $env:ProgramData 'MinervaStudyLock'
 $Cfg = Join-Path $Dir 'lock.json'
 $TaskName = 'MinervaStudyLock'
+$SysTask = 'MinervaStudyLockSystem'
+$SysState = Join-Path $Dir 'system.json'
 $ExamGuardCfg = Join-Path $env:ProgramData 'MinervaExamGuard\guard.json'
 $SebNames = 'SafeExamBrowser', 'SafeExamBrowser.Client'
 # SEB's Windows service (it locks Ctrl+Alt+Del during a session). When SEB is closed by force at the
@@ -139,6 +153,76 @@ function Get-ExamGuardEnd {
     } catch { return 0 }
 }
 function Format-Ist([int64]$ms) { return $Epoch.AddMilliseconds($ms).AddHours(5.5).ToString('HH:mm') }
+function Invoke-Shutdown {
+    try { & shutdown.exe /s /f /t 0 } catch { }
+    Start-Sleep -Seconds 20
+    try { Stop-Computer -Force } catch { }
+}
+# a text file from the website (straight first, then through the PC's proxy setting), or $null
+function Get-WebText([string]$u) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    foreach ($direct in @($true, $false)) {
+        try {
+            $req = [Net.HttpWebRequest]::Create($u)
+            if ($direct) { $req.Proxy = New-Object Net.WebProxy }
+            $req.Method = 'GET'; $req.Timeout = 20000; $req.ReadWriteTimeout = 20000
+            $resp = $req.GetResponse()
+            try { if ([int]$resp.StatusCode -eq 200) { return (New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)).ReadToEnd() } } finally { $resp.Close() }
+        } catch { }
+    }
+    return $null
+}
+# a newer program from this institute's own website replaces the installed one (SYSTEM only). Taken only when
+# it is a higher version, complete (its last line arrived) and free of syntax errors.
+function Update-Self {
+    $t = [DateTime]::UtcNow.Ticks
+    $v = Get-WebText "$SiteUrl/it-security/minerva-study-lock.version?t=$t"
+    if (-not $v -or $v.Trim() -notmatch '^\d{1,6}$' -or [int]$v.Trim() -le $ScriptVersion) { return }
+    $txt = Get-WebText "$SiteUrl/it-security/minerva-study-lock.ps1?t=$t"
+    if (-not $txt) { return }
+    $m = [regex]::Match($txt, '(?m)^\$ScriptVersion = (\d+)\s*$')
+    if (-not $m.Success -or [int]$m.Groups[1].Value -le $ScriptVersion) { return }
+    if (-not $txt.StartsWith('# ====') -or $txt -notmatch '(?m)^# MINERVA STUDY LOCK \(Windows\)' -or $txt.TrimEnd() -notmatch '##END-OF-SCRIPT$') { return }
+    $tk = $null; $er = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($txt, [ref]$tk, [ref]$er)
+    if ($er -and $er.Count) { return }
+    try {
+        $tmp = Join-Path $Dir 'update.tmp'
+        [IO.File]::WriteAllText($tmp, $txt, (New-Object Text.UTF8Encoding $true))
+        Move-Item -Path $tmp -Destination (Join-Path $Dir 'minerva-study-lock.ps1') -Force
+    } catch { }
+}
+function Read-SysState {
+    $o = $null
+    try { if (Test-Path $SysState) { $o = Get-Content $SysState -Raw | ConvertFrom-Json } } catch { }
+    $d = [ordered]@{ layout = 0; checkedAt = 0; lastRun = 0; dayFor = ''; dayEnd = 0; shutdown = $false }
+    if ($o) { foreach ($k in @($d.Keys)) { if ($null -ne $o.$k) { $d[$k] = $o.$k } } }
+    return [pscustomobject]$d
+}
+function Save-SysState($o) { try { [IO.File]::WriteAllText($SysState, ($o | ConvertTo-Json -Compress)) } catch { } }
+# the two scheduled tasks: the hidden checker for every signed-in user, and the SYSTEM task (update + switch-off)
+function Register-LockTasks {
+    $script = Join-Path $Dir 'minerva-study-lock.ps1'
+    $vbs = Join-Path $Dir 'run-hidden.vbs'
+    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""$script"" -Run"
+    Set-Content -Path $vbs -Encoding ASCII -Value ('CreateObject("WScript.Shell").Run "' + $psCmd.Replace('"', '""') + '", 0, False')
+    $act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //NoLogo `"$vbs`""
+    # every sign-in, and every minute (starts the checker again if it was stopped)
+    $tLogon = New-ScheduledTaskTrigger -AtLogOn
+    $tEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $usersGroup = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value   # "Users" in any language
+    $prin = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
+    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $tLogon, $tEvery -Principal $prin -Settings $set -Force | Out-Null
+
+    $sysAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" -System"
+    $sStart = New-ScheduledTaskTrigger -AtStartup
+    $sEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
+    $sysName = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-18').Translate([Security.Principal.NTAccount]).Value    # SYSTEM in any language
+    $sPrin = New-ScheduledTaskPrincipal -UserId $sysName -LogonType ServiceAccount -RunLevel Highest
+    $sSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -StartWhenAvailable
+    Register-ScheduledTask -TaskName $SysTask -Action $sysAct -Trigger $sStart, $sEvery -Principal $sPrin -Settings $sSet -Force | Out-Null
+}
 # the lock periods of today (India time) from the last timings seen: used only when the website cannot be reached
 function Get-OfflineUntil($s, [int64]$nowMs) {
     if (-not $s -or -not $s.enabled) { return 0 }
@@ -166,10 +250,11 @@ function Get-OfflineUntil($s, [int64]$nowMs) {
 # ------------------------------------------------------------------ REMOVE
 function Invoke-Remove {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $SysTask -Confirm:$false -ErrorAction SilentlyContinue
     Set-SebServiceAccess $false
     try {
         Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like '*minerva-study-lock.ps1*-Run*' -and $_.ProcessId -ne $PID } |
+            Where-Object { ($_.CommandLine -like '*minerva-study-lock.ps1*-Run*' -or $_.CommandLine -like '*minerva-study-lock.ps1*-System*') -and $_.ProcessId -ne $PID } |
             ForEach-Object { Invoke-CimMethod -InputObject $_ -MethodName Terminate | Out-Null }
     } catch { }
     if (Test-Path $Dir) { Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -220,18 +305,8 @@ if ($Install) {
     # students may read and run, not change: Administrators + SYSTEM full, Users read
     icacls $Dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 
-    $script = Join-Path $Dir 'minerva-study-lock.ps1'
-    $vbs = Join-Path $Dir 'run-hidden.vbs'
-    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""$script"" -Run"
-    Set-Content -Path $vbs -Encoding ASCII -Value ('CreateObject("WScript.Shell").Run "' + $psCmd.Replace('"', '""') + '", 0, False')
-    $act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //NoLogo `"$vbs`""
-    # every sign-in, and every minute (starts the checker again if it was stopped)
-    $tLogon = New-ScheduledTaskTrigger -AtLogOn
-    $tEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10) -RepetitionInterval (New-TimeSpan -Minutes 1)
-    $usersGroup = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value   # "Users" in any language
-    $prin = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
-    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
-    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $tLogon, $tEvery -Principal $prin -Settings $set -Force | Out-Null
+    Register-LockTasks
+    $ss = Read-SysState; $ss.layout = $TaskLayout; $ss.checkedAt = [int64](([DateTime]::UtcNow - $Epoch).TotalMilliseconds); Save-SysState $ss
     Set-SebServiceAccess $true
     if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { Reset-SebService }   # clears an old stuck session
     try { Start-ScheduledTask -TaskName $TaskName } catch { }
@@ -242,6 +317,52 @@ if ($Install) {
     elseif ($st.active) { Write-Host ("  Study hours now: Safe Exam Browser opens in a few seconds (until {0})." -f (Format-Ist $st.until)) }
     elseif ($st.next) { Write-Host ("  Next study hours start at {0}." -f (Format-Ist $st.next)) }
     Write-Host '  Change timings / websites / quit password on the website: this PC follows within a minute.'
+    Write-Host '  Later versions of this program reach this PC by themselves (no need to set it up again).'
+    exit 0
+}
+
+# ------------------------------------------------------------------ SYSTEM (every 15 minutes, hidden)
+if ($System) {
+    if (-not (Test-Path $Cfg)) { exit 0 }
+    $c = Get-Content $Cfg -Raw | ConvertFrom-Json
+    $ss = Read-SysState
+    $pcNow = [int64](([DateTime]::UtcNow - $Epoch).TotalMilliseconds)
+    # 1) the tasks of a newer layout (after an update), and an update at most every 6 hours
+    if ([int]$ss.layout -ne $TaskLayout) { try { Register-LockTasks; $ss.layout = $TaskLayout } catch { } }
+    if ($pcNow - [int64]$ss.checkedAt -ge 6 * 3600000 -or $pcNow -lt [int64]$ss.checkedAt) {
+        $ss.checkedAt = $pcNow; Save-SysState $ss
+        Update-Self
+    }
+    # 2) switch-off for a PC nobody is signed in to (a signed-in user's checker does it with a countdown).
+    #    Only a PC that has been on without a break since before the end of today's study hours: a gap
+    #    of more than 40 minutes between these runs means it was off or asleep (then it was switched on
+    #    again later, and stays on).
+    $istDay = [DateTime]::UtcNow.AddHours(5.5).ToString('yyyy-MM-dd')
+    $gap = $pcNow - [int64]$ss.lastRun
+    if ($gap -lt 0 -or $gap -gt 40 * 60000 -or $ss.dayFor -ne $istDay) {
+        # just switched on / woke up / a new day: today's end time, but only while it is still ahead
+        $ss.dayFor = $istDay; $ss.dayEnd = 0; $ss.shutdown = $false
+        $r = Get-State $c
+        if ($r -and $r.shutdown -and [int64]$r.dayEnd -gt [int64]$r.serverTime) { $ss.dayEnd = [int64]$r.dayEnd; $ss.shutdown = $true }
+    }
+    $ss.lastRun = $pcNow
+    if ($ss.shutdown -and [int64]$ss.dayEnd -gt 0 -and $pcNow -ge [int64]$ss.dayEnd + 10 * 60000) {
+        $user = $null
+        try { $user = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch { $user = 'unknown' }
+        if (-not $user) {
+            # ask once more (timings / switch may have changed today), then switch off
+            $r = Get-State $c
+            if ($r -and $r.shutdown -and [int64]$r.dayEnd -gt 0 -and [int64]$r.serverTime -ge [int64]$r.dayEnd + 10 * 60000) {
+                $ss.shutdown = $false; Save-SysState $ss
+                Invoke-Shutdown
+                exit 0
+            }
+            if ($r -and -not $r.shutdown) { $ss.shutdown = $false }
+            elseif ($r -and [int64]$r.dayEnd -gt [int64]$r.serverTime) { $ss.dayEnd = [int64]$r.dayEnd }
+        }
+        if ($pcNow -ge [int64]$ss.dayEnd + 12 * 3600000) { $ss.shutdown = $false }
+    }
+    Save-SysState $ss
     exit 0
 }
 
@@ -314,6 +435,50 @@ if ($Run) {
         return $script:paused
     }
 
+    # study hours are over: a countdown, then the PC switches off. Returns $true when the quit password was typed
+    function Show-Shutdown([int]$seconds, [string]$quitHash) {
+        $script:keep = $false; $script:allowClose = $false; $script:left = $seconds
+        $f = New-Object Windows.Forms.Form
+        $f.FormBorderStyle = 'FixedDialog'; $f.ControlBox = $false; $f.TopMost = $true; $f.ShowInTaskbar = $true
+        $f.Text = 'Minerva: switching off'; $f.Width = 620; $f.Height = 330; $f.StartPosition = 'CenterScreen'
+        $f.BackColor = [Drawing.Color]::FromArgb(30, 27, 75)
+        $lbl = New-Object Windows.Forms.Label
+        $lbl.Dock = 'Top'; $lbl.Height = 170; $lbl.ForeColor = [Drawing.Color]::White; $lbl.TextAlign = 'MiddleCenter'
+        $lbl.Font = New-Object Drawing.Font('Segoe UI', 17, [Drawing.FontStyle]::Bold)
+        $f.Controls.Add($lbl)
+        $panel = New-Object Windows.Forms.FlowLayoutPanel
+        $panel.Dock = 'Top'; $panel.Height = 110; $panel.Padding = New-Object Windows.Forms.Padding(16, 6, 16, 6)
+        $hint = New-Object Windows.Forms.Label
+        $hint.Text = 'Quit password (staff):'; $hint.AutoSize = $true; $hint.ForeColor = [Drawing.Color]::White
+        $hint.Font = New-Object Drawing.Font('Segoe UI', 11); $hint.Margin = New-Object Windows.Forms.Padding(0, 6, 6, 0)
+        $box = New-Object Windows.Forms.TextBox
+        $box.UseSystemPasswordChar = $true; $box.Width = 160; $box.Font = New-Object Drawing.Font('Segoe UI', 11)
+        $keepBtn = New-Object Windows.Forms.Button
+        $keepBtn.Text = 'Keep this PC on today'; $keepBtn.AutoSize = $true; $keepBtn.BackColor = [Drawing.Color]::White
+        $offBtn = New-Object Windows.Forms.Button
+        $offBtn.Text = 'Switch off now'; $offBtn.AutoSize = $true; $offBtn.BackColor = [Drawing.Color]::FromArgb(254, 202, 202)
+        $offBtn.Margin = New-Object Windows.Forms.Padding(0, 10, 0, 0)
+        $panel.Controls.AddRange(@($hint, $box, $keepBtn, $offBtn))
+        $f.Controls.Add($panel); $panel.BringToFront()
+        $setText = { $lbl.Text = ("STUDY HOURS ARE OVER`n`nThis PC switches off in {0}:{1:00}`nSave your work now." -f [math]::Floor($script:left / 60), ($script:left % 60)) }
+        & $setText
+        $timer = New-Object Windows.Forms.Timer; $timer.Interval = 1000
+        $timer.Add_Tick({
+            $script:left--
+            if ($script:left -le 0) { $timer.Stop(); $script:allowClose = $true; $f.Close() } else { & $setText }
+        })
+        $keepBtn.Add_Click({
+            if ($quitHash -and $box.Text.Length -gt 0 -and (Get-Sha256Hex $box.Text) -eq $quitHash.ToLowerInvariant()) { $script:keep = $true; $timer.Stop(); $script:allowClose = $true; $f.Close() }
+            else { $box.Text = ''; $hint.Text = 'Wrong password:' }
+        })
+        $offBtn.Add_Click({ $timer.Stop(); $script:allowClose = $true; $f.Close() })
+        $f.AcceptButton = $keepBtn
+        $f.Add_FormClosing({ param($s, $e) if (-not $script:allowClose) { $e.Cancel = $true } })   # no Alt+F4
+        $f.Add_Shown({ $f.Activate(); $timer.Start() })
+        [void]$f.ShowDialog(); $f.Dispose()
+        return $script:keep
+    }
+
     $sebUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
     # a fresh service session every time: restart the service first (SEB is not running at this point)
     $startSeb = { Reset-SebService; try { $p = Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') -PassThru; $script:sebSeen[$p.Id] = $true } catch { } }
@@ -358,10 +523,14 @@ if ($Run) {
     $openedByUs = $false        # SEB opened by this lock (only that one is closed at the end)
     $pausedUntil = 0            # quit password typed: this PC stays open until then (this lock only)
     $noticeFor = 0              # the lock start already announced
+    $armedEnd = 0               # switch-off: end of today's study hours, seen while still ahead (this PC was on before it)
+    $selfStamp = $null; try { $selfStamp = (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc } catch { }
     $first = $true
     while (Test-Path $Cfg) {
         if ($null -eq $pollTick -or (Get-TickSince $pollTick) -ge 60000) {
             $pollTick = Get-Tick
+            # the program was updated: stop here, the task starts the new one within a minute
+            try { if ($selfStamp -and (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc -ne $selfStamp) { break } } catch { }
             $sebExe = Find-Seb
             $extra = ''
             # SEB missing (deleted / uninstalled): tell the website (at most every 30 minutes) -> admin page
@@ -369,6 +538,8 @@ if ($Run) {
             $r = Get-State $c $extra
             if ($r) {
                 $state = $r; $baseMs = [int64]$r.serverTime; $baseTick = Get-Tick; $online = $true; $fails = 0
+                if (-not $r.shutdown) { $armedEnd = 0 }
+                elseif ([int64]$r.dayEnd -gt [int64]$r.serverTime) { $armedEnd = [int64]$r.dayEnd }
                 $js = [pscustomobject]@{ ok = $true; enabled = $r.enabled; windows = @($r.windows); extra = @($r.extra); skip = @($r.skip); quitHash = $r.quitHash } | ConvertTo-Json -Depth 6 -Compress
                 if ($js -ne $cached) {
                     try { New-Item -ItemType Directory -Force -Path (Split-Path $cacheFile) | Out-Null; [IO.File]::WriteAllText($cacheFile, $js); $cached = $js } catch { }
@@ -422,6 +593,13 @@ if ($Run) {
             if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { $openedByUs = $false }
             if ($pausedUntil -and $now -ge $pausedUntil) { $pausedUntil = 0 }
             if (-not $examOn) { Start-ExplorerIfMissing }                 # taskbar back after SEB
+            # switch-off after the day's last study hours (only when this PC was on before they ended)
+            if ($armedEnd -and $now -ge $armedEnd) {
+                $endWas = $armedEnd; $armedEnd = 0
+                if (-not $examOn -and $now -lt $endWas + 2 * 3600000 -and -not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) {
+                    if (-not (Show-Shutdown 600 $state.quitHash)) { Invoke-Shutdown }
+                }
+            }
             # 2 minutes before the next lock: save your work
             if ($online -and $state -and $state.enabled -and -not $state.active -and $state.next -and -not $examOn) {
                 $left = [int64]$state.next - $now
@@ -439,3 +617,4 @@ if ($Run) {
 }
 
 Write-Host 'Use the setup file from Admin -> IT Security.'
+##END-OF-SCRIPT
