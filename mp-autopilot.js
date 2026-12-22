@@ -3,7 +3,7 @@
 // The teacher's upload card (teacher-exam.html) hands this script and a plan to the Android app, which runs
 // it on mp.minerva.academy while a paper is awaited. It does what the teacher would do by hand:
 //   Exams -> search the paper code -> the row of the teacher's subject -> Download ->
-//   sets (SET-A.., as many series as asked) -> Question Paper + Answer Key -> template (Classic for the first
+//   sets (SET-A.., as many series as asked; "Generate SET-X" for a set not generated yet) -> Question Paper + Answer Key -> template (Classic for the first
 //   subject: title page; Minimal for the others) ->
 //   option style -> question start number -> 3-second countdown (Stop) -> Confirm & Download.
 // The app then catches the PDF / ZIP and takes the teacher back to the card (as before).
@@ -148,11 +148,32 @@
         // sets: exactly the asked ones
         say('Choosing set ' + plan.sets.map(function (s) { return 'SET-' + s; }).join(', ') + ' …');
         var setBtns = buttons(document).filter(function (b) { return b.querySelector('.series-sets__name'); });
+        var letter = function (b) { return U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0); };
+        var setBtn = function (L) { return buttons(document).find(function (b) { return b.querySelector('.series-sets__name') && letter(b) === L; }); };
         if (setBtns.length) {
+            // a needed set not generated yet: click it, then "Generate SET-X" under the sets (one at a time).
+            // Sets made before (Ready) are left as they are.
+            for (var g = 0; g < plan.sets.length; g++) {
+                var GL = plan.sets[g], gb = setBtn(GL);
+                if (!gb) return fail('SET-' + GL + ' is not on this paper.');
+                if (!/not generated/i.test(txt(gb))) continue;
+                say('Generating SET-' + GL + ' …');
+                if (!gb.classList.contains('is-selected')) { press(gb); await sleep(500); }
+                var genRe = new RegExp('generate\\s*set-?' + GL + '\\b', 'i');
+                var gen = await waitFor(function () {
+                    return buttons(document).find(function (b) { return genRe.test((b.getAttribute('aria-label') || '') + ' ' + txt(b)); });
+                }, 8000).catch(function () { return null; });
+                if (!gen) return fail('Could not find "Generate SET-' + GL + '".');
+                press(gen);
+                var made = await waitFor(function () { var x = setBtn(GL); return x && !/not generated/i.test(txt(x)); }, 120000).catch(function () { return false; });
+                if (!made) return fail('SET-' + GL + ' did not finish generating.');
+                await sleep(800);
+            }
+            say('Choosing set ' + plan.sets.map(function (s) { return 'SET-' + s; }).join(', ') + ' …');
+            setBtns = buttons(document).filter(function (b) { return b.querySelector('.series-sets__name'); });
             for (var i = 0; i < setBtns.length; i++) {
-                var b = setBtns[i], L = U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0);
+                var b = setBtns[i], L = letter(b);
                 var want = plan.sets.indexOf(L) >= 0;
-                if (want && /not generated/i.test(txt(b))) return fail('SET-' + L + ' is not generated yet on mp.minerva.academy.');
                 if (want !== b.classList.contains('is-selected')) { press(b); await sleep(350); }
             }
             var wrong = setBtns.filter(function (b) {
