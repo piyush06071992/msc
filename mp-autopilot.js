@@ -1,0 +1,201 @@
+// =====================================================================================================
+// MINERVA APP: download a paper on mp.minerva.academy by itself (app 2.7+)
+// The teacher's upload card (teacher-exam.html) hands this script and a plan to the Android app, which runs
+// it on mp.minerva.academy while a paper is awaited. It does what the teacher would do by hand:
+//   Exams -> search the paper code -> the row of the teacher's subject -> Download ->
+//   sets (SET-A.., as many series as asked) -> Question Paper + Answer Key -> "Logo + detailed" ->
+//   option style -> question start number -> 3-second countdown (Stop) -> Confirm & Download.
+// The app then catches the PDF / ZIP and takes the teacher back to the card (as before).
+// Anything not found: a bar on top tells the teacher to go on by hand (the download is still caught).
+// window.__mnPlan = { id, tail, subject, sets: ['A'..], start, style: 'A) B) C) D)', withKey }
+// =====================================================================================================
+(function () {
+    'use strict';
+    var plan = window.__mnPlan;
+    if (!plan || window.__mnAuto === plan.id) return;
+    try { if (sessionStorage.getItem('mnAutoDone') === String(plan.id)) return; } catch (e) { }
+    window.__mnAuto = plan.id;
+    var stopped = false;
+
+    // ---------- small helpers ----------
+    var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+    var txt = function (el) { return String((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim(); };
+    var U = function (s) { return String(s || '').toUpperCase(); };
+    var visible = function (el) { return !!(el && el.getClientRects().length); };
+    function waitFor(fn, ms) {
+        var end = Date.now() + ms;
+        return new Promise(function (res, rej) {
+            (function tick() {
+                if (stopped) return rej(new Error('stopped'));
+                var v = null; try { v = fn(); } catch (e) { }
+                if (v) return res(v);
+                if (Date.now() > end) return rej(new Error('timeout'));
+                setTimeout(tick, 300);
+            })();
+        });
+    }
+    function press(el) {
+        if (!el) return;
+        try { el.scrollIntoView({ block: 'center' }); } catch (e) { }
+        ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (t) {
+            try { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch (e) { }
+        });
+    }
+    // React keeps its own copy of an input's value: set it the way typing does
+    function type(el, value) {
+        var set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        el.focus();
+        set.call(el, String(value));
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    function buttons(scope) { return Array.prototype.slice.call((scope || document).querySelectorAll('button,[role="button"],a')).filter(visible); }
+
+    // ---------- the bar on top ----------
+    var bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:2147483647;background:#4f46e5;color:#fff;font:700 14px/1.35 system-ui,sans-serif;padding:10px 12px;display:flex;gap:10px;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.3)';
+    var msg = document.createElement('div'); msg.style.flex = '1';
+    var stopBtn = document.createElement('button');
+    stopBtn.textContent = 'Stop';
+    stopBtn.style.cssText = 'background:#fff;color:#4f46e5;border:0;border-radius:8px;padding:6px 14px;font-weight:800';
+    stopBtn.onclick = function () { stopped = true; say('Stopped. Do the rest by hand: the app still catches the paper when you press Download.', true); };
+    bar.appendChild(msg); bar.appendChild(stopBtn);
+    function say(t, end) {
+        msg.textContent = '🤖 ' + t;
+        if (!bar.isConnected) document.body.appendChild(bar);
+        if (end) { stopBtn.textContent = 'Close'; stopBtn.onclick = function () { bar.remove(); }; bar.style.background = '#b45309'; }
+    }
+    function fail(t) { stopped = true; say(t + ' Please do this step by hand: the app still catches the paper when you press Download.', true); }
+
+    // ---------- the page parts ----------
+    function searchBox() {
+        return Array.prototype.slice.call(document.querySelectorAll('input')).filter(visible).find(function (i) {
+            return /search exams/i.test(i.getAttribute('aria-label') || '') || /search exams/i.test(i.placeholder || '') || !!i.closest('.exams-toolbar');
+        });
+    }
+    function examsLink() {
+        // the link itself (a click on the list item around it does not open the page)
+        var all = Array.prototype.slice.call(document.querySelectorAll('a,[role="link"],li')).filter(visible).filter(function (a) { return /^exams$/i.test(txt(a)); });
+        var link = all.find(function (a) { return a.tagName === 'A' || a.getAttribute('role') === 'link'; }) || all[0];
+        return link && link.tagName === 'LI' ? (link.querySelector('a,[role="link"],button') || link) : link;
+    }
+    function downloadButtons() {
+        return Array.prototype.slice.call(document.querySelectorAll('button')).filter(visible).filter(function (b) {
+            return /download exam/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')) ||
+                !!b.querySelector('[aria-label*="Download" i]') || (!!b.closest('.actions-wrap') && /download/i.test(b.innerHTML));
+        });
+    }
+    // the exam row holding a download button: the nearest box whose text has the paper code
+    function rowOf(btn) {
+        var el = btn, all = downloadButtons();
+        for (var i = 0; i < 12 && el; i++) {
+            el = el.parentElement;
+            if (!el) return null;
+            if (all.filter(function (b) { return el.contains(b); }).length > 1) return null;     // reached the list: not one row
+            if (U(txt(el)).indexOf(U(plan.tail)) >= 0) return el;
+        }
+        return null;
+    }
+    // "MATH/D12J1/..." -> MATH; it belongs to MATHEMATICS
+    function subjectFits(rowText) {
+        var m = U(rowText).match(/([A-Z][A-Z .&-]{1,30})\/[A-Z0-9]/);
+        if (!m) return false;
+        var seg = m[1].trim().replace(/\s+/g, ''), sub = U(plan.subject).replace(/\s+/g, '');
+        return sub.indexOf(seg) === 0 || seg.indexOf(sub) === 0 || (seg.length >= 3 && sub.indexOf(seg.slice(0, 3)) === 0);
+    }
+    function panel() { return document.querySelector('.download-options-panel, .download-body'); }
+
+    // ---------- the steps ----------
+    async function run() {
+        say('Opening Exams… (log in first if mp.minerva.academy asks; it goes on by itself)');
+        await waitFor(function () { return searchBox() || examsLink(); }, 10 * 60 * 1000);
+        if (!searchBox()) press(examsLink());
+        var box = await waitFor(searchBox, 20000).catch(function () { return null; });
+        if (!box) return fail('Could not find "Search exams".');
+
+        say('Searching paper ' + plan.tail + ' …');
+        type(box, plan.tail);
+        await sleep(1500);
+        var pick = await waitFor(function () {
+            var rows = downloadButtons().map(function (b) { return { b: b, row: rowOf(b) }; }).filter(function (x) { return x.row; });
+            if (!rows.length) return null;
+            var mine = rows.filter(function (x) { return subjectFits(txt(x.row)); });
+            if (mine.length === 1) return mine[0];
+            if (rows.length === 1 && !mine.length) return rows[0];
+            return { many: rows.length };
+        }, 20000).catch(function () { return null; });
+        if (!pick) return fail('Paper ' + plan.tail + ' was not found in Exams.');
+        if (pick.many) return fail(pick.many + ' papers match ' + plan.tail + ': press Download on the ' + plan.subject + ' one.');
+
+        say('Opening Download…');
+        press(pick.b);
+        if (!(await waitFor(panel, 20000).catch(function () { return null; }))) return fail('The Download window did not open.');
+        await sleep(800);
+
+        // template "Logo + detailed"
+        var tpl = buttons(document).find(function (b) { return /logo \+ detailed/i.test(txt(b)); });
+        if (tpl && !tpl.classList.contains('selected')) { press(tpl); await sleep(400); }
+
+        // sets: exactly the asked ones
+        say('Choosing set ' + plan.sets.map(function (s) { return 'SET-' + s; }).join(', ') + ' …');
+        var setBtns = buttons(document).filter(function (b) { return b.querySelector('.series-sets__name'); });
+        if (setBtns.length) {
+            for (var i = 0; i < setBtns.length; i++) {
+                var b = setBtns[i], L = U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0);
+                var want = plan.sets.indexOf(L) >= 0;
+                if (want !== b.classList.contains('is-selected')) { press(b); await sleep(350); }
+            }
+            var wrong = setBtns.filter(function (b) {
+                var L = U(txt(b.querySelector('.series-sets__name'))).replace(/^SET-?/, '').charAt(0);
+                return (plan.sets.indexOf(L) >= 0) !== b.classList.contains('is-selected');
+            });
+            if (wrong.length) return fail('Could not choose the sets.');
+        } else if (plan.sets.length > 1 || plan.sets[0] !== 'A') return fail('No sets to choose here.');
+
+        // Question Paper + Answer Key
+        if (plan.withKey) {
+            var sel = Array.prototype.slice.call(document.querySelectorAll('.download-options-panel .ant-select, .download-body .ant-select')).filter(visible)
+                .find(function (s) { return /question paper/i.test(txt(s)); });
+            if (sel && !/answer key/i.test(txt(sel))) {
+                press(sel.querySelector('.ant-select-selector') || sel);
+                var opt = await waitFor(function () {
+                    var o = Array.prototype.slice.call(document.querySelectorAll('.ant-select-item-option')).filter(visible);
+                    return o.find(function (x) { return /question/i.test(txt(x)) && /answer key/i.test(txt(x)); }) || o.find(function (x) { return /answer key/i.test(txt(x)); });
+                }, 8000).catch(function () { return null; });
+                if (!opt) return fail('Could not choose "Question Paper + Answer Key".');
+                press(opt); await sleep(500);
+            }
+        }
+
+        // option style A) B) C) D) / 1) 2) 3) 4)
+        var style = String(plan.style || 'A) B) C) D)').replace(/\s+/g, '');
+        var radio = Array.prototype.slice.call(document.querySelectorAll('#optionsFormat label, .download-options-radio-group label')).filter(visible)
+            .find(function (l) { return txt(l).replace(/\s+/g, '') === style; });
+        if (radio && !radio.classList.contains('ant-radio-wrapper-checked')) { press(radio); await sleep(300); }
+
+        // question start number
+        if (Number(plan.start) > 0) {
+            var qs = document.getElementById('questionStartNo');
+            if (!qs) return fail('Could not find "Question start".');
+            type(qs, plan.start);
+            qs.dispatchEvent(new Event('blur', { bubbles: true }));
+            await sleep(400);
+            if (String(qs.value) !== String(plan.start)) return fail('Could not set "Question start" to ' + plan.start + '.');
+        }
+
+        // last look, then download
+        for (var s = 3; s > 0; s--) {
+            say('Downloading in ' + s + ' s: ' + plan.sets.map(function (x) { return 'SET-' + x; }).join(', ') + (plan.withKey ? ' · paper + key' : '') + (plan.start > 0 ? ' · starts at Q' + plan.start : '') + '. Press Stop to change something.');
+            await sleep(1000);
+            if (stopped) return;
+        }
+        var go = buttons(document).find(function (b) { return /confirm\s*&\s*download/i.test(txt(b)); });
+        if (!go) return fail('Could not find "Confirm & Download".');
+        try { sessionStorage.setItem('mnAutoDone', String(plan.id)); } catch (e) { }
+        press(go);
+        say('Downloading… the app brings the paper back to your upload card.');
+        stopBtn.style.display = 'none';
+    }
+
+    (function start() { if (document.body) run().catch(function (e) { if (!stopped) fail('Something went wrong (' + (e && e.message) + ').'); }); else setTimeout(start, 300); })();
+})();
