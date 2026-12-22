@@ -1182,7 +1182,9 @@
                 sheetCell = `${sh.savedAt ? '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span>' : '<span class="text-emerald-700 font-black">✔ read</span>'}${serBadge(sh)}${sh.oldQr && !(sh.layoutMiss || []).length ? ' <span class="oc-pill bg-slate-200 text-slate-600" title="This sheet was printed before the answer key was corrected. The printed sheet matches the corrected key question by question, so it is checked with the corrected key.">old QR · checked with the corrected key</span>' : ''}${list.length > 1 ? ' <span class="text-rose-600 font-black">×' + list.length + '</span>' : ''}${(sh.notes || []).length ? `<div class="text-[10px] text-rose-600 font-bold">${esc(sh.notes.join('; '))}</div>` : ''}${sh.matchedByRoll ? '<div class="text-[10px] text-amber-600 font-bold">matched by roll bubbles (QR unreadable)</div>' : ''}`;
                 doubts = sh.doubts.length ? `<span class="oc-pill bg-amber-100 text-amber-800">${sh.doubts.length}</span>` : '<span class="text-slate-300">0</span>';
                 mark = sc ? `<b>${sh.doubts.length ? '≈' : ''}${+sc.obt.toFixed(2)}</b><span class="text-slate-400"> / ${sc.max}</span>` : '<span class="text-slate-300">key?</span>';
-                btn = `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-slate-800 hover:bg-indigo-600 text-white !py-1 !px-2.5">Review</button>`;
+                btn = list.length > 1
+                    ? list.map((x, i) => `<button onclick="ocReview('${x.id}')" title="${esc(x.label)}" class="oc-btn ${i ? 'bg-rose-600 hover:bg-rose-500' : 'bg-slate-800 hover:bg-indigo-600'} text-white !py-1 !px-2.5 mb-1">Sheet ${i + 1}</button>`).join(' ')
+                    : `<button onclick="ocReview('${sh.id}')" class="oc-btn bg-slate-800 hover:bg-indigo-600 text-white !py-1 !px-2.5">Review</button>`;
                 if (sc) detail = `<tr class="bg-slate-50/70 border-b border-slate-100"><td></td><td colspan="8" class="px-2 pb-2">${statsTable(sc)}</td></tr>`;
             }
             const warn = (attOf(s) === 'P' && !sh && R.sheets.length && !otherPaper.has(s.id)) || (attOf(s) === 'A' && sh);
@@ -1338,6 +1340,15 @@
         const labels = key && key.omr && key.omr.mcqLabels === '1234' ? ['1', '2', '3', '4'] : ['A', 'B', 'C', 'D'];
         const numSet = new Set(((key && key.omr && key.omr.numericQuestions) || []).map(Number));
         const stu = room.students.find(s => s.id === sh.stuId);
+        // the same student got more than one sheet (a mis-bubbled roll with no QR read, etc.): list them all so each can be opened and re-assigned
+        const sameStu = sh.stuId ? R.sheets.filter(x => x.stuId === sh.stuId) : [];
+        // the stored "more than one sheet" note can be stale after a re-assign: the live box above replaces it
+        const notesNow = (sh.warnings || []).concat((sh.notes || []).filter(n => n !== 'Same student has more than one sheet'));
+        const dupBox = sameStu.length > 1 ? `<div class="mb-2 text-[11px] font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded p-2">
+            ${sameStu.length} sheets are under ${esc(stu ? stu.rollNo + ' · ' + stu.name : 'this student')}. Open each one, read the name and seat printed at its top, and give the wrong one to its student with "Re-assign it" below.
+            <div class="flex flex-wrap gap-1 mt-1.5">${sameStu.map((x, i) => x.id === sh.id
+                ? `<span class="px-2 py-1 rounded bg-slate-800 text-white">Sheet ${i + 1} · ${esc(x.label)} (open now)</span>`
+                : `<button onclick="document.getElementById('oc-review').remove(); ocReview('${x.id}')" class="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white">Open sheet ${i + 1} · ${esc(x.label)}</button>`).join('')}</div></div>` : '';
         const taken = new Set(R.sheets.filter(s => s.stuId && s.id !== sh.id).map(s => s.stuId));
         const opts = room.students.map(s => `<option value="${esc(s.id)}" ${s.id === sh.stuId ? 'selected' : ''}>${esc(s.rollNo)} · ${esc(s.name)} · ${esc(classLabel(s))}${taken.has(s.id) ? ' (has a sheet)' : ''}${attOf(s) === 'A' ? ' (absent)' : ''}</option>`).join('');
         const sheetByStu = {}; R.sheets.forEach(x => { if (x.stuId && !sheetByStu[x.stuId]) sheetByStu[x.stuId] = x; });
@@ -1372,7 +1383,8 @@
             <div class="md:w-1/2 overflow-auto p-3 text-slate-800">
               ${sh.error ? `<div class="mb-2 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">${esc(sh.error)}</div>` : ''}
               ${serRow}
-              ${(sh.warnings || []).concat(sh.notes || []).length ? `<div class="mb-2 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">${(sh.warnings || []).concat(sh.notes || []).map(esc).join('<br>')}</div>` : ''}
+              ${dupBox}
+              ${notesNow.length ? `<div class="mb-2 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">${notesNow.map(esc).join('<br>')}</div>` : ''}
               <label class="block text-[10px] font-black uppercase text-slate-500">Show the sheet of</label>
               <div class="flex gap-1 mb-1">
                 <button onclick="ocReviewStep('${sh.id}', -1)" class="px-2 rounded border bg-slate-50 font-black" title="Previous student">◀</button>
@@ -1421,7 +1433,7 @@
     };
     window.ocReviewStep = function (fromId, dir) {
         const room = curRoom(), R = OC.byRoom[room.id];
-        const order = room.students.map(st => R.sheets.find(x => x.stuId === st.id)).filter(Boolean).concat(R.sheets.filter(x => !x.stuId));
+        const order = room.students.flatMap(st => R.sheets.filter(x => x.stuId === st.id)).concat(R.sheets.filter(x => !x.stuId));
         const i = order.findIndex(x => x.id === fromId);
         const next = order[(i + dir + order.length) % order.length];
         if (!next || next.id === fromId) return;
