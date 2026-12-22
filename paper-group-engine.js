@@ -12,6 +12,8 @@
 //  • A saved group whose sections were detached / re-clubbed is marked superseded (kept for history,
 //    ignored by every list). Re-clubbing back to it revives it.
 //  • Past dates are never rewritten.
+//  • A paper group made for a direct upload (fromUpload, paper-publish.js) is adopted when the same paper is mapped,
+//    never superseded.
 (function () {
     const U = (x) => String(x || '').trim().toUpperCase();
     const nn = (x) => String(x || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -265,7 +267,7 @@
             if (Object.keys(upd).length) writes.push({ id: d.id, data: upd });
             Object.assign(d, upd);
         });
-        pgDocs.forEach(d => { if (!used.has(d.id) && !d.superseded) writes.push({ id: d.id, data: { superseded: true, supersededAt: Date.now() } }); });
+        pgDocs.forEach(d => { if (!used.has(d.id) && !d.superseded && !d.fromUpload) writes.push({ id: d.id, data: { superseded: true, supersededAt: Date.now() } }); });
 
         // a paper gets its record and combined code by itself as soon as one subject is mapped (the code needs only
         // the sections, exam type and date), so each teacher uploads his part without waiting for the other subjects;

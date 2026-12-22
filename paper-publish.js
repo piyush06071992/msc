@@ -174,5 +174,78 @@
     // true when a key's paper has Series B / C / D too
     async function multiSeries(db, key) { const pg = key && (key.paperGroupIds || [])[0]; return (await seriesList(db, pg)).length > 1; }
 
-    window.PaperPublish = { seriesList, multiSeries, setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, who, summarize, existing, log, history, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => { Object.keys(masterCache).forEach(k => delete masterCache[k]); Object.keys(serCache).forEach(k => delete serCache[k]); } };
+    // a paper uploaded straight to sections (no HOD mapping) has no paper group, so its results had nowhere to go.
+    // This gives it one: the sections + subjects it was uploaded to, the exam type from staging, and links the
+    // upload's key (and its series siblings) to it — the key as it is now becomes the paper group's master.
+    // Marked fromUpload: the mapping engine adopts it if the same paper is mapped later, never supersedes it.
+    // o: { date, branch, uploadKey, by }. Returns [paperGroupId] or [] when the upload is not found.
+    async function ensureUploadGroup(db, o) {
+        const qpColl = prefixOf(o.branch) + 'question_papers';
+        const snap = await db.collection(qpColl).where('date', '==', o.date).get();
+        const docs = snap.docs.map(d => d.data()).filter(x => x.storagePath || x.omrStoragePath);
+        const sigOf = (list) => {
+            const secs = [...new Set(list.map(x => [U(x.center || o.branch), U(x.className), U(x.section)].join('|')))].sort();
+            const subs = [...new Set(list.map(x => U(x.subject)))].sort();
+            return { secs, subs, sig: secs.join(',') + '#' + subs.join(',') };
+        };
+        const byUpload = {};
+        docs.forEach(x => { const k = uploadKey(x.storagePath, x.omrStoragePath); (byUpload[k] = byUpload[k] || []).push(x); });
+        const mine = byUpload[o.uploadKey];
+        if (!mine || mine.some(x => x.isOptionalPaper)) return [];
+        const me = sigOf(mine);
+        // the upload names its paper group, or a paper group made meanwhile (mapping) covers it: link that one
+        let ids = [...new Set(mine.map(x => x.paperGroupId).filter(Boolean))];
+        if (!ids.length) {
+            const secObjs = me.secs.map(k => { const [branch, className, section] = k.split('|'); return { branch, className, section }; });
+            ids = (await groupsFor(db, o.date, secObjs, me.subs)).filter(g => !g.superseded).map(g => g.id);
+        }
+        if (!ids.length) {
+            let h = 0; for (let i = 0; i < me.sig.length; i++) { h = ((h << 5) - h) + me.sig.charCodeAt(i); h |= 0; }
+            const id = ('pgu_' + o.date + '_' + Math.abs(h)).replace(/[^a-zA-Z0-9_]/g, '_');
+            const ref = db.collection('admin_paper_groups').doc(id);
+            const old = await ref.get();
+            if (!old.exists || old.data().superseded) {
+                let examType = '';
+                try {
+                    const [b0, c0, s0] = me.secs[0].split('|');
+                    const sch = await db.collection(prefixOf(b0) + 'exam_schedules').where('date', '==', o.date).get();
+                    const hit = sch.docs.map(d => d.data()).find(g => N(g.className) === N(c0) && N(g.section) === N(s0) && !g.isLegacyImport);
+                    examType = hit ? U(hit.type) : '';
+                } catch (e) { }
+                await ref.set({
+                    date: o.date, groupKey: 'upl_' + Math.abs(h), className: [...new Set(mine.map(x => U(x.className)))].sort().join('/'),
+                    branches: [...new Set(me.secs.map(k => k.split('|')[0]))], sectionKeys: me.secs, subjects: me.subs.filter(s => s !== 'FULL PAPER'),
+                    examType: examType || 'EXAM', mode: 'Offline', subExams: {}, combinedCode: '', skipOptional: [], skipBySection: {},
+                    fromUpload: true, uploadKey: o.uploadKey, timestamp: Date.now(), superseded: false, supersededAt: 0, createdBy: o.by || ''
+                }, { merge: true });
+            }
+            ids = [id];
+        }
+        // link the key of this upload and of its series siblings (same sections + subjects); the key as it is now
+        // becomes the master, unless the paper group already has one
+        const sibs = Object.keys(byUpload).filter(k => k === o.uploadKey || (!byUpload[k].some(x => x.isOptionalPaper || x.paperGroupId) && sigOf(byUpload[k]).sig === me.sig));
+        const branches = [...new Set(me.secs.map(k => k.split('|')[0]))];
+        for (const k of sibs) for (const b of branches) {
+            const kref = db.collection(prefixOf(b) + 'answer_keys').doc(k);
+            const kd = await kref.get().catch(() => null);
+            if (!kd || !kd.exists) continue;
+            const key = kd.data();
+            if ((key.paperGroupIds || []).length) continue;
+            await kref.set({ paperGroupIds: ids, linkedAt: Date.now(), linkedBy: o.by || '' }, { merge: true });
+            if (!key.answers) continue;
+            for (const pg of ids) {
+                const mref = db.collection('exam_answer_keys').doc(masterId(pg, key.series));
+                if ((await mref.get()).exists) continue;
+                const m = { paperGroupId: pg, date: o.date, series: seriesOf(key.series), groupKey: key.groupKey || k, combinedCode: '', omrVersion: 2,
+                    source: 'upload-link', answerKeyId: k, updatedAt: Date.now(), updatedBy: o.by || 'Upload link' };
+                KEY_FIELDS.forEach(f => { if (key[f] != null) m[f] = key[f]; });
+                m.omr = omrOf(key);
+                await mref.set(m);
+            }
+        }
+        Object.keys(masterCache).forEach(x => delete masterCache[x]); Object.keys(serCache).forEach(x => delete serCache[x]);
+        return ids;
+    }
+
+    window.PaperPublish = { ensureUploadGroup, seriesList, multiSeries, setPrefix: (fn) => { prefixFn = fn; }, uploadKey, groupsFor, retire, who, summarize, existing, log, history, copyKey, withMaster, omrOf, seriesOf, masterId, clearCache: () => { Object.keys(masterCache).forEach(k => delete masterCache[k]); Object.keys(serCache).forEach(k => delete serCache[k]); } };
 })();
