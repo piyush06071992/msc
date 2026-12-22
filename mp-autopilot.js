@@ -115,7 +115,8 @@
         var seg = m[1].trim().replace(/\s+/g, ''), sub = U(plan.subject).replace(/\s+/g, '');
         return sub.indexOf(seg) === 0 || seg.indexOf(sub) === 0 || (seg.length >= 3 && sub.indexOf(seg.slice(0, 3)) === 0);
     }
-    function panel() { return document.querySelector('.download-options-panel, .download-body'); }
+    // the Download window on screen (a closed one can stay in the page, hidden)
+    function panel() { return Array.prototype.slice.call(document.querySelectorAll('.download-options-panel, .download-body')).find(visible) || null; }
 
     // ---------- the steps ----------
     async function run() {
@@ -164,7 +165,8 @@
             }
 
             // the set: generate it first when it is not generated yet (sets made before are kept as they are)
-            var sb = setBtn(L);
+            // the sets appear a moment after the window opens
+            var sb = await waitFor(function () { return setBtn(L); }, n === 0 ? 3000 : 8000).catch(function () { return null; });
             if (sb) {
                 if (!sb.classList.contains('is-selected')) { press(sb); await sleep(500); sb = setBtn(L); }
                 if (/not generated/i.test(txt(sb))) {
