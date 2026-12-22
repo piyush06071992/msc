@@ -462,6 +462,7 @@
                     </div>
                 </div>
                 </details>
+                <div id="res-paper-bar" class="hidden mb-4 bg-white border-2 border-indigo-100 rounded-2xl p-4"></div>
                 <div id="res-type-bar" class="hidden mb-4 bg-amber-50 border-2 border-amber-200 rounded-2xl p-4"></div>
                 
                <div class="flex flex-col sm:flex-row gap-3 mb-6 items-center">
@@ -5072,19 +5073,24 @@ function closeManualGradingModal() {
             evResTypeBar(null);
 
             evResCache = {};
-            activeDateGroups = []; activeAdminPaperGroups = []; currentMatchedPG = null; activeSelectedGroupId = null;
+            activeDateGroups = []; activeAdminPaperGroups = []; evResDatePapers = []; currentMatchedPG = null; activeSelectedGroupId = null;
+            evResPaperBar(null);
             if (date) {
                 try {
                     const prefix = evPrefix(activeCenter);
-                    const [schSnap, pgSnap] = await Promise.all([
+                    const [schSnap, pgSnap, qpSnap] = await Promise.all([
                         db.collection(prefix + "exam_schedules").where("date", "==", date).get(),
-                        db.collection("admin_paper_groups").where("date", "==", date).get()
+                        db.collection("admin_paper_groups").where("date", "==", date).get(),
+                        // uploaded papers: sections uploaded together (one PDF) are one paper even without a code
+                        db.collection(prefix + "question_papers").where("date", "==", date).get().catch(() => ({ docs: [] }))
                     ]);
                     if (document.getElementById('res-date-select').value !== date) return;      // another date was picked meanwhile
                     activeDateGroups = schSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
                     activeAdminPaperGroups = pgSnap.docs.map(doc => ({ id: doc.id, ...doc.data() })).filter(g => !g.superseded);
+                    evResDatePapers = qpSnap.docs.map(doc => doc.data()).filter(x => x.storagePath || x.url);
                 } catch(e) { console.error(e); }
             }
+            evResPaperBar(evResPaperList());
             evResFillClasses();      // keeps the class + section when they also had an exam on the new date, and shows it
         }
         function onResultClassChange() {
@@ -5165,6 +5171,96 @@ function onResultSectionChange() {
             } else {
                 alert("No exam schedule found for this specific section on this date.");
             }
+        }
+
+        // ---- every paper of the chosen date as a button: its results open straight away ----
+        // 1. each paper group of this branch (its code, or "no code"), optional papers too
+        // 2. sections with no paper group: those whose paper was uploaded as ONE PDF (Manage Uploads) together,
+        //    the rest one by one. Results are read from every section's schedule (as for a clubbed paper).
+        let evResDatePapers = [], evResPapers = [];
+        function evResPaperList() {
+            const U = (v) => String(v || '').trim().toUpperCase(), C = U(activeCenter);
+            const typeOf = (x) => U(x.examType || x.type);
+            const out = [], covered = new Set();          // "CLASS|SEC|TYPE" of a normal paper group
+            (activeAdminPaperGroups || []).forEach(pg => {
+                const secs = (pg.sectionKeys || []).map(k => String(k).split('|')).filter(p => U(p[0]) === C).map(p => ({ cls: U(p[1]), sec: U(p[2]) }));
+                if (!secs.length) return;
+                const extra = !!(pg.isExtra || pg.optionalSubject);
+                if (!extra) secs.forEach(x => { covered.add(`${x.cls}|${x.sec}|${typeOf(pg)}`); covered.add(`${x.cls}|${x.sec}|`); });
+                out.push({ kind: 'pg', pg, secs, code: pg.combinedCode || '', type: typeOf(pg), subjects: pg.subjects || [],
+                    tag: pg.optionalSubject ? '🎯 ' + pg.optionalSubject + ' students' : pg.isExtra ? '📝 Optional paper' : (pg.sectionKeys || []).length > secs.length ? '🔗 Shared with other branch' : '' });
+            });
+            // sections without a paper group: grouped by their uploaded PDF
+            const left = (activeDateGroups || []).filter(sd => sd.className && sd.section && !covered.has(`${U(sd.className)}|${U(sd.section)}|${typeOf(sd)}`) && !covered.has(`${U(sd.className)}|${U(sd.section)}|`));
+            const pdfOf = {};
+            (evResDatePapers || []).forEach(q => { const k = `${U(q.className)}|${U(q.section)}`; if (!pdfOf[k]) pdfOf[k] = q; });
+            const byPdf = {};
+            left.forEach(sd => {
+                const q = pdfOf[`${U(sd.className)}|${U(sd.section)}`];
+                const k = (q ? 'pdf:' + (q.storagePath || q.url) : 'sch:' + sd.id) + '|' + typeOf(sd);
+                const g = byPdf[k] = byPdf[k] || { kind: 'sch', scheds: [], secs: [], code: (q && q.sharedGroupCode) || '', type: typeOf(sd), subjects: [], file: q ? (q.fileName || '') : '', tag: '' };
+                g.scheds.push(sd); g.secs.push({ cls: U(sd.className), sec: U(sd.section) });
+                [].concat(sd.subjects || sd.subject || []).forEach(x => { if (x && !g.subjects.includes(x)) g.subjects.push(x); });
+            });
+            Object.values(byPdf).forEach(g => { if (g.secs.length > 1) g.tag = '📄 One PDF for ' + g.secs.length + ' sections'; out.push(g); });
+            const firstCls = (x) => (x.secs[0] || {}).cls || '';
+            return out.sort((a, b) => firstCls(a).localeCompare(firstCls(b), undefined, { numeric: true }) || (a.secs[0].sec || '').localeCompare(b.secs[0].sec || '', undefined, { numeric: true }) || a.code.localeCompare(b.code));
+        }
+        function evResPaperBar(list) {
+            const bar = document.getElementById('res-paper-bar');
+            if (!bar) return;
+            evResPapers = list || [];
+            if (!evResPapers.length) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
+            bar.classList.remove('hidden');
+            const secTxt = (secs) => { const by = {}; secs.forEach(x => (by[x.cls] = by[x.cls] || []).push(x.sec)); return Object.entries(by).map(([c, ss]) => 'Class ' + c + ' · ' + ss.join(', ')).join(' | '); };
+            bar.innerHTML = `<div class="text-[11px] font-black text-indigo-900 uppercase tracking-widest mb-2">📄 Papers on this date (${evResPapers.length}): click one to see its results</div>
+                <div class="flex flex-wrap gap-2">${evResPapers.map((p, i) => `<button type="button" onclick="evResOpenPaper(${i})" data-i="${i}" class="res-paper-btn text-left bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl px-3 py-2 max-w-full">
+                    <div class="font-mono font-black text-[12px] text-indigo-800 break-all">${p.code ? '🔗 ' + evResEsc(p.code) : '<span class="text-slate-500">No code</span>'}${p.type ? ` <span class="ml-1 text-[9px] font-black bg-white border border-indigo-200 text-indigo-700 rounded px-1 py-0.5 uppercase">${evResEsc(p.type)}</span>` : ''}</div>
+                    <div class="text-[10px] font-bold text-slate-600 mt-0.5">${evResEsc(secTxt(p.secs))}${p.subjects.length ? ' · ' + evResEsc(p.subjects.join(', ')) : ''}</div>
+                    ${p.tag ? `<div class="text-[9px] font-black text-amber-700 uppercase mt-0.5">${evResEsc(p.tag)}</div>` : ''}</button>`).join('')}</div>`;
+        }
+        // class + section boxes show the paper's first section (no extra loading)
+        function evResSetSelects(cls, sec) {
+            const cs = document.getElementById('res-class-select'), ss = document.getElementById('res-section-select');
+            if ([...cs.options].some(o => o.value === cls)) cs.value = cls;
+            const secs = [...(evResDateSections()[cls] || [])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            ss.innerHTML = '<option value="">-- Select Section --</option>' + secs.map(x => `<option value="${evResEsc(x)}">${evResEsc(x)}</option>`).join('');
+            if (secs.includes(sec)) ss.value = sec;
+        }
+        function evResOpenPaper(i) {
+            const p = evResPapers[i];
+            if (!p) return;
+            document.querySelectorAll('#res-paper-bar .res-paper-btn').forEach(b => b.classList.toggle('ring-2', Number(b.dataset.i) === i));
+            document.querySelectorAll('#res-paper-bar .res-paper-btn').forEach(b => b.classList.toggle('ring-indigo-500', Number(b.dataset.i) === i));
+            const first = p.secs[0];
+            evResSetSelects(first.cls, first.sec);
+            evResTypeBar(null);
+            const gs = document.getElementById('res-group-select');
+            if (gs) gs.innerHTML = `<option value="" selected>${p.code ? '🔗 ' + evResEsc(p.code) : 'Paper picked above'}</option>`;
+            const resDetails = document.getElementById('results-filter-details');
+            if (resDetails && window.innerWidth < 640) resDetails.open = false;
+            evSecExtras = [];
+            if (p.kind === 'pg') {
+                currentMatchedPG = p.pg;
+                activeSelectedGroupId = p.pg.id;
+                activeFilterSectionKey = null;
+                loadResultsForGroupAndSection(p.pg.id, null, true);
+                return;
+            }
+            if (p.scheds.length === 1) {
+                currentMatchedPG = null;
+                activeSelectedGroupId = p.scheds[0].id;
+                activeFilterSectionKey = `${first.cls}|${first.sec}`;
+                loadResultsForGroupAndSection(p.scheds[0].id, activeFilterSectionKey, false);
+                return;
+            }
+            // one PDF for several sections, no paper group: shown together like a clubbed paper
+            const sd0 = p.scheds[0];
+            currentMatchedPG = { id: sd0.id, date: sd0.date, className: sd0.className, section: sd0.section, examType: p.type, combinedCode: p.code,
+                sectionKeys: p.secs.map(x => `${String(activeCenter).toUpperCase()}|${x.cls}|${x.sec}`), subjects: p.subjects, isCombined: true, fromUpload: true };
+            activeSelectedGroupId = sd0.id;
+            activeFilterSectionKey = null;
+            loadResultsForGroupAndSection(sd0.id, null, true);
         }
 
         // ---- several exam types on one date for a section (OT + UT): pick one (this view) or several (report card) ----
