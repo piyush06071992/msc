@@ -55,7 +55,9 @@ DEFAULT_BOXES.total.lab = { x0: 473.8, x1: 539.4, size: 12, text: "Total Ques:" 
 const DEFAULT_FOOTER = { x0: 280.1, x1: 315.2, y: 3.4, size: 6.7 };
 
 // marks per question of a part: the teacher's choice, else the old pattern values, else +4 / −1
-function markingOf(part, pattern) {
+function markingOf(part, pattern, subject) {
+    const ex = pattern && pattern.exam ? examMarks(pattern.exam, subject || part.subject) : null;
+    if (ex) return ex;                                  // the exam's pattern: its marks, not the teacher's
     const m = part.marking || {}, n = (v, d) => (v === undefined || v === null || v === "" || !isFinite(Number(v)) ? d : Math.abs(Number(v)));
     return { correct: n(m.correct, n(pattern.marksPerQ, 4)) || 4, wrong: n(m.wrong, n(pattern.negPerQ, 1)), wrongNum: n(m.wrongNum, n(pattern.negNumPerQ, 1)) };
 }
@@ -288,16 +290,36 @@ function paperStyle(parts) {
     const digitsOnly = (a) => { const v = Object.values(a || {}).map(up); return v.length > 0 && v.every((x) => /^[1-4]$/.test(x)); };
     return parts.length && parts.every((p) => digitsOnly(p.info.answers)) ? "1234" : "ABCD";
 }
-// the exam's pattern (📐 Exam Patterns, by the paper's exam type or code prefix) can fix the options: "1234" / "ABCD";
-// OT / UT and exam types without it: read from the parts as before
-async function examOptStyle(fs, pg) {
+// ---------- the exam's pattern (📐 Exam Patterns): found by the paper's exam type, else its code prefix (JM/, NT/ …) ----------
+// it decides the subject order, the options (1 2 3 4 / A B C D), the marks, the duration and OMR / written.
+// OT / UT and exam types without a pattern: null (the class's saved order and the teachers' marks, as before)
+async function examPatternFor(fs, pg) {
     try {
         const d = await fs.collection("exam_settings").doc("exam_patterns").get();
         const list = Object.values((d.exists && d.data().patterns) || {}).filter((x) => x && !x.archived && x.name);
         const t = up(pg.examType), pre = up(String(pg.combinedCode || "").split("/")[0]);
-        const x = list.find((y) => t && up(y.name) === t) || list.find((y) => pre && y.code && up(y.code) === pre);
-        return x && (x.optStyle === "1234" || x.optStyle === "ABCD") ? x.optStyle : "";
-    } catch (e) { return ""; }
+        return list.find((y) => t && up(y.name) === t) || list.find((y) => pre && y.code && up(y.code) === pre) || null;
+    } catch (e) { return null; }
+}
+// a paper subject in the pattern: the same name, or the same first 4 letters (Maths / Mathematics)
+const sameSubject = (a, b) => { a = up(a); b = up(b); return a === b || (a.length >= 4 && b.length >= 4 && a.slice(0, 4) === b.slice(0, 4)); };
+const examSubject = (ex, subject) => (ex && ex.subjectMode !== "STAGING" ? (ex.subjects || []).find((s) => sameSubject(s.name, subject)) : ex && (ex.subjects || [])[0]) || null;
+// the paper's subjects in the pattern's order (subjects the pattern does not list follow, as staged); null: none listed
+function examOrder(ex, subjects) {
+    if (!ex || ex.subjectMode === "STAGING") return null;
+    const left = (subjects || []).map(up), out = [];
+    (ex.subjects || []).forEach((s) => { const k = left.findIndex((x) => sameSubject(x, s.name)); if (k >= 0) out.push(left.splice(k, 1)[0]); });
+    return out.length ? out.concat(left) : null;
+}
+// marks of one subject in the pattern: option questions (Single) and numerical ones (Integer / Decimal)
+function examMarks(ex, subject) {
+    const s = examSubject(ex, subject); if (!s) return null;
+    const n = (v, d) => (isFinite(Number(v)) && v !== "" && v !== null ? Math.abs(Number(v)) : d);
+    const one = (types) => { const x = (s.sections || []).find((y) => types.includes(y.type)); return x ? { correct: n((x.marks || {}).correct, 4), wrong: n((x.marks || {}).wrong, 0) } : null; };
+    const mcq = one(["SINGLE"]), num = one(["INTEGER", "DECIMAL"]);
+    if (!mcq && !num) return null;
+    const m = mcq || num, k = num || mcq;
+    return { correct: m.correct, wrong: m.wrong, numCorrect: k.correct, wrongNum: k.wrong };
 }
 function joinedKey(rows, parts, pattern) {
     const style = (pattern && pattern.optStyle) || paperStyle(parts), MCQ = style === "1234" ? /^[1-4]$/ : /^[A-D]$/;
@@ -315,10 +337,10 @@ function joinedKey(rows, parts, pattern) {
     });
     const numLen = Math.max(4, ...Object.values(answers).filter((v) => !MCQ.test(v)).map((v) => v.replace(/[^0-9]/g, "").length));
     rows.forEach((r, i) => {
-        const mk0 = markingOf(parts[i].info, pattern);
+        const mk0 = markingOf(parts[i].info, pattern, r.subject);
         for (let q = r.start; q <= r.end; q++) {
             const t = MCQ.test(answers[q]) ? "MCQ" : "Numeric";
-            const mk = { correctMarks: mk0.correct, wrongMarks: -(t === "MCQ" ? mk0.wrong : mk0.wrongNum), unattemptedMarks: 0 };
+            const mk = { correctMarks: t === "MCQ" ? mk0.correct : (mk0.numCorrect != null ? mk0.numCorrect : mk0.correct), wrongMarks: -(t === "MCQ" ? mk0.wrong : mk0.wrongNum), unattemptedMarks: 0 };
             const last = structure[structure.length - 1];
             if (last && last.end === q - 1 && last.type === t && last.subject === r.subject && last.correctMarks === mk.correctMarks && last.wrongMarks === mk.wrongMarks) last.end = q;
             else structure.push({ subject: r.subject, start: q, end: q, type: t, ...mk, ...(t === "Numeric" ? { digits: numLen } : { options: 4, labels: style === "1234" ? "1,2,3,4" : "A,B,C,D" }) });
@@ -410,6 +432,8 @@ async function siblingGroups(admin, date, groupKey, subject) {
 async function isWritten(fs, pg) {
     const own = up(pg.paperType);
     if (own === "SUBJECTIVE" || own === "OBJECTIVE") return own === "SUBJECTIVE";
+    const ex = await examPatternFor(fs, pg);
+    if (ex) return up(ex.style) === "SUBJECTIVE";       // the exam's pattern: Objective / Mixed → OMR, Subjective → written
     try {
         const d = await fs.collection("exam_settings").doc("paper_types").get();
         const by = (d.exists && d.data().byType) || {};
@@ -450,21 +474,25 @@ async function buildGroup(admin, date, groupKey) {
     if (pg && await isWritten(fs, pg)) return drop();
     if (!pg || !pg.combinedCode) return hasOwn() ? status({ status: "waiting", reason: "Paper group has no combined code yet", uploaded: Object.keys(parts) }) : drop();
 
-    // order: the newest one saved for one of this paper's sections; else the class's; else another class's
+    // order: the exam's pattern (NEET, JEE Mains …); else the newest one saved for one of this paper's sections;
+    // else the class's; else another class's
+    const ex = await examPatternFor(fs, pg), exOrder = examOrder(ex, pg.subjects);
     let pk = patternKey(pg.className, pg.subjects);
     const secs = [...new Set((pg.sectionKeys || []).map((k) => String(k).split("|")).filter((p) => p.length >= 3 && up(p[1]) === up(pg.className)).map((p) => up(p[2])))];
     const secIds = secs.map((sec) => (keyPart(pg.className) || "ANY") + "@" + keyPart(sec) + "__" + pk.split("__")[1]);
-    const secDocs = secIds.length ? await Promise.all(secIds.map((id) => fs.collection("paper_patterns").doc(id).get())) : [];
+    const secDocs = !exOrder && secIds.length ? await Promise.all(secIds.map((id) => fs.collection("paper_patterns").doc(id).get())) : [];
     const ownSec = secDocs.filter((d) => d.exists).sort((a, b) => (b.data().updatedAt || 0) - (a.data().updatedAt || 0))[0];
-    const pd = await fs.collection("paper_patterns").doc(pk).get();
-    let pattern = ownSec ? ownSec.data() : pd.exists ? pd.data() : null;
+    const pd = exOrder ? null : await fs.collection("paper_patterns").doc(pk).get();
+    let pattern = exOrder ? { order: exOrder, updatedAt: 0 } : ownSec ? ownSec.data() : pd.exists ? pd.data() : null;
     if (ownSec) pk = ownSec.id;
-    if (!pattern) {                                     // no order for this class: the same subjects of another class
+    if (!pattern && !exOrder) {                         // no order for this class: the same subjects of another class
         const same = await fs.collection("paper_patterns").where("subjectsKey", "==", pk.split("__")[1]).get();
         pattern = same.docs.map((d) => d.data()).filter((d) => !d.section).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     }
     if (!pattern) return hasOwn() ? status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) }) : drop();
-    pattern = { ...pattern, optStyle: await examOptStyle(fs, pg) };      // the exam's options win; "" = read from the parts
+    // the exam's options, marks and duration win; updatedAt: a changed pattern joins the paper again at the next upload
+    pattern = { ...pattern, exam: ex || null, optStyle: ex && (ex.optStyle === "1234" || ex.optStyle === "ABCD") ? ex.optStyle : "",
+        updatedAt: Math.max(Number(pattern.updatedAt) || 0, Number(ex && ex.updatedAt) || 0), ...(ex && +ex.duration ? { duration: +ex.duration } : {}) };
     // a subject without the teacher's own upload here uses: the same HOD paper's upload in another live paper,
     // else the part uploaded for an older clubbing of these sections. A copy follows its source (new version / delete).
     const order = (pattern.order || []).map(up);
@@ -578,9 +606,11 @@ async function buildGroup(admin, date, groupKey) {
     for (let i = 0; i < ordered.length; i++) { const p = ordered[i]; const [bytes] = await bucket.file(p.storagePath).download(); loaded.push({ bytes, info: p, offset: 0 }); }     // no renumbering: the teacher's numbers stay
     const count = rows.reduce((a, r) => a + r.count, 0);
     const total = Math.max(...rows.map((r) => r.end));         // the OMR sheet runs to the last question number
-    const marks = rows.reduce((a, r, i) => a + r.count * markingOf(ordered[i], pattern).correct, 0);
+    // maximum marks: with the exam's pattern each question by its kind (option / numerical), else the teacher's marks
+    const marks = pattern.exam ? joinedKey(rows, ordered.map((p) => ({ info: p })), pattern).structure.reduce((a, x) => a + (x.end - x.start + 1) * x.correctMarks, 0)
+        : rows.reduce((a, r, i) => a + r.count * markingOf(ordered[i], pattern).correct, 0);
     const hasSeries = Object.keys(serParts).length > 0;
-    const header = { code: pg.combinedCode + (hasSeries ? "  SERIES A" : ""), subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total: count };
+    const header = { code: pg.combinedCode + (hasSeries ? "  SERIES A" : ""), subjects: rows.map((r) => shortName(r.subject)).join(", "), marks, duration: (pattern.exam && pattern.duration) || ((ordered.find((p) => p && p.title && p.duration) || ordered[0] || {}).duration) || pattern.duration || "", total: count };
     const joined = await joinParts(loaded, header);
     const layout = joined.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";
     const printBytes = await impose(joined.bytes, layout);
