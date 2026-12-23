@@ -359,6 +359,19 @@
         (x.subjects || []).forEach(y => { const k = left.findIndex(z => sameSub(z, y.name)); if (k >= 0) out.push(left.splice(k, 1)[0]); });
         return out.length ? { order: out.concat(left), pattern: x.name } : null;
     }
+    // where a subject's questions start in a pattern paper: 1 + the questions of the subjects before it in the
+    // paper's order (JEE Mains: Physics 1, Chemistry 26, Mathematics 51). 0: unknown (a subject before it is not in the pattern)
+    function examStartOf(P, examType, combinedCode, order, subject) {
+        const x = examPatternOf(P, examType, combinedCode);
+        if (!x || x.subjectMode === 'STAGING') return 0;
+        let n = 1;
+        for (const s of (order || [])) {
+            if (sameSub(s, subject)) return n;
+            const y = examSubOf(x, s); if (!y) return 0;
+            n += (y.sections || []).reduce((t, z) => t + (+z.count || 0), 0);
+        }
+        return 0;
+    }
     function examRuleOf(P, examType, combinedCode, subject) {
         const x = examPatternOf(P, examType, combinedCode);
         if (!x) return null;
@@ -417,6 +430,8 @@
             if (me >= 0 && ti >= 0) return ti < me ? info.firstQ <= t.end : info.lastQ >= t.start;   // before me: I start after it; after me: I end before it
             return info.firstQ <= t.end && info.lastQ >= t.start;
         });
+        // a pattern paper: each subject has fixed numbers (JEE Mains Mathematics Q51–75)
+        if (want.patStart && info.firstQ !== want.patStart) add(false, `In the ${want.rule && want.rule.pattern || 'exam'} pattern your questions start at Q${want.patStart} (your PDF starts at Q${info.firstQ}). Download again with question start ${want.patStart}.`);
         if (bad.length) add(false, `Your questions Q${info.firstQ}–Q${info.lastQ} clash with ${bad.map(t => `${t.subject} Q${t.start}–Q${t.end}`).join(', ')} (uploaded already). Number your questions on the website as agreed and download again.`);
         else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ used as numbered`);
         // options labelled the same way as the subjects uploaded already (one paper, one style; the OMR follows it)
@@ -721,5 +736,5 @@
         return true;
     }
 
-    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, examStartOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
