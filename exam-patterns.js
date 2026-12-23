@@ -53,6 +53,7 @@
         return out;
     }
 
+    const OPT_TXT = { '': 'not set', ABCD: 'A) B) C) D)', '1234': '1) 2) 3) 4)' };
     const ANY = 'ANY';      // the subject name of the one block of an open (STAGING) pattern
     const isOpen = (p) => !!p && p.subjectMode === 'STAGING';
     function clean(p) {
@@ -71,6 +72,9 @@
             // written (subjective) marks: TOTAL = one number per student and subject, SECTION = per section
             marksEntry: p.marksEntry === 'SECTION' ? 'SECTION' : 'TOTAL',
             style: ['OBJECTIVE', 'SUBJECTIVE', 'MIXED'].includes(p.style) ? p.style : 'OBJECTIVE',
+            // how the options are labelled on the teachers' papers: ABCD (numbers in the key are numerical questions) or
+            // 1234 (NEET: every answer is an option, no numerical questions). '' = not set: read from the teachers' uploads
+            optStyle: ['ABCD', '1234'].includes(p.optStyle) ? p.optStyle : '',
             duration: int(p.duration, 0),
             numbering: p.numbering === 'PER_SUBJECT' ? 'PER_SUBJECT' : 'CONTINUOUS',
             instructions: String(p.instructions || '').slice(0, 4000),
@@ -157,6 +161,8 @@
     function problems(p, all, id) {
         const out = [];
         if (!p.name) out.push('Give the pattern a name.');
+        if (p.optStyle === '1234' && (p.subjects || []).some(x => (x.sections || []).some(y => y.type === 'INTEGER' || y.type === 'DECIMAL')))
+            out.push('Options 1) 2) 3) 4) cannot have numerical sections (a number answer would look like an option). Choose A) B) C) D) or remove the numerical sections.');
         else if (all.some(x => x.id !== id && !x.archived && String(x.name).toLowerCase() === p.name.toLowerCase())) out.push(`A pattern called "${p.name}" already exists.`);
         if (!p.code) out.push('Enter a short code (2 to 6 letters or numbers, e.g. JM).');
         else if (p.code.length < 2) out.push('The short code needs at least 2 letters or numbers.');
@@ -183,7 +189,7 @@
         if (!a) return ['created'];
         const out = [], f = (k, x, y, label) => { if (JSON.stringify(x) !== JSON.stringify(y)) out.push(`${label || k}: ${fmt(x)} → ${fmt(y)}`); };
         const fmt = (v) => v === undefined || v === '' ? '—' : typeof v === 'object' ? Object.keys(v).map(k => k + ' ' + v[k]).join(', ') : String(v);
-        f('name', a.name, b.name, 'Name'); f('code', a.code || '', b.code || '', 'Short code'); f('doubt', !!a.doubt, !!b.doubt, 'Doubt session'); f('subjectMode', a.subjectMode || 'FIXED', b.subjectMode || 'FIXED', 'Subjects'); f('paperMode', a.paperMode || 'ASK', b.paperMode || 'ASK', 'Several subjects'); f('marksEntry', a.marksEntry || 'TOTAL', b.marksEntry || 'TOTAL', 'Written marks entry'); f('style', a.style, b.style, 'Paper style'); f('duration', a.duration, b.duration, 'Duration (min)');
+        f('name', a.name, b.name, 'Name'); f('code', a.code || '', b.code || '', 'Short code'); f('doubt', !!a.doubt, !!b.doubt, 'Doubt session'); f('subjectMode', a.subjectMode || 'FIXED', b.subjectMode || 'FIXED', 'Subjects'); f('paperMode', a.paperMode || 'ASK', b.paperMode || 'ASK', 'Several subjects'); f('marksEntry', a.marksEntry || 'TOTAL', b.marksEntry || 'TOTAL', 'Written marks entry'); f('style', a.style, b.style, 'Paper style'); f('optStyle', OPT_TXT[a.optStyle || ''], OPT_TXT[b.optStyle || ''], 'Options'); f('duration', a.duration, b.duration, 'Duration (min)');
         f('numbering', a.numbering, b.numbering, 'Numbering');
         f('series', seriesCount(a), seriesCount(b), 'Series');
         SERIES.slice(1).forEach(L => { const x = ((a.series || {}).orders || {})[L], y = ((b.series || {}).orders || {})[L]; if (JSON.stringify(x || null) !== JSON.stringify(y || null)) out.push(`Series ${L} layout ${y ? 'changed' : 'same as A'}`); });
@@ -296,7 +302,7 @@
             return `<div class="border-2 ${p.archived ? 'border-slate-200 bg-slate-50 opacity-70' : 'border-indigo-100'} rounded-2xl p-4">
                 <div class="flex flex-wrap items-start justify-between gap-2">
                   <div><div class="text-base font-black text-slate-900">${esc(p.name)} ${p.code ? `<span class="ml-1 bg-slate-900 text-white px-2 py-0.5 rounded-lg text-[11px] font-black font-mono align-middle">${esc(p.code)}</span>` : '<span class="ml-1 bg-amber-100 text-amber-800 px-2 py-0.5 rounded-lg text-[10px] font-black align-middle">no short code</span>'}${p.doubt ? ' <span class="ml-1 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-lg text-[10px] font-black align-middle">💬 doubt session</span>' : ''}</div>
-                  <div class="text-[11px] font-black text-indigo-700 uppercase tracking-wide">${STYLE[p.style] || ''} · ${p.duration} min · ${t.questions} questions${t.attempt !== t.questions ? ' (attempt ' + t.attempt + ')' : ''} · ${t.marks} marks${isOpen(p) ? ' per subject' : ''}</div>
+                  <div class="text-[11px] font-black text-indigo-700 uppercase tracking-wide">${STYLE[p.style] || ''} · ${p.duration} min · ${t.questions} questions${t.attempt !== t.questions ? ' (attempt ' + t.attempt + ')' : ''} · ${t.marks} marks${isOpen(p) ? ' per subject' : ''}${p.optStyle ? ' · options ' + OPT_TXT[p.optStyle] : ''}</div>
                   ${isOpen(p) ? `<div class="text-[11px] font-bold text-emerald-700">📚 ${esc(modeText(p))}</div>` : ''}</div>
                   <div class="flex flex-wrap gap-1.5">
                     <button type="button" data-view="${p.id}" class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-[11px] font-black">👁 View</button>
@@ -415,6 +421,10 @@
               <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <label class="sm:col-span-2 text-[10px] font-black text-slate-500 uppercase">Pattern name<input id="xp-name" value="${esc(p.name)}" maxlength="80" placeholder="e.g. Foundation weekly test" class="${inp} w-full block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Paper style<select id="xp-style" class="${inp} w-full block mt-0.5">${Object.keys(STYLE).map(k => `<option value="${k}" ${p.style === k ? 'selected' : ''}>${STYLE[k]}</option>`).join('')}</select></label>
+                <label class="text-[10px] font-black text-slate-500 uppercase" title="Teachers download their papers with these options; the bot, the upload check, the answer key and the OMR follow it">Options on the paper<select id="xp-opt" class="${inp} w-full block mt-0.5">
+                  <option value="" ${!p.optStyle ? 'selected' : ''}>Not set (read from uploads)</option>
+                  <option value="ABCD" ${p.optStyle === 'ABCD' ? 'selected' : ''}>A) B) C) D) · numbers = numerical</option>
+                  <option value="1234" ${p.optStyle === '1234' ? 'selected' : ''}>1) 2) 3) 4) · no numerical</option></select></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase">Duration (minutes)<input id="xp-dur" type="number" min="0" value="${p.duration}" class="${inp} w-full block mt-0.5"></label>
                 <label class="text-[10px] font-black text-slate-500 uppercase" title="Used in paper codes and HOD codes, like OT/ and UT/">Short code<input id="xp-code" value="${esc(p.code || '')}" maxlength="6" placeholder="e.g. JM" class="${inp} w-full block mt-0.5 uppercase font-mono"></label>
                 <label class="flex items-center gap-2 mt-4 text-[11px] font-black text-slate-700 cursor-pointer"><input id="xp-doubt" type="checkbox" ${p.doubt ? 'checked' : ''} class="w-5 h-5 accent-indigo-600"> Doubt session after the exam</label>
@@ -477,6 +487,7 @@
         const bind = () => {
             form.querySelector('#xp-name').oninput = (e) => { p.name = e.target.value; summary(); };
             form.querySelector('#xp-style').onchange = (e) => { p.style = e.target.value; draw(); };
+            form.querySelector('#xp-opt').onchange = (e) => { p.optStyle = e.target.value; };
             form.querySelector('#xp-smode').onchange = (e) => {
                 if (e.target.value === 'STAGING') {
                     if (p.subjects.length > 1 && !confirm('Subjects chosen at staging use ONE block of sections for every subject. Keep the sections of the first subject and remove the others?')) { e.target.value = 'FIXED'; return; }

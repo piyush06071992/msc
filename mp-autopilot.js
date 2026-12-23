@@ -9,7 +9,7 @@
 //   (mp makes one set per download).
 // The app then catches the PDF / ZIP and takes the teacher back to the card (as before).
 // Anything not found: a bar on top tells the teacher to go on by hand (the download is still caught).
-// window.__mnPlan = { id, tail, subject, sets: ['A'..], start, style: 'A) B) C) D)', withKey }
+// window.__mnPlan = { id, tail, subject, sets: ['A'..], start, style: 'A) B) C) D)', mustStyle (the exam's pattern set it: stop if it is not there), withKey }
 // =====================================================================================================
 (function () {
     'use strict';
@@ -215,7 +215,10 @@
             var style = String(plan.style || 'A) B) C) D)').replace(/\s+/g, '');
             var radio = Array.prototype.slice.call(document.querySelectorAll('#optionsFormat label, .download-options-radio-group label')).filter(visible)
                 .find(function (l) { return txt(l).replace(/\s+/g, '') === style; });
+            // the exam's pattern set the options: never download in another style
+            if (!radio && plan.mustStyle) return fail('Could not find the option style ' + plan.style + ' here.');
             if (radio && !radio.classList.contains('ant-radio-wrapper-checked')) { press(radio); await sleep(300); }
+            if (radio && plan.mustStyle && !radio.classList.contains('ant-radio-wrapper-checked')) return fail('Could not choose the option style ' + plan.style + '.');
 
             // question start number
             if (!plan.title && Number(plan.start) > 0) {

@@ -25,12 +25,12 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
     <script src="answer-key-editor.js?v=20"></script>
-    <script src="exam-patterns.js?v=8"></script>
+    <script src="exam-patterns.js?v=9"></script>
     <script src="pattern-key.js?v=7"></script>
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
     <script src="paper-layout.js?v=3"></script>
     <script src="paper-publish.js?v=7"></script>
-    <script src="paper-parts.js?v=29"></script>
+    <script src="paper-parts.js?v=30"></script>
     <script src="paper-type.js?v=1"></script>
     <script src="paper-group-engine.js?v=9"></script>
     <script src="syllabus-view.js?v=3"></script>
@@ -2375,15 +2375,18 @@ function renderAssignedPaperCard(r, index, totalCards) {
                     MinervaParts.lockInfo(d.date).catch(() => null),
                     db.collection('paper_parts').doc(id).get().then(x => x.exists ? x.data() : null).catch(() => null),
                     db.collection('paper_builds').doc(MinervaParts.pgIdOf(d.date, d.groupKey)).get().then(x => x.exists ? x.data() : null).catch(() => null),
-                    teOtherParts(d.date, d.groupKey)
-                ]).then(([pattern, lock, saved, build, others]) => {
+                    teOtherParts(d.date, d.groupKey),
+                    MinervaParts.examPatterns()
+                ]).then(([pattern, lock, saved, build, others, examPats]) => {
                     let want = null;
                     if (pattern && (pattern.order || []).includes(teUp(r.subject))) {
                         // the teacher numbers the questions; the subjects uploaded already show which numbers are used
                         const rows = MinervaParts.ownRanges(pattern.order, others);
                         const me = rows.find(x => x.subject === teUp(r.subject)) || {};
                         want = { title: pattern.order[0] === teUp(r.subject), code: d.combinedCode, order: pattern.order, subject: teUp(r.subject), rows,
-                            taken: rows.filter(x => x.uploaded && x.subject !== teUp(r.subject)), hint: MinervaParts.startHint(rows, r.subject), start: me.start || 0, end: me.end || 0 };
+                            taken: rows.filter(x => x.uploaded && x.subject !== teUp(r.subject)), hint: MinervaParts.startHint(rows, r.subject), start: me.start || 0, end: me.end || 0,
+                            // the exam's pattern decides the options (1 2 3 4 / A B C D) and the numerical questions; OT / UT: null
+                            rule: MinervaParts.examRuleOf(examPats, d.examType, d.combinedCode, r.subject) };
                     }
                     const series = (others.__ser || {})[teUp(r.subject)] || {};
                     d.part = { id, want, lock, saved, build, series };
@@ -2661,11 +2664,13 @@ function renderAssignedPaperCard(r, index, totalCards) {
             const w = P.want || {};
             const start = Number(w.start) || Number(w.hint) || 0;
             const taken = (w.taken || []).map(x => x.optStyle).find(Boolean);
-            const style = { ABCD: 'A) B) C) D)', '1234': '1) 2) 3) 4)' }[taken || 'ABCD'];
+            // the exam's pattern first (set by the admin), else the subjects uploaded already, else A B C D
+            const ruled = (w.rule && w.rule.optStyle) || '';
+            const style = { ABCD: 'A) B) C) D)', '1234': '1) 2) 3) 4)' }[ruled || taken || 'ABCD'];
             try {
-                const r = await fetch('mp-autopilot.js?v=7', { cache: 'no-store' });
+                const r = await fetch('mp-autopilot.js?v=8', { cache: 'no-store' });
                 if (!r.ok) return null;
-                return { plan: { id: Date.now(), tail, subject: teUp(P.r.subject), sets, start, style, withKey: true, title: !!w.title }, js: await r.text() };
+                return { plan: { id: Date.now(), tail, subject: teUp(P.r.subject), sets, start, style, mustStyle: !!ruled, withKey: true, title: !!w.title }, js: await r.text() };
             } catch (e) { return null; }
         }
         // a PDF kept by the app → a File for the upload check
@@ -2804,7 +2809,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
             catch (e) { m.innerHTML = shell(`<div class="text-sm font-black text-rose-700">Could not read this PDF: ${e.message}</div>`); return; }
             // the other subjects as uploaded now (a colleague may have uploaded meanwhile)
             if (P.want && P.want.order) { const rows = MinervaParts.ownRanges(P.want.order, await teOtherParts(P.d.date, P.d.groupKey)); P.want.rows = rows; P.want.taken = rows.filter(x => x.uploaded && x.subject !== teUp(P.r.subject)); }
-            const checks = MinervaParts.checkPart(info, P.want);
+            const checks = MinervaParts.checkPart(info, { ...P.want, series: P.series || '' });
             // the paper website prints the set on every page: it must be the series being uploaded
             if (info.series) { const exp = P.series || 'A'; checks.push({ ok: info.series === exp, msg: info.series === exp ? `The pages say SET-${exp}` : `This PDF says SET-${info.series} on its pages, but you are uploading Series ${exp}. Download SET-${exp} on the paper website.` }); }
             let sameAs = [];
@@ -3078,7 +3083,7 @@ function renderAssignedPaperCard(r, index, totalCards) {
                                 dispatches[dispKey] = {
                                     coordinator: matchingGroup.coordinatorPerson,
                                     combinedCode: matchingGroup.combinedCode,
-                                    mode: matchingGroup.mode || 'Offline',
+                                    mode: matchingGroup.mode || 'Offline', examType: matchingGroup.examType || '',
                                     groupKey: matchingGroup.groupKey || '', className: matchingGroup.className || sp.className,
                                     subjects: matchingGroup.subjects || [], date: g.date, sectionKeys: matchingGroup.sectionKeys || [],
                                     unmapped: Object.entries(matchingGroup.subExams || {}).filter(([, v]) => !(v && v.shortCode)).map(([k]) => k).sort(),

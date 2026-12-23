@@ -288,8 +288,19 @@ function paperStyle(parts) {
     const digitsOnly = (a) => { const v = Object.values(a || {}).map(up); return v.length > 0 && v.every((x) => /^[1-4]$/.test(x)); };
     return parts.length && parts.every((p) => digitsOnly(p.info.answers)) ? "1234" : "ABCD";
 }
+// the exam's pattern (📐 Exam Patterns, by the paper's exam type or code prefix) can fix the options: "1234" / "ABCD";
+// OT / UT and exam types without it: read from the parts as before
+async function examOptStyle(fs, pg) {
+    try {
+        const d = await fs.collection("exam_settings").doc("exam_patterns").get();
+        const list = Object.values((d.exists && d.data().patterns) || {}).filter((x) => x && !x.archived && x.name);
+        const t = up(pg.examType), pre = up(String(pg.combinedCode || "").split("/")[0]);
+        const x = list.find((y) => t && up(y.name) === t) || list.find((y) => pre && y.code && up(y.code) === pre);
+        return x && (x.optStyle === "1234" || x.optStyle === "ABCD") ? x.optStyle : "";
+    } catch (e) { return ""; }
+}
 function joinedKey(rows, parts, pattern) {
-    const style = paperStyle(parts), MCQ = style === "1234" ? /^[1-4]$/ : /^[A-D]$/;
+    const style = (pattern && pattern.optStyle) || paperStyle(parts), MCQ = style === "1234" ? /^[1-4]$/ : /^[A-D]$/;
     const answers = {}, structure = [];
     rows.forEach((r, i) => {
         const a = parts[i].info.answers || {}, off = r.start - (Number(parts[i].info.start) || r.start);    // 0: own numbers
@@ -298,6 +309,7 @@ function joinedKey(rows, parts, pattern) {
         for (let q = r.start; q <= r.end; q++) {
             let v = up(a[q - off]);
             if (digitsOnly && style === "ABCD") v = "ABCD"[+v - 1];       // the answers are kept as the teacher's paper shows them
+            else if (style === "1234" && /^[A-D]$/.test(v)) v = String("ABCD".indexOf(v) + 1);   // the exam is 1 2 3 4: an A–D key written that way
             answers[q] = /^\d+$/.test(v) ? String(parseInt(v, 10)) : v;
         }
     });
@@ -452,6 +464,7 @@ async function buildGroup(admin, date, groupKey) {
         pattern = same.docs.map((d) => d.data()).filter((d) => !d.section).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     }
     if (!pattern) return hasOwn() ? status({ status: "waiting", combinedCode: pg.combinedCode, reason: "Admin has not set the subject order", uploaded: Object.keys(parts) }) : drop();
+    pattern = { ...pattern, optStyle: await examOptStyle(fs, pg) };      // the exam's options win; "" = read from the parts
     // a subject without the teacher's own upload here uses: the same HOD paper's upload in another live paper,
     // else the part uploaded for an older clubbing of these sections. A copy follows its source (new version / delete).
     const order = (pattern.order || []).map(up);

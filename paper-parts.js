@@ -321,6 +321,66 @@
             firstQ: qs[0] || 0, lastQ: qs[qs.length - 1] || 0, count: qs.length, paperQs: [...paperQs].sort((a, b) => a - b)
         };
     }
+    // ---------- the exam's pattern (📐 Exam Patterns): option style + the subject's sections ----------
+    // a paper's exam type is a pattern's name (its code is the paper code's prefix: JM/…). OT / UT and types without
+    // a pattern give null: today's rules (style read from the uploads) stay.
+    let examPatCache = null;
+    async function examPatterns() {
+        if (examPatCache) return examPatCache;
+        try { const d = await DB().collection('exam_settings').doc('exam_patterns').get(); examPatCache = (d.exists && d.data().patterns) || {}; }
+        catch (e) { console.warn('exam patterns', e); return {}; }
+        return examPatCache;
+    }
+    function examPatternOf(P, examType, combinedCode) {
+        const list = Object.values(P || {}).filter(x => x && !x.archived && x.name);
+        const t = norm(examType), pre = norm(String(combinedCode || '').split('/')[0]);
+        return list.find(x => t && norm(x.name) === t) || list.find(x => pre && x.code && norm(x.code) === pre) || null;
+    }
+    // { pattern, optStyle, sections } for one subject of a paper (sections: [{ type, count }] or null when the
+    // pattern does not list this subject)
+    function examRuleOf(P, examType, combinedCode, subject) {
+        const x = examPatternOf(P, examType, combinedCode);
+        if (!x) return null;
+        const subs = x.subjects || [], me = norm(subject);
+        const s = x.subjectMode === 'STAGING' ? subs[0]
+            : subs.find(y => norm(y.name) === me) || subs.find(y => norm(y.name).slice(0, 4) === me.slice(0, 4) && me.length >= 4);
+        return { pattern: x.name, optStyle: x.optStyle === '1234' || x.optStyle === 'ABCD' ? x.optStyle : '',
+            sections: s ? (s.sections || []).map(y => ({ type: y.type, count: +y.count || 0 })) : null };
+    }
+    // the exam's rule on one read part: [{ ok, msg }] (rule: examRuleOf; series: B / C / D skip the section check,
+    // their questions are shuffled)
+    function checkRule(info, rule, series) {
+        const out = [], add = (ok, msg) => out.push({ ok, msg });
+        if (!rule || !rule.optStyle) return out;
+        const want = rule.optStyle, qs = Object.keys(info.answers || {}).map(Number).sort((a, b) => a - b);
+        const val = (q) => String(info.answers[q] == null ? '' : info.answers[q]).trim().toUpperCase();
+        const other = want === '1234' ? 'ABCD' : '1234';
+        if (info.optStyle === other) { add(false, `${rule.pattern} papers use options ${STYLE_TXT[want]}, but your PDF has ${STYLE_TXT[other]}. Download it again from the website with options ${STYLE_TXT[want]}.`); return out; }
+        if (want === '1234') {
+            const bad = qs.filter(q => !/^[1-4]$/.test(val(q)));
+            if (bad.length) add(false, `${rule.pattern} has no numerical questions: every answer must be 1, 2, 3 or 4. Check Q${bad.slice(0, 6).join(', Q')}${bad.length > 6 ? '…' : ''}.`);
+            else add(true, `Options ${STYLE_TXT[want]} ✓ as set for ${rule.pattern}`);
+            return out;
+        }
+        // A B C D: numbers are numerical questions; with the subject's sections, each question must be of its section's kind
+        const isNum = (v) => /^-?\d*\.?\d+$/.test(v), isOpt = (v) => /^[A-D]+$/.test(v);
+        const secs = rule.sections || [], total = secs.reduce((a, x) => a + x.count, 0);
+        const plain = secs.length && secs.every(x => ['SINGLE', 'INTEGER', 'DECIMAL'].includes(x.type));
+        if (series && series !== 'A' || !plain || total !== qs.length) {
+            const bad = qs.filter(q => !isNum(val(q)) && !isOpt(val(q)));
+            if (bad.length) add(false, `Answers must be A, B, C, D or a number. Check Q${bad.slice(0, 6).join(', Q')}.`);
+            else add(true, `Options ${STYLE_TXT[want]} ✓ as set for ${rule.pattern}`);
+            return out;
+        }
+        const wrong = [], kinds = [];
+        secs.forEach(x => { for (let k = 0; k < x.count; k++) kinds.push(x.type); });
+        qs.forEach((q, j) => { const num = kinds[j] !== 'SINGLE', v = val(q); if (num ? !isNum(v) : !/^[A-D]$/.test(v)) wrong.push(`Q${q} (${num ? 'numerical' : 'option'})`); });
+        const plan = secs.map(x => `${x.count} ${x.type === 'SINGLE' ? 'option' : 'numerical'}`).join(' + ');
+        if (wrong.length) add(false, `${rule.pattern}: this subject is ${plan}. These answers are of the wrong kind: ${wrong.slice(0, 6).join(', ')}${wrong.length > 6 ? '…' : ''}. Fix the key on the website and download again.`);
+        else add(true, `${plan} ✓ as in ${rule.pattern}`);
+        return out;
+    }
+
     // checks of a read part: [{ ok, msg }]. want: { title, code, subject, taken: [{subject, start, end}] }.
     // The teacher numbers the questions (Physics Q1–25, Chemistry Q26–50 ...): the portal keeps these numbers,
     // it only checks they do not clash with a subject uploaded already (taken: other subjects, in the paper's order).
@@ -340,7 +400,9 @@
         if (bad.length) add(false, `Your questions Q${info.firstQ}–Q${info.lastQ} clash with ${bad.map(t => `${t.subject} Q${t.start}–Q${t.end}`).join(', ')} (uploaded already). Number your questions on the website as agreed and download again.`);
         else add(true, `${info.count} questions (Q${info.firstQ}–Q${info.lastQ}) ✓ used as numbered`);
         // options labelled the same way as the subjects uploaded already (one paper, one style; the OMR follows it)
-        const others = (want.taken || []).filter(t => t && t.optStyle && norm(t.subject) !== norm(want.subject));
+        const ruled = checkRule(info, want.rule, want.series);
+        ruled.forEach(c => out.push(c));
+        const others = ruled.length ? [] : (want.taken || []).filter(t => t && t.optStyle && norm(t.subject) !== norm(want.subject));
         const diff = info.optStyle ? others.filter(t => t.optStyle !== info.optStyle) : [];
         if (diff.length) add(false, `Your options are ${STYLE_TXT[info.optStyle]}, but ${diff.map(t => t.subject).join(', ')} (uploaded already) use ${STYLE_TXT[diff[0].optStyle]}. Download your paper again from the website with options as ${STYLE_TXT[diff[0].optStyle]}.`);
         else if (info.optStyle && others.length) add(true, `Options ${STYLE_TXT[info.optStyle]} ✓ same as the other subjects`);
@@ -639,5 +701,5 @@
         return true;
     }
 
-    g.MinervaParts = { keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
