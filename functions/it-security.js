@@ -181,7 +181,7 @@ const SEB_CLOSE_APPS = ("CamPlay.exe Camtasia.exe CamtasiaStudio.exe Camtasia_St
     "CiscoCollabHost.exe CiscoWebExStart.exe Discord.exe DiscordPTB.exe DiscordCanary.exe Element.exe GotoMeetingWinStore.exe " +
     "Guilded.exe join.me.exe join.me.sentinel.exe loom.exe Microsoft.Media.player.exe MS-teams.exe|MS-Teams.exe obs32.exe obs64.exe " +
     "ptoneclk.exe sethc.exe Skype.exe SkypeApp.exe SkypeHost.exe slack.exe spotify.exe Teams.exe Telegram.exe VLC.exe webexmta.exe " +
-    "Zoom.exe").split(" ");
+    "Zoom.exe SafeExamBrowser.ResetUtility.exe").split(" ");     // the Reset Utility comes with SEB: not during study hours
 const procXml = (entry, active) => {
     const [exe, orig] = entry.includes("|") ? entry.split("|") : [entry, entry];
     return `        <dict>
@@ -238,6 +238,10 @@ function buildSeb(cfg, quitPassword, adminPassword) {
     xml = setKey(xml, "killExplorerShell", "<true/>");
     // Wi-Fi button in the study browser's taskbar (pick / reconnect a network without the quit password)
     xml = setKey(xml, "allowWlan", "<true/>");
+    // some lab PCs report 0 screens (old graphics driver, VGA cable, screen splitter): SEB then stopped with
+    // "Prohibited Display Configuration". It carries on when the count fails; a second screen it can see is still refused
+    xml = setKey(xml, "allowedDisplaysMaxNumber", "<integer>1</integer>");
+    xml = setKey(xml, "allowedDisplaysIgnoreFailure", "<true/>");
     // apps: no "please close AnyDesk…" question (an own uploaded .seb keeps its own list)
     if (!/<key>prohibitedProcesses<\/key>/.test(xml)) xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
     return xml;
