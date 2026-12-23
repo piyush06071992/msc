@@ -1,6 +1,6 @@
 // Paper type: OMR (objective: answer key + OMR sheet) or WRITTEN (subjective: no key, no OMR, marks typed in the Evaluator).
 // One rule for every page and the server:
-//   0. a paper whose exam type is a pattern in 📐 Exam Patterns (not an optional paper): the pattern's Paper style
+//   0. a paper whose exam type is a pattern in 📐 Exam Patterns (optional papers too): the pattern's Paper style
 //   1. the paper's own setting (admin_paper_groups.paperType = 'OBJECTIVE' | 'SUBJECTIVE', Exam Mapping → Paper settings)
 //   2. else the admin's default for its exam type (exam_settings/paper_types.byType, e.g. { UT: 'SUBJECTIVE', OT: 'OBJECTIVE' })
 //      — for an exam type that is a pattern in 📐 Exam Patterns (NEET, JEE Mains …): the pattern's Paper style
@@ -16,11 +16,9 @@
     // byType: the saved defaults; examType: 'UT' / 'OT' / … (paper group examType or exam_schedules type)
     function ofType(examType, byType) { return clean(byType)[U(examType)] || 'OBJECTIVE'; }
     // g: a paper group (or anything with paperType / examType)
-    // an optional paper (IT / P.ED …) keeps its own switch; it is not the exam pattern's paper
-    const isOpt = (grp) => !!grp && !!(grp.optionalSubject || grp.isOptPaper || grp.isOptionalPaper || String(grp.fingerprint || '').startsWith('OPTPAPER|'));
     function of(grp, byType) {
         const pt = fromPat[U(grp && (grp.examType || grp.type))];
-        if (pt && !isOpt(grp)) return pt;                // NEET / JEE Mains …: the exam pattern decides (no per-paper switch)
+        if (pt) return pt;                // NEET / JEE Mains / Subjective Test …: the exam pattern decides (also optional papers; no per-paper switch)
         const own = U(grp && grp.paperType);
         if (TYPES.includes(own)) return own;
         return ofType(grp && (grp.examType || grp.type), byType);
@@ -29,7 +27,7 @@
     // where the answer came from, in words (for badges / tool tips)
     function why(grp, byType) {
         const pt = fromPat[U(grp && (grp.examType || grp.type))];
-        if (pt && !isOpt(grp)) return `${U(grp.examType || grp.type)} pattern`;
+        if (pt) return `${U(grp.examType || grp.type)} pattern`;
         const own = U(grp && grp.paperType);
         if (TYPES.includes(own)) return 'set on this paper';
         const t = U(grp && (grp.examType || grp.type));
@@ -37,7 +35,7 @@
     }
 
     // ---------- browser: read / save the defaults ----------
-    let cache = null, fromPat = {}, merged = null;
+    let cache = null, fromPat = {}, merged = null, pats = {};
     const DOC = () => g.firebase.firestore().collection('exam_settings').doc('paper_types');
     // saved defaults + the exam patterns' styles (the patterns win)
     async function load(force) {
@@ -46,7 +44,8 @@
         try {
             const d = await g.firebase.firestore().collection('exam_settings').doc('exam_patterns').get(), f = {};
             Object.values((d.exists && d.data().patterns) || {}).forEach(x => { if (x && !x.archived && x.name) f[U(x.name)] = U(x.style) === 'SUBJECTIVE' ? 'SUBJECTIVE' : 'OBJECTIVE'; });
-            fromPat = f;
+            fromPat = f; pats = {};
+            Object.values((d.exists && d.data().patterns) || {}).forEach(x => { if (x && !x.archived && x.name) pats[U(x.name)] = x; });
         } catch (e) { console.warn('exam patterns not read', e); }
         merged = { ...cache, ...fromPat };
         g.__paperTypes = merged;
@@ -101,7 +100,15 @@
         };
     }
 
-    const api = { of, ofType, written, why, load, save, openSettings, clean };
+    // one subject's maximum marks from its exam pattern (questions × marks of each section); 0 when the
+    // pattern does not list it (then it is typed in the Evaluator as before)
+    const same = (a, b) => { a = U(a).replace(/[^A-Z0-9]/g, ''); b = U(b).replace(/[^A-Z0-9]/g, ''); return !!a && (a === b || (a.length >= 4 && b.length >= 4 && a.slice(0, 4) === b.slice(0, 4))); };
+    function maxOf(grp, subject) {
+        const p = pats[U(grp && (grp.examType || grp.type))]; if (!p) return 0;
+        const s = (p.subjects || []).find(x => x && same(x.name, subject)); if (!s) return 0;
+        return (s.sections || []).reduce((t, y) => t + (Number(y && y.count) || 0) * Math.abs(Number(y && y.marks && y.marks.correct) || 0), 0);
+    }
+    const api = { of, ofType, written, why, load, save, openSettings, clean, maxOf };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else g.MinervaPaperType = api;
 })(typeof window !== 'undefined' ? window : globalThis);
