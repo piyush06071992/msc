@@ -70,7 +70,7 @@
     }
 
     // ---------- corner markers ----------
-    function findMarker(G, corner) {
+    function findMarker(G, corner, T) {
         const { grey, W, H } = G;
         const wx = Math.round(W * 0.2), wy = Math.round(H * 0.15);
         const x0 = corner[0] ? W - wx : 0, y0 = corner[1] ? H - wy : 0;
@@ -78,7 +78,7 @@
         const expect = 6 * pxmm;
         const seen = new Uint8Array(wx * wy);
         const found = [];
-        const T = 110;
+        T = T || 110;
         for (let yy = 0; yy < wy; yy++) for (let xx = 0; xx < wx; xx++) {
             const idx = yy * wx + xx;
             if (seen[idx] || grey[(y0 + yy) * W + x0 + xx] > T) continue;
@@ -128,7 +128,12 @@
     }
     // one marker per corner: the 4 printed markers are the same size, so a blob far from the others' size is not one
     function pickMarkers(G) {
-        const all = [[0, 0], [1, 0], [0, 1], [1, 1]].map(c => findMarker(G, c));
+        // a light scan (low toner / contrast) prints the markers grey: a corner with no marker is looked at again
+        // with a lighter limit (the size, square and filled checks still keep text and boxes out)
+        const all = [[0, 0], [1, 0], [0, 1], [1, 1]].map(c => {
+            for (const T of [110, 150, 185]) { const l = findMarker(G, c, T); if (l.length) return l; }
+            return [];
+        });
         if (!all.some(l => l.length)) return [null, null, null, null];
         // reference size: the size most corners agree on (any blob of any corner may set it; ties -> the larger)
         const sizes = all.flatMap(l => l.slice(0, 3).map(m => m.size));
