@@ -70,14 +70,16 @@
     var stopBtn = document.createElement('button');
     stopBtn.textContent = 'Stop';
     stopBtn.style.cssText = 'background:#fff;color:#4f46e5;border:0;border-radius:8px;padding:6px 14px;font-weight:800';
-    stopBtn.onclick = function () { stopped = true; say('Stopped. Do the rest by hand: the app still catches the paper when you press Download.', true); };
+    stopBtn.onclick = function () { stopped = true; tellApp(); say('Stopped. Do the rest by hand: the app still catches the paper when you press Download.', true); };
     bar.appendChild(msg); bar.appendChild(stopBtn);
     function say(t, end) {
         msg.textContent = '🤖 ' + t;
         if (!bar.isConnected) document.body.appendChild(bar);
         if (end) { stopBtn.textContent = 'Close'; stopBtn.onclick = function () { bar.remove(); }; bar.style.background = '#b45309'; }
     }
-    function fail(t) { stopped = true; say(t + ' Please do this step by hand: the app still catches the paper when you press Download.', true); }
+    // app 2.8: the app asks the teacher again (download the rest by hand, or go back with the papers caught)
+    function tellApp() { try { if (window.AndroidKiosk && typeof window.AndroidKiosk.mpAutoStopped === 'function') window.AndroidKiosk.mpAutoStopped(); } catch (e) { } }
+    function fail(t) { stopped = true; tellApp(); say(t + ' Please do this step by hand: the app still catches the paper when you press Download.', true); }
 
     // ---------- the page parts ----------
     function searchBox() {
