@@ -328,7 +328,11 @@
                     const s = designScore(G, map, pxmm, { items: bl }, { dx: best.dx, dy: best.dy + dy });
                     if (s > bb.s + 1e-9) bb = { s, dx: best.dx, dy: best.dy + dy };
                 }
-                bl.forEach(it => { const s = Math.max(designScore(G, map, pxmm, { items: [it] }, best), designScore(G, map, pxmm, { items: [it] }, bb)); if (scores) scores[it.q] = +s.toFixed(2); if (s < 0.45) miss.push(it.q); });
+                // each question is then nudged on its own by up to 0.5 mm (well under the 4-5 mm between circles, so an
+                // empty spot still scores ~0): in a block that mixes big numeric boxes with MCQ rows the boxes, with far more
+                // circles, set the block's offset, and the MCQ rows can be ~0.75 mm off it (Dec 2026 LH-9 scans)
+                const near = (it, o) => { let m = 0; for (let ey = -0.5; ey <= 0.501; ey += 0.25) for (let ex = -0.5; ex <= 0.501; ex += 0.25) m = Math.max(m, designScore(G, map, pxmm, { items: [it] }, { dx: o.dx + ex, dy: o.dy + ey })); return m; };
+                bl.forEach(it => { const s = Math.max(near(it, best), near(it, bb)); if (scores) scores[it.q] = +s.toFixed(2); if (s < 0.45) miss.push(it.q); });
             });
         });
         return miss.sort((a, b) => a - b);
