@@ -1,5 +1,6 @@
 // Paper type: OMR (objective: answer key + OMR sheet) or WRITTEN (subjective: no key, no OMR, marks typed in the Evaluator).
 // One rule for every page and the server:
+//   0. a paper whose exam type is a pattern in 📐 Exam Patterns (not an optional paper): the pattern's Paper style
 //   1. the paper's own setting (admin_paper_groups.paperType = 'OBJECTIVE' | 'SUBJECTIVE', Exam Mapping → Paper settings)
 //   2. else the admin's default for its exam type (exam_settings/paper_types.byType, e.g. { UT: 'SUBJECTIVE', OT: 'OBJECTIVE' })
 //      — for an exam type that is a pattern in 📐 Exam Patterns (NEET, JEE Mains …): the pattern's Paper style
@@ -15,7 +16,11 @@
     // byType: the saved defaults; examType: 'UT' / 'OT' / … (paper group examType or exam_schedules type)
     function ofType(examType, byType) { return clean(byType)[U(examType)] || 'OBJECTIVE'; }
     // g: a paper group (or anything with paperType / examType)
+    // an optional paper (IT / P.ED …) keeps its own switch; it is not the exam pattern's paper
+    const isOpt = (grp) => !!grp && !!(grp.optionalSubject || grp.isOptPaper || grp.isOptionalPaper || String(grp.fingerprint || '').startsWith('OPTPAPER|'));
     function of(grp, byType) {
+        const pt = fromPat[U(grp && (grp.examType || grp.type))];
+        if (pt && !isOpt(grp)) return pt;                // NEET / JEE Mains …: the exam pattern decides (no per-paper switch)
         const own = U(grp && grp.paperType);
         if (TYPES.includes(own)) return own;
         return ofType(grp && (grp.examType || grp.type), byType);
@@ -23,6 +28,8 @@
     const written = (grp, byType) => of(grp, byType) === 'SUBJECTIVE';
     // where the answer came from, in words (for badges / tool tips)
     function why(grp, byType) {
+        const pt = fromPat[U(grp && (grp.examType || grp.type))];
+        if (pt && !isOpt(grp)) return `${U(grp.examType || grp.type)} pattern`;
         const own = U(grp && grp.paperType);
         if (TYPES.includes(own)) return 'set on this paper';
         const t = U(grp && (grp.examType || grp.type));
