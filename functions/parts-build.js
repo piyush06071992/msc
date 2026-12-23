@@ -430,10 +430,13 @@ async function siblingGroups(admin, date, groupKey, subject) {
 // OMR or written (same rule as paper-type.js on the pages): the paper's own setting, else the admin's default for its
 // exam type (exam_settings/paper_types.byType), else OMR. A written paper is never joined from parts.
 async function isWritten(fs, pg) {
+    // NEET / JEE Mains …: the exam's pattern decides (Objective / Mixed → OMR, Subjective → written), not a per-paper switch;
+    // an optional paper (IT / P.ED …) keeps its own switch
+    const opt = !!(pg.optionalSubject || pg.isOptionalPaper || String(pg.fingerprint || "").startsWith("OPTPAPER|"));
+    const ex = opt ? null : await examPatternFor(fs, pg);
+    if (ex) return up(ex.style) === "SUBJECTIVE";
     const own = up(pg.paperType);
     if (own === "SUBJECTIVE" || own === "OBJECTIVE") return own === "SUBJECTIVE";
-    const ex = await examPatternFor(fs, pg);
-    if (ex) return up(ex.style) === "SUBJECTIVE";       // the exam's pattern: Objective / Mixed → OMR, Subjective → written
     try {
         const d = await fs.collection("exam_settings").doc("paper_types").get();
         const by = (d.exists && d.data().byType) || {};
