@@ -32,7 +32,7 @@
 param([switch]$Install, [switch]$Run, [switch]$Remove, [switch]$System, [string]$PresetCmd)
 
 # raise by 1 with every change: installed PCs update themselves to a higher number (also in minerva-study-lock.version)
-$ScriptVersion = 8
+$ScriptVersion = 9
 $TaskLayout = 2                 # raise when the scheduled tasks change: the SYSTEM task registers them again
 $SiteUrl = 'https://minervaacademy.web.app'
 
@@ -396,7 +396,8 @@ if ($Run) {
         [void]$f.ShowDialog(); $f.Dispose()
     }
     # full-screen cover while SEB (re)opens; returns $true when the quit password was typed
-    function Show-Cover([int]$seconds, [string]$untilText, [string]$quitHash, [string]$msg = '') {
+    # $doneWhen: closes the cover early once it returns $true (SEB's window is up)
+    function Show-Cover([int]$seconds, [string]$untilText, [string]$quitHash, [string]$msg = '', [scriptblock]$doneWhen = $null) {
         $script:paused = $false
         $f = New-Object Windows.Forms.Form
         $f.FormBorderStyle = 'None'; $f.WindowState = 'Maximized'; $f.TopMost = $true; $f.ShowInTaskbar = $false
@@ -423,6 +424,7 @@ if ($Run) {
         $timer = New-Object Windows.Forms.Timer; $timer.Interval = 1000
         $timer.Add_Tick({
             $script:left--
+            if ($doneWhen -and $box.Text.Length -eq 0) { $ok = $false; try { $ok = [bool](& $doneWhen) } catch { }; if ($ok) { $timer.Stop(); $script:allowClose = $true; $f.Close(); return } }
             if ($script:left -le 0 -and $box.Text.Length -eq 0) { $timer.Stop(); $script:allowClose = $true; $f.Close() }
             elseif ($script:left -le 0) { $script:left = 1 } else { & $setText }
         })
@@ -529,8 +531,10 @@ if ($Run) {
     $armedEnd = 0               # switch-off: end of today's study hours, seen while still ahead (this PC was on before it)
     $selfStamp = $null; try { $selfStamp = (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc } catch { }
     $first = $true
+    $sebUp = { [bool](Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }) }
+    $opening = "SAFE EXAM BROWSER IS OPENING`nPlease wait."
     while (Test-Path $Cfg) {
-        if ($null -eq $pollTick -or (Get-TickSince $pollTick) -ge 60000) {
+        if ($null -eq $pollTick -or (Get-TickSince $pollTick) -ge $(if ($online) { 60000 } else { 10000 })) {
             $pollTick = Get-Tick
             # the program was updated: stop here, the task starts the new one within a minute
             try { if ($selfStamp -and (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc -ne $selfStamp) { break } } catch { }
@@ -562,6 +566,8 @@ if ($Run) {
         $seb = Get-Process -Name $SebNames -ErrorAction SilentlyContinue
 
         if ($lockOn) {
+            # SEB's Reset Utility (installed with SEB) undoes SEB's locks: not during study hours
+            Get-Process -Name 'SafeExamBrowser.ResetUtility' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             if ($seb -and -not (Test-OurSeb)) {
                 # Safe Exam Browser with OTHER settings (e.g. websites changed in the SEB Configuration Tool): close it;
                 # the branch's own settings open next
@@ -582,18 +588,20 @@ if ($Run) {
                 if (-not $online) {
                     # no internet (or the website blocked on this PC) for 2 checks: SEB cannot load its settings, so
                     # the screen stays blocked until the end of study hours, or the quit password (staff)
-                    if ($fails -ge 2) {
+                    # just switched on: the Wi-Fi may still be connecting. The screen is covered at once (checks every 10 s)
+                    if ($fails -ge 6) {
                         if (Show-Cover 60 (Format-Ist $until) $state.quitHash "NO INTERNET ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until; $openedByUs = $false }
-                    } else { Start-Sleep -Seconds 5 }
+                    } elseif (Show-Cover 10 (Format-Ist $until) $state.quitHash "CONNECTING TO THE INTERNET`nSafe Exam Browser opens as soon as this PC is online.") { $pausedUntil = $until; $openedByUs = $false }
                 } elseif (-not $openedByUs) {
                     & $startSeb; $openedByUs = $true
-                    [void](Show-Cover 8 (Format-Ist $until) $state.quitHash)
-                    Start-Sleep -Seconds 4
+                    # covered until SEB's window is up (slow PCs need up to a minute), not only 8 s
+                    if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $openedByUs = $false; & $stopSeb }
+                    Start-Sleep -Seconds 2
                 } else {
                     # SEB was closed during study hours (if it crashed, the screen may still be on its desktop)
                     Restore-Desktop
                     if (Show-Cover 8 (Format-Ist $until) $state.quitHash) { $pausedUntil = $until; $openedByUs = $false }
-                    else { & $startSeb; Start-Sleep -Seconds 10 }
+                    else { & $startSeb; if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $openedByUs = $false; & $stopSeb }; Start-Sleep -Seconds 2 }
                 }
             } else { Start-Sleep -Seconds 3 }
         } else {
