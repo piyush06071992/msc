@@ -2,6 +2,8 @@
 // One rule for every page and the server:
 //   1. the paper's own setting (admin_paper_groups.paperType = 'OBJECTIVE' | 'SUBJECTIVE', Exam Mapping → Paper settings)
 //   2. else the admin's default for its exam type (exam_settings/paper_types.byType, e.g. { UT: 'SUBJECTIVE', OT: 'OBJECTIVE' })
+//      — for an exam type that is a pattern in 📐 Exam Patterns (NEET, JEE Mains …): the pattern's Paper style
+//        (Objective / Mixed → OMR, Subjective → written); it wins over the saved default
 //   3. else OMR (nothing set: as before)
 // Nothing here is fixed per exam type: the admin sets the defaults in admin-exam → Settings → ✍️ OMR or written.
 (function (g) {
@@ -24,23 +26,31 @@
         const own = U(grp && grp.paperType);
         if (TYPES.includes(own)) return 'set on this paper';
         const t = U(grp && (grp.examType || grp.type));
-        return t && clean(byType)[t] ? `default for ${t} exams` : 'no setting: OMR';
+        return t && fromPat[t] ? `${t} pattern` : t && clean(byType)[t] ? `default for ${t} exams` : 'no setting: OMR';
     }
 
     // ---------- browser: read / save the defaults ----------
-    let cache = null;
+    let cache = null, fromPat = {}, merged = null;
     const DOC = () => g.firebase.firestore().collection('exam_settings').doc('paper_types');
+    // saved defaults + the exam patterns' styles (the patterns win)
     async function load(force) {
-        if (cache && !force) return cache;
+        if (merged && !force) return merged;
         try { const d = await DOC().get(); cache = clean(d.exists ? d.data().byType : {}); } catch (e) { console.warn('paper types not read', e); cache = cache || {}; }
-        g.__paperTypes = cache;
-        return cache;
+        try {
+            const d = await g.firebase.firestore().collection('exam_settings').doc('exam_patterns').get(), f = {};
+            Object.values((d.exists && d.data().patterns) || {}).forEach(x => { if (x && !x.archived && x.name) f[U(x.name)] = U(x.style) === 'SUBJECTIVE' ? 'SUBJECTIVE' : 'OBJECTIVE'; });
+            fromPat = f;
+        } catch (e) { console.warn('exam patterns not read', e); }
+        merged = { ...cache, ...fromPat };
+        g.__paperTypes = merged;
+        return merged;
     }
     async function save(byType, who) {
         const m = clean(byType);
+        Object.keys(fromPat).forEach(k => { delete m[k]; });       // set by the exam pattern, not saved here
         await DOC().set({ byType: m, updatedAt: Date.now(), updatedBy: who || '' });
-        cache = m; g.__paperTypes = m;
-        return m;
+        cache = m; merged = { ...m, ...fromPat }; g.__paperTypes = merged;
+        return merged;
     }
     const esc = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     // settings window. opts: { canEdit, who, types: [exam types seen on recent papers], onSave }
@@ -51,7 +61,10 @@
         const old = document.getElementById('pt-modal'); if (old) old.remove();
         const m = document.createElement('div'); m.id = 'pt-modal';
         m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[500] flex items-center justify-center p-4';
-        const row = (t) => `<div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100" data-t="${esc(t)}">
+        const row = (t) => fromPat[t] ? `<div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100">
+            <b class="text-sm font-black text-slate-800">${esc(t)}</b>
+            <span class="text-[11px] font-black text-indigo-700">${fromPat[t] === 'SUBJECTIVE' ? '✍️ Written' : '⭕ OMR'} · from 📐 Exam Patterns</span></div>`
+            : `<div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100" data-t="${esc(t)}">
             <b class="text-sm font-black text-slate-800">${esc(t)}</b>
             <select class="pt-sel p-2 border-2 border-slate-200 rounded-xl text-xs font-black" ${opts.canEdit ? '' : 'disabled'}>
               <option value="OBJECTIVE" ${cur[t] !== 'SUBJECTIVE' ? 'selected' : ''}>⭕ OMR (answer key + OMR sheet)</option>

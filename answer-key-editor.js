@@ -597,7 +597,9 @@ async function akSubjectsFromPaperGroup() {
     let order = [];
     if (typeof MinervaParts !== 'undefined') try {
         const cls = String(pg.className || (g.targets[0] || {}).cls || '');
-        const pat = await MinervaParts.loadPattern(cls, subs, MinervaParts.sectionsOf(cls, pg.sectionKeys || []));
+        // NEET / JEE Mains …: the exam pattern's order; else the order saved for the class
+        const ex = MinervaParts.examOrderOf && MinervaParts.examOrderOf(await MinervaParts.examPatterns(), pg.examType, pg.combinedCode, subs);
+        const pat = ex || await MinervaParts.loadPattern(cls, subs, MinervaParts.sectionsOf(cls, pg.sectionKeys || []));
         order = ((pat && pat.order) || []).map(x => String(x).toUpperCase()).filter(x => subs.includes(x));
     } catch (e) { console.warn('subject order not read', e); }
     const rank = (x) => { const i = AK_USUAL_ORDER.indexOf(x); return i < 0 ? 99 : i; };

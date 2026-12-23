@@ -338,13 +338,33 @@
     }
     // { pattern, optStyle, sections } for one subject of a paper (sections: [{ type, count }] or null when the
     // pattern does not list this subject)
+    // the same subject: the same name, or the same first 4 letters (Maths / Mathematics) — as the server
+    const sameSub = (a, b) => { a = norm(a); b = norm(b); return a === b || (a.length >= 4 && b.length >= 4 && a.slice(0, 4) === b.slice(0, 4)); };
+    const examSubOf = (x, subject) => (x.subjectMode === 'STAGING' ? (x.subjects || [])[0] : (x.subjects || []).find(y => sameSub(y.name, subject))) || null;
+    // marks of a subject in the pattern: option (Single) and numerical (Integer / Decimal) questions; null: not listed
+    function examMarksOf(x, subject) {
+        const s = x && examSubOf(x, subject); if (!s) return null;
+        const n = (v, d) => (isFinite(Number(v)) && v !== '' && v !== null ? Math.abs(Number(v)) : d);
+        const one = (types) => { const y = (s.sections || []).find(z => types.includes(z.type)); return y ? { correct: n((y.marks || {}).correct, 4), wrong: n((y.marks || {}).wrong, 0) } : null; };
+        const mcq = one(['SINGLE']), num = one(['INTEGER', 'DECIMAL']);
+        if (!mcq && !num) return null;
+        const m = mcq || num, k = num || mcq;
+        return { correct: m.correct, wrong: m.wrong, numCorrect: k.correct, wrongNum: k.wrong };
+    }
+    // the paper's subjects in the pattern's order (others follow as staged): { order, pattern } or null
+    function examOrderOf(P, examType, combinedCode, subjects) {
+        const x = examPatternOf(P, examType, combinedCode);
+        if (!x || x.subjectMode === 'STAGING') return null;
+        const left = (subjects || []).map(norm), out = [];
+        (x.subjects || []).forEach(y => { const k = left.findIndex(z => sameSub(z, y.name)); if (k >= 0) out.push(left.splice(k, 1)[0]); });
+        return out.length ? { order: out.concat(left), pattern: x.name } : null;
+    }
     function examRuleOf(P, examType, combinedCode, subject) {
         const x = examPatternOf(P, examType, combinedCode);
         if (!x) return null;
-        const subs = x.subjects || [], me = norm(subject);
-        const s = x.subjectMode === 'STAGING' ? subs[0]
-            : subs.find(y => norm(y.name) === me) || subs.find(y => norm(y.name).slice(0, 4) === me.slice(0, 4) && me.length >= 4);
+        const s = examSubOf(x, subject);
         return { pattern: x.name, optStyle: x.optStyle === '1234' || x.optStyle === 'ABCD' ? x.optStyle : '',
+            marks: examMarksOf(x, subject), duration: +x.duration || 0,
             sections: s ? (s.sections || []).map(y => ({ type: y.type, count: +y.count || 0 })) : null };
     }
     // the exam's rule on one read part: [{ ok, msg }] (rule: examRuleOf; series: B / C / D skip the section check,
@@ -701,5 +721,5 @@
         return true;
     }
 
-    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
