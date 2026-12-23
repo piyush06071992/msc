@@ -79,7 +79,7 @@
         const o = S.opts;
         let reason = '';
         if (status === 'NOT_ATTEND') { reason = prompt('Reason (the admin sees it):', '') ; if (reason === null) return; }
-        try { S.answers[id] = await N.ack(o.db, id, o.who, o.info, status, reason); render(); o.onChange && o.onChange(); }
+        try { S.answers[id] = await N.ack(o.db, id, o.who, o.info, status, reason); render(); block(); o.onChange && o.onChange(); }
         catch (e) { alert('Not saved: ' + e.message); }
     }
     async function actionDone(id, actId, done, btn) {
@@ -104,8 +104,26 @@
         S = { opts, list: opts.list || [], all: !!opts.showAll, answers: {} };
         render();
         S.answers = await loadAnswers(opts.db, S.list, opts.who);
-        render();
+        render(); block();
         return S;
+    }
+    // opts.block: a notice that asks "Got it" and is not answered yet covers the whole screen, one at a time,
+    // until it is read and "Got it" is tapped (no close button, no way around it)
+    function block() {
+        const old = document.getElementById('nb-block');
+        const n = S.opts.block && S.list.find(x => x.ackMode === 'SEEN' && !S.answers[x.id]);
+        if (!n) { if (old) { old.remove(); document.body.style.overflow = ''; } return; }
+        const left = S.list.filter(x => x.ackMode === 'SEEN' && !S.answers[x.id]).length;
+        const w = old || document.createElement('div'); w.id = 'nb-block';
+        w.className = 'fixed inset-0 z-[850] bg-slate-900/90 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6';
+        w.innerHTML = `<div class="w-full max-w-2xl max-h-full overflow-y-auto">
+            <div class="text-center text-white font-black uppercase tracking-widest text-[11px] sm:text-xs mb-2">📣 Please read${left > 1 ? ` · ${left} notices` : ''} · tap "Got it" to continue</div>
+            <div class="text-base">${card(n)}</div></div>`;
+        if (!old) document.body.appendChild(w);
+        document.body.style.overflow = 'hidden';
+        w.querySelectorAll('[data-ack]').forEach(b => b.onclick = () => { b.disabled = true; b.textContent = 'Saving…'; answer(b.dataset.id, b.dataset.ack).finally(() => { b.disabled = false; }); });
+        w.querySelectorAll('[data-points]').forEach(b => b.onclick = () => openPoints(S.opts.db, n));
+        w.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actionDone(b.dataset.id, b.dataset.act, b.dataset.done === '1', b));
     }
     // the meeting points in a full window (large text). A meeting shown "one by one" updates live while it is open.
     function openPoints(db, n0) {
