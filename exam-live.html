@@ -235,6 +235,32 @@
             document.getElementById('hd-title').innerText = S.room === '__all' ? 'Live exam — all rooms' : 'Live exam room';
         }
 
+        // which device: our lab PC (checked token) or the student's own device
+        function devLabel(p, dev) {
+            if (dev === 'seb' && p.devices[dev] && p.devices[dev].lab) return '🖥️ Lab ' + p.devices[dev].lab + ' · SEB';
+            if (dev === 'android') return '📱 Own Android · pinned app';
+            if (dev === 'seb') return '💻 Own laptop / iPad · SEB';
+            return DEV_NAME[dev] || dev;
+        }
+        // "left 10:05 · back 10:07" from the events (closing with the PIN / Unlock / time over does not count)
+        function leftBack(p) {
+            const out = []; let leftAt = 0;
+            (p.events || []).forEach(e => {
+                if (['left', 'closed', 'restarted'].includes(e.ev) && !['pin', 'unlock', 'end'].includes(e.note || '')) { if (!leftAt) leftAt = e.at; }
+                else if (leftAt && ['writing', 'entered', 'entered-again'].includes(e.ev)) { out.push('↩️ left ' + hm(leftAt) + ' · back ' + hm(e.at)); leftAt = 0; }
+            });
+            if (leftAt) out.push('🚪 left ' + hm(leftAt) + ' · not back yet');
+            return out.slice(-3);
+        }
+        async function extendStudent(docId, add) {
+            const p = Object.values(S.presence).find(x => x._id === docId); if (!p) return;
+            const mins = add ? (+p.extraMin || 0) + add : 0;
+            if (mins > 180) return alert('At most 180 extra minutes.');
+            try {
+                const who = (firebase.auth().currentUser && firebase.auth().currentUser.email) || (staff && staff.email) || '';
+                await db.collection(MinervaStaffCtx.prefix(activeCenter) + 'exam_presence').doc(docId).update({ extraMin: mins, extraBy: who, extraAt: Date.now() });
+            } catch (e) { alert('Could not save the extra time: ' + e.message); }
+        }
         function enteredAt(p, dev) { const e = (p.events || []).filter(x => x.device === dev && /^entered/.test(x.ev)).pop(); return e ? e.at : 0; }
         const stName = (dev, st) => dev === 'android' && st === 'left' ? 'left the app' : (STATE_NAME[st] || st || '');
         function lastNote(p, dev) { const e = (p.events || []).filter(x => x.device === dev).pop(); return e ? e.note || '' : ''; }
@@ -254,7 +280,7 @@
                     || (['left', 'closed'].includes(d.state) && ['pin', 'unlock', 'end'].includes(lastNote(p, dev)));
                 const pings = PINGING.includes(dev) || (dev === 'seb' && d.state !== 'entered');   // SEB reports only through exam-frame.html (state 'writing')
                 const silent = !neverRan && !unlocked && pings && d.lastAt && now - d.lastAt > (dev === 'seb' ? SEB_SILENT_MS : SILENT_MS) && !['submitted', 'closed', 'left'].includes(d.state);
-                let line = DEV_NAME[dev] + ': ' + stName(dev, d.state) + ' ' + hm(d.since || d.lastAt);
+                let line = devLabel(p, dev) + ': ' + stName(dev, d.state) + ' ' + hm(d.since || d.lastAt);
                 if (silent) line += ' · silent since ' + hm(d.lastAt);
                 lines.push(line);
                 if (d.state === 'submitted') bump('submitted', '🟠', 'Submitted ' + hm(d.since));
@@ -265,6 +291,8 @@
                 else if (neverRan) { lines[lines.length - 1] = 'Laptop lock downloaded ' + hm(d.since) + ', not started yet'; bump('wait', '⏳', 'Lock not started'); }
                 else bump('ok', '✅', 'Entered');
             });
+            lines.push(...leftBack(p));
+            if (+p.extraMin > 0 && p.endMs) lines.push('⏱️ +' + p.extraMin + ' min · ends ' + hm(p.endMs + p.extraMin * 60000));
             if ((p.entries || 0) > 1) lines.push('⚠️ entered ' + p.entries + ' times');
             if (p.unlockAt) lines.push('🔓 unlocked ' + hm(p.unlockAt));
             const since = Math.max(0, ...Object.values(p.devices).map(d => d.since || 0));
@@ -318,6 +346,7 @@
                         <div class="text-[11px] font-black mt-1">${esc(x.text)}</div>
                         ${x.lines.length ? `<div class="text-[10px] font-bold text-slate-500 mt-0.5 leading-snug">${x.lines.map(esc).join('<br>')}</div>` : ''}
                         ${x.tone === 'bad' && !isAcked(s, x) ? `<button onclick="ackSeat('${esc(ackKey(s, x))}')" class="mt-1.5 mr-1 text-[10px] font-black uppercase bg-rose-600 text-white hover:bg-rose-700 px-2 py-1 rounded-lg">👁 Seen</button>` : ''}
+                        ${p && p.endMs ? `<div class="mt-1.5 flex flex-wrap gap-1">${[5, 10, 15].map(m => `<button onclick="extendStudent('${esc(p._id)}', ${m})" class="text-[10px] font-black bg-amber-100 text-amber-800 hover:bg-amber-200 px-1.5 py-0.5 rounded">+${m}</button>`).join('')}${+p.extraMin > 0 ? `<button onclick="extendStudent('${esc(p._id)}', 0)" class="text-[10px] font-black bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">×</button>` : ''}</div>` : ''}
                         ${canUnlock ? `<button onclick="unlockStudent('${esc(p._id)}','${esc(s.name).replace(/'/g, '')}')" class="mt-1.5 text-[10px] font-black uppercase bg-white border border-slate-300 hover:bg-slate-800 hover:text-white px-2 py-1 rounded-lg">🔓 Unlock</button>` : ''}
                     </div>`;
                 }).join('');

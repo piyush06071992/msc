@@ -12,7 +12,8 @@
 //   exam_security/{date}   set in Exam Manager: pin, quitPassword, pinSalt/pinHash/pinIter,
 //                          sections { "CLASS|SECTION": { start: "09:00", end: "12:00" } }
 //   exam_presence/{date}_{sid}  one per student: seat, room, devices { android|guard|seb: {...} },
-//                          events (last 40), unlockAt (written by the invigilator screen)
+//                          events (last 40), unlockAt + extraMin (written by the invigilator screen),
+//                          lab (the lab PC's name when the student checked in from a lab PC's exam browser)
 // =====================================================================================
 const crypto = require("crypto");
 
@@ -33,7 +34,10 @@ const istMs = (date, hhmm) => {
     if (!m || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return 0;
     return Date.parse(`${date}T${m[1].padStart(2, "0")}:${m[2]}:00+05:30`);
 };
-const BYPASS_ROLLS = ["2391"];         // test roll: may check in on any date (same as the student portal)
+const BYPASS_ROLLS = ["2391"];
+// a lab PC's token from its exam browser (it-security.js labToken): "PCNAME.DATE.SIG", checked with the branch's PC key
+const { labSig } = require("./it-security");
+const endOf = (d) => (d.endMs ? d.endMs + Math.max(0, +d.extraMin || 0) * 60000 : 0);   // + the invigilator's extra minutes         // test roll: may check in on any date (same as the student portal)
 
 // notes that mean the lock was closed on purpose (invigilator PIN / Unlock / exam time over): no alarm
 const OK_NOTES = ["pin", "unlock", "end"];
@@ -98,7 +102,10 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         const sec = secSnap.exists ? secSnap.data() : null;
         const timing = sec && sec.sections ? sec.sections[secKey(stu.className, stu.section)] : null;
         const startMs = timing ? istMs(date, timing.start) : 0, endMs = timing ? istMs(date, timing.end) : 0;
-        if (sec && timing && endMs && t > endMs && !BYPASS_ROLLS.includes(String(stu.rollNo || "").trim()))
+        const id = `${date}_${sid}`;
+        const ref = db.collection(prefix + "exam_presence").doc(id);
+        const old = (await ref.get()).data() || {};
+        if (sec && timing && endMs && t > endOf({ endMs, extraMin: old.extraMin }) && !BYPASS_ROLLS.includes(String(stu.rollNo || "").trim()))
             return { status: 403, json: { ok: false, message: "This exam is over." } };
 
         // seat + room from the seating plan of the date
@@ -112,24 +119,33 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
             });
         } catch (e) { console.warn("[exam-live] seating", e.message); }
 
+        // from a lab PC (IT Security exam browser)? The token is checked, never trusted as written
+        let lab = "";
+        const lt = String(body.lab || "").match(/^([A-Z0-9_-]{1,40})\.(\d{4}-\d{2}-\d{2})\.([a-f0-9]{24})$/);
+        if (lt && device === "seb" && lt[2] === date) {
+            try {
+                const branch = branchOfPrefix(prefix);
+                const it = await db.collection("it_security").doc(branch).get();
+                const cfg = it.exists ? it.data() : null;
+                if (cfg && cfg.pcKey && labSig(cfg, branch, lt[1], date) === lt[3]) lab = lt[1];
+            } catch (e) { console.warn("[exam-live] lab token", e.message); }
+        }
+
         const key = crypto.randomBytes(24).toString("hex");
-        const id = `${date}_${sid}`;
-        const ref = db.collection(prefix + "exam_presence").doc(id);
-        const old = (await ref.get()).data() || {};
         const events = (old.events || []).slice(-39);
         const devices = old.devices || {};
         // "entered again" = the same kind of device checked in again (laptop lock + SEB on one laptop is normal)
         const devEntries = ((devices[device] && devices[device].entries) || 0) + 1;
         const entries = Math.max(old.entries || 0, devEntries);
-        events.push({ at: t, device, ev: devEntries > 1 ? "entered-again" : "entered" });
+        events.push({ at: t, device, ev: devEntries > 1 ? "entered-again" : "entered", ...(lab ? { note: "lab " + lab } : {}) });
         // an Unlock pressed before this check-in does not apply to it
-        devices[device] = { keyHash: sha(key), state: "entered", lastAt: t, since: t, entries: devEntries, unlockSeen: old.unlockAt || 0, ua: String(body.ua || "").slice(0, 160) };
+        devices[device] = { keyHash: sha(key), state: "entered", lastAt: t, since: t, entries: devEntries, unlockSeen: old.unlockAt || 0, ua: String(body.ua || "").slice(0, 160), lab };
         await ref.set({
             date, sid, coll, name: stu.name || "", rollNo: String(stu.rollNo || ""), className: stu.className || "", section: stu.section || "",
-            seat, room, entries, devices, events, startMs, endMs, updatedAt: t, firstAt: old.firstAt || t
+            seat, room, entries, devices, events, startMs, endMs, updatedAt: t, firstAt: old.firstAt || t, ...(lab ? { lab } : {})
         }, { merge: true });
 
-        const out = { ok: true, secured: !!(sec && timing), id, prefix, key, seat, room, startMs, endMs, now: t,
+        const out = { ok: true, secured: !!(sec && timing), id, prefix, key, seat, room, startMs, endMs: endOf({ endMs, extraMin: old.extraMin }), now: t, lab,
             name: stu.name || "", rollNo: String(stu.rollNo || "") };
         if (sec && sec.pinHash) out.pin = { salt: sec.pinSalt, hash: sec.pinHash, iter: sec.pinIter || 150000 };
         return { status: 200, json: out };
@@ -163,14 +179,14 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         // remote unlock from the invigilator screen: delivered once to each device
         let unlock = false;
         if (d.unlockAt && !(dev.unlockSeen >= d.unlockAt)) { unlock = true; upd[`devices.${device}.unlockSeen`] = d.unlockAt; }
-        if (dev.lastAt && t - dev.lastAt < 4000 && !changed && !unlock) return { status: 200, json: { ok: true, endMs: d.endMs || 0, now: t } };   // too often: no write
+        if (dev.lastAt && t - dev.lastAt < 4000 && !changed && !unlock) return { status: 200, json: { ok: true, endMs: endOf(d), now: t } };   // too often: no write
         await ref.update(upd);
         if (alarm) {
             try {
                 await Promise.race([alarmPush(prefix, d, device, state), new Promise(r => setTimeout(r, 6000))]);
             } catch (e) { console.warn("[exam-live] alert push", e.message); }
         }
-        return { status: 200, json: { ok: true, endMs: d.endMs || 0, now: t, unlock } };
+        return { status: 200, json: { ok: true, endMs: endOf(d), now: t, unlock } };
     }
 
     return async function handle(idToken, body) {

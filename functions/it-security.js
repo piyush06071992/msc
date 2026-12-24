@@ -358,6 +358,26 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         roomCache[branch] = { at: now(), date, rooms };
         return rooms;
     }
+    // a student on a lab PC who got extra minutes (live room): that PC stays in the exam browser until then.
+    // { PCNAME: end ms } from today's exam check-ins, cached 1 minute per branch
+    const pcCache = {};
+    async function pcEndsOf(branch, date) {
+        const c = pcCache[branch];
+        if (c && c.at > now() - 60000 && c.date === date) return c.ends;
+        const ends = {};
+        try {
+            const prefix = await sessionPrefix(branch, date);
+            const snap = await db.collection(prefix + "exam_presence").where("date", "==", date).get();
+            snap.forEach(d => {
+                const x = d.data() || {};
+                const pc = pcName(x.lab || ((x.devices || {}).seb || {}).lab), extra = Math.max(0, +x.extraMin || 0);
+                if (!pc || !extra || !x.endMs) return;
+                ends[pc] = Math.max(ends[pc] || 0, x.endMs + extra * 60000);
+            });
+        } catch (e) { console.warn("[it-security] lab extra time", e.message); }
+        pcCache[branch] = { at: now(), date, ends };
+        return ends;
+    }
     const ok = (json) => ({ status: 200, json: { ok: true, ...(json || {}) } });
     const fail = (message, status = 400) => ({ status, json: { ok: false, message } });
 
@@ -616,6 +636,10 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         }
         const st = liveState(cfg, now());
         const ex = cfg.examEnabled === true && pc ? examStateOf(cfg, t0, today, await roomTimingsOf(branch, today), pc) : { active: false, until: 0, next: 0, room: "" };
+        if (cfg.examEnabled === true && pc) {
+            const pe = (await pcEndsOf(branch, today))[pc] || 0;
+            if (pe > t0 && pe < t0 + 6 * 3600e3) { ex.active = true; ex.until = Math.max(ex.until, pe); }
+        }
         const examEndToday = ex.active ? ex.until : 0;
         const sec = await secRef(branch).get();
         const pw = sec.exists ? sec.data().quitPassword : "";
