@@ -1353,6 +1353,14 @@ exports.pushTopics = onRequest({ region: "asia-south1", memory: "256MiB", timeou
     const r = await pushSrv.setTopics(admin, req.body || {});
     res.status(r.status).send(r.json);
 });
+// "📱 Setup check" test alert to the phone that asks (push.js sendTest)
+exports.pushTest = onRequest({ region: "asia-south1", memory: "256MiB", timeoutSeconds: 30, maxInstances: 5, concurrency: 40, cors: true }, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false }); return; }
+    let body = req.body || {};
+    if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
+    const r = await pushSrv.sendTest(admin, String(req.get("Authorization") || "").replace(/^Bearer\s+/i, ""), body);
+    res.status(r.status).send(r.json);
+});
 
 // ============================================================================
 // MEETING REMINDER (see meeting-reminder.js): every 5 minutes, meetings starting in the next

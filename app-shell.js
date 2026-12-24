@@ -111,7 +111,7 @@
             : sheet(`<img src="/logo.png?v=2" alt=""><h2>Get the Minerva app</h2>
                 <ul><li>🔔 Exam, timetable and notice alerts</li><li>🔑 Remembers your login</li><li>⚡ Opens straight into your portal</li></ul>
                 <button class="btn go" data-a="open">⬇️ ${have === false ? "Install the app" : "Open / Install the app"}</button>${later}
-                <p class="small">After the download, tap the file and then <b>Install</b>. If the phone asks, allow <b>Install unknown apps</b> for Chrome.</p>`);
+                <p class="small">After the download, tap the file and then <b>Install</b>. If the phone asks, allow <b>Install unknown apps</b> for Chrome.<br><a href="/install.html#android" style="color:#2563eb;font-weight:800">Step-by-step help for your phone · इंस्टॉल गाइड</a></p>`);
         el.querySelector("[data-a=open]").onclick = () => { have === false ? (location.href = cfg.apkUrl) : openOrInstall(cfg.apkUrl); };
         return new Promise((res) => { el.querySelector("[data-a=later]").onclick = () => { snooze("minervaAppBannerLater"); close(); res(true); }; });
     }
