@@ -1664,8 +1664,8 @@ async function checkAndApplyFutureMaster() {
 
         // STAGED PATTERN EXAMS (Dec 2026): a section staged in Exam Manager for an exam pattern (JEE MAINS, NEET,
         // SUBJECTIVE TEST …) on this date gets a slot named after the exam when its timetable has no exam slot.
-        // Start = the section's first period, length = the pattern's duration (else 3 hours): the admin only fixes
-        // the timings and saves (nothing is saved by itself). UT / OT / … stay as before (no slot added for them).
+        // It comes WITHOUT timings: the admin types the start and end, and no save goes through until every
+        // exam slot has them (nothing is saved by itself). UT / OT / … stay as before (no slot added for them).
         // Doubt session follows the pattern's tick, live: ticked -> the section's other classes that day get the
         // remark "Doubt Session"; unticked -> an automatic "Doubt Session" remark is taken off again.
         async function ttAddStagedExamSlots(dateVal, dayName) {
@@ -1678,12 +1678,6 @@ async function checkAndApplyFutureMaster() {
             try { staged = (await getCollection("exam_schedules").where("date", "==", dateVal).get()).docs.map(d => d.data()).filter(x => !x.isLegacyImport && x.className && x.section && EN.isPattern(x.type)); }
             catch (e) { console.warn('Staged exams not read:', e); return; }
             if (!staged.length) return;
-            let durOf = {};
-            try {
-                const pats = ((await db.collection('exam_settings').doc('exam_patterns').get()).data() || {}).patterns || {};
-                Object.values(pats).forEach(p => { const m = parseInt(p.duration, 10); if (m > 0 && !p.archived && p.name) durOf[N(p.name)] = m; });
-            } catch (e) { }
-            const toM = (t) => { const [h, m] = String(t || '').split(':').map(Number); return isNaN(h) ? null : h * 60 + (m || 0); };
             const done = new Set(); let added = 0;
             staged.forEach(x => {
                 const [kc, ks] = [N(x.className), N(x.section)];
@@ -1693,11 +1687,9 @@ async function checkAndApplyFutureMaster() {
                 const name = EN.nameOf(x.type);
                 let examSlot = own.find(sl => EN.isExam(sl.subject));
                 if (!examSlot) {
-                    const starts = own.filter(sl => String(sl.subject || '').toUpperCase() !== 'ASSEMBLY').map(sl => toM(sl.start24)).filter(v => v !== null);
-                    const start = starts.length ? Math.min(...starts) : 9 * 60;
-                    const end = Math.min(start + (durOf[N(name)] || 180), 23 * 60 + 59);
+                    // no timings: the admin types the start and end (Save is refused until then)
                     const cls = (structureData.find(sd => N(sd.className) === kc && N(sd.sectionName) === ks) || {});
-                    examSlot = { day: dayName, className: cls.className || x.className, section: cls.sectionName || x.section, start24: minsTo24(start), end24: minsTo24(end),
+                    examSlot = { day: dayName, className: cls.className || x.className, section: cls.sectionName || x.section, start24: "", end24: "",
                         subject: name, teacher: "NONE", teacherName: "NONE", remark: "", room: "", autoExamSlot: true };
                     globalTimetable.push(examSlot);
                     added++;
@@ -1714,7 +1706,7 @@ async function checkAndApplyFutureMaster() {
             window._ttAutoExam = added;
             if (added) {
                 const lbl = document.getElementById('view-label');
-                if (lbl) lbl.innerHTML += ` <span class="text-violet-700 font-bold">· 📝 Exam slot added for ${added} staged section${added > 1 ? 's' : ''}: set the timings and Save</span>`;
+                if (lbl) lbl.innerHTML += ` <span class="text-violet-700 font-bold">· 📝 Exam slot added for ${added} staged section${added > 1 ? 's' : ''}: type its start and end time, then Save</span>`;
             }
         }
 
@@ -2146,12 +2138,14 @@ async function saveHoliday() {
                     const e24 = b.querySelector('.tb-e24').value;
                     const entries = Array.from(b.querySelectorAll('.ent-row'));
                     
-                    if (!s24 || !e24) return;
+                    // an exam slot still waiting for its timings is kept (the admin sets them); any other block needs a time
+                    const noTime = !s24 || !e24;
+                    if (noTime && !entries.some(en => { const x = en.querySelector('.ent-sub'); return x && MinervaExamNames.isExam(x.value); })) return;
                     
-                    const [sh, sm] = s24.split(':').map(Number); const [eh, em] = e24.split(':').map(Number);
+                    const [sh, sm] = noTime ? [0, 0] : s24.split(':').map(Number); const [eh, em] = noTime ? [0, 0] : e24.split(':').map(Number);
                     const sMins = sh * 60 + sm; const eMins = eh * 60 + em;
-                    const dur = `${eMins - sMins} MINS`;
-                    const timeRange = `${format12Hour(s24)} - ${format12Hour(e24)}`;
+                    const dur = noTime ? '' : `${eMins - sMins} MINS`;
+                    const timeRange = noTime ? '' : `${format12Hour(s24)} - ${format12Hour(e24)}`;
 
                 for(let ent of entries) {
                         if (ent.classList.contains('temp-duty-row')) continue;
@@ -4908,6 +4902,7 @@ function handlePrimaryAction() {
     // --- SMART EDIT FUTURE BYPASS ---
     // If the Admin is actively editing an existing future master, skip the menu and auto-update it!
     if (currentContextMode === 'EDIT_FUTURE') {
+        if (ttTimeMissing()) return;
         updateFutureMaster();
         return;
     }
@@ -4935,9 +4930,25 @@ function handlePrimaryAction() {
     document.getElementById('save-options-modal').classList.replace('hidden', 'flex');
 }
 
+// a block with no start / end time (e.g. a new exam slot): nothing is saved until it has one
+function ttTimeMissing() {
+    const miss = [];
+    document.querySelectorAll('.time-block').forEach(b => {
+        const s = b.querySelector('.tb-s24'), e = b.querySelector('.tb-e24');
+        if (s && e && (!s.value || !e.value)) {
+            const subs = Array.from(b.querySelectorAll('.ent-sub')).map(x => x.value).filter(Boolean).join(' / ');
+            miss.push(`${b.getAttribute('data-class')} · ${b.getAttribute('data-section')}${subs ? ' (' + subs + ')' : ''}`);
+        }
+    });
+    if (!miss.length) return false;
+    alert("⏰ Set the start and end time first:\n\n• " + [...new Set(miss)].join('\n• ') + "\n\nNothing was saved.");
+    return true;
+}
+
 function processSave(type) {
     document.getElementById('save-options-modal').classList.replace('flex', 'hidden');
     
+    if (type !== 'DRAFT' && ttTimeMissing()) return;
     if (type === 'DRAFT') {
         return saveNamedDraft();
     }
@@ -5153,6 +5164,7 @@ function processSave(type) {
         }
 
 async function confirmMultiDates() {
+    if (ttTimeMissing()) return;
     const selectedDates = Array.from(document.querySelectorAll('input[name="multi-date-cb"]:checked')).map(cb => cb.value);
     const scope = document.querySelector('input[name="rep-scope"]:checked').value;
     const schedName = document.getElementById('schedule-name-tag').value.trim() || "Daily Override";
