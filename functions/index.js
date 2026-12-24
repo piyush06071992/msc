@@ -119,7 +119,7 @@ async function loadPdfBytes(pdfUrl) {
 // series. Worked out from a secret kept only on the server (it_security_secret/series_salt: no app or page can read it),
 // so every print and every recount gives the same answer. Dates before this keep the old start (A), so papers already
 // printed stay right.
-const SERIES_RANDOM_FROM = "2027-01-01";
+const SERIES_RANDOM_FROM = "2026-12-25";
 let seriesSaltP = null;
 function seriesSalt() {
     if (!seriesSaltP) seriesSaltP = (async () => {
