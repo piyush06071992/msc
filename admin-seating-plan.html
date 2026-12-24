@@ -3757,6 +3757,7 @@ async function printSingleStudentQP(seatId) {
     if (missing) {
         return alert(`🚨 CANNOT PRINT QP\n\nThe Question Paper for Class ${stu.className} Sec ${stu.section} (${missingSub}) is missing. Please upload it first.`);
     }
+    if (seatIsOnline(stu) && !confirm(`💻 ${stu.name || seatId} writes this exam ONLINE.\n\nPrint one backup question paper for them? It is Series A with no series letter on it.`)) return;
 
     const roomName = seatId.split('-R')[0];
 
@@ -3805,6 +3806,7 @@ async function printSingleStudentOMR(seatId) {
     if (seatPapersToCheck(stu).some(p => p.mode === 'Online')) {
         if (!confirm(`💻 ${stu.name || seatId} has an ONLINE exam on this date.\n\nPrint a paper OMR sheet and switch this student to paper?\n\n• The OMR result counts (the online attempt is ignored).\n• OMR Checking will then expect this student's sheet.`)) return;
         force = [seatId];
+        await seriesRefresh(date, true);      // online students are always Series A: the saved series follow before the sheet is made
     }
     if ((await printRoomOMRsNew([seatId], date, `OMR ${stu.name || seatId}`, true, force)) === 'DONE') return;
 
@@ -4489,7 +4491,21 @@ async function prNamesCheck(kind) {
     };
 }
 
+// 💻 a student who writes every paper of the date ONLINE: no room copies of the question paper, OMR or answer key
+// (they stay on the attendance sheet). A single backup copy can still be printed from the seat (Series A, no letter).
+function seatIsOnline(stu) {
+    const ps = stu ? seatPapersToCheck(stu) : [];
+    return ps.length > 0 && ps.every(p => p.mode === 'Online');
+}
+function prOnlineSeats(room) { return prRoomSeats(room).filter(({ stu }) => seatIsOnline(stu)).map(s => s.seatId); }
 async function prCloud(payload) {
+    // room question papers leave the online students out (the "who gets which paper" check still lists everyone)
+    if (payload.type !== 'omr' && !payload.seatId && !payload.skipSeatIds && !payload.seats) {
+        const room = roomsDatabase.find(r => r.id === activeRoomId);
+        const on = room ? prOnlineSeats(room) : [];
+        if (on.length && on.length >= prRoomSeats(room).length) throw new Error('Every student in this room writes the exam online: no question papers to print. (A backup copy for one student: tap the QP button on their seat.)');
+        if (on.length) payload = { ...payload, skipSeatIds: on };
+    }
     const response = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/compileSingleRoomOnDemand", {
         method: "POST", headers: await roomPrintHeaders(), body: JSON.stringify(payload)
     });
@@ -5545,7 +5561,7 @@ async function printRoomAnswerKeys(returnDoc) {
         prRoomSeats(room).forEach(({ seatId, stu }) => {
             if (!stu || !stu.className) return;
             const ser = savedSeriesOf(stu, date);
-            omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective) out.push({ seatId, stu, paper: p, ser }); });
+            omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective && p.mode !== 'Online') out.push({ seatId, stu, paper: p, ser }); });   // online papers: no chit
         });
         return out;
     };
@@ -5553,7 +5569,7 @@ async function printRoomAnswerKeys(returnDoc) {
     // print time; a page opened before "A, B, C only" was chosen still held the old A–D series: Dec 2026 chits bug)
     await loadSeries(date);
     let items = collect();
-    if (!items.length) return fail("Answer keys: no valid subjects mapped for students in this room.");
+    if (!items.length) return fail(prRoomSeats(room).some(({ stu }) => seatIsOnline(stu)) ? "Answer keys: the students of this room write online, so no answer key chits are printed." : "Answer keys: no valid subjects mapped for students in this room.");
 
     try {
         Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);      // a key changed after this page was opened is used at once
@@ -5820,7 +5836,7 @@ async function downloadRoomPrintPackage() {
         const response = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/compileSingleRoomOnDemand", {
             method: "POST",
             headers: await roomPrintHeaders(),
-            body: JSON.stringify({ center: activeCenter, date, roomName: shiftedRoomName, part: 'normal' })
+            body: JSON.stringify({ center: activeCenter, date, roomName: shiftedRoomName, part: 'normal', skipSeatIds: Object.keys(currentAllocations).filter(id => id.startsWith(`${shiftedRoomName}-`) && seatIsOnline(currentAllocations[id])) })
         });
         const result = await response.json();
 
@@ -5857,7 +5873,7 @@ async function downloadRoomOptionalPapers() {
     try {
         const response = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/compileSingleRoomOnDemand", {
             method: "POST", headers: await roomPrintHeaders(),
-            body: JSON.stringify({ center: activeCenter, date, roomName: shiftedRoomName, part: 'optional' })
+            body: JSON.stringify({ center: activeCenter, date, roomName: shiftedRoomName, part: 'optional', skipSeatIds: Object.keys(currentAllocations).filter(id => id.startsWith(`${shiftedRoomName}-`) && seatIsOnline(currentAllocations[id])) })
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Failed to make the optional paper print.");

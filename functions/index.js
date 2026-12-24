@@ -187,6 +187,26 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     let optionalSeats = 0;
     const missingOptional = new Set();
 
+    // ONLINE papers (paper group mode / subject mode "Online", same rule as the seating page): those students write on a
+    // computer. Their series is always Series A and is left out of the neighbour rotation (no paper on that desk); a
+    // backup copy printed for one of them carries no series letter. Room prints leave them out (the page sends skipSeatIds).
+    const onlineSub = {};          // 'CLASS|SEC' -> { SUBJECT: true/false }
+    pgSnap.docs.forEach(d => {
+        const g = d.data() || {};
+        if (g.superseded || g.optionalSubject || g.isExtra || g.isOptionalPaper) return;
+        (g.sectionKeys || []).forEach(k => {
+            const p = String(k).split('|'); if (p.length < 3 || norm(p[0]) !== norm(center)) return;
+            const m = onlineSub[norm(p[1]) + '|' + norm(p[2])] || (onlineSub[norm(p[1]) + '|' + norm(p[2])] = {});
+            (g.subjects || []).forEach(s => { m[norm(s)] = ((g.subExams && g.subExams[s] && g.subExams[s].mode) || g.mode || 'Offline') === 'Online'; });
+        });
+    });
+    const isOnlineSeat = (stu, subKey) => {
+        const m = onlineSub[norm(stu.className) + '|' + norm(stu.section)]; if (!m) return false;
+        const v = Object.values(m); if (!v.length) return false;
+        const s = m[norm(subKey)];
+        return s !== undefined ? s : v.every(Boolean);
+    };
+
     // optional-subject papers (IT / P.ED ...): only students with that optional subject write them, on top of the common paper
     const osGroups = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded).filter(g => g.optionalSubject && !g.isExtra);
     const osByCode = {}, osById = {};
@@ -490,7 +510,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             // Track by basePdfUrl so combined sections sharing the same paper alternate series correctly
             const trackerKey = basePdfUrl;
             const fixed = student.id && fixedSeries[student.id] ? "SERIES " + fixedSeries[student.id] : "";
-            const assignedSeries = pickSeries(trackerKey, roomSeriesList, seatId, fixed);
+            const online = isOnlineSeat(student, matchedSubKey);
+            const assignedSeries = online ? (roomSeriesList.includes("SERIES A") ? "SERIES A" : roomSeriesList[0]) : pickSeries(trackerKey, roomSeriesList, seatId, fixed);
             
             const paperLinks = sectionPapers[assignedSeries] || sectionPapers["SERIES A"] || Object.values(sectionPapers)[0] || {};
             const pdfUrl = docType === 'omr' ? paperLinks.omr : paperLinks.qp;
@@ -502,7 +523,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             }
             if (!pdfUrl) continue; 
             
-            seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl, layout, matchedSubKey, main: true, multi: roomSeriesList.length > 1 });
+            seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl, layout, matchedSubKey, main: true, multi: !online && roomSeriesList.length > 1, ...(online ? { online: true } : {}) });
         }
     }
 
