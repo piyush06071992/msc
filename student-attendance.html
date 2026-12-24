@@ -7452,9 +7452,13 @@ async function listenForMissingAttendance() {
 
              // 3. Which registers were saved: the daily "marked" lists (one small document per day)
             let attRecords = {};
-            const markDocs = await getCollection("attendance_daily_marks")
+            // fresh from the server: an old copy kept in this browser (slow / no internet) would show saved registers
+            // as "missed" and file wrong automatic requests. If the server cannot be reached, no requests are filed.
+            let marksFresh = true;
+            const marksQ = getCollection("attendance_daily_marks")
                 .where(firebase.firestore.FieldPath.documentId(), ">=", startDateIso)
-                .where(firebase.firestore.FieldPath.documentId(), "<=", todayIso).get();
+                .where(firebase.firestore.FieldPath.documentId(), "<=", todayIso);
+            const markDocs = await marksQ.get({ source: 'server' }).catch(e => { console.warn('Daily marks: server not reached, no missed requests filed', e); marksFresh = false; return marksQ.get(); });
             markDocs.forEach(doc => {
                 const marks = doc.data().marks || {};
                 Object.keys(marks).forEach(k => { attRecords[`${doc.id}_${k}`] = true; });
@@ -7598,7 +7602,7 @@ schedule.forEach(slot => {
 
              // 4b. Missed registers become automatic requests on the admin's Requests tab
                 //     (past days; today only after the teacher's shift end, or class end + 15 min if later)
-                const reqStatus = (await createMissedRequests(missingLogs, todayIso, currentMins)) || {};
+                const reqStatus = (marksFresh ? await createMissedRequests(missingLogs, todayIso, currentMins) : {}) || {};
 
              // 5. Render Banner
                 if (missingLogs.length > 0) {
@@ -7794,6 +7798,23 @@ schedule.forEach(slot => {
                     const st = (window.instituteStructures || []).find(x => normMatch(x.className) === normMatch(r.className) && normMatch(x.sectionName || x.section) === normMatch(r.section));
                     return !!st && (st.attendanceExempt || []).some(e => normMatch(e) === normMatch(r.subject));
                 };
+                // automatic "missed" requests whose register IS saved on the server for that date (filed from an old copy,
+                // or saved later): not needed, closed by themselves (checked fresh from the server, one read per date)
+                const autoMissed = requests.filter(r => r.requestType === 'MISSED' && r.auto && r.date && !exemptNow(r));
+                const fresh = {};
+                await Promise.all([...new Set(autoMissed.map(r => r.date))].map(async d => {
+                    try { const x = await getCollection("attendance_daily_marks").doc(d).get({ source: 'server' }); fresh[d] = (x.exists && x.data().marks) || {}; } catch (e) { }
+                }));
+                const savedNow = autoMissed.filter(r => fresh[r.date] && fresh[r.date][markKey(r.className, r.section, r.subject)]);
+                if (savedNow.length) {
+                    for (let i = 0; i < savedNow.length; i += 400) {
+                        const b = db.batch();
+                        savedNow.slice(i, i + 400).forEach(r => b.update(db.collection("attendance_edit_requests").doc(r.id), { status: "CLOSED_SAVED", closedAt: Date.now(), closedWhy: 'Register already saved on the server' }));
+                        await b.commit();
+                    }
+                    requests = requests.filter(r => !savedNow.includes(r));
+                    if (!requests.length) { container.innerHTML = `<div class="text-center py-20 text-slate-400 font-bold uppercase tracking-widest text-xs border-2 border-dashed border-slate-200 rounded-2xl">No pending edit requests. (${savedNow.length} automatic request(s) closed: those registers were already saved.)</div>`; return; }
+                }
                 const closeable = requests.filter(r => r.requestType === 'MISSED' && exemptNow(r));
                 if (closeable.length) {
                     for (let i = 0; i < closeable.length; i += 400) {
