@@ -8,6 +8,7 @@
   <script src="tailwind-engine.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="exam-names.js?v=1"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
     <script src="push-send.js?v=2"></script>
     <script src="staff-session-guard.js?v=3"></script>
@@ -950,13 +951,14 @@ function switchAdminCenter(centerName) {
         let liveMasterTimetable = []; // Cache for pure Live Master comparison
         
        const SPECIAL_SUBJECTS = ['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM', 'EVENT'];
+        MinervaExamNames.extend(SPECIAL_SUBJECTS);   // + the exam pattern names (JEE MAINS, NEET …), live
         const DAYS_OF_WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
         
         function getDynamicColor(text) {
             if (!text || text === 'NONE') return '#64748b';
             const upperText = text.toUpperCase();
             if (['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY'].includes(upperText)) return '#94a3b8';
-            if (['EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM', 'EVENT'].includes(upperText)) return '#8b5cf6';
+            if (['EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM', 'EVENT'].includes(upperText) || MinervaExamNames.isExam(upperText)) return '#8b5cf6';
             
             let hash = 0;
             for (let i = 0; i < text.length; i++) { hash = text.charCodeAt(i) + ((hash << 5) - hash); }
@@ -1025,6 +1027,9 @@ function updateTeacherDropdown(skipRender = false) {
 
     // Which academic session (today's by default; admins can switch) - before any data is loaded
     await setupTimetableContext();
+    // exam pattern names (dropdown + exam slots), kept live
+    MinervaExamNames.watch();
+    await MinervaExamNames.load();
 
     // --- SAFETY UI: Theme & Watermark ---
     if (activeCenter === "DHARAMSHALA") {
@@ -1657,45 +1662,59 @@ async function checkAndApplyFutureMaster() {
             applyVisualFilters();
         }
 
-        // STAGED EXAMS (Dec 2026): a section staged for an exam on this date (Exam Manager, e.g. JEE MAINS / NEET /
-        // SUBJECTIVE TEST from the exam patterns) gets an exam slot when its timetable has none. Subject EXAM (every
-        // page - seating plan, duty chart, exam security - reads EXAM as the exam time), remark = the exam's name.
-        // Start = the section's first period, length = the pattern's duration (else 3 hours). The admin only fixes
-        // the timings and saves; nothing is saved by itself.
+        // STAGED PATTERN EXAMS (Dec 2026): a section staged in Exam Manager for an exam pattern (JEE MAINS, NEET,
+        // SUBJECTIVE TEST …) on this date gets a slot named after the exam when its timetable has no exam slot.
+        // Start = the section's first period, length = the pattern's duration (else 3 hours): the admin only fixes
+        // the timings and saves (nothing is saved by itself). UT / OT / … stay as before (no slot added for them).
+        // Doubt session follows the pattern's tick, live: ticked -> the section's other classes that day get the
+        // remark "Doubt Session"; unticked -> an automatic "Doubt Session" remark is taken off again.
         async function ttAddStagedExamSlots(dateVal, dayName) {
             window._ttAutoExam = 0;
+            const EN = window.MinervaExamNames;
+            if (!EN) return;
+            await EN.load();
             const N = (v) => String(v || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-            const EXAMS = ['EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM'];
-            const isExam = (sub) => { const u = String(sub || '').toUpperCase().trim(); return EXAMS.includes(u) || u.includes('EXAM'); };
             let staged = [];
-            try { staged = (await getCollection("exam_schedules").where("date", "==", dateVal).get()).docs.map(d => d.data()).filter(x => !x.isLegacyImport && x.className && x.section); }
+            try { staged = (await getCollection("exam_schedules").where("date", "==", dateVal).get()).docs.map(d => d.data()).filter(x => !x.isLegacyImport && x.className && x.section && EN.isPattern(x.type)); }
             catch (e) { console.warn('Staged exams not read:', e); return; }
             if (!staged.length) return;
             let durOf = {};
             try {
                 const pats = ((await db.collection('exam_settings').doc('exam_patterns').get()).data() || {}).patterns || {};
-                Object.values(pats).forEach(p => { const m = parseInt(p.duration, 10); if (m > 0 && !p.archived) { if (p.name) durOf[N(p.name)] = m; if (p.code) durOf[N(p.code)] = m; } });
+                Object.values(pats).forEach(p => { const m = parseInt(p.duration, 10); if (m > 0 && !p.archived && p.name) durOf[N(p.name)] = m; });
             } catch (e) { }
             const toM = (t) => { const [h, m] = String(t || '').split(':').map(Number); return isNaN(h) ? null : h * 60 + (m || 0); };
-            const added = new Set();
+            const done = new Set(); let added = 0;
             staged.forEach(x => {
-                const key = N(x.className) + '|' + N(x.section);
-                if (added.has(key)) return;
-                const own = globalTimetable.filter(sl => sl.day === dayName && N(sl.className) === key.split('|')[0] && N(sl.section) === key.split('|')[1]);
-                const type = String(x.type || 'EXAM').trim();
-                if (own.some(sl => isExam(sl.subject) || N(sl.subject) === N(type))) return;    // already has its exam slot
-                const starts = own.filter(sl => String(sl.subject || '').toUpperCase() !== 'ASSEMBLY').map(sl => toM(sl.start24)).filter(v => v !== null);
-                const start = starts.length ? Math.min(...starts) : 9 * 60;
-                const end = Math.min(start + (durOf[N(type)] || 180), 23 * 60 + 59);
-                const cls = (structureData.find(sd => N(sd.className) === key.split('|')[0] && N(sd.sectionName) === key.split('|')[1]) || {});
-                globalTimetable.push({ day: dayName, className: cls.className || x.className, section: cls.sectionName || x.section, start24: minsTo24(start), end24: minsTo24(end),
-                    subject: "EXAM", teacher: "ASSIGN IN DUTY HUB", teacherName: "ASSIGN IN DUTY HUB", remark: type.toUpperCase(), room: "SHUFFLED", autoExamSlot: true });
-                added.add(key);
+                const [kc, ks] = [N(x.className), N(x.section)];
+                if (done.has(kc + '|' + ks)) return;
+                done.add(kc + '|' + ks);
+                const own = globalTimetable.filter(sl => sl.day === dayName && N(sl.className) === kc && N(sl.section) === ks);
+                const name = EN.nameOf(x.type);
+                let examSlot = own.find(sl => EN.isExam(sl.subject));
+                if (!examSlot) {
+                    const starts = own.filter(sl => String(sl.subject || '').toUpperCase() !== 'ASSEMBLY').map(sl => toM(sl.start24)).filter(v => v !== null);
+                    const start = starts.length ? Math.min(...starts) : 9 * 60;
+                    const end = Math.min(start + (durOf[N(name)] || 180), 23 * 60 + 59);
+                    const cls = (structureData.find(sd => N(sd.className) === kc && N(sd.sectionName) === ks) || {});
+                    examSlot = { day: dayName, className: cls.className || x.className, section: cls.sectionName || x.section, start24: minsTo24(start), end24: minsTo24(end),
+                        subject: name, teacher: "NONE", teacherName: "NONE", remark: "", room: "", autoExamSlot: true };
+                    globalTimetable.push(examSlot);
+                    added++;
+                }
+                if (!EN.isPattern(examSlot.subject)) return;                 // UT / OT / … : as before
+                const wantDoubt = EN.doubt(examSlot.subject);
+                own.forEach(sl => {
+                    if (sl === examSlot || SPECIAL_SUBJECTS.includes(String(sl.subject || '').toUpperCase()) || EN.isExam(sl.subject)) return;
+                    const rem = String(sl.remark || '').trim();
+                    if (wantDoubt && !rem) sl.remark = "Doubt Session";
+                    else if (!wantDoubt && rem.toLowerCase() === 'doubt session') sl.remark = "";
+                });
             });
-            window._ttAutoExam = added.size;
-            if (added.size) {
+            window._ttAutoExam = added;
+            if (added) {
                 const lbl = document.getElementById('view-label');
-                if (lbl) lbl.innerHTML += ` <span class="text-violet-700 font-bold">· 📝 Exam slot added for ${added.size} staged section${added.size > 1 ? 's' : ''}: set the timings and Save</span>`;
+                if (lbl) lbl.innerHTML += ` <span class="text-violet-700 font-bold">· 📝 Exam slot added for ${added} staged section${added > 1 ? 's' : ''}: set the timings and Save</span>`;
             }
         }
 
@@ -3377,7 +3396,7 @@ function generateReadHTML(blockData, className, sectionName) {
             const struct = structureData.find(s => s.className === className && s.sectionName === sectionName);
            const validSubjects = struct ? struct.subjects : [];
             
-            const specialOptionsList = ['EXAM', 'UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam', 'Lunch Break', 'Fruit Break', 'Break', 'Assembly', 'Event'];
+            const specialOptionsList = ['EXAM', 'UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam', ...MinervaExamNames.names(), 'Lunch Break', 'Fruit Break', 'Break', 'Assembly', 'Event'];
             let subOptions = '';
             const currentSub = (entryData.subject || '').toUpperCase();
             
@@ -3389,7 +3408,7 @@ function generateReadHTML(blockData, className, sectionName) {
                 subOptions += `<option value="${s}" ${currentSub === s.toUpperCase() ? 'selected' : ''}>${s}</option>`; 
             });
             
-            if (entryData.subject && !validSubjects.some(vs => vs.toUpperCase() === currentSub) && !SPECIAL_SUBJECTS.includes(currentSub)) {
+            if (entryData.subject && !validSubjects.some(vs => vs.toUpperCase() === currentSub) && !specialOptionsList.some(o => o.toUpperCase() === currentSub)) {   // e.g. an archived exam pattern's name
                 subOptions += `<option value="${entryData.subject}" selected>${entryData.subject}</option>`;
             }
 
@@ -3514,7 +3533,7 @@ function handleEntrySubject(blockId, entId) {
             // --- IMMEDIATE UI SYNC ---
             // If this block is set to OT, find all other regular blocks in this section
             // and label them as "Doubt Session" immediately on screen.
-            if (sub === 'OT') {
+            if (MinervaExamNames.doubt(sub)) {   // OT, or an exam pattern with "Doubt session" ticked
                 const grid = row.closest('.tt-grid');
                 if (grid) {
                     const allRemarks = grid.querySelectorAll('.ent-rem');
@@ -4431,7 +4450,7 @@ function isBlockSuspendedByHoliday(className, sectionName, sMins, eMins) {
             // If OT is scheduled today, auto-tag all regular subjects as Doubt Sessions
             const otTracker = new Set();
             newSlots.forEach(slot => {
-                if (slot.subject === 'OT') {
+                if (MinervaExamNames.doubt(slot.subject)) {   // OT, or a pattern exam with doubt session ticked
                     otTracker.add(slot.day + '_' + slot.className + '_' + slot.section);
                 }
             });
@@ -5216,7 +5235,7 @@ const batch = db.batch();
             // --- NEW: Sequential Subject Mapping ---
             let masterOccurrences = {};
             masterSnapDay.forEach(m => {
-                if (['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((m.subject || '').toUpperCase())) return;
+                if ((['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((m.subject || '').toUpperCase()) || MinervaExamNames.isExam(m.subject))) return;
                 const key = `${norm(m.className)}|${norm(m.section || m.sectionName)}|${norm(m.subject)}`;
                 if (!masterOccurrences[key]) masterOccurrences[key] = [];
                 masterOccurrences[key].push(m);
@@ -5228,7 +5247,7 @@ const batch = db.batch();
             // Smart Sync & Sequential Mismatch Auditing
             const stampedSourceSlots = sourceSlots.map(slot => {
                 let syncedSlot = { ...slot, day: dayName };
-                const isSpecial = ['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((syncedSlot.subject || '').toUpperCase());
+                const isSpecial = ['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((syncedSlot.subject || '').toUpperCase()) || MinervaExamNames.isExam(syncedSlot.subject);
                 
                 if (!isSpecial) {
                     const key = `${norm(syncedSlot.className)}|${norm(syncedSlot.section)}|${norm(syncedSlot.subject)}`;
@@ -5655,7 +5674,7 @@ async function executeImport() {
         // --- NEW: Sequential Subject Mapping ---
         let masterOccurrences = {};
         masterSlotsLive.forEach(m => {
-            if (['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((m.subject || '').toUpperCase())) return;
+            if ((['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((m.subject || '').toUpperCase()) || MinervaExamNames.isExam(m.subject))) return;
             const key = `${cleanNorm(m.className)}|${cleanNorm(m.section || m.sectionName)}|${cleanNorm(m.subject)}`;
             if (!masterOccurrences[key]) masterOccurrences[key] = [];
             masterOccurrences[key].push(m);
@@ -5667,7 +5686,7 @@ async function executeImport() {
         
         importedData.forEach(slot => {
             let mismatchData = null;
-            const isSpecial = ['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((slot.subject || '').toUpperCase());
+            const isSpecial = ['BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'NONE', 'EXAM', 'UT', 'OT'].includes((slot.subject || '').toUpperCase()) || MinervaExamNames.isExam(slot.subject);
 
             if (!isSpecial) {
                 const key = `${cleanNorm(className)}|${cleanNorm(sectionName)}|${cleanNorm(slot.subject)}`;

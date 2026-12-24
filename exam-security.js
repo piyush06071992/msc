@@ -55,7 +55,8 @@
             if (masters.length) slots = (masters[0].schedule || []).filter(s => s.day === dayName);
             else slots = (await getCollection('timetable').where('day', '==', dayName).get()).docs.map(d => d.data());
         }
-        const isExam = (s) => { const sub = String(s.subject || '').toUpperCase(); return ['EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM'].includes(sub) || sub.includes('EXAM'); };
+        if (window.MinervaExamNames) await MinervaExamNames.load();   // exam pattern names (JEE MAINS, NEET …) are exams too
+        const isExam = (s) => { const sub = String(s.subject || '').toUpperCase(); return window.MinervaExamNames ? MinervaExamNames.isExam(sub) : (['EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM'].includes(sub) || sub.includes('EXAM')); };
         const hm = (m) => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
         const out = {};
         slots.forEach(s => {
