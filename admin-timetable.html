@@ -1662,40 +1662,72 @@ async function checkAndApplyFutureMaster() {
             applyVisualFilters();
         }
 
-        // STAGED PATTERN EXAMS (Dec 2026): a section staged in Exam Manager for an exam pattern (JEE MAINS, NEET,
-        // SUBJECTIVE TEST …) on this date gets a slot named after the exam when its timetable has no exam slot.
-        // It comes WITHOUT timings: the admin types the start and end, and no save goes through until every
-        // exam slot has them (nothing is saved by itself). UT / OT / … stay as before (no slot added for them).
-        // Doubt session follows the pattern's tick, live: ticked -> the section's other classes that day get the
-        // remark "Doubt Session"; unticked -> an automatic "Doubt Session" remark is taken off again.
+        // EXAMS COME ONLY FROM EXAM MANAGER (Dec 2026), for today and later dates (earlier dates are done: unchanged).
+        //  - a section's exam options = the exams staged for it on that date (UT, OT, JEE Mains, NEET …); none if nothing
+        //    is staged. Weekly / future masters have no exam options (exams belong to a date).
+        //  - a staged section with no exam slot gets one named after the exam, WITHOUT timings (Save waits for them).
+        //  - while staged, the exam slot cannot be deleted or changed to another subject (only its timings).
+        //  - stage removed -> the section's exam slot is taken off when the date is opened (Save to confirm).
+        //  - doubt session: OT and ticked patterns tag the section's other classes; an unticked pattern removes the
+        //    automatic "Doubt Session" remark again (own remarks are never touched).
+        let ttStaged = null;                       // { 'CLASS|SECTION': [exam names] } for the date open now (today or later)
+        const ttN = (v) => String(v || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+        const ttKey = (c, sec) => ttN(c) + '|' + ttN(sec);
+        const TT_FIXED_EXAMS = ['EXAM', 'UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam'];
+        const ttIsMaster = () => ['LIVE', 'FUTURE_MASTER', 'EDIT_FUTURE'].includes(currentContextMode);
+        function ttExamOptions(className, sectionName) {
+            if (ttIsMaster()) return [];
+            if (ttStaged) return ttStaged[ttKey(className, sectionName)] || [];
+            return [...TT_FIXED_EXAMS, ...MinervaExamNames.names()];          // earlier dates: as before
+        }
+        // the staged exam of this block's section, if the block holds it (then it is locked)
+        function ttLockedExam(block, sub) {
+            if (!ttStaged || !block) return '';
+            const list = ttStaged[ttKey(block.getAttribute('data-class'), block.getAttribute('data-section'))] || [];
+            const subs = sub !== undefined ? [sub] : Array.from(block.querySelectorAll('.ent-sub')).map(x => x.value);
+            return subs.find(x => MinervaExamNames.isExam(x) && list.length) || '';
+        }
+        function ttExamLockMsg(block, name) {
+            alert(`🔒 ${name} is staged in Exam Manager for ${block.getAttribute('data-class')} · ${block.getAttribute('data-section')} on this date.\n\nOnly its timings can be changed here. To remove it, remove the exam stage in Exam Manager.`);
+        }
         async function ttAddStagedExamSlots(dateVal, dayName) {
-            window._ttAutoExam = 0;
+            ttStaged = null; window._ttAutoExam = 0;
             const EN = window.MinervaExamNames;
             if (!EN) return;
+            const off = new Date().getTimezoneOffset() * 60000, todayIso = new Date(Date.now() - off).toISOString().split('T')[0];
+            if (dateVal < todayIso || ttIsMaster()) return;                     // earlier dates / masters: unchanged
             await EN.load();
-            const N = (v) => String(v || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
             let staged = [];
-            try { staged = (await getCollection("exam_schedules").where("date", "==", dateVal).get()).docs.map(d => d.data()).filter(x => !x.isLegacyImport && x.className && x.section && EN.isPattern(x.type)); }
+            try { staged = (await getCollection("exam_schedules").where("date", "==", dateVal).get()).docs.map(d => d.data()).filter(x => !x.isLegacyImport && x.className && x.section && x.type); }
             catch (e) { console.warn('Staged exams not read:', e); return; }
-            if (!staged.length) return;
-            const done = new Set(); let added = 0;
+            const map = {}, info = {};
             staged.forEach(x => {
-                const [kc, ks] = [N(x.className), N(x.section)];
-                if (done.has(kc + '|' + ks)) return;
-                done.add(kc + '|' + ks);
-                const own = globalTimetable.filter(sl => sl.day === dayName && N(sl.className) === kc && N(sl.section) === ks);
-                const name = EN.nameOf(x.type);
+                const k = ttKey(x.className, x.section);
+                const fixed = TT_FIXED_EXAMS.find(f => EN.norm(f) === EN.norm(x.type));
+                const name = fixed || EN.nameOf(x.type);
+                (map[k] = map[k] || []); if (!map[k].some(n => EN.norm(n) === EN.norm(name))) map[k].push(name);
+                info[k] = info[k] || x;
+            });
+            ttStaged = map;
+            let added = 0; const removed = new Set();
+            // stage removed: take the exam slots of unstaged sections off
+            globalTimetable = globalTimetable.filter(sl => {
+                if (sl.day !== dayName || !EN.isExam(sl.subject) || map[ttKey(sl.className, sl.section)]) return true;
+                removed.add(`${sl.className} · ${sl.section}`); return false;
+            });
+            Object.keys(map).forEach(k => {
+                const [kc, ks] = k.split('|'), x = info[k];
+                const own = globalTimetable.filter(sl => sl.day === dayName && ttN(sl.className) === kc && ttN(sl.section) === ks);
                 let examSlot = own.find(sl => EN.isExam(sl.subject));
                 if (!examSlot) {
-                    // no timings: the admin types the start and end (Save is refused until then)
-                    const cls = (structureData.find(sd => N(sd.className) === kc && N(sd.sectionName) === ks) || {});
+                    const cls = (structureData.find(sd => ttN(sd.className) === kc && ttN(sd.sectionName) === ks) || {});
                     examSlot = { day: dayName, className: cls.className || x.className, section: cls.sectionName || x.section, start24: "", end24: "",
-                        subject: name, teacher: "NONE", teacherName: "NONE", remark: "", room: "", autoExamSlot: true };
+                        subject: map[k][0], teacher: "NONE", teacherName: "NONE", remark: "", room: "", autoExamSlot: true };
                     globalTimetable.push(examSlot);
                     added++;
                 }
-                if (!EN.isPattern(examSlot.subject)) return;                 // UT / OT / … : as before
-                const wantDoubt = EN.doubt(examSlot.subject);
+                const wantDoubt = EN.doubt(examSlot.subject), pattern = EN.isPattern(examSlot.subject);
+                if (!wantDoubt && !pattern) return;                                  // UT etc.: remarks as before
                 own.forEach(sl => {
                     if (sl === examSlot || SPECIAL_SUBJECTS.includes(String(sl.subject || '').toUpperCase()) || EN.isExam(sl.subject)) return;
                     const rem = String(sl.remark || '').trim();
@@ -1704,10 +1736,9 @@ async function checkAndApplyFutureMaster() {
                 });
             });
             window._ttAutoExam = added;
-            if (added) {
-                const lbl = document.getElementById('view-label');
-                if (lbl) lbl.innerHTML += ` <span class="text-violet-700 font-bold">· 📝 Exam slot added for ${added} staged section${added > 1 ? 's' : ''}: type its start and end time, then Save</span>`;
-            }
+            const lbl = document.getElementById('view-label');
+            if (lbl && added) lbl.innerHTML += ` <span class="text-violet-700 font-bold">· 📝 Exam slot added for ${added} staged section${added > 1 ? 's' : ''}: type its start and end time, then Save</span>`;
+            if (lbl && removed.size) lbl.innerHTML += ` <span class="text-rose-700 font-bold">· 🗑️ Exam removed in Exam Manager for ${[...removed].join(', ')}: slot taken off, Save to confirm</span>`;
         }
 
      function openHolidayModal() {
@@ -3390,7 +3421,7 @@ function generateReadHTML(blockData, className, sectionName) {
             const struct = structureData.find(s => s.className === className && s.sectionName === sectionName);
            const validSubjects = struct ? struct.subjects : [];
             
-            const specialOptionsList = ['EXAM', 'UT', 'OT', 'Terminal Exams', 'Preboard', 'Board Exam', ...MinervaExamNames.names(), 'Lunch Break', 'Fruit Break', 'Break', 'Assembly', 'Event'];
+            const specialOptionsList = [...ttExamOptions(className, sectionName), 'Lunch Break', 'Fruit Break', 'Break', 'Assembly', 'Event'];
             let subOptions = '';
             const currentSub = (entryData.subject || '').toUpperCase();
             
@@ -3482,9 +3513,9 @@ function generateReadHTML(blockData, className, sectionName) {
             div.setAttribute('data-orig-rem', entryData.origRemark || '');
             
             div.innerHTML = `
-                <button onclick="document.getElementById('${entId}').remove(); triggerInlineSave('${blockId}')" class="absolute -top-1 -right-1 bg-rose-500 text-white rounded-full w-4 h-4 flex items-center justify-center text-[8px] opacity-0 group-hover/ent:opacity-100 transition-opacity z-20 shadow-md">✕</button>
+                <button onclick="ttRemoveEntry('${blockId}', '${entId}')" class="absolute -top-1 -right-1 bg-rose-500 text-white rounded-full w-4 h-4 flex items-center justify-center text-[8px] opacity-0 group-hover/ent:opacity-100 transition-opacity z-20 shadow-md">✕</button>
 
-              <select class="ent-sub smart-input smart-select text-[11px] font-black p-0 m-0" style="color: ${typeof getDynamicColor === 'function' ? getDynamicColor(entryData.subject || '') : '#e11d48'}" onchange="this.blur(); handleEntrySubject('${blockId}', '${entId}'); triggerInlineSave('${blockId}')">
+              <select data-prev="${String(entryData.subject || '').replace(/"/g, '&quot;')}" class="ent-sub smart-input smart-select text-[11px] font-black p-0 m-0" style="color: ${typeof getDynamicColor === 'function' ? getDynamicColor(entryData.subject || '') : '#e11d48'}" onchange="this.blur(); handleEntrySubject('${blockId}', '${entId}'); triggerInlineSave('${blockId}')">
                     ${subOptions}
                 </select>
 
@@ -3514,8 +3545,22 @@ function generateReadHTML(blockData, className, sectionName) {
             handleEntrySubject(blockId, entId);
         }
 
+function ttRemoveEntry(blockId, entId) {
+            const row = document.getElementById(entId), block = document.getElementById(blockId);
+            const name = row && ttLockedExam(block, row.querySelector('.ent-sub').value);
+            if (name) return ttExamLockMsg(block, name);
+            if (row) row.remove(); triggerInlineSave(blockId);
+        }
 function handleEntrySubject(blockId, entId) {
             const row = document.getElementById(entId);
+            { // a staged exam (today or later) cannot be changed to another subject
+                const sel = row.querySelector('.ent-sub'), prev = sel.getAttribute('data-prev') || '';
+                if (prev && sel.value !== prev) {
+                    const name = ttLockedExam(document.getElementById(blockId), prev);
+                    if (name) { sel.value = prev; ttExamLockMsg(document.getElementById(blockId), name); }
+                }
+                sel.setAttribute('data-prev', sel.value);
+            }
             const sub = row.querySelector('.ent-sub').value;
             const tWrap = row.querySelector('.ent-tea-wrap');
             const roomInp = row.querySelector('.ent-room');
@@ -3716,8 +3761,9 @@ function cancelEditMode(blockId) {
         }
 
        function deleteBlock(blockId) {
-            takeSnapshot();
             const block = document.getElementById(blockId);
+            { const name = ttLockedExam(block); if (name) return ttExamLockMsg(block, name); }
+            takeSnapshot();
             const secId = block.closest('.tt-grid').id.replace('grid-', '');
             block.remove();
             autoFillGapsForSection(secId); // Heal the gap left behind
