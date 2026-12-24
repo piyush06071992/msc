@@ -200,7 +200,21 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             (g.subjects || []).forEach(s => { m[norm(s)] = ((g.subExams && g.subExams[s] && g.subExams[s].mode) || g.mode || 'Offline') === 'Online'; });
         });
     });
+    // the exam staging (Exam Manager) decides Online / Offline for a staged section (same as the seating page)
+    const stagedOnline = {};       // 'CLASS|SEC' -> true / false (main paper)
+    try {
+        const sched = opts.pre && opts.pre.sched ? opts.pre.sched : await admin.firestore().collection(`${prefix}exam_schedules`).where("date", "==", date).get();
+        sched.docs.forEach(d => {
+            const x = d.data() || {}; if (x.isLegacyImport) return;
+            const on = /^online$/i.test(String(x.mode || '').trim());
+            const add = (c, s) => { if (norm(c) && norm(s)) stagedOnline[norm(c) + '|' + norm(s)] = on; };
+            if (x.targets && x.targets.length) x.targets.forEach(t => (t.sections || []).forEach(s => add(t.className, typeof s === 'object' ? s.section : s)));
+            else add(x.className, x.section);
+        });
+    } catch (e) { console.warn('[room print] staging modes', e.message); }
     const isOnlineSeat = (stu, subKey) => {
+        const st = stagedOnline[norm(stu.className) + '|' + norm(stu.section)];
+        if (st !== undefined) return st;
         const m = onlineSub[norm(stu.className) + '|' + norm(stu.section)]; if (!m) return false;
         const v = Object.values(m); if (!v.length) return false;
         const s = m[norm(subKey)];
