@@ -413,7 +413,6 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         return d ? { admin: false, rights: cleanRights(d.rights), entry: d } : null;
     }
     const by = (me) => me.email || me.uid;
-    const logLine = (me, what) => ({ at: now(), by: by(me), what: clean(what, 200) });
 
     // the staff record's list of IT Security branches (the teacher portal shows the button from it)
     async function markStaff(staffId, branch, on) {
@@ -432,7 +431,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             startUrl: cfg.startUrl || "", hasBaseSeb: !!cfg.baseSeb,
             examEnabled: cfg.examEnabled === true, examSites: cfg.examSites || [], examRoom: cfg.examRoom || "", examPcs: cfg.examPcs || {},
             examLead: cfg.examLead === undefined ? 10 : cfg.examLead, examExtend: cfg.examExtend || {}, pcKey: cfg.pcKey || "", version: cfg.version || 0,
-            updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "", log: (cfg.log || []).slice(-30),
+            updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "",
             // PCs that reported a problem in the last 24 hours (e.g. Safe Exam Browser missing)
             alerts: Object.values(cfg.alerts || {}).filter(a => a && a.at > now() - DAY).sort((a, b) => b.at - a.at).slice(0, 50)
         };
@@ -543,7 +542,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             if (!cfg.pcKey && !upd.pcKey) upd.pcKey = crypto.randomBytes(16).toString("hex");
             if (sebChanged) upd.version = (cfg.version || 0) + 1;
             upd.updatedAt = now(); upd.updatedBy = by(me);
-            upd.log = [...(cfg.log || []), logLine(me, notes.join(", "))].slice(-60);
+            if (cfg.log) upd.log = admin.firestore.FieldValue.delete();          // changes are no longer recorded (the old list is removed)
             await cfgRef(branch).set(upd, { merge: true });
             const fresh = (await cfgRef(branch).get()).data() || {};
             return ok({ config: publicCfg(fresh, acc), state: liveState(fresh, now()) });
@@ -558,7 +557,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             const ext = {};
             Object.keys(cfg.examExtend || {}).forEach(k => { if (k.slice(0, 10) >= today) ext[k] = cfg.examExtend[k]; });   // old dates dropped
             if (mins) ext[`${today}|${rk}`] = mins; else delete ext[`${today}|${rk}`];
-            await cfgRef(branch).update({ examExtend: ext, log: [...(cfg.log || []), logLine(me, `exam ${rk}: ${mins ? "+" + mins + " min" : "extra time removed"}`)].slice(-60) });
+            await cfgRef(branch).update({ examExtend: ext, log: admin.firestore.FieldValue.delete() });
             const fresh = (await cfgRef(branch).get()).data() || {};
             delete roomCache[branch];
             return ok({ config: publicCfg(fresh, acc), examToday: await examToday(branch, fresh) });
@@ -585,7 +584,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             }
             await cfgRef(branch).set({
                 delegates: { [staffId]: entry }, pcKey: cfg.pcKey || crypto.randomBytes(16).toString("hex"),
-                log: [...(cfg.log || []), logLine(me, "gave access to " + entry.name + " (" + RIGHTS.filter(k => rights[k]).join(", ") + ")")].slice(-60)
+                log: admin.firestore.FieldValue.delete()
             }, { merge: true });
             await markStaff(staffId, branch, true);
             const fresh = (await cfgRef(branch).get()).data() || {};
@@ -600,7 +599,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             if (!acc.admin && !self && !(acc.rights.delegate && d.grantedByUid === me.uid)) return fail("Only the admin, or the person who gave this access, can remove it.", 403);
             await cfgRef(branch).update({
                 ["delegates." + staffId]: admin.firestore.FieldValue.delete(),
-                log: [...(cfg.log || []), logLine(me, "removed access of " + (d.name || staffId))].slice(-60)
+                log: admin.firestore.FieldValue.delete()
             });
             await markStaff(staffId, branch, false);
             const fresh = (await cfgRef(branch).get()).data() || {};
