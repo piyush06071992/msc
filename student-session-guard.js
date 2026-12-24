@@ -27,6 +27,7 @@
                 sessionStorage.removeItem("minervaStudentAuth");
                 sessionStorage.removeItem("minervaStudentData");
                 sessionStorage.removeItem("minervaSessionToken");
+                sessionStorage.removeItem("minervaLoginAs");
             } catch (e) { }
             try { alert("For security, please log in again once."); } catch (e) { }
             location.replace("student-login.html");
