@@ -216,6 +216,7 @@
                 </div>
 
           <div id="room-cheat-banner" class="hidden"></div>
+          <div id="room-clash-banner" class="hidden"></div>
           <div class="p-4 sm:p-6 bg-slate-50 flex-1 overflow-y-auto custom-scroll flex flex-col gap-4">
                 <!-- Teacher Desk Anchored at Top -->
                 <div class="relative w-full bg-[#1e1b4b] text-white border-b-4 border-amber-500 px-4 py-3 rounded-[1.5rem] text-xs font-black uppercase tracking-widest flex flex-col items-center justify-center gap-1 shadow-lg shrink-0">
@@ -973,6 +974,40 @@
             if (!currentShift || currentShift === "STANDARD") return baseName;
             const shortShift = currentShift.replace(/ AM| PM/g, ''); 
             return `${baseName} [${shortShift}]`;
+        }
+
+        // 🔒 Overlapping shifts (8:15–9:20 with 8:50–12:00) sit in the same room at the same time, so a desk used in one
+        // is not free in the other. spTakenSeats(room) -> Map 'R2-S01' -> { tag, stu } of seats used by another saved shift
+        // whose time overlaps the shift on screen. Nothing saved is changed; these seats are only locked here.
+        function spTakenSeats(baseRoom) {
+            const out = new Map();
+            if (!window.MinervaShifts || !currentShift || currentShift === 'STANDARD' || comboShifts) return out;
+            const me = MinervaShifts.parse(currentShift); if (!me) return out;
+            const myTag = MinervaShifts.tagOf(currentShift), room = norm(baseRoom);
+            Object.keys(currentAllocations || {}).forEach(id => {
+                const stu = currentAllocations[id]; if (!stu) return;
+                const p = MinervaShifts.splitSeat(id);
+                if (!p || !p.tag || p.tag === myTag || norm(p.room) !== room) return;
+                const o = MinervaShifts.parse(p.tag);
+                if (!o || !(o.s < me.e && me.s < o.e)) return;
+                if (!out.has(p.seat)) out.set(p.seat, { tag: p.tag, stu });
+            });
+            return out;
+        }
+        // seat id -> the other shift's use of that desk (or null)
+        function spTakenInfo(seatId) {
+            const p = window.MinervaShifts ? MinervaShifts.splitSeat(seatId) : null;
+            return p ? (spTakenSeats(p.room).get(p.seat) || null) : null;
+        }
+        const spTakenLabel = (info) => `${MinervaShifts.short(info.tag)} (${info.stu.className}-${info.stu.section})`;
+        // seats of the shift on screen that are also used by an overlapping shift (double-booked desks)
+        function spRoomClashes(roomName) {
+            const taken = spTakenSeats(roomName); if (!taken.size) return [];
+            const mine = getShiftedRoomName(roomName) + '-';
+            return Object.keys(currentAllocations).filter(id => id.startsWith(mine) && currentAllocations[id]).map(id => {
+                const p = MinervaShifts.splitSeat(id);
+                return p && taken.has(p.seat) ? { id, seat: p.seat, row: p.row, n: p.n, stu: currentAllocations[id], other: taken.get(p.seat) } : null;
+            }).filter(Boolean).sort((a, b) => a.row - b.row || a.n - b.n);
         }
 
         // Global normalizer: preserves spaces, standardizes case and whitespace
@@ -1895,7 +1930,7 @@ const filteredRooms = roomsDatabase.filter(r => {
             
             let availableCap = 0;
             roomsDatabase.forEach(r => {
-                if (!busyRoomsMap[cleanRoom(r.name)]) availableCap += (r.capacity || 0);
+                if (!busyRoomsMap[cleanRoom(r.name)]) availableCap += Math.max(0, (r.capacity || 0) - spTakenSeats(r.name).size);
             });
             const capBadge = document.getElementById('total-seating-badge');
             if (capBadge) capBadge.innerText = `${availableCap} Available Capacity`;
@@ -1943,9 +1978,16 @@ const filteredRooms = roomsDatabase.filter(r => {
                         occupiedSeats++;
                     }
                 });
+                // seats used by an overlapping shift are not free here
+                const takenHere = comboShifts ? 0 : spTakenSeats(room.name).size;
+                if (takenHere) {
+                    const nClash = spRoomClashes(room.name).length;
+                    clashBadge += nClash ? `<div class="text-[9px] font-black bg-rose-600 text-white px-2 py-0.5 rounded shadow-sm mt-1 w-max">⛔ ${nClash} seat clash</div>` : '';
+                    clashBadge += `<div class="text-[8px] font-black text-slate-500 uppercase tracking-widest mt-0.5">🔒 ${takenHere} seat(s) used by other shift</div>`;
+                }
                 
                 // Color-code the badge: Emerald (Empty) -> Sky Blue (Filling) -> Rose (Full)
-                const cap = room.capacity || 0;
+                const cap = Math.max(0, (room.capacity || 0) - takenHere);
                 const isFull = occupiedSeats >= cap && cap > 0;
                 const badgeClass = isFull ? 'bg-rose-100 text-rose-700 border border-rose-200' : 
                                   (occupiedSeats > 0 ? 'bg-sky-100 text-sky-700 border border-sky-200' : 'bg-emerald-100 text-emerald-700 border border-emerald-200');
@@ -2164,6 +2206,7 @@ async function loadSectionTimingsCache(dateStr) {
             // Check if pre-compiled room print package exists in Firebase Storage
             checkRoomPrintPackageAvailability(room.name);
 
+      { const ce = document.getElementById('room-clash-banner'); if (ce) { ce.className = 'hidden'; ce.innerHTML = ''; } }
       if (comboShifts) { renderComboRoom(room); return; }
       const resolvedTiming = resolveRoomTimings(room.name);
             document.getElementById('active-room-timing').innerText = resolvedTiming.text;
@@ -2173,6 +2216,8 @@ async function loadSectionTimingsCache(dateStr) {
             const rows = room.rows || [];
             const extra = room.extraSeats || 0;
             const shiftedRoomName = getShiftedRoomName(room.name); // Virtualize Room by Shift
+            const takenSeats = spTakenSeats(room.name);   // desks used by an overlapping shift
+            const roomClashes = spRoomClashes(room.name);
 
             let rowsHtml = "";
 
@@ -2182,7 +2227,7 @@ async function loadSectionTimingsCache(dateStr) {
         rows.forEach((row, rIdx) => {
                     const rowNum = rIdx + 1;
                     let seatsHtml = "";
-                    let filledCount = 0;
+                    let filledCount = 0, takenCount = 0;
                     const emptyOnlyToggle = document.getElementById('filter-empty-only');
                     const showEmptyOnly = emptyOnlyToggle ? emptyOnlyToggle.checked : false;
                     
@@ -2190,6 +2235,7 @@ async function loadSectionTimingsCache(dateStr) {
                         const seatNum = String(sIdx + 1).padStart(2, '0');
                         const seatId = `${shiftedRoomName}-R${rowNum}-S${seatNum}`; // Use shifted name!
                         const assignedStu = currentAllocations[seatId];
+                        const takenBy = takenSeats.get(`R${rowNum}-S${seatNum}`);
 
          if (assignedStu) {
                         filledCount++;
@@ -2231,7 +2277,17 @@ seatsHtml += `
                             </div>
                             <span class="text-[10px] font-black uppercase tracking-tight text-center leading-tight truncate w-full my-0.5">${assignedStu.name}</span>
                             <span class="text-[8px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate ${secTheme.badge}">#${assignedStu.rollNo || '—'} • ${assignedStu.className}-${assignedStu.section}</span>
+                            ${takenBy ? `<span class="mt-0.5 text-[7px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-rose-600 text-white" title="Same desk is used at the same time by ${takenBy.stu.name} (${spTakenLabel(takenBy)})">⛔ Clash: ${spTakenLabel(takenBy)}</span>` : ''}
                             ${seatPaperTagHtml(assignedStu) || (seatWritesOptPaper(assignedStu) ? `<span class="mt-0.5 text-[7px] font-black uppercase px-1 py-0.5 rounded w-full text-center truncate bg-teal-600 text-white" title="Writes the optional paper">📝 Optional paper</span>` : '')}
+                        </div>`;
+                    } else if (takenBy) {
+                        takenCount++;
+                        if (showEmptyOnly) continue;
+                        seatsHtml += `
+                        <div id="${seatId}" onclick="openSeatEditModal('${seatId}')" title="Used at the same time by ${takenBy.stu.name} (${spTakenLabel(takenBy)})" class="seat-badge bg-slate-100 border border-slate-300 text-slate-500 rounded-lg p-1.5 shadow-inner flex flex-col items-center justify-center w-full min-h-[48px] cursor-not-allowed">
+                            <span class="text-[8px] font-mono font-black text-slate-400">${seatId.split('-').pop()}</span>
+                            <span class="text-[8px] font-black uppercase text-slate-600 bg-slate-200 px-1.5 py-0.5 rounded mt-0.5">🔒 Taken</span>
+                            <span class="text-[7px] font-black uppercase text-slate-500 mt-0.5 text-center leading-tight">${spTakenLabel(takenBy)}</span>
                         </div>`;
                     } else {
                        seatsHtml += `
@@ -2242,7 +2298,7 @@ seatsHtml += `
                         }
                     }
 
-                    const isRowFull = filledCount >= row.seats;
+                    const isRowFull = filledCount + takenCount >= row.seats;
 
          rowsHtml += `
                     <div class="bg-white p-2 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-start min-w-[120px] shrink-0 hover:border-amber-300 transition-colors">
@@ -2250,7 +2306,7 @@ seatsHtml += `
                             <span class="text-[10px] font-black text-amber-900 bg-amber-100 px-2 py-1 rounded uppercase tracking-widest border border-amber-200 w-full text-center leading-tight">
                                 Row ${rowNum} ${rIdx === 0 ? '<span class="text-[7px] text-rose-600 block">(Door)</span>' : ''}
                             </span>
-                            <span class="text-[8px] font-bold text-slate-500 uppercase tracking-widest">${filledCount}/${row.seats} Filled</span>
+                            <span class="text-[8px] font-bold text-slate-500 uppercase tracking-widest">${filledCount}/${row.seats} Filled${takenCount ? ` · 🔒 ${takenCount}` : ''}</span>
                             <div class="flex gap-1 w-full">
                                 <button onclick="openRowAssignmentModal('${room.name}', ${rIdx}, ${row.seats})" class="${isRowFull ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-indigo-600 hover:bg-indigo-500'} text-white px-1.5 py-1 rounded-lg text-[8px] font-black uppercase tracking-widest shadow-sm transition-all active:scale-95 flex-1 flex items-center justify-center">
                                     ${isRowFull ? 'Edit' : 'Assign'}
@@ -2277,7 +2333,15 @@ seatsHtml += `
                 });
             }
 
+            const clashHtml = roomClashes.length ? `
+                <div class="bg-rose-50 border-2 border-rose-300 rounded-2xl p-3 text-rose-800">
+                    <div class="font-black text-xs uppercase tracking-widest">⛔ ${roomClashes.length} desk(s) double-booked with an overlapping shift</div>
+                    <div class="mt-1 text-[11px] font-bold space-y-0.5">${roomClashes.map(c => `<div>• Row ${c.row} Seat ${c.n}: ${String(c.stu.name || '').replace(/</g, '&lt;')} (${c.stu.className}-${c.stu.section}) and ${String(c.other.stu.name || '').replace(/</g, '&lt;')} (${spTakenLabel(c.other)})</div>`).join('')}</div>
+                    <div class="mt-1 text-[10px] font-bold text-rose-500">Both groups sit in this room at the same time. Move one of each pair to a free seat (tap the seat → remove, or use Swap).</div>
+                </div>` : '';
             matrixArea.innerHTML = rowsHtml;
+            const clashEl = document.getElementById('room-clash-banner');
+            if (clashEl) { clashEl.className = clashHtml ? 'mx-4 sm:mx-6 mt-3 shrink-0' : 'hidden'; clashEl.innerHTML = clashHtml; }
         }
 
 
@@ -2379,14 +2443,15 @@ seatsHtml += `
 
             const shiftedRoomName = getShiftedRoomName(roomName);
             const rowNum = rIdx + 1;
+            const takenRow = spTakenSeats(roomName);   // desks used by an overlapping shift are not vacant
             let vacantCount = 0;
             for (let sIdx = 0; sIdx < rowSeats; sIdx++) {
                 const seatNum = String(sIdx + 1).padStart(2, '0');
                 const seatId = `${shiftedRoomName}-R${rowNum}-S${seatNum}`;
-                if (!currentAllocations[seatId]) vacantCount++;
+                if (!currentAllocations[seatId] && !takenRow.has(`R${rowNum}-S${seatNum}`)) vacantCount++;
             }
 
-            if (vacantCount === 0) return alert("This row is already fully packed!");
+            if (vacantCount === 0) return alert(takenRow.size ? "No free seat in this row (🔒 seats are used by an overlapping shift)." : "This row is already fully packed!");
 
             activeRowContext = { roomName, rIdx, rowSeats, vacantCount, shiftedRoomName };
 
@@ -2620,10 +2685,11 @@ seatsHtml += `
             const rowNum = rIdx + 1;
 
             let vacantSeatIds = [];
+            const takenRow = spTakenSeats(roomName);
             for (let sIdx = 0; sIdx < rowSeats; sIdx++) {
                 const seatNum = String(sIdx + 1).padStart(2, '0');
                 const seatId = `${fallbackShiftedName}-R${rowNum}-S${seatNum}`;
-                if (!currentAllocations[seatId]) vacantSeatIds.push(seatId);
+                if (!currentAllocations[seatId] && !takenRow.has(`R${rowNum}-S${seatNum}`)) vacantSeatIds.push(seatId);
             }
             if (checkedCbs.length > vacantSeatIds.length) {
                 return alert("Selection exceeds remaining vacant seats in this row.");
@@ -2875,7 +2941,10 @@ seatsHtml += `
                             const rawRoll = row["Roll No (Type Here)"];
                             const searchRoll = cleanRoll(rawRoll);
                             
-                            if (seatId && searchRoll) {
+                            const takenUp = (seatId && searchRoll) ? spTakenInfo(seatId) : null;
+                            if (takenUp) {
+                                errors.push(`Seat ${seatId.slice(seatId.lastIndexOf('-R') + 1)} (Roll ${searchRoll}) is used at the same time by ${spTakenLabel(takenUp)}.`);
+                            } else if (seatId && searchRoll) {
                                 // Find student in database using the exact same aggressive cleaner
                                 const stu = allApprovedStudents.find(s => cleanRoll(s.rollNo) === searchRoll);
                                 
@@ -3185,6 +3254,7 @@ async function executeAutoGenerate() {
             let targetRooms = Array.from(allUsableRooms).map(name => roomsDatabase.find(r => r.name === name)).filter(Boolean);
             targetRooms.forEach(r => {
                 (r.rows || []).forEach(row => totalSeats += row.seats);
+                totalSeats -= spTakenSeats(r.name).size;   // desks used by an overlapping shift are not free
             });
 
             if (targetStudents.length > totalSeats) {
@@ -3205,18 +3275,26 @@ async function executeAutoGenerate() {
                 sectionPools[k].sort((a, b) => String(a.rollNo || "").localeCompare(String(b.rollNo || ""), undefined, { numeric: true }));
             });
 
+            // only this shift's seats are replaced; seats saved for other shifts are kept as they are
+            const myTagAG = currentShift && currentShift !== 'STANDARD' ? MinervaShifts.tagOf(currentShift) : '';
             let newAllocations = {};
+            Object.keys(currentAllocations).forEach(id => {
+                const p = MinervaShifts.splitSeat(id);
+                if (!p || p.tag !== myTagAG) newAllocations[id] = currentAllocations[id];
+            });
             let lastSectionPerRoom = {};
 
        // Allocate seat by seat across all target rooms for strict alternating side-by-side anti-cheat placement
             let lastSectionPlaced = "";
 
             for (let room of targetRooms) {
-                const roomName = room.name;
+                const roomName = getShiftedRoomName(room.name);   // this shift's copy of the room
+                const takenAG = spTakenSeats(room.name);
                 (room.rows || []).forEach((row, rIdx) => {
                     const rowNum = rIdx + 1;
                     
                     for (let sIdx = 0; sIdx < row.seats; sIdx++) {
+                        if (takenAG.has(`R${rowNum}-S${String(sIdx + 1).padStart(2, '0')}`)) continue;   // 🔒 used by an overlapping shift
                         let activeSecKeys = Object.keys(sectionPools).filter(k => (sectionPools[k] || []).length > 0);
                         if (activeSecKeys.length === 0) break;
 
@@ -3347,6 +3425,17 @@ async function executeAutoGenerate() {
                 else if (stu2) tempAllocations[seatId2] = stu2; // Push back if source row is too small
             }
 
+            // a student may not be moved onto a desk an overlapping shift is using
+            const movedOnto = [];
+            for (let sIdx = 0; sIdx < maxSeats; sIdx++) {
+                const seatNum = String(sIdx + 1).padStart(2, '0');
+                [`${shiftedSrcRoom}-R${rowNum1}-S${seatNum}`, `${shiftedTgtRoom}-R${rowNum2}-S${seatNum}`].forEach(id => {
+                    const now = tempAllocations[id];
+                    if (now && now !== currentAllocations[id] && spTakenInfo(id)) movedOnto.push(id.split(' [')[0].split('-R')[0] + ' ' + id.slice(id.lastIndexOf('-R') + 1));
+                });
+            }
+            if (movedOnto.length) return alert(`🔒 Swap stopped: these seats are used at the same time by an overlapping shift:\n\n- ${movedOnto.join('\n- ')}\n\nFree those seats first or pick another row.`);
+
             evaluateCheatRisks(tempAllocations, roomObj1);
             if(srcRoom !== tgtRoom) evaluateCheatRisks(tempAllocations, roomObj2);
 
@@ -3366,8 +3455,10 @@ async function executeAutoGenerate() {
 
         // --- SEAT EDIT / REPLACE ENGINE ---
    function openSeatEditModal(seatId) {
-            window.activeEditSeat = seatId;
             const stu = currentAllocations[seatId];
+            const takenBy = spTakenInfo(seatId);
+            if (!stu && takenBy) return alert(`🔒 This seat is used at the same time by ${takenBy.stu.name} (${spTakenLabel(takenBy)}).\n\nThe two shifts overlap, so the desk is not free. Pick another seat.`);
+            window.activeEditSeat = seatId;
             
             document.getElementById('seat-edit-title').innerText = `Manage Seat ${seatId}`;
             if (stu) {
@@ -3419,6 +3510,8 @@ async function executeAutoGenerate() {
             const seatId = window.activeEditSeat;
             const newStuId = document.getElementById('seat-edit-new').value;
             if(!newStuId) return alert("Select a new student to place in this seat.");
+            const takenBy = spTakenInfo(seatId);
+            if (takenBy) return alert(`🔒 This seat is used at the same time by ${takenBy.stu.name} (${spTakenLabel(takenBy)}).\n\nYou can only remove the student here. Place them on a free seat.`);
 
             const stuObj = allApprovedStudents.find(s => s.id === newStuId);
             if(stuObj) {
@@ -4236,6 +4329,8 @@ function openPrintRoomModal() {
     const room = roomsDatabase.find(r => r.id === activeRoomId);
     if (!date || !room) return alert("Select an exam date and active room first.");
     if (prComboClashStop(room)) return;
+    const dbl = spRoomClashes(room.name);
+    if (dbl.length && !confirm(`⛔ ${dbl.length} desk(s) in ${room.name} are double-booked with an overlapping shift:\n\n- ${dbl.map(c => `Row ${c.row} Seat ${c.n}: ${c.stu.name} & ${c.other.stu.name} (${spTakenLabel(c.other)})`).join('\n- ')}\n\nFix the seats before printing the final copies. Print anyway?`)) return;
     const old = document.getElementById('pr-modal'); if (old) old.remove();
     const m = document.createElement('div');
     m.id = 'pr-modal';
@@ -6088,7 +6183,7 @@ async function downloadRoomOptionalPapers() {
                 });
 
                 // 2. Map source shift seats to perfectly match the target shift
-                let cloneCount = 0;
+                let cloneCount = 0, cloneSkipped = 0;   // seats used by an overlapping shift are skipped
                 Object.keys(cloneSourceAllocations).forEach(seatId => {
                     const roomName = seatId.split('-R')[0];
                     const isSourceShiftSeat = sourceShiftTag !== "STANDARD" ? roomName.endsWith(`[${sourceShiftTag}]`) : !roomName.includes('[');
@@ -6097,6 +6192,7 @@ async function downloadRoomOptionalPapers() {
                         const baseRoomStr = roomName.split(' [')[0];
                         const restOfKey = seatId.substring(seatId.indexOf('-R'));
                         const newKey = targetShiftTag ? `${baseRoomStr} [${targetShiftTag}]${restOfKey}` : `${baseRoomStr}${restOfKey}`;
+                        if (spTakenInfo(newKey)) { cloneSkipped++; return; }
                         
                         // Deep copy the student object and clear cheat risk flags so they re-evaluate freshly
                         const clonedStu = { ...cloneSourceAllocations[seatId] };
@@ -6109,7 +6205,7 @@ async function downloadRoomOptionalPapers() {
                 });
 
                 if (cloneCount === 0) {
-                    alert("No students found in the selected source shift to clone.");
+                    alert(cloneSkipped ? `🔒 Nothing cloned: all ${cloneSkipped} seat(s) are used at the same time by an overlapping shift.` : "No students found in the selected source shift to clone.");
                     btn.innerHTML = "🔄 Clone Now";
                     btn.disabled = false;
                     return;
@@ -6124,7 +6220,7 @@ async function downloadRoomOptionalPapers() {
                 await commitMasterSeatingPlanToCloud(targetDate);
                 spPushSeating(targetDate, { all: true });
 
-                alert(`✅ Successfully cloned ${cloneCount} student(s) to the current plan!`);
+                alert(`✅ Successfully cloned ${cloneCount} student(s) to the current plan!` + (cloneSkipped ? `\n\n🔒 ${cloneSkipped} student(s) were not placed: their seats are used at the same time by an overlapping shift. Place them from the unplaced list.` : ''));
                 closeClonePlanModal();
                 
                 // Refresh UI
