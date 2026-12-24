@@ -127,7 +127,7 @@ async function renumber(src, labels, offset, ranges) {
 // ---------- the joined PDF ----------
 // the part has the website's title page: the reader found its boxes ("titled" was not saved with the part before)
 // changes whenever the way papers are joined changes: built papers of today and later are joined again once
-const BUILD_TAG = "t5";   // t5: key + OMR in the paper's option style (1 2 3 4 papers stay 1 2 3 4); t4: title page found from saved title boxes, duration kept, rough-work pages
+const BUILD_TAG = "t6";   // t6: overlapping joins leave one copy of each series; t5: key + OMR in the paper's option style (1 2 3 4 papers stay 1 2 3 4); t4: title page found from saved title boxes, duration kept, rough-work pages
 const hasTitle = (info) => !!info && (info.titled === true || !!(info.titleBoxes && (info.titleBoxes.name || info.titleBoxes.marks || info.titleBoxes.total)));
 async function joinParts(parts, header) {
     const out = await PDFDocument.create();
@@ -705,6 +705,29 @@ async function buildGroup(admin, date, groupKey) {
     for (const L of ["B", "C", "D"].filter((x) => !seriesOut.some((o) => o.series === x))) {
         const r = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), d = await r.get();
         if (d.exists && d.data().source === "parts") await r.delete().catch(() => {});
+    }
+
+    // SEVERAL JOINS AT ONCE (uploads seconds apart start one run each): each run clears the old papers only at its
+    // start, so an overlapping run's Series B/C/D could stay twice (Dec 2026). Now, at the end: only the NEWEST run's
+    // papers stay; a run that finds a newer one removes its own papers and files and leaves the status to it.
+    {
+        const all = [];
+        for (const b of branches) {
+            const sn = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
+            sn.forEach((d) => all.push({ b, ref: d.ref, x: d.data() }));
+        }
+        const newest = Math.max(stamp, ...all.map((o) => Number(o.x.uploadedAt) || 0));
+        const old = all.filter((o) => (Number(o.x.uploadedAt) || 0) < newest);
+        for (let i = 0; i < old.length; i += 200) {
+            const bt = fs.batch();
+            old.slice(i, i + 200).forEach((o) => { bt.delete(o.ref); bt.delete(fs.collection(prefixOf(o.b) + "answer_keys").doc(fileKeyId(o.x.storagePath))); });
+            await bt.commit();
+        }
+        if (newest > stamp) {
+            const mine = [plain.path, print.path, ...partSaved.filter(Boolean).map((f) => f.path), ...seriesOut.flatMap((o) => [o.joinedPath, o.printPath])];
+            for (const p of mine) if (p) await bucket.file(p).delete().catch(() => {});
+            return null;
+        }
     }
 
     // old built files are not needed any more
