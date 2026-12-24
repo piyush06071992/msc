@@ -164,6 +164,11 @@
         if (p.optStyle === '1234' && (p.subjects || []).some(x => (x.sections || []).some(y => y.type === 'INTEGER' || y.type === 'DECIMAL')))
             out.push('Options 1) 2) 3) 4) cannot have numerical sections (a number answer would look like an option). Choose A) B) C) D) or remove the numerical sections.');
         else if (all.some(x => x.id !== id && !x.archived && String(x.name).toLowerCase() === p.name.toLowerCase())) out.push(`A pattern called "${p.name}" already exists.`);
+        // the name is used as the timetable's exam slot: it must not look like a class or a fixed slot
+        { const N = String(p.name || '').trim().toUpperCase().replace(/\s+/g, ' ');
+          const FIXED = ['EXAM', 'UT', 'OT', 'TERMINAL EXAMS', 'PREBOARD', 'BOARD EXAM', 'BREAK', 'LUNCH BREAK', 'FRUIT BREAK', 'ASSEMBLY', 'EVENT', 'EXTRA DUTY', 'NONE', 'FREE', 'CLASS INCHARGE'];
+          if (N && FIXED.includes(N)) out.push(`"${p.name}" is already a fixed timetable slot: choose another name.`);
+          else if (N && Array.isArray(subjectList) && subjectList.some(x => String(x).trim().toUpperCase().replace(/\s+/g, ' ') === N)) out.push(`"${p.name}" is a subject name: the timetable would mix its classes with this exam. Choose another name (e.g. "${p.name} Test").`); }
         if (!p.code) out.push('Enter a short code (2 to 6 letters or numbers, e.g. JM).');
         else if (p.code.length < 2) out.push('The short code needs at least 2 letters or numbers.');
         else if (['UT', 'OT', 'EXAM', 'TE', 'PB', 'BE'].includes(p.code)) out.push(`${p.code} is already used by the timetable's exam types: choose another short code.`);
