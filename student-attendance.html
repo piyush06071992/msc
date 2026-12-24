@@ -5895,6 +5895,44 @@ const mySafeName = normMatch(activeStaff ? (activeStaff.name || activeStaff.emai
     }
 
     const myStudents = getActiveStudentsForDate(currentReg.c, currentReg.s, dateStr);
+    // Leaves / duties entered by reception AFTER this page was opened (the list loads once, at page open): read this
+    // date's list again from the server; if a student of this register is now covered and not yet locked, redraw the
+    // register (they become locked) and ask to check and save again (Dec 2026: a P was saved over a reception leave).
+    if (navigator.onLine && dateStr === todayISO) {
+        try {
+            const fresh = (await getCollection("special_leaves").where("date", "==", dateStr).get({ source: 'server' })).docs
+                .map(x => ({ id: x.id, ...x.data() })).filter(x => x.status === 'ACTIVE');
+            specialLeavesData = specialLeavesData.filter(x => x.date !== dateStr).concat(fresh);
+            const dn = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date(dateStr).getDay()];
+            const ov = timetableHistoryData.find(o => o.date === dateStr && o.type !== "FUTURE_MASTER");
+            const slot = ((ov && ov.schedule) || timetableData).find(t => (ov ? true : t.day === dn) &&
+                normMatch(t.className) === normMatch(currentReg.c) && normMatch(t.section || t.sectionName) === normMatch(currentReg.s) &&
+                normMatch(t.subject || t.title) === normMatch(currentReg.sub));
+            const inch = isRegisterSubjectIncharge(currentReg.c, currentReg.s, currentReg.sub);
+            const newlyCovered = myStudents.filter(stu => {
+                const chk = document.querySelector(`input[name="att_${stu.id}"]:checked`);
+                if (chk && chk.dataset && chk.dataset.specialLock) return false;          // already locked on screen
+                const lv = isStudentOnSpecialLeave(stu.id, dateStr, slot ? slot.end24 : null, slot ? slot.start24 : null)
+                    || (inch ? specialLeavesData.find(x => x.studentId === stu.id && x.date === dateStr && x.status === 'ACTIVE') : false);
+                if (!lv) return false;
+                return lv.category === 'DUTY' || !inch;                                    // the incharge may still mark a leave
+            });
+            if (newlyCovered.length) {
+                // keep the teacher's marks: note them, redraw, put them back (locked students stay locked)
+                const kept = {};
+                document.querySelectorAll('input.att-radio:checked').forEach(r => { kept[r.name] = r.value; });
+                await loadDailyAttendance();
+                Object.keys(kept).forEach(nm => {
+                    const cur = document.querySelector(`input[name="${nm}"]:checked`);
+                    if (cur && cur.dataset && cur.dataset.specialLock) return;
+                    const r = document.querySelector(`input[name="${nm}"][value="${kept[nm]}"]`);
+                    if (r) r.checked = true;
+                });
+                if (typeof updateDailyStats === 'function') updateDailyStats();
+                return alert(`🏃 Reception has just marked ${newlyCovered.length > 1 ? 'these students' : 'this student'} on authorised leave / school duty for this class:\n\n• ${newlyCovered.map(x => x.name).join('\n• ')}\n\nThe register is refreshed (they are locked now). Please check and press Save again.`);
+            }
+        } catch (e) { console.warn('Leave re-check skipped:', e); }
+    }
     let recordsBySection = {};
     absentWhatsAppList = [];
     // for the "marked absent" phone alert: what was saved before this save, and who is locked by authorised leave / duty
