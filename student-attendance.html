@@ -7710,7 +7710,23 @@ schedule.forEach(slot => {
                 await Promise.all([...new Set(list.map(r => `att_${activeCenter}_${normDoc(r.className)}_${normDoc(r.section)}_${normDoc(r.subject)}_${r.date.slice(0, 7).replace('-', '_')}`))].map(async id => {
                     try { const d = await getCollection("attendance_records").doc(id).get({ source: 'server' }); recsOf[id] = d.exists ? (d.data().records || {}) : {}; } catch (e) { recsOf[id] = null; }
                 }));
-                const dayRecs = (r) => { const m = recsOf[`att_${activeCenter}_${normDoc(r.className)}_${normDoc(r.section)}_${normDoc(r.subject)}_${r.date.slice(0, 7).replace('-', '_')}`]; return m === null ? null : (m[r.date] || {}); };
+                // an exam room is not a register: it is filled when every student seated in it has an exam mark
+                // (the room screen's rule). Any invigilator may have saved it, so the approval's own teacher does not matter.
+                const roomFilled = {};
+                await Promise.all(list.filter(r => r.className === 'EXAM_ROOM').map(async r => {
+                    const k = `${r.date}|${r.section}`; if (k in roomFilled) return; roomFilled[k] = null;
+                    try {
+                        const seated = await loadExamRoomSeats(r.section, r.date);
+                        if (!seated.length) return;
+                        const docs = await getRoomSectionMonthDocs(seated, r.date.slice(0, 7).replace('-', '_'));
+                        const marked = new Set();
+                        docs.forEach(doc => { const dt = doc.data(), day = (dt.records || {})[r.date];
+                            if (day && !/classincharge/.test(normMatch(dt.subject)) && /exam|ut|ot|preboard|terminal/.test(normMatch(dt.subject))) Object.keys(day).forEach(id => { if (day[id]) marked.add(`${normMatch(dt.className)}|${normMatch(dt.section)}|${id}`); }); });
+                        roomFilled[k] = seated.every(stu => marked.has(`${normMatch(stu.className)}|${normMatch(stu.section)}|${stu.id}`));
+                    } catch (e) { console.warn('Room fill check skipped', e); }
+                }));
+                const dayRecs = (r) => { if (r.className === 'EXAM_ROOM') { const f = roomFilled[`${r.date}|${r.section}`]; return f === null || f === undefined ? null : f ? { room: 1 } : {}; }
+                    const m = recsOf[`att_${activeCenter}_${normDoc(r.className)}_${normDoc(r.section)}_${normDoc(r.subject)}_${r.date.slice(0, 7).replace('-', '_')}`]; return m === null ? null : (m[r.date] || {}); };
                 // filled days (and duplicate approvals of a filled day) close themselves
                 const done = list.filter(r => { const d = dayRecs(r); return d && Object.keys(d).length && !(r.autoFillBlank > 0); });
                 await Promise.all(done.map(r => db.collection("attendance_edit_requests").doc(r.id).update({ status: "USED", usedAt: Date.now(), closedBy: 'filled-check' }).catch(() => {})));
