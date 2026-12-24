@@ -22,6 +22,11 @@
 #                       A PC switched on after the study hours stays on.
 #                       websites / quit password changed on the website: the study browser restarts with the
 #                       new settings within a minute (not only at the next lock)
+#                       EXAM MODE (website: IT Security -> Online exam in the lab): while an online exam of a
+#                       section seated in this PC's room runs (Exam Manager timings + extra minutes), the exam
+#                       browser opens instead: our student login (with this PC's lab token) and the exam
+#                       websites only. It reopens after a restart / power cut / closing (with a warning sound),
+#                       the PC never switches itself off during the exam, and it ends by itself.
 #   -System   (SYSTEM, every 15 minutes and at start, hidden):
 #                       updates this program from the website (only a newer, complete script; at most every
 #                       6 hours), and switches off a PC that nobody is signed in to after the study hours
@@ -32,7 +37,7 @@
 param([switch]$Install, [switch]$Run, [switch]$Remove, [switch]$System, [string]$PresetCmd)
 
 # raise by 1 with every change: installed PCs update themselves to a higher number (also in minerva-study-lock.version)
-$ScriptVersion = 9
+$ScriptVersion = 10
 $TaskLayout = 2                 # raise when the scheduled tasks change: the SYSTEM task registers them again
 $SiteUrl = 'https://minervaacademy.web.app'
 
@@ -115,7 +120,8 @@ function Get-Sha256Hex([string]$s) {
 }
 function Get-State($c, [string]$extra = '') {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $u = ('{0}?b={1}&k={2}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key)) + $extra
+    # the PC's name: the website finds this PC's room for the exam mode
+    $u = ('{0}?b={1}&k={2}&pc={3}' -f $c.url, [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key), [uri]::EscapeDataString($env:COMPUTERNAME)) + $extra
     # 1) straight to the website, ignoring the Windows proxy setting: a student can change that setting
     #    without admin rights so that only our website fails ("offline" = no study browser). Only a real
     #    network problem can stop this direct call.
@@ -419,7 +425,7 @@ if ($Run) {
         $panel.Controls.AddRange(@($hint, $box, $btn))
         $f.Controls.Add($panel); $panel.BringToFront()
         $script:left = $seconds; $script:allowClose = $false
-        $setText = { if ($msg) { $lbl.Text = "$msg`n`nSTUDY HOURS until $untilText" } else { $lbl.Text = "STUDY HOURS until $untilText`n`nOnly the allowed websites are open.`nSafe Exam Browser opens in $($script:left) s" } }
+        $setText = { if ($msg) { $lbl.Text = "$msg`n`n$($script:coverTitle) until $untilText" } else { $lbl.Text = "$($script:coverTitle) until $untilText`n`nOnly the allowed websites are open.`nSafe Exam Browser opens in $($script:left) s" } }
         & $setText
         $timer = New-Object Windows.Forms.Timer; $timer.Interval = 1000
         $timer.Add_Tick({
@@ -483,10 +489,18 @@ if ($Run) {
         return $script:keep
     }
 
-    $sebUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
+    $studyUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key))
+    # exam mode: the exam browser (student login with this PC's lab token + the exam websites)
+    # (its own order: the study link must not be a part of it, so the two are never mixed up)
+    $examUrl = 'sebs://' + ($c.url -replace '^https://', '') + ('?exam=1&pc={2}&b={0}&k={1}&seb=1' -f [uri]::EscapeDataString($c.branch), [uri]::EscapeDataString($c.key), [uri]::EscapeDataString($env:COMPUTERNAME))
+    $sebUrl = $studyUrl         # the settings link of the current mode (study / exam)
+    $mode = ''; $sebMode = ''   # what is due now / what the open browser was started for
+    $coverTitle = 'STUDY HOURS'
+    # the settings version of the current mode (study: websites + password; exam: also the exam websites)
+    $verOf = { if ($mode -eq 'exam' -and $state.exam) { [int]$state.exam.version } else { [int]$state.version } }
     # a fresh service session every time: restart the service first (SEB is not running at this point)
-    $sebVer = -1               # the settings version the open study browser was started with
-    $startSeb = { if ($state) { $script:sebVer = [int]$state.version }; Reset-SebService; try { $p = Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') -PassThru; $script:sebSeen[$p.Id] = $true } catch { } }
+    $sebVer = -1               # the settings version the open browser was started with
+    $startSeb = { if ($state) { $script:sebVer = & $verOf }; $script:sebMode = $mode; Reset-SebService; try { $p = Start-Process -FilePath $sebExe -ArgumentList ('"' + $sebUrl + '"') -PassThru; $script:sebSeen[$p.Id] = $true } catch { } }
     # is the running Safe Exam Browser ours (this branch's settings link, nothing else)? One started with other
     # settings (a .seb made in the SEB Configuration Tool, another link) is not. Checked once per SEB start.
     $sebSeen = @{}
@@ -527,6 +541,8 @@ if ($Run) {
     $online = $false; $fails = 0; $pollTick = $null; $examEnd = 0
     $openedByUs = $false        # SEB opened by this lock (only that one is closed at the end)
     $pausedUntil = 0            # quit password typed: this PC stays open until then (this lock only)
+    $pausedMode = ''            # ... for this mode only (study hours / exam)
+    $examNoticeFor = 0          # the exam start already announced
     $noticeFor = 0              # the lock start already announced
     $armedEnd = 0               # switch-off: end of today's study hours, seen while still ahead (this PC was on before it)
     $selfStamp = $null; try { $selfStamp = (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc } catch { }
@@ -541,13 +557,14 @@ if ($Run) {
             $sebExe = Find-Seb
             $extra = ''
             # SEB missing (deleted / uninstalled): tell the website (at most every 30 minutes) -> admin page
-            if (-not $sebExe -and (Get-Date) -ge $alertAt) { $extra = '&alert=noseb&pc=' + [uri]::EscapeDataString($env:COMPUTERNAME); $alertAt = (Get-Date).AddMinutes(30) }
+            if (-not $sebExe -and (Get-Date) -ge $alertAt) { $extra = '&alert=noseb'; $alertAt = (Get-Date).AddMinutes(30) }
             $r = Get-State $c $extra
             if ($r) {
                 $state = $r; $baseMs = [int64]$r.serverTime; $baseTick = Get-Tick; $online = $true; $fails = 0
                 if (-not $r.shutdown) { $armedEnd = 0 }
                 elseif ([int64]$r.dayEnd -gt [int64]$r.serverTime) { $armedEnd = [int64]$r.dayEnd }
-                $js = [pscustomobject]@{ ok = $true; enabled = $r.enabled; windows = @($r.windows); extra = @($r.extra); skip = @($r.skip); quitHash = $r.quitHash } | ConvertTo-Json -Depth 6 -Compress
+                $ex = $null; if ($r.exam) { $ex = [pscustomobject]@{ active = [bool]$r.exam.active; until = [int64]$r.exam.until; version = [int]$r.exam.version } }
+                $js = [pscustomobject]@{ ok = $true; enabled = $r.enabled; windows = @($r.windows); extra = @($r.extra); skip = @($r.skip); quitHash = $r.quitHash; version = $r.version; exam = $ex } | ConvertTo-Json -Depth 6 -Compress
                 if ($js -ne $cached) {
                     try { New-Item -ItemType Directory -Force -Path (Split-Path $cacheFile) | Out-Null; [IO.File]::WriteAllText($cacheFile, $js); $cached = $js } catch { }
                 }
@@ -562,6 +579,15 @@ if ($Run) {
             if ($online) { if ($state.active -and $now -lt [int64]$state.until) { $until = [int64]$state.until } }
             else { $until = Get-OfflineUntil $state $now }
         }
+        # exam mode (online exam in this PC's room) comes before study hours. Without internet: the exam end seen last
+        $examUntil = 0
+        if ($state -and $state.exam -and [int64]$state.exam.until -gt $now -and [int64]$state.exam.until -lt $now + 12 * 3600000) {
+            if ($online) { if ($state.exam.active) { $examUntil = [int64]$state.exam.until } } else { $examUntil = [int64]$state.exam.until }
+        }
+        if ($examUntil -gt 0) { $mode = 'exam'; $until = $examUntil } elseif ($until -gt 0) { $mode = 'study' } else { $mode = '' }
+        $sebUrl = $(if ($mode -eq 'exam') { $examUrl } else { $studyUrl })
+        $coverTitle = $(if ($mode -eq 'exam') { 'ONLINE EXAM' } else { 'STUDY HOURS' })
+        if ($pausedUntil -and $mode -and $pausedMode -ne $mode) { $pausedUntil = 0 }      # the quit password counted for the other mode only
         $lockOn = ($until -gt 0) -and ($now -ge $pausedUntil) -and -not $examOn
         $seb = Get-Process -Name $SebNames -ErrorAction SilentlyContinue
 
@@ -574,34 +600,41 @@ if ($Run) {
                 & $stopSeb; $openedByUs = $false; $seb = $null
             } elseif ($seb) {
                 $openedByUs = $true                       # ours (also after this checker restarted): closed at the end
-                # websites / quit password changed on the website: restart the study browser with the new settings
-                if ($online -and $sebVer -ge 0 -and [int]$state.version -ne $sebVer) {
-                    Show-Notice "The allowed websites were changed.`nThe study browser restarts now." 6
+                if (-not $sebMode) { $sebMode = $mode }   # (after a restart of this checker: it matched this mode's link)
+                if ($sebMode -ne $mode) {
+                    # study hours -> exam, or exam over in study hours: the other browser opens now
+                    Show-Notice $(if ($mode -eq 'exam') { "ONLINE EXAM TIME.`nThe exam browser opens now." } else { "The exam is over.`nThe study browser opens now." }) 6
                     & $stopSeb; $seb = $null; $openedByUs = $false
                 }
-                elseif ($sebVer -lt 0 -and $state) { $sebVer = [int]$state.version }
+                # websites / quit password changed on the website: restart the browser with the new settings
+                elseif ($online -and $sebVer -ge 0 -and (& $verOf) -ne $sebVer) {
+                    Show-Notice "The allowed websites were changed.`nThe browser restarts now." 6
+                    & $stopSeb; $seb = $null; $openedByUs = $false
+                }
+                elseif ($sebVer -lt 0 -and $state) { $sebVer = & $verOf }
             }
             if (-not $seb -and -not $sebExe) {
                 # Safe Exam Browser is missing on this PC: block the screen until the quit password (staff)
-                if (Show-Cover 60 (Format-Ist $until) $state.quitHash "SAFE EXAM BROWSER IS MISSING ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until }
+                if (Show-Cover 60 (Format-Ist $until) $state.quitHash "SAFE EXAM BROWSER IS MISSING ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until; $pausedMode = $mode }
             } elseif (-not $seb) {
                 if (-not $online) {
                     # no internet (or the website blocked on this PC) for 2 checks: SEB cannot load its settings, so
                     # the screen stays blocked until the end of study hours, or the quit password (staff)
                     # just switched on: the Wi-Fi may still be connecting. The screen is covered at once (checks every 10 s)
                     if ($fails -ge 6) {
-                        if (Show-Cover 60 (Format-Ist $until) $state.quitHash "NO INTERNET ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until; $openedByUs = $false }
-                    } elseif (Show-Cover 10 (Format-Ist $until) $state.quitHash "CONNECTING TO THE INTERNET`nSafe Exam Browser opens as soon as this PC is online.") { $pausedUntil = $until; $openedByUs = $false }
+                        if (Show-Cover 60 (Format-Ist $until) $state.quitHash "NO INTERNET ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false }
+                    } elseif (Show-Cover 10 (Format-Ist $until) $state.quitHash "CONNECTING TO THE INTERNET`nSafe Exam Browser opens as soon as this PC is online.") { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false }
                 } elseif (-not $openedByUs) {
                     & $startSeb; $openedByUs = $true
                     # covered until SEB's window is up (slow PCs need up to a minute), not only 8 s
-                    if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $openedByUs = $false; & $stopSeb }
+                    if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false; & $stopSeb }
                     Start-Sleep -Seconds 2
                 } else {
                     # SEB was closed during study hours (if it crashed, the screen may still be on its desktop)
                     Restore-Desktop
-                    if (Show-Cover 8 (Format-Ist $until) $state.quitHash) { $pausedUntil = $until; $openedByUs = $false }
-                    else { & $startSeb; if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $openedByUs = $false; & $stopSeb }; Start-Sleep -Seconds 2 }
+                    if ($mode -eq 'exam') { try { [Media.SystemSounds]::Hand.Play() } catch { } }    # closed during the exam: a warning sound
+                    if (Show-Cover 8 (Format-Ist $until) $state.quitHash) { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false }
+                    else { & $startSeb; if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false; & $stopSeb }; Start-Sleep -Seconds 2 }
                 }
             } else { Start-Sleep -Seconds 3 }
         } else {
@@ -609,13 +642,13 @@ if ($Run) {
             if ($seb -and -not $openedByUs -and -not $examOn -and $now -ge $pausedUntil -and (Test-OurSeb)) { $openedByUs = $true }
             if ($seb -and $openedByUs -and -not $examOn -and $now -ge $pausedUntil) { & $stopSeb; Start-Sleep -Seconds 2 }
             if ($seb -and $openedByUs -and $now -lt $pausedUntil) { }        # staff opened the PC: leave SEB as it is
-            if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { $openedByUs = $false }
+            if (-not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) { $openedByUs = $false; $sebMode = '' }
             if ($pausedUntil -and $now -ge $pausedUntil) { $pausedUntil = 0 }
             if (-not $examOn) { Start-ExplorerIfMissing }                 # taskbar back after SEB
             # switch-off after the day's last study hours (only when this PC was on before they ended)
             if ($armedEnd -and $now -ge $armedEnd) {
                 $endWas = $armedEnd; $armedEnd = 0
-                if (-not $examOn -and $now -lt $endWas + 2 * 3600000 -and -not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) {
+                if (-not $examOn -and $examUntil -eq 0 -and $now -lt $endWas + 2 * 3600000 -and -not (Get-Process -Name $SebNames -ErrorAction SilentlyContinue)) {
                     if (-not (Show-Shutdown 60 $state.quitHash)) { Invoke-Shutdown }
                 }
             }
@@ -625,6 +658,14 @@ if ($Run) {
                 if ($left -gt 0 -and $left -le 120000 -and $noticeFor -ne [int64]$state.next) {
                     $noticeFor = [int64]$state.next
                     Show-Notice ("Study hours start at {0}.`nSave your work: this PC will switch to the study browser." -f (Format-Ist $state.next)) 25
+                }
+            }
+            # 2 minutes before an online exam in this room
+            if ($online -and $state -and $state.exam -and -not $state.exam.active -and [int64]$state.exam.next -gt 0 -and -not $examOn) {
+                $left = [int64]$state.exam.next - $now
+                if ($left -gt 0 -and $left -le 120000 -and $examNoticeFor -ne [int64]$state.exam.next) {
+                    $examNoticeFor = [int64]$state.exam.next
+                    Show-Notice ("Online exam in this room at {0}.`nSave your work: this PC will switch to the exam browser." -f (Format-Ist $state.exam.next)) 25
                 }
             }
             Start-Sleep -Seconds 5

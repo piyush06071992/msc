@@ -7,6 +7,10 @@
 //                                sites [host], includePortal, startUrl, baseSeb (XML, optional),
 //                                pcKey, version (raises when the .seb changes), delegates {staffId: {...}}, log,
 //                                shutdownAfter (PCs switch off after the day's last study hours)
+//                                EXAM MODE (online exams in the lab): examEnabled, examSites [host], examRoom (room of
+//                                every PC), examPcs {PCNAME: room}, examLead (minutes before the start), examExtend
+//                                {"DATE|ROOM": minutes}. Timings: Exam Manager -> Exam security (exam_security/{date},
+//                                online sections + start/end) and the seating plan (which sections sit in the room).
 //   it_security_secret/{BRANCH}  quitPassword, adminPassword (plain: the admin must be able to see them)
 //                                adminPassword = SEB's settings password: our .seb cannot be opened / changed in the
 //                                SEB Configuration Tool without it
@@ -20,8 +24,11 @@
 // Admin = owner, or an active sub admin with that branch. A delegated staff member gets only the rights
 // the admin (or a delegate with the "delegate" right) gave, and can pass on only rights they have.
 //
-// GET for the PCs (no login, the branch's PC key):  ?b=BRANCH&k=KEY        -> live state (JSON)
-//                                                    ?b=BRANCH&k=KEY&seb=1  -> the .seb file
+// GET for the PCs (no login, the branch's PC key):  ?b=BRANCH&k=KEY&pc=NAME        -> live state (JSON), with
+//                                                       exam {active, until, next, room} for this PC's room
+//                                                    ?b=BRANCH&k=KEY&seb=1         -> the study .seb file
+//                                                    ?b=BRANCH&k=KEY&seb=1&exam=1&pc=NAME -> the exam .seb file (starts on
+//                                                       the student login with this PC's lab token)
 // =====================================================================================
 "use strict";
 const crypto = require("crypto");
@@ -247,11 +254,110 @@ function buildSeb(cfg, quitPassword, adminPassword) {
     return xml;
 }
 
+// ---------------------------------- exam mode (online exams in the lab) ----------------------------------
+const roomKey = (x) => String(x || "").split(" [")[0].toUpperCase().replace(/[^A-Z0-9]/g, "");
+const secKeyOf = (c, s) => `${String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "")}|${String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "")}`;
+const pcName = (x) => String(x || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 40);
+function cleanPcs(obj) {
+    const out = {};
+    Object.keys(obj && typeof obj === "object" ? obj : {}).slice(0, 300).forEach(k => { const n = pcName(k), r = clean(obj[k], 60); if (n && r) out[n] = r; });
+    return out;
+}
+const examSitesOf = (cfg) => [...new Set((cfg.examSites || []).map(cleanHost).filter(Boolean))];
+const roomOfPc = (cfg, pc) => (cfg.examPcs || {})[pcName(pc)] || cfg.examRoom || "";
+// a PC's lab token on the exam start page: the live room tells "lab PC" from "own device" with it (checked on the server)
+const labSig = (cfg, branch, pc, date) => sha(`${cfg.pcKey}|${branch}|${pcName(pc)}|${date}`).slice(0, 24);
+const labToken = (cfg, branch, pc, date) => `${pcName(pc)}.${date}.${labSig(cfg, branch, pc, date)}`;
+// exam windows of one room today: [{ s, e (with the extra minutes), base, sections }], from exam timings per section
+function examWindowsOf(cfg, today, roomTimings, room) {
+    const list = (roomTimings[roomKey(room)] || []).slice().sort((a, b) => a.s - b.s);
+    const ext = Math.max(0, +((cfg.examExtend || {})[`${today}|${roomKey(room)}`] || 0)) * 60000;
+    const lead = Math.min(60, Math.max(0, cfg.examLead === undefined ? 10 : +cfg.examLead || 0)) * 60000;
+    const out = [];
+    list.forEach(w => {      // overlapping / touching section timings make one window
+        const last = out[out.length - 1];
+        if (last && w.s - lead <= last.base) { last.base = Math.max(last.base, w.e); last.sections = [...new Set([...last.sections, ...w.sections])]; }
+        else out.push({ s: w.s - lead, base: w.e, sections: [...w.sections] });
+    });
+    out.forEach(w => { w.e = w.base + ext; });
+    return out;
+}
+// { active, until, next, room } for a PC (exam mode off / no room: all empty)
+function examStateOf(cfg, now, today, roomTimings, pc) {
+    const room = roomOfPc(cfg, pc);
+    if (cfg.examEnabled !== true || !room) return { active: false, until: 0, next: 0, room };
+    let active = false, until = 0, next = 0;
+    examWindowsOf(cfg, today, roomTimings, room).forEach(w => {
+        if (w.e <= now) return;
+        if (w.s <= now) { active = true; until = Math.max(until, w.e); } else if (!next || w.s < next) next = w.s;
+    });
+    return { active, until: active ? until : 0, next, room };
+}
+function buildExamSeb(cfg, quitPassword, adminPassword, startUrl) {
+    const c = { ...cfg, baseSeb: "", sites: examSitesOf(cfg), includePortal: true, startUrl };   // never the own study file
+    let xml = buildSeb(c, quitPassword, adminPassword);
+    xml = setKey(xml, "browserWindowAllowAddressBar", "<false/>");
+    xml = setKey(xml, "newBrowserWindowAllowAddressBar", "<false/>");
+    return xml;
+}
+
 // ---------------------------------- the server ----------------------------------
 function createItSecurity({ admin, now = () => Date.now() }) {
     const db = admin.firestore();
     const cfgRef = (b) => db.collection("it_security").doc(b);
     const secRef = (b) => db.collection("it_security_secret").doc(b);
+    // the branch's current session prefix (same rules as minerva-context.js), cached 10 minutes
+    const LEGACY_PREFIX = { GHUMARWIN: "", DHARAMSHALA: "dharamshala_" };
+    const prefixCache = {};
+    async function sessionPrefix(branch, date) {
+        const c = prefixCache[branch];
+        if (c && c.at > now() - 600000 && c.date === date) return c.prefix;
+        let prefix = LEGACY_PREFIX[branch] !== undefined ? LEGACY_PREFIX[branch] : branch.toLowerCase() + "_";
+        try {
+            const snap = await db.collection("branches").get();
+            const b = snap.docs.map(d => d.data()).find(x => code(x.code || x.name) === branch);
+            if (b) {
+                const usable = (Array.isArray(b.sessions) ? b.sessions : []).filter(s => s && s.status !== "INACTIVE" && s.startDate && s.endDate);
+                const cover = usable.filter(s => s.startDate <= date && s.endDate >= date).sort((x, y) => y.startDate.localeCompare(x.startDate));
+                const started = usable.filter(s => s.startDate <= date).sort((x, y) => y.startDate.localeCompare(x.startDate));
+                const s = cover[0] || started[0] || null;
+                const legacy = (x) => LEGACY_PREFIX[branch] !== undefined && (!x || !x.startDate || x.startDate < "2027-01-01");
+                if (s && typeof s.dataPrefix === "string") prefix = s.dataPrefix;
+                else if (s && !legacy(s)) prefix = `${branch.toLowerCase()}_${String(s.startDate).slice(0, 4)}_${String(s.endDate).slice(2, 4)}_`;
+                else if (typeof b.dataPrefix === "string" && LEGACY_PREFIX[branch] === undefined) prefix = b.dataPrefix;
+            }
+        } catch (e) { console.warn("[it-security] branches", e.message); }
+        prefixCache[branch] = { at: now(), date, prefix };
+        return prefix;
+    }
+    // today's online exam timings per room: { ROOMKEY: [{ s, e, sections: ["CLASS SEC"] }] }, cached 1 minute per branch
+    const roomCache = {};
+    async function roomTimingsOf(branch, date) {
+        const c = roomCache[branch];
+        if (c && c.at > now() - 60000 && c.date === date) return c.rooms;
+        const rooms = {};
+        try {
+            const prefix = await sessionPrefix(branch, date);
+            const sec = await db.collection(prefix + "exam_security").doc(date).get();
+            const sections = (sec.exists && sec.data().sections) || {};
+            if (Object.keys(sections).length) {
+                const seat = await db.collection("exam_seating_rooms").where("date", "==", date).where("center", "==", branch).get();
+                seat.forEach(d => {
+                    const x = d.data() || {}, rk = roomKey(x.roomName || d.id), seen = new Set();
+                    Object.values(x.allocations || {}).forEach(stu => {
+                        if (!stu || !stu.className) return;
+                        const k = secKeyOf(stu.className, stu.section), t = sections[k];
+                        if (!t || seen.has(k)) return;
+                        seen.add(k);
+                        const s = istMs(date, t.start), e = istMs(date, t.end);
+                        if (s && e > s) (rooms[rk] = rooms[rk] || []).push({ s, e, sections: [`${stu.className} ${stu.section}`], name: String(x.roomName || d.id).split(" [")[0] });
+                    });
+                });
+            }
+        } catch (e) { console.warn("[it-security] exam timings", e.message); }
+        roomCache[branch] = { at: now(), date, rooms };
+        return rooms;
+    }
     const ok = (json) => ({ status: 200, json: { ok: true, ...(json || {}) } });
     const fail = (message, status = 400) => ({ status, json: { ok: false, message } });
 
@@ -303,7 +409,9 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         const out = {
             enabled: cfg.enabled === true, windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || [],
             manual: cfg.manual || null, shutdownAfter: cfg.shutdownAfter === true, sites: cfg.sites || [], includePortal: cfg.includePortal !== false, portalHosts: PORTAL_HOSTS,
-            startUrl: cfg.startUrl || "", hasBaseSeb: !!cfg.baseSeb, pcKey: cfg.pcKey || "", version: cfg.version || 0,
+            startUrl: cfg.startUrl || "", hasBaseSeb: !!cfg.baseSeb,
+            examEnabled: cfg.examEnabled === true, examSites: cfg.examSites || [], examRoom: cfg.examRoom || "", examPcs: cfg.examPcs || {},
+            examLead: cfg.examLead === undefined ? 10 : cfg.examLead, examExtend: cfg.examExtend || {}, pcKey: cfg.pcKey || "", version: cfg.version || 0,
             updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || "", log: (cfg.log || []).slice(-30),
             // PCs that reported a problem in the last 24 hours (e.g. Safe Exam Browser missing)
             alerts: Object.values(cfg.alerts || {}).filter(a => a && a.at > now() - DAY).sort((a, b) => b.at - a.at).slice(0, 50)
@@ -312,6 +420,16 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             staffId: d.staffId, name: d.name, email: d.email, dept: d.dept || "", rights: cleanRights(d.rights), grantedBy: d.grantedBy || "", at: d.at || 0
         }));
         return out;
+    }
+
+    // today's exam windows of every room that has online students (IT Security page)
+    async function examToday(branch, cfg) {
+        const today = istDate(now()), rt = await roomTimingsOf(branch, today);
+        const names = {};
+        Object.values(cfg.examPcs || {}).concat(cfg.examRoom ? [cfg.examRoom] : []).forEach(r => { names[roomKey(r)] = r; });
+        return Object.keys(rt).sort().map(rk => ({ room: names[rk] || rt[rk][0].name || rk, key: rk, labRoom: !!names[rk],
+            extra: +((cfg.examExtend || {})[`${today}|${rk}`] || 0),
+            windows: examWindowsOf(cfg, today, rt, names[rk] || rk).map(w => ({ start: w.s, end: w.e, sections: w.sections })) }));
     }
 
     async function post(idToken, body) {
@@ -335,7 +453,7 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         if (!acc) return fail("You have no IT Security access for this branch.", 403);
 
         if (action === "load") {
-            const out = { config: publicCfg(cfg, acc), rights: acc.rights, isAdmin: acc.admin, state: liveState(cfg, now()), serverTime: now() };
+            const out = { config: publicCfg(cfg, acc), rights: acc.rights, isAdmin: acc.admin, state: liveState(cfg, now()), serverTime: now(), examToday: await examToday(branch, cfg) };
             if (acc.rights.password) { const s = await secRef(branch).get(); out.quitPassword = s.exists ? (s.data().quitPassword || "") : ""; out.adminPassword = s.exists ? (s.data().adminPassword || "") : ""; }
             return ok(out);
         }
@@ -353,6 +471,19 @@ function createItSecurity({ admin, now = () => Date.now() }) {
                 if (want("skip")) { upd.skip = cleanSkip(body.skip); notes.push("no-lock dates"); }
                 // "lock now" / "unlock now" are gone: the PCs follow only the timings; an old one is cleared
                 if (want("manual")) upd.manual = admin.firestore.FieldValue.delete();
+            }
+            if (["examEnabled", "examRoom", "examPcs", "examLead"].some(want)) {
+                if (!acc.rights.schedule) return fail("You may not change the exam mode.", 403);
+                if (want("examEnabled")) { upd.examEnabled = body.examEnabled === true; notes.push(upd.examEnabled ? "exam mode ON" : "exam mode OFF"); }
+                if (want("examRoom")) upd.examRoom = clean(body.examRoom, 60);
+                if (want("examPcs")) upd.examPcs = cleanPcs(body.examPcs);
+                if (want("examLead")) { const n = Math.round(+body.examLead); upd.examLead = Number.isFinite(n) ? Math.min(60, Math.max(0, n)) : 10; }
+                if (want("examRoom") || want("examPcs") || want("examLead")) notes.push("exam rooms / timing");
+            }
+            if (want("examSites")) {
+                if (!acc.rights.sites) return fail("You may not change the websites.", 403);
+                upd.examSites = [...new Set((Array.isArray(body.examSites) ? body.examSites : []).map(cleanHost).filter(Boolean))].slice(0, 50);
+                upd.examVersion = (cfg.examVersion || 0) + 1; notes.push("exam websites");
             }
             if (["sites", "includePortal", "startUrl", "baseSeb"].some(want)) {
                 if (!acc.rights.sites) return fail("You may not change the websites.", 403);
@@ -396,6 +527,21 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             await cfgRef(branch).set(upd, { merge: true });
             const fresh = (await cfgRef(branch).get()).data() || {};
             return ok({ config: publicCfg(fresh, acc), state: liveState(fresh, now()) });
+        }
+
+        if (action === "extend") {
+            // extra minutes for one room's exam today (a late start): the lab PCs stay in exam mode longer
+            if (!acc.rights.schedule) return fail("You may not change the exam timings.", 403);
+            const rk = roomKey(body.room), today = istDate(now());
+            if (!rk) return fail("Choose a room.");
+            const mins = Math.min(180, Math.max(0, Math.round(+body.minutes || 0)));
+            const ext = {};
+            Object.keys(cfg.examExtend || {}).forEach(k => { if (k.slice(0, 10) >= today) ext[k] = cfg.examExtend[k]; });   // old dates dropped
+            if (mins) ext[`${today}|${rk}`] = mins; else delete ext[`${today}|${rk}`];
+            await cfgRef(branch).update({ examExtend: ext, log: [...(cfg.log || []), logLine(me, `exam ${rk}: ${mins ? "+" + mins + " min" : "extra time removed"}`)].slice(-60) });
+            const fresh = (await cfgRef(branch).get()).data() || {};
+            delete roomCache[branch];
+            return ok({ config: publicCfg(fresh, acc), examToday: await examToday(branch, fresh) });
         }
 
         if (action === "delegate") {
@@ -456,13 +602,21 @@ function createItSecurity({ admin, now = () => Date.now() }) {
             const pc = clean(q.pc, 40).replace(/[^A-Za-z0-9_-]/g, "_") || "PC";
             try { await cfgRef(branch).set({ alerts: { [pc]: { pc, problem: "Safe Exam Browser missing", at: now() } } }, { merge: true }); } catch (e) { }
         }
+        const t0 = now(), today = istDate(t0), pc = pcName(q.pc);
         if (q.seb) {
             const s = await secRef(branch).get();
             const pw = s.exists ? s.data().quitPassword : "";
             if (!pw) return { status: 409, json: { ok: false, message: "Set the quit password first." } };
+            if (q.exam) {
+                if (!pc) return { status: 400, json: { ok: false, message: "PC name missing." } };
+                const start = `https://minervaacademy.web.app/student-login.html?exam=1&b=${encodeURIComponent(branch)}&lab=${encodeURIComponent(labToken(cfg, branch, pc, today))}`;
+                return { status: 200, seb: buildExamSeb(cfg, pw, s.data().adminPassword || "", start), version: (cfg.version || 0) * 1000 + (cfg.examVersion || 0) };
+            }
             return { status: 200, seb: buildSeb(cfg, pw, s.data().adminPassword || ""), version: cfg.version || 0 };
         }
         const st = liveState(cfg, now());
+        const ex = cfg.examEnabled === true && pc ? examStateOf(cfg, t0, today, await roomTimingsOf(branch, today), pc) : { active: false, until: 0, next: 0, room: "" };
+        const examEndToday = ex.active ? ex.until : 0;
         const sec = await secRef(branch).get();
         const pw = sec.exists ? sec.data().quitPassword : "";
         return {
@@ -470,7 +624,10 @@ function createItSecurity({ admin, now = () => Date.now() }) {
                 ok: true, branch, enabled: cfg.enabled === true, active: st.active, until: st.until, next: st.next, manual: st.manual,
                 version: cfg.version || 0, serverTime: now(),
                 // switch the PC off after the day's last study hours (the PC agent decides; only PCs that were on before then)
-                shutdown: cfg.enabled === true && cfg.shutdownAfter === true, dayEnd: dayEndOf(cfg, now()),
+                // never during an exam; the day's end is after the exam on this PC
+                shutdown: cfg.enabled === true && cfg.shutdownAfter === true && !ex.active, dayEnd: Math.max(dayEndOf(cfg, now()), examEndToday),
+                // exam mode for this PC's room (online exam in the lab): the exam browser instead of the study browser
+                exam: { active: ex.active, until: ex.until, next: ex.next, room: ex.room, version: (cfg.version || 0) * 1000 + (cfg.examVersion || 0) },
                 // the PC's red screen checks the quit password against this (the .seb file carries the same hash)
                 quitHash: pw ? sha(pw) : "",
                 // for a PC that loses the internet: it keeps following the weekly timings it saw last
@@ -482,4 +639,5 @@ function createItSecurity({ admin, now = () => Date.now() }) {
     return { post, get };
 }
 
-module.exports = { createItSecurity, liveState, dayEndOf, buildSeb, cleanHost, cleanWindows, cleanExtra, periodsOn, PORTAL_HOSTS };
+module.exports = { createItSecurity, liveState, dayEndOf, buildSeb, buildExamSeb, cleanHost, cleanWindows, cleanExtra, periodsOn, PORTAL_HOSTS,
+    examWindowsOf, examStateOf, labToken, labSig, roomKey, pcName };
