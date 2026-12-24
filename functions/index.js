@@ -114,6 +114,34 @@ async function loadPdfBytes(pdfUrl) {
 //               check list shown before printing papers with names
 // opts.names (with 'copies'): every copy carries SEAT · ROLL, the student's NAME, CLASS · SEC · ROOM and the paper,
 //               always in seat order (whole room or one row at a time), so each copy is put on its own desk
+// RANDOM FIRST SERIES: from this exam date on, the first desk of a room does not always get Series A. Each room of each
+// date starts at a hidden series (A, B, C or D), so a student who sees the seating plan cannot work out who gets which
+// series. Worked out from a secret kept only on the server (it_security_secret/series_salt: no app or page can read it),
+// so every print and every recount gives the same answer. Dates before this keep the old start (A), so papers already
+// printed stay right.
+const SERIES_RANDOM_FROM = "2026-12-25";
+let seriesSaltP = null;
+function seriesSalt() {
+    if (!seriesSaltP) seriesSaltP = (async () => {
+        const ref = admin.firestore().collection("it_security_secret").doc("series_salt");
+        let d = await ref.get();
+        if (!d.exists) {
+            try { await ref.create({ salt: require("crypto").randomBytes(24).toString("hex"), createdAt: Date.now() }); } catch (e) { /* made by another run at the same moment */ }
+            d = await ref.get();
+        }
+        const s = d.exists ? String(d.data().salt || "") : "";
+        if (!s) throw new Error("no series salt");
+        return s;
+    })().catch(e => { seriesSaltP = null; throw e; });
+    return seriesSaltP;
+}
+// 0–3: how far the room's first series is moved on (0 = Series A first, as before)
+async function seriesStartShift(center, date, roomName) {
+    if (!(String(date) >= SERIES_RANDOM_FROM)) return 0;
+    const room = String(roomName || "").split(" [")[0].toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const h = require("crypto").createHash("sha256").update(`${await seriesSalt()}|${String(center).toUpperCase()}|${date}|${room}`).digest();
+    return h.readUInt32BE(0) % 12;      // 12: the same even spread for 2, 3 or 4 series
+}
 // how many series a date uses (1–4), from exam_settings/series_use; 4 when not set
 async function seriesUseOf(date) {
     try {
@@ -389,6 +417,10 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     let curSeat = null; const halfSeat = {};
     const bulkAdd = (k, stu) => { const b = bulkSplitCounts[k]; b.count++; if (curSeat) halfSeat[curSeat] = b.matchedSubKey; const sk = `${stu.className}|${stu.section}`; b.bySec = b.bySec || {}; b.bySec[sk] = (b.bySec[sk] || 0) + 1; };
     let subjectCounters = {};
+    // random first series of this room (from 2027): the same for every print of the room
+    let startShift = 0;
+    try { startShift = await seriesStartShift(center, date, roomName); }
+    catch (e) { console.error("[series] random start not read", e.message); throw new Error("Could not work out the series of this room. Try again in a minute."); }
     let missingOmrSections = new Set();
     // Series per seat (Dec 2026): never the same series as a student of the SAME paper (tk) sitting right in
     // front (row-1, same seat no.) or right on the left (same row, seat-1). Seats are walked row by row, so the
@@ -397,7 +429,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const seatSer = {};
     const posOf = (id) => { const m = /-R(\d+)-S(\d+)$/i.exec(id || ''); return m ? [+m[1], +m[2]] : null; };
     const pickSeries = (tk, list, seatId, fixed) => {
-        if (subjectCounters[tk] === undefined) subjectCounters[tk] = 0;
+        if (subjectCounters[tk] === undefined) subjectCounters[tk] = startShift;
         const n = list.length, pos = posOf(seatId);
         let ser;
         if (fixed && list.includes(fixed)) ser = fixed;
