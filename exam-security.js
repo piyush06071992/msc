@@ -12,32 +12,31 @@
     const unhex = (h) => new Uint8Array((String(h).match(/../g) || []).map(x => parseInt(x, 16)));
     const PIN_ITER = 150000;
 
-    // Online sections of the date. A paper group (HOD mapping) decides for its sections; a section with no paper
-    // group yet (just staged) uses its staging mode (Exam Manager → staging: Online / Offline).
+    // Online sections of the date. The exam staging (Exam Manager → staging: Online / Offline) decides; a paper group's
+    // own mode counts only for a section that is not staged (same rule as the seating plan and the room prints).
     // schedColl: the branch's exam_schedules collection (optional; without it only paper groups count).
     async function onlineSections(db, date, branch, schedColl) {
-        const out = {}, grouped = new Set();
+        const out = {}, staged = new Set();
         const [snap, sched] = await Promise.all([
             db.collection('admin_paper_groups').where('date', '==', date).get(),
             schedColl ? schedColl.where('date', '==', date).get().catch(() => null) : Promise.resolve(null)
         ]);
+        if (sched) sched.forEach(d => {
+            const x = d.data();
+            if (x.isLegacyImport) return;
+            const online = String(x.mode || '').trim().toUpperCase() === 'ONLINE';
+            const add = (c, s) => { const k = secKey(c, s); if (!N(c) || !N(s)) return; staged.add(k); if (online) out[k] = { className: String(c || '').trim(), section: String(s || '').trim() }; };
+            if (x.targets && x.targets.length) x.targets.forEach(t => (t.sections || []).forEach(sec => add(t.className, typeof sec === 'object' ? sec.section : sec)));
+            else add(x.className, x.section);
+        });
         snap.forEach(d => {
             const g = d.data();
-            if (g.superseded) return;
-            const online = String(g.mode || '').toUpperCase() === 'ONLINE';
+            if (g.superseded || String(g.mode || '').toUpperCase() !== 'ONLINE') return;
             (g.sectionKeys || []).forEach(k => {
                 const [b, c, s] = String(k).split('|');
                 if (branch && N(b) !== N(branch)) return;
-                grouped.add(secKey(c, s));
-                if (online) out[secKey(c, s)] = { className: String(c || '').trim(), section: String(s || '').trim() };
+                if (!staged.has(secKey(c, s))) out[secKey(c, s)] = { className: String(c || '').trim(), section: String(s || '').trim() };
             });
-        });
-        if (sched) sched.forEach(d => {
-            const x = d.data();
-            if (String(x.mode || '').toUpperCase() !== 'ONLINE') return;
-            const add = (c, s) => { const k = secKey(c, s); if (!grouped.has(k) && N(c) && N(s)) out[k] = { className: String(c || '').trim(), section: String(s || '').trim() }; };
-            if (x.targets && x.targets.length) x.targets.forEach(t => (t.sections || []).forEach(sec => add(t.className, typeof sec === 'object' ? sec.section : sec)));
-            else add(x.className, x.section);
         });
         return out;
     }
