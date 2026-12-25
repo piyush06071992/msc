@@ -64,6 +64,11 @@ function buildStudentSeb(startUrl, quitPassword) {
     xml = setKey(xml, "allowWlan", "<true/>");                                     // pick / reconnect Wi-Fi without quitting
     xml = setKey(xml, "allowedDisplaysMaxNumber", "<integer>1</integer>");
     xml = setKey(xml, "allowedDisplaysIgnoreFailure", "<true/>");
+    // iPad / iPhone: Apple's exam mode (single app: no app switching, notifications, Siri or dictation)
+    xml = setKey(xml, "mobileEnableASAM", "<true/>");
+    xml = setKey(xml, "mobileEnableModernAAC", "<true/>");
+    xml = setKey(xml, "allowSiri", "<false/>");
+    xml = setKey(xml, "allowDictation", "<false/>");
     // remote-control tools must be closed (SEB asks, and does not start while one runs); the rest SEB closes by itself
     xml = setKey(xml, "prohibitedProcesses", "<array>\n" + SEB_REMOTE_TOOLS.map(e => procXml(e, true).replace("<key>strongKill</key>\n            <true/>", "<key>strongKill</key>\n            <false/>")).join("") +
         SEB_CLOSE_APPS.filter(e => !/ResetUtility/i.test(e)).map(e => procXml(e, true)).join("") + "    </array>");
