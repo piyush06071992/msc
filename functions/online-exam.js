@@ -161,6 +161,8 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const key = await paperKey(c);
         const b = await bundleOf(c, key);
         const att = (await c.attRef.get()).data() || null;
+        // the admin's attempts screen shows who has the paper on their device (once per student)
+        if (!att) await c.attRef.set({ date: c.date, sid: c.sid, pg: c.pg.id, rollNo: c.roll, name: c.stu.name || "", className: c.stu.className || "", section: c.stu.section || "", preparedAt: c.t }, { merge: true });
         return { status: 200, json: { ok: true, pg: c.pg.id, title: c.meta.title || c.pg.g.combinedCode || "", sub: c.meta.sub || "", instructions: c.meta.instructions || "",
             name: c.stu.name || "", rollNo: c.roll, className: c.stu.className || "", section: c.stu.section || "",
             startMs: c.startMs, lastStartMs: c.lastStartMs, durationMin: Math.round(c.durMs / 60000),
@@ -211,8 +213,9 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
                 // when the students see the result: the end of the exam for everyone in the section
                 resultAt: Math.max(c.closeMs, c.endMs) } };
     }
-    // a sheet saved by OMR checking or typed by a teacher is never replaced by the online one
-    const sheetFree = (snap) => !snap.exists || snap.data().source === "online";
+    // a sheet saved by OMR checking or typed by a teacher, or answers an admin recovered from the device, are never
+    // replaced by a later submit
+    const sheetFree = (snap) => !snap.exists || (snap.data().source === "online" && !(snap.data().online || {}).recovered);
 
     async function save(idToken, body) {
         const c = await context(idToken, body); if (c.err) return c.err;
