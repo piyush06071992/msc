@@ -162,7 +162,9 @@
     const API = window.ONLINE_EXAM_URL || 'https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/onlineExam';
     const Q = new URLSearchParams(location.search);
     const PREVIEW = String(Q.get('preview') || '').replace(/[^A-Za-z0-9_]/g, '');
-    const DATE = /^\d{4}-\d{2}-\d{2}$/.test(Q.get('date') || '') ? Q.get('date') : '';
+    // 🧪 a test run (admin-exam → Exam security → Test run): ?test=<id>; the result is shown right after submit
+    const TEST = String(Q.get('test') || '').replace(/[^A-Za-z0-9_-]/g, '');
+    const DATE = TEST ? 'test-' + TEST : (/^\d{4}-\d{2}-\d{2}$/.test(Q.get('date') || '') ? Q.get('date') : '');
     const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const $ = (id) => document.getElementById(id);
     const TNAME = { SINGLE: 'Single correct', MULTI: 'One or more correct', INTEGER: 'Integer', DECIMAL: 'Decimal', MATRIX: 'Matrix match' };
@@ -511,6 +513,7 @@
         $('main').innerHTML = `<div id="full"><div class="card">
             <h2>${meta.timeUp ? '⏰ Time is over: your exam is submitted' : '✅ Exam submitted'}</h2>
             <div id="fin-st" class="${st.ok ? 'st-ok' : 'st-wait'}">${st.html}</div>
+            ${TEST ? '<div id="fin-res"></div>' : ''}
             <div class="row" style="margin-top:10px">Roll ${esc(meta.roll || '')}${meta.name ? ' · ' + esc(meta.name) : ''} · ${esc(S.paper.title || '')} · ${esc(meta.date || '')}</div>
             <div class="row">Answered ${answered} of ${S.order.length} · Submitted on this device at ${hms(meta.deviceAt || Date.now())}</div>
             <div class="row">Check code: <b style="font-size:18px;letter-spacing:.06em">${code}</b> <span class="note">(the server makes the same code from the answers it received)</span></div>
@@ -520,6 +523,7 @@
             <div class="acts" style="justify-content:center">${meta.preview ? '<button style="background:#4338ca;color:#fff" id="fin-again">Preview again</button>' : ''}<button style="background:#0f172a;color:#fff" id="fin-dl">📥 Download answer sheet</button>${st.ok ? '' : '<button style="background:#ea580c;color:#fff" id="fin-retry">🔄 Send again</button>'}</div>
         </div></div>`;
         $('fin-dl').onclick = () => downloadSheet(meta, code, qr);
+        if (TEST) drawResult();
         if ($('fin-again')) $('fin-again').onclick = () => location.reload();
         if ($('fin-retry')) $('fin-retry').onclick = () => meta.retry && meta.retry();
         $('timer').textContent = 'Submitted'; $('timer').classList.remove('low');
@@ -604,7 +608,7 @@
     function saveLocal() {
         const L = { ver: S.ver, ack: S.ack, qver: S.qver, ans: S.ans, mark: S.mark, time: S.time, seen: S.seen, i: S.i,
             submitted: ST.local && ST.local.submitted, deviceAt: ST.local && ST.local.deviceAt, timeUp: ST.local && ST.local.timeUp,
-            serverAt: ST.local && ST.local.serverAt, serverCode: ST.local && ST.local.serverCode };
+            serverAt: ST.local && ST.local.serverAt, serverCode: ST.local && ST.local.serverCode, result: ST.local && ST.local.result };
         ST.local = L;
         try { localStorage.setItem(LKEY(), JSON.stringify(L)); } catch (e) { }
     }
@@ -615,7 +619,7 @@
         let tok;
         try { tok = await u.getIdToken(); } catch (e) { const er = new Error('No internet connection.'); er.net = true; throw er; }
         let r;
-        try { r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok }, body: JSON.stringify({ action, date: DATE, ...(extra || {}) }) }); }
+        try { r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok }, body: JSON.stringify({ action, date: DATE, ...(TEST ? { test: TEST } : {}), ...(extra || {}) }) }); }
         catch (e) { const er = new Error('No internet connection.'); er.net = true; throw er; }
         const j = await r.json().catch(() => ({}));
         if (j && j.now) { S.offset = j.now - Date.now(); if (ST.rec) ST.rec.offset = S.offset; }
@@ -625,6 +629,7 @@
 
     async function student() {
         if (!DATE) return full('Open the exam from your student portal (Exams → Start exam).');
+        if (TEST) { $('roll').textContent = '🧪 Test run'; }
         const u = await authUser();
         if (!u) return full('Please log in from the student portal first.<br><br><a href="student-login.html?exam=1">Student login</a>');
         ST.user = u; ST.id = u.uid + ':' + DATE;
@@ -691,6 +696,7 @@
             Object.keys(sv.ans || {}).forEach(n => { ST.local.seen[n] = 1; });
         } else ST.local = { ...L, ack: Math.max(L.ack || 0, sv.ver || 0) };
         if (sv.submittedAt) Object.assign(ST.local, { submitted: true, serverAt: sv.submittedAt, serverCode: sv.code, deviceAt: ST.local.deviceAt || sv.submittedAt });
+        if (sv.result) ST.local.result = sv.result;
         try { localStorage.setItem(LKEY(), JSON.stringify(ST.local)); } catch (e) { }
     }
     async function refreshStart() {   // after a reload: newer end time (invigilator's extra minutes), server copy
@@ -762,7 +768,25 @@
         const p = ST.rec.prep, L = ST.local || {};
         finalScreen({ timeUp: L.timeUp, date: DATE, pg: p.pg, roll: p.rollNo, name: p.name, deviceAt: L.deviceAt, status: finalStatus, retry: () => { ST.backoff = 3000; sync(); } });
     }
+    // test run: marks + question table (with the key) as soon as the server has the submit
+    const mmss = (sec) => { sec = Math.round(+sec || 0); return sec >= 60 ? Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's' : sec + 's'; };
+    function drawResult() {
+        const el = $('fin-res'); if (!el) return;
+        const r = ST.local && ST.local.result;
+        if (!r) { el.innerHTML = '<p class="note" style="margin-top:8px">🧪 Your marks appear here when the server has your submit.</p>'; return; }
+        if (r.noKey) { el.innerHTML = '<p class="st-wait" style="margin-top:8px">🧪 This paper has no answer key yet: no marks.</p>'; return; }
+        const SL = { right: ['✓', '#047857'], partial: ['◐', '#b45309'], wrong: ['✗', '#be123c'], blank: ['—', '#94a3b8'], bonus: ['★', '#b45309'], drop: ['dropped', '#94a3b8'], notcounted: ['not counted', '#94a3b8'], doubt: ['✗', '#be123c'], manual: ['✎', '#4338ca'] };
+        el.innerHTML = `<div style="margin-top:12px;padding:12px;border:2px solid #c7d2fe;border-radius:14px;background:#eef2ff">
+            <div style="font-size:13px;font-weight:900;color:#3730a3">🧪 TEST RUN RESULT</div>
+            <div style="font-size:30px;font-weight:900;color:#1e1b4b">${r.tot} <span style="font-size:16px;color:#64748b">/ ${r.max}</span></div>
+            <table style="width:100%;font-size:12px;border-collapse:collapse;margin-top:6px"><tr style="color:#64748b;font-size:10px;text-transform:uppercase"><th style="text-align:left">Subject</th><th>Marks</th><th>Attempted</th><th>Right</th><th>Wrong</th></tr>
+            ${Object.keys(r.subjects).map(k => { const x = r.subjects[k]; return `<tr style="text-align:center;font-weight:800"><td style="text-align:left">${esc(k)}</td><td>${x.obt} / ${x.max}</td><td>${x.a}</td><td style="color:#047857">${x.c}</td><td style="color:#be123c">${x.w}</td></tr>`; }).join('')}</table></div>
+            <details style="margin-top:8px"><summary style="font-weight:800;cursor:pointer">Question by question (answer key, my time)</summary>
+            <div style="max-height:50vh;overflow:auto;margin-top:6px"><table style="width:100%;font-size:12px;border-collapse:collapse;white-space:nowrap"><tr style="color:#64748b;font-size:10px;text-transform:uppercase;position:sticky;top:0;background:#fff"><th>Q</th><th style="text-align:left">Subject</th><th>Mine</th><th>Key</th><th>Result</th><th>Marks</th><th>Time</th></tr>
+            ${r.rows.map(x => { const L = SL[x.st] || ['', '#64748b']; return `<tr style="text-align:center;border-top:1px solid #f1f5f9"><td><b>${x.q}</b></td><td style="text-align:left">${esc(x.s)}</td><td style="font-family:monospace;font-weight:800">${esc(x.r || '—')}</td><td style="font-family:monospace">${esc(x.k)}</td><td style="color:${L[1]};font-weight:800">${L[0]}</td><td>${x.m}</td><td>${x.t ? mmss(x.t) : '—'}</td></tr>`; }).join('')}</table></div></details>`;
+    }
     function updateFinal() {
+        if (TEST) drawResult();
         const el = $('fin-st'); if (!el) return;
         const st = finalStatus(); el.className = st.ok ? 'st-ok' : 'st-wait'; el.innerHTML = st.html;
         if (st.ok && $('fin-retry')) $('fin-retry').remove();
@@ -782,6 +806,7 @@
             if (j.ver >= ver) S.ack = Math.max(S.ack, ver); else if (j.ver > S.ack) S.ack = j.ver;
             if (j.endMs && !S.over) { S.endAt = j.endMs; ST.rec.start.endMs = j.endMs; }
             if (j.submittedAt) { ST.local.serverAt = j.submittedAt; ST.local.serverCode = j.code; }
+            if (j.result) ST.local.result = j.result;
             saveLocal();
             if (S.ack < S.ver || (ST.local.submitted && !ST.local.serverAt)) ST.again = true;
         } catch (e) {
