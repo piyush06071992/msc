@@ -1702,6 +1702,7 @@
                         <div class="col-span-2 md:col-span-1 flex flex-wrap gap-1.5 justify-end" onclick="event.stopPropagation()">
                             <button onclick="axOpenDate('${r.dateStr}')" class="ax-btn bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-500">↗ Open</button>
                             <button onclick="rescheduleExamDate('${r.dateStr}')" class="ax-btn bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100" title="Move this date">📅 <span class="hidden lg:inline">Reschedule</span></button>
+                            ${axIsTestDate(r) && window.examAccessLevel !== 'view' ? `<button onclick="axRerunOpen('${r.dateStr}')" class="ax-btn bg-violet-600 text-white border-violet-600 hover:bg-violet-500" title="Test section: clear answers, crop again, move to another date">🔁 <span class="hidden lg:inline">Re-run test</span></button>` : ''}
                             <button onclick="shareViaWhatsApp('${r.dateStr}')" class="ax-btn bg-green-50 text-green-700 border-green-200 hover:bg-green-100" title="Share on WhatsApp">💬 <span class="hidden lg:inline">Share</span></button>
                         </div>
                     </div>
@@ -3894,6 +3895,165 @@ async function rescheduleExamDate(oldDate) {
                 console.error("Reschedule failed:", e);
                 alert("Error: " + e.message);
             }
+        }
+
+
+        // ── TEST SECTIONS: re-run an exam again and again ────────────────────────────────
+        // Manage Sections → "🧪 Test section" (made-up students). A date whose every section is a test section gets
+        // "🔁 Re-run test": clear the students' answers, crop the paper again, move the test to another date.
+        // Staging, HOD codes and the teachers' PDFs stay. Real sections are never touched.
+        const axU = (x) => String(x || '').toUpperCase().trim();
+        function axTestSecs() { return new Set((structureData || []).filter(x => x.isTest === true).map(x => axU(x.className) + '|' + axU(x.sectionName))); }
+        function axIsTestDate(r) {
+            const T = axTestSecs();
+            return T.size > 0 && r && r.agg && r.agg.length > 0 && r.agg.every(x => T.has(axU(x.className) + '|' + axU(x.section)));
+        }
+        // this branch's paper groups of the date whose every section is a test section
+        async function axTestGroups(date, T) {
+            const snap = await db.collection('admin_paper_groups').where('date', '==', date).get();
+            return snap.docs.map(d => ({ id: d.id, data: d.data() || {} })).filter(g => {
+                const ks = (g.data.sectionKeys || []).map(k => String(k).split('|'));
+                return ks.length > 0 && ks.every(p => p.length >= 3 && axU(p[0]) === axU(activeCenter) && T.has(axU(p[1]) + '|' + axU(p[2])));
+            });
+        }
+        async function axRerunOpen(date) {
+            const r = (window._axDates || {})[date];
+            if (!axIsTestDate(r)) return alert('Only for dates whose every section is a 🧪 test section (Manage Sections).');
+            const T = axTestSecs();
+            let groups = [], att = 0, crops = 0;
+            try {
+                groups = await axTestGroups(date, T);
+                const a = await getCollection('online_attempts').where('date', '==', date).get();
+                att = a.docs.filter(d => T.has(axU(d.data().className) + '|' + axU(d.data().section))).length;
+                for (const g of groups) { const op = await db.collection('online_papers').doc(g.id).get().catch(() => null); if (op && op.exists && Object.keys(op.data().questions || {}).length) crops++; }
+            } catch (e) { return alert('Could not read the test: ' + e.message); }
+            let m = document.getElementById('ax-rerun');
+            if (!m) { m = document.createElement('div'); m.id = 'ax-rerun'; m.className = 'fixed inset-0 bg-slate-900/70 z-[400] flex items-center justify-center p-4'; document.body.appendChild(m); }
+            const secs = [...new Set(r.agg.map(x => x.className + ' ' + x.section))].join(', ');
+            m.innerHTML = `<div class="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl">
+                <h3 class="font-black text-violet-900 text-lg uppercase tracking-tight">🔁 Re-run test</h3>
+                <p class="text-xs font-bold text-slate-500 mb-4">${ExamIndex.pretty(date)} · 🧪 ${mdEsc(secs)} · ${groups.length} paper${groups.length === 1 ? '' : 's'}. Staging, HOD codes and the teachers' PDFs stay.</p>
+                <label class="flex gap-3 items-start p-3 rounded-xl border border-slate-200 mb-2"><input type="checkbox" id="rr-ans" class="w-5 h-5 mt-0.5 accent-violet-600" checked>
+                    <span class="text-sm font-bold text-slate-700">Clear students' answers <span class="text-slate-400">(${att} attempt${att === 1 ? '' : 's'})</span><br><span class="text-[11px] text-slate-500">They can start and write again. Live screen and online answer sheets are cleared too.</span></span></label>
+                <label class="flex gap-3 items-start p-3 rounded-xl border border-slate-200 mb-2"><input type="checkbox" id="rr-crop" class="w-5 h-5 mt-0.5 accent-violet-600">
+                    <span class="text-sm font-bold text-slate-700">Crop the paper again <span class="text-slate-400">(${crops} cropped)</span><br><span class="text-[11px] text-slate-500">Removes the cropped questions; crop from question 1.</span></span></label>
+                <label class="flex gap-3 items-start p-3 rounded-xl border border-slate-200 mb-1"><input type="checkbox" id="rr-move" class="w-5 h-5 mt-0.5 accent-violet-600" onchange="document.getElementById('rr-date').disabled=!this.checked">
+                    <span class="text-sm font-bold text-slate-700">Move the test to <input type="date" id="rr-date" disabled value="${axTodayISO()}" class="ml-1 p-1 border rounded-lg text-xs font-bold"><br><span class="text-[11px] text-slate-500">Moves only this test (papers, teachers' parts, HOD codes, seating, exam security). Answers and crop are cleared (the paper is rebuilt for the new date).</span></span></label>
+                <p class="text-[11px] font-bold text-amber-700 mt-2">After this: Exam security → set a fresh start time and Save.</p>
+                <p id="rr-msg" class="text-xs font-bold text-slate-600 mt-2"></p>
+                <div class="grid grid-cols-2 gap-2 mt-4">
+                    <button onclick="document.getElementById('ax-rerun').remove()" class="py-3 bg-slate-100 text-slate-700 rounded-xl font-black uppercase tracking-widest text-xs">Close</button>
+                    <button id="rr-go" onclick="axRerunRun('${date}')" class="py-3 bg-violet-600 text-white rounded-xl font-black uppercase tracking-widest text-xs">🔁 Run</button>
+                </div></div>`;
+        }
+        async function axRerunRun(date) {
+            const move = document.getElementById('rr-move').checked, newDate = document.getElementById('rr-date').value;
+            const clearAns = move || document.getElementById('rr-ans').checked, clearCrop = move || document.getElementById('rr-crop').checked;
+            const msg = (t) => { document.getElementById('rr-msg').textContent = t; };
+            if (!clearAns && !clearCrop) return msg('Tick something first.');
+            if (move && (!/^\d{4}-\d{2}-\d{2}$/.test(newDate) || newDate === date)) return msg('Choose another date.');
+            const r = (window._axDates || {})[date];
+            if (!axIsTestDate(r)) return msg('This date is not only test sections any more.');
+            if (move && window._axDates[newDate] && !axIsTestDate(window._axDates[newDate])) return msg('That date has real exams. Pick a free date (or one with only test sections).');
+            const what = [clearAns && 'clear answers', clearCrop && 'crop again', move && 'move to ' + newDate].filter(Boolean).join(', ');
+            if (!confirm(`Test section only: ${what}?`)) return;
+            const go = document.getElementById('rr-go'); go.disabled = true;
+            const T = axTestSecs();
+            try {
+                const groups = await axTestGroups(date, T);
+                let out = [];
+                if (clearAns) { msg('Clearing answers…'); out.push(await axClearAnswers(date, T, groups) + ' attempt(s) cleared'); }
+                if (clearCrop) { msg('Clearing crop…'); for (const g of groups) await db.collection('online_papers').doc(g.id).delete().catch(() => { }); out.push('crop cleared'); }
+                if (move) { msg('Moving…'); out.push(await axMoveTest(date, newDate, T, groups) + ' record(s) moved to ' + newDate); }
+                msg('✅ ' + out.join(' · ') + '. Now set a fresh time in Exam security and Save.');
+                if (move) { ExamIndex.sync([date, newDate]); listenForExamsTabular(); }
+            } catch (e) { console.error('re-run test', e); msg('⚠️ ' + e.message); }
+            go.disabled = false;
+        }
+        // answers of the test students on a date: attempt, "still writing" record, live screen, online answer sheets
+        async function axClearAnswers(date, T, groups) {
+            const isT = (x) => T.has(axU(x.className) + '|' + axU(x.section));
+            const pfx = getCollection('online_attempts').id.replace(/online_attempts$/, '');
+            let n = 0;
+            const snap = await getCollection('online_attempts').where('date', '==', date).get();
+            for (const d of snap.docs) {
+                const a = d.data() || {};
+                if (!isT(a) || !a.sid) continue;
+                await d.ref.delete();
+                await db.collection('online_open').doc(`${pfx}${date}_${a.sid}`).delete().catch(() => { });
+                n++;
+            }
+            const pres = await getCollection('exam_presence').where('date', '==', date).get();
+            for (const d of pres.docs) {
+                const p = d.data() || {};
+                if (!isT(p)) continue;
+                await d.ref.delete();
+                if (p.sid) await getCollection('exam_presence').doc(`ho_${date}_${p.sid}`).delete().catch(() => { });
+            }
+            for (const g of groups) {
+                const sh = await db.collection('omr_submissions').where('groupId', '==', g.id).get();
+                for (const d of sh.docs) if ((d.data() || {}).source === 'online' && isT(d.data())) await d.ref.delete();
+            }
+            return n;
+        }
+        // move only the test: its paper groups + teachers' parts (rebuilt by the server for the new date), schedules,
+        // HOD codes, seating rooms, exam security sections, uploaded papers. The day's timetable stays (real classes).
+        async function axMoveTest(oldDate, newDate, T, groups) {
+            const isT = (c, sc) => T.has(axU(c) + '|' + axU(sc));
+            const batch = db.batch(); let count = 0;
+            const sched = await getCollection('exam_schedules').where('date', '==', oldDate).get();
+            sched.forEach(doc => {
+                const x = doc.data() || {};
+                const pairs = (x.targets && x.targets.length) ? x.targets.flatMap(t => (t.sections || []).map(sc => [t.className, typeof sc === 'object' ? sc.section : sc])) : [[x.className, x.section]];
+                if (!pairs.length || !pairs.every(([c, sc]) => isT(c, sc))) return;
+                batch.set(getCollection('exam_schedules').doc(), { ...x, date: newDate }); batch.delete(doc.ref); count++;
+            });
+            const gKeys = new Set();
+            groups.forEach(g => {
+                const id = ('pg_' + newDate + '_' + g.data.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
+                batch.set(db.collection('admin_paper_groups').doc(id), { ...g.data, date: newDate });
+                batch.delete(db.collection('admin_paper_groups').doc(g.id)); gKeys.add(g.data.groupKey); count++;
+            });
+            const parts = await db.collection('paper_parts').where('date', '==', oldDate).get();
+            parts.forEach(doc => {
+                const d = doc.data() || {};
+                if (!gKeys.has(d.groupKey)) return;
+                const id = ('pp_' + newDate + '_' + d.groupKey + '_' + d.subject).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140);
+                batch.set(db.collection('paper_parts').doc(id), { ...d, date: newDate, paperGroupId: ('pg_' + newDate + '_' + d.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80) });
+                batch.delete(doc.ref); count++;
+            });
+            const rooms = await db.collection('exam_seating_rooms').where('date', '==', oldDate).where('center', '==', activeCenter).get();
+            rooms.forEach(doc => {
+                const d = doc.data() || {}, seats = Object.values(d.allocations || {});
+                if (!seats.length || !seats.every(x => isT(x.className, x.section))) return;
+                batch.set(db.collection('exam_seating_rooms').doc(`${activeCenter}_${newDate}_${(d.roomName || '').replace(/[^a-zA-Z0-9]/g, '_')}`), { ...d, date: newDate });
+                batch.delete(doc.ref); count++;
+            });
+            const maps = await getCollection('exam_mappings').where('date', '==', oldDate).get();
+            maps.forEach(doc => {
+                const d = doc.data() || {}, secs = d.sections || [];
+                if (!secs.length || !secs.every(x => isT(x.className, x.section))) return;
+                const o = oldDate.replace(/-/g, '_'), n = newDate.replace(/-/g, '_');
+                const ref = doc.id.startsWith(o) ? getCollection('exam_mappings').doc(n + doc.id.slice(o.length)) : getCollection('exam_mappings').doc();
+                batch.set(ref, { ...d, date: newDate }); batch.delete(doc.ref); count++;
+            });
+            const qp = await getCollection('question_papers').where('date', '==', oldDate).get();
+            qp.forEach(doc => { const d = doc.data() || {}; if (d.source !== 'parts' && isT(d.className, d.section)) { batch.update(doc.ref, { date: newDate }); count++; } });
+            // exam security: the test sections' timing, PIN and quit password go to the new date (set a fresh time there)
+            const secOld = await getCollection('exam_security').doc(oldDate).get();
+            if (secOld.exists) {
+                const d = secOld.data() || {}, sec = d.sections || {}, moved = {}, kept = {};
+                Object.keys(sec).forEach(k => { const [c, sc] = k.split('|'); (isT(c, sc) ? moved : kept)[k] = sec[k]; });
+                const secNew = await getCollection('exam_security').doc(newDate).get();
+                if (Object.keys(moved).length) {
+                    if (secNew.exists) batch.set(getCollection('exam_security').doc(newDate), { sections: moved }, { merge: true });
+                    else batch.set(getCollection('exam_security').doc(newDate), { ...d, sections: moved });
+                    if (Object.keys(kept).length) batch.update(secOld.ref, { sections: kept }); else batch.delete(secOld.ref);
+                    count++;
+                }
+            }
+            await batch.commit();
+            return count;
         }
 
         // ── MASTER PDF UPLOAD ENGINE ───────────────────────────────────────
