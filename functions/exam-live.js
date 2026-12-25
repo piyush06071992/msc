@@ -255,8 +255,13 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         if (!dev || dev.keyHash !== sha(key)) return { status: 403, json: { ok: false, code: "replaced" } };
         // submitted stays submitted: the server marks it on the submit (online-exam.js), and a device that does not
         // know yet (Android app, SEB) keeps sending "writing" / "left" until the end time.
+        // After the submit the record stays "submitted" while the device only says it is still writing (it may not
+        // know yet). Leaving the app after the submit (until the end time) is still news: "left" + the alarm.
+        // App 2.10.0 sends "submitted" + the reason when it was left after the submit.
         const done = dev.state === "submitted" || !!d.submittedAt;
-        const state = done ? "submitted" : sent;
+        const leftNote = String(body.note || "");
+        const leftAfter = done && sent === "submitted" && !!leftNote && !OK_NOTES.includes(leftNote);
+        const state = leftAfter ? "left" : done && sent === "writing" ? "submitted" : sent;
         const t = now();
         const upd = { updatedAt: t, [`devices.${device}.lastAt`]: t };
         // Android app 2.10+: internet lock (VPN) on / off; only a change is written
