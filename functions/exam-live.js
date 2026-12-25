@@ -35,7 +35,39 @@ const istMs = (date, hhmm) => {
     return Date.parse(`${date}T${m[1].padStart(2, "0")}:${m[2]}:00+05:30`);
 };
 // a lab PC's token from its exam browser (it-security.js labToken): "PCNAME.DATE.SIG", checked with the branch's PC key
-const { labSig } = require("./it-security");
+const ITS = require("./it-security");
+const { labSig } = ITS;
+
+// ---- one login for the student's own laptop / iPad (Safe Exam Browser hand-off) ----
+// Chrome / Safari (signed in) -> "handoff": a one-time pass (3 minutes, used once) -> SEB opens our light exam file
+// (GET ?seb=1&c=PASS) which starts on the login page with the pass -> "redeem" signs the student in inside SEB.
+// The pass is kept as a hash in exam_presence/ho_<date>_<sid> (no "date" field, so the live screen never lists it).
+const SITE = "https://minervaacademy.web.app";
+const FN_HOST = "asia-south1-shop-portal-bbbbb.cloudfunctions.net";
+const HO_MS = 3 * 60000;
+const passUid = (coll, sid) => { const u = `stu_${coll}_${sid}`; return u.length > 120 ? "stu_" + sha(coll + "/" + sid) : u; };   // same as student-auth.js
+// the exam file for a student's own device: like the lab exam file (light), no lab-only settings (SEB service, desktop)
+function buildStudentSeb(startUrl, quitPassword) {
+    const { setKey, rulesXml, procXml, xmlEsc, TEMPLATE, PORTAL_HOSTS, SEB_REMOTE_TOOLS, SEB_CLOSE_APPS } = ITS;
+    let xml = TEMPLATE;
+    xml = setKey(xml, "startURL", `<string>${xmlEsc(startUrl)}</string>`);
+    xml = setKey(xml, "URLFilterEnable", "<true/>");
+    xml = setKey(xml, "URLFilterEnableContentFilter", "<false/>");
+    xml = setKey(xml, "URLFilterRules", rulesXml([...PORTAL_HOSTS, "mp.minerva.academy"]));   // + the old exam website (Exam security → other screen)
+    xml = setKey(xml, "browserWindowAllowAddressBar", "<false/>");
+    xml = setKey(xml, "newBrowserWindowAllowAddressBar", "<false/>");
+    xml = setKey(xml, "allowDownUploads", "<false/>");
+    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>0</integer>");      // links open in the same window
+    xml = setKey(xml, "allowQuit", "<true/>");
+    if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
+    xml = setKey(xml, "allowWlan", "<true/>");                                     // pick / reconnect Wi-Fi without quitting
+    xml = setKey(xml, "allowedDisplaysMaxNumber", "<integer>1</integer>");
+    xml = setKey(xml, "allowedDisplaysIgnoreFailure", "<true/>");
+    // remote-control tools must be closed (SEB asks, and does not start while one runs); the rest SEB closes by itself
+    xml = setKey(xml, "prohibitedProcesses", "<array>\n" + SEB_REMOTE_TOOLS.map(e => procXml(e, true).replace("<key>strongKill</key>\n            <true/>", "<key>strongKill</key>\n            <false/>")).join("") +
+        SEB_CLOSE_APPS.filter(e => !/ResetUtility/i.test(e)).map(e => procXml(e, true)).join("") + "    </array>");
+    return xml;
+}
 const endOf = (d) => (d.endMs ? d.endMs + Math.max(0, +d.extraMin || 0) * 60000 : 0);   // + the invigilator's extra minutes         // test roll: may check in on any date (same as the student portal)
 
 // notes that mean the lock was closed on purpose (invigilator PIN / Unlock / exam time over): no alarm
@@ -152,6 +184,63 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         return { status: 200, json: out };
     }
 
+    // Chrome / Safari, signed in: a one-time pass for opening the exam in Safe Exam Browser
+    async function handoff(idToken, body) {
+        let claims;
+        try { claims = await admin.auth().verifyIdToken(String(idToken || "")); }
+        catch (e) { return { status: 401, json: { ok: false, message: "Sign in again." } }; }
+        const coll = claims.coll, sid = claims.sid;
+        if (claims.student !== true || !validColl(coll) || !sid || !/^[A-Za-z0-9_-]{1,80}$/.test(sid)) return { status: 403, json: { ok: false, message: "Students only." } };
+        const date = String(body.date || ""), t = now();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { status: 400, json: { ok: false, message: "Bad request." } };
+        if (date !== todayIST(t)) return { status: 403, json: { ok: false, message: "This exam is not today." } };
+        const prefix = coll.slice(0, -"students".length);
+        const sec = (await db.collection(prefix + "exam_security").doc(date).get()).data();
+        if (!sec || !sec.quitPassword) return { status: 409, json: { ok: false, message: "The exam settings are not saved yet. Tell your invigilator." } };
+        const rand = crypto.randomBytes(24).toString("hex");
+        await db.collection(prefix + "exam_presence").doc(`ho_${date}_${sid}`).set({ h: sha(rand), exp: t + HO_MS, used: 0, coll, sid, d: date, at: t });
+        const code = `${prefix}.${date}_${sid}.${rand}`;
+        return { status: 200, json: { ok: true, code, sebUrl: `sebs://${FN_HOST}/examLive?seb=1&c=${encodeURIComponent(code)}`, exp: t + HO_MS } };
+    }
+    // the pass -> its record (not used, not expired); null when it is not valid
+    async function passRecord(code) {
+        const m = String(code || "").match(/^([a-z0-9_]{0,40})\.(\d{4}-\d{2}-\d{2})_([A-Za-z0-9_-]{1,80})\.([a-f0-9]{48})$/);
+        if (!m || !validPrefix(m[1])) return null;
+        const ref = db.collection(m[1] + "exam_presence").doc(`ho_${m[2]}_${m[3]}`);
+        const snap = await ref.get();
+        if (!snap.exists) return null;
+        const d = snap.data();
+        if (d.h !== sha(m[4]) || d.used || !(d.exp > now()) || d.sid !== m[3] || d.d !== m[2]) return null;
+        return { ref, d, prefix: m[1], date: m[2] };
+    }
+    // GET ?seb=1&c=PASS (Safe Exam Browser downloads its settings): the light exam file, starting on the login page with the pass
+    async function sebFile(q) {
+        const r = await passRecord(q.c);
+        if (!r) return { status: 403, text: "This link has expired. Go back to the student portal and press Start exam again." };
+        const sec = (await db.collection(r.prefix + "exam_security").doc(r.date).get()).data() || {};
+        const start = `${SITE}/student-login.html?exam=1&ho=${encodeURIComponent(String(q.c))}`;
+        return { status: 200, seb: buildStudentSeb(start, sec.quitPassword || "") };
+    }
+    // inside SEB: the pass -> a sign-in for that student (used once)
+    async function redeem(body) {
+        const r = await passRecord(body.code);
+        if (!r) return { status: 403, json: { ok: false, message: "This link has expired. Close Safe Exam Browser, go back to the student portal and press Start exam again." } };
+        const used = await db.runTransaction(async (tx) => {
+            const s = await tx.get(r.ref);
+            if (!s.exists || s.data().used) return true;
+            tx.update(r.ref, { used: now() });
+            return false;
+        });
+        if (used) return { status: 403, json: { ok: false, message: "This link was already used. Go back to the student portal and press Start exam again." } };
+        const { coll, sid } = r.d;
+        const stu = await db.collection(coll).doc(sid).get();
+        if (!stu.exists) return { status: 404, json: { ok: false, message: "Student record not found." } };
+        const s = stu.data();
+        if (s.isActive === false) return { status: 403, json: { ok: false, message: "Account disabled. Please contact the office." } };
+        const customToken = await admin.auth().createCustomToken(passUid(coll, sid), { student: true, coll, sid });
+        return { status: 200, json: { ok: true, customToken, coll, sid, branch: branchOfPrefix(r.prefix), student: { rollNo: String(s.rollNo || ""), name: String(s.name || "") } } };
+    }
+
     async function ping(body) {
         const prefix = String(body.prefix || ""), id = String(body.id || ""), key = String(body.key || "");
         const device = DEVICES.includes(body.device) ? body.device : "";
@@ -190,17 +279,21 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         return { status: 200, json: { ok: true, endMs: endOf(d), now: t, unlock } };
     }
 
-    return async function handle(idToken, body) {
+    async function handle(idToken, body) {
         body = body || {};
         try {
             if (body.action === "checkin") return await checkin(idToken, body);
             if (body.action === "ping") return await ping(body);
+            if (body.action === "handoff") return await handoff(idToken, body);
+            if (body.action === "redeem") return await redeem(body);
             return { status: 400, json: { ok: false, message: "Unknown action." } };
         } catch (e) {
             console.error("[exam-live]", e);
             return { status: 500, json: { ok: false, message: "Server error." } };
         }
     };
+    handle.sebFile = async (q) => { try { return await sebFile(q || {}); } catch (e) { console.error("[exam-live] seb", e); return { status: 500, text: "Server error." }; } };
+    return handle;
 }
 
-module.exports = { createExamLive, secKey, istMs };
+module.exports = { createExamLive, secKey, istMs, buildStudentSeb };
