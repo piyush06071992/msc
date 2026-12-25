@@ -267,7 +267,7 @@
 
     // ---------- reading the PDF text: lines, columns, "Q1." markers, headers / footers, section headings ----------
     const TEXT = new Map();                            // doc -> analysis
-    const HEAD_RX = /^\s*(SECTION|PART)\b|^\s*(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS|BIOLOGY|BOTANY|ZOOLOGY)\s*$/i;
+    const HEAD_RX = /^\s*(SECTION|PART)\b|^\s*(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS|BIOLOGY|BOTANY|ZOOLOGY)\s*:?\s*$|^\s*(ANSWER\s*KEY|ANSWERS?|ANSW|SOLUTIONS?|HINTS?)\b|^\s*Q\.?\s*No\b/i;   // these end a question
     async function analyse(doc) {
         if (TEXT.has(doc)) return TEXT.get(doc);
         const out = { pages: [], hasText: false };
@@ -286,7 +286,7 @@
         const twoDoc = allItems > 20 && allRight / allItems > 0.15;
         out.pages.forEach(P => {
             const { W, H, mid, items } = P;
-            const two = twoDoc ? P.right > 0 : (items.length > 10 && P.right / items.length > 0.2);
+            const two = twoDoc || (items.length > 10 && P.right / items.length > 0.2);   // a page with an empty right column is still a two-column page
             // lines per column (an item belongs to the column where it starts)
             const lines = [];
             items.forEach(t => { const col = two && t.x >= mid ? 1 : 0;
@@ -302,10 +302,21 @@
         const count = {};
         out.pages.forEach(p => new Set(p.lines.filter(l => l.y < p.H * 0.1 || l.y > p.H * 0.9).map(l => key(l.text))).forEach(k => count[k] = (count[k] || 0) + 1));
         out.pages.forEach(p => {
-            p.lines.forEach(l => { l.hf = (l.y < p.H * 0.1 || l.y > p.H * 0.9) && (out.pages.length > 1 ? count[key(l.text)] > 1 : /^\s*(page\s*)?\d+\s*(\/\s*\d+)?\s*$/i.test(l.text)); });
+            // a line with only numbers (a page number — or a fraction's denominator like "9") counts only when it is
+            // above / below ALL the worded lines of the page
+            const worded = p.lines.filter(l => /[A-Za-z]{2}/.test(l.text));
+            const wTop = worded.length ? Math.min(...worded.map(l => l.y)) : 0, wBot = worded.length ? Math.max(...worded.map(l => l.y)) : p.H;
+            p.lines.forEach(l => {
+                const band = l.y < p.H * 0.1 || l.y > p.H * 0.9, numOnly = !/[A-Za-z]{2}/.test(l.text);
+                const rep = out.pages.length > 1 ? count[key(l.text)] > 1 : /^\s*(page\s*)?\d+\s*(\/\s*\d+)?\s*$/i.test(l.text);
+                l.hf = band && rep && (!numOnly || (l.y < p.H * 0.5 ? l.y < wTop : l.y > wBot));
+            });
             const hd = p.lines.filter(l => l.hf && l.y < p.H * 0.5), ft = p.lines.filter(l => l.hf && l.y >= p.H * 0.5);
             p.top = hd.length ? Math.max(...hd.map(l => l.bot)) + 2 : p.H * 0.025;
             p.bottom = ft.length ? Math.min(...ft.map(l => l.top)) - 2 : p.H * 0.975;
+            // never cut through question text
+            const body = p.lines.filter(l => !l.hf);
+            if (body.length) { p.top = Math.min(p.top, Math.min(...body.map(l => l.top)) - 2); p.bottom = Math.max(p.bottom, Math.max(...body.map(l => l.bot)) + 2); }
             p.cols = p.two ? [{ x0: p.W * 0.02, x1: p.mid - p.W * 0.006 }, { x0: p.mid + p.W * 0.006, x1: p.W * 0.98 }] : [{ x0: p.W * 0.02, x1: p.W * 0.98 }];
         });
         // question number at the start of a line: "Q1." "Q.1" "Q 1)" "Question 1" — or plain "1." when the paper never uses Q
@@ -365,7 +376,7 @@
             const colTop = (c) => c.p.i === ms[0].page ? Math.max(c.p.top, bodyTop) : c.p.top;
             const headIn = (c, y0, y1) => c.p.lines.find(l => l.col === c.ci && !l.hf && l.top > y0 + 1 && l.top < y1 && HEAD_RX.test(l.text) && !A.markers.some(m => m.line === l));
             const regions = ms.map((m, k) => {
-                const nx = ms[k + 1], a = colIdx(m), b = nx ? colIdx(nx) : Math.min(cols.length - 1, a + 2);
+                const nx = ms[k + 1], a = colIdx(m), b = nx ? colIdx(nx) : a;   // the last question stays in its own column (after it often comes the answer key)
                 const pieces = [];
                 for (let ci = a; ci <= b; ci++) {
                     const c = cols[ci], p = c.p;
