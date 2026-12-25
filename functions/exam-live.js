@@ -255,6 +255,8 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         if (!dev || dev.keyHash !== sha(key)) return { status: 403, json: { ok: false, code: "replaced" } };
         const t = now();
         const upd = { updatedAt: t, [`devices.${device}.lastAt`]: t };
+        // Android app 2.9+: "kiosk" = full exam lock (device owner, set up by the institute), "pinned" = app pinning
+        if (device === "android" && (body.mode === "kiosk" || body.mode === "pinned")) upd[`devices.${device}.mode`] = body.mode;
         // a new note on the same state is news too: "left" (left the app) -> "left" + "pin" (closed with the PIN)
         const note = String(body.note || "").slice(0, 80);
         const lastEv = (d.events || []).filter(e => e.device === device).pop();

@@ -743,6 +743,7 @@ jobs:
                 // last report to the live screen: why the lock ended (end time / invigilator)
                 sendPing("left", why.contains("over") ? "end" : "unlock");
                 runOnUiThread(() -> {
+                    kioskRelease();
                     lockPrefs().edit().clear().commit();
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                     lockActive = false;
@@ -789,6 +790,7 @@ jobs:
                     o.put("id", p.getString("id", ""));
                     o.put("key", p.getString("key", ""));
                     o.put("device", "android");
+                    o.put("mode", isKioskOwner() ? "kiosk" : "pinned");
                     o.put("state", state);
                     if (forceNote != null) o.put("note", forceNote);
                     else if (isTerminated) o.put("note", p.getString("violation", ""));
@@ -857,10 +859,41 @@ jobs:
                 } catch (Exception e) { return ""; }
             }
 
+            // ---- Full kiosk (device owner, set once by USB: dpm set-device-owner .../.KioskAdmin) ----
+            // Android itself then blocks unpinning, the status bar, user switching and safe mode during the exam.
+            private android.app.admin.DevicePolicyManager dpm() { return (android.app.admin.DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE); }
+            private ComponentName kioskAdmin() { return new ComponentName(this, KioskAdmin.class); }
+            private boolean isKioskOwner() {
+                try { return dpm() != null && dpm().isDeviceOwnerApp(getPackageName()); } catch (Exception e) { return false; }
+            }
+            private void kioskPrepare() {
+                if (!isKioskOwner()) return;
+                try {
+                    android.app.admin.DevicePolicyManager d = dpm(); ComponentName a = kioskAdmin();
+                    d.setLockTaskPackages(a, new String[]{ getPackageName() });
+                    if (Build.VERSION.SDK_INT >= 28) d.setLockTaskFeatures(a, android.app.admin.DevicePolicyManager.LOCK_TASK_FEATURE_NONE);
+                    d.setStatusBarDisabled(a, true);
+                    d.addUserRestriction(a, android.os.UserManager.DISALLOW_SAFE_BOOT);
+                    d.addUserRestriction(a, android.os.UserManager.DISALLOW_ADD_USER);
+                    if (Build.VERSION.SDK_INT >= 28) d.addUserRestriction(a, android.os.UserManager.DISALLOW_USER_SWITCH);
+                } catch (Exception ignored) {}
+            }
+            private void kioskRelease() {
+                if (!isKioskOwner()) return;
+                try {
+                    android.app.admin.DevicePolicyManager d = dpm(); ComponentName a = kioskAdmin();
+                    d.setStatusBarDisabled(a, false);
+                    d.clearUserRestriction(a, android.os.UserManager.DISALLOW_SAFE_BOOT);
+                    d.clearUserRestriction(a, android.os.UserManager.DISALLOW_ADD_USER);
+                    if (Build.VERSION.SDK_INT >= 28) d.clearUserRestriction(a, android.os.UserManager.DISALLOW_USER_SWITCH);
+                } catch (Exception ignored) {}
+            }
+
             private void startLockNow() {
                 isExamActive = true;
                 isTerminated = false;
                 isArmed = false;
+                kioskPrepare();
                 applyKioskFlags();
                 if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
                 try { startLockTask(); } catch (Exception ignored) {}
@@ -906,6 +939,22 @@ jobs:
 
                 @JavascriptInterface
                 public boolean examLockOn() { return lockRunning(); }
+
+                // full kiosk (device owner) on this phone?
+                @JavascriptInterface
+                public boolean kioskOn() { return isKioskOwner(); }
+
+                // take the full kiosk off this phone (never during an exam); the phone is then a normal phone again
+                @JavascriptInterface
+                public boolean removeKiosk() {
+                    if (lockRunning() || !isKioskOwner()) return false;
+                    try {
+                        kioskRelease();
+                        dpm().setLockTaskPackages(kioskAdmin(), new String[0]);
+                        dpm().clearDeviceOwnerApp(getPackageName());
+                        return true;
+                    } catch (Exception e) { return false; }
+                }
 
                 @JavascriptInterface
                 public void enableKiosk() {
@@ -1126,6 +1175,35 @@ jobs:
             }
         }
         EOF
+
+    - name: Full kiosk (device owner receiver)
+      run: |
+        MAIN_ACTIVITY=$(find android/app/src/main/java -name "MainActivity.java")
+        DIR=$(dirname "$MAIN_ACTIVITY")
+        grep "^package " "$MAIN_ACTIVITY" > "$DIR/KioskAdmin.java"
+        cat >> "$DIR/KioskAdmin.java" <<'JAVA'
+
+        import android.app.admin.DeviceAdminReceiver;
+
+        // Device owner for the full exam kiosk. Set once per phone with a USB cable (no reset when all accounts are
+        // removed first): adb shell dpm set-device-owner com.minervastudycircle.academy/.KioskAdmin
+        // Removed from the app (Remove full exam lock) or by a factory reset.
+        public class KioskAdmin extends DeviceAdminReceiver { }
+        JAVA
+        mkdir -p android/app/src/main/res/xml
+        printf '<?xml version="1.0" encoding="utf-8"?>\n<device-admin xmlns:android="http://schemas.android.com/apk/res/android">\n    <uses-policies />\n</device-admin>\n' > android/app/src/main/res/xml/kiosk_admin.xml
+        python3 - <<'PY'
+        m = 'android/app/src/main/AndroidManifest.xml'
+        s = open(m).read()
+        if 'KioskAdmin' not in s:
+            s = s.replace('</application>', '''    <receiver android:name=".KioskAdmin" android:label="Minerva exam lock" android:exported="true"
+                android:permission="android.permission.BIND_DEVICE_ADMIN">
+                <meta-data android:name="android.app.device_admin" android:resource="@xml/kiosk_admin" />
+                <intent-filter><action android:name="android.app.action.DEVICE_ADMIN_ENABLED" /></intent-filter>
+            </receiver>
+        </application>''', 1)
+            open(m, 'w').write(s)
+        PY
 
     - name: Links, website relation and version
       run: |
