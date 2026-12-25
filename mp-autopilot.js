@@ -10,6 +10,11 @@
 // The app then catches the PDF / ZIP and takes the teacher back to the card (as before).
 // Anything not found: a bar on top tells the teacher to go on by hand (the download is still caught).
 // window.__mnPlan = { id, tail, subject, sets: ['A'..], start, style: 'A) B) C) D)', mustStyle (the exam's pattern set it: stop if it is not there), withKey }
+//
+// "questions" plan (online paper page, app 2.10.2+): { id, mode: 'questions', items: [{ subject, tail }] }
+//   For each subject: search its exam name in Exams (the page's own list answer gives the exam number), then ask
+//   mp for that exam's questions (/api/exam/<number>/questions), with the login the page itself uses (read from the
+//   page's own requests, never kept). All subjects go back to the app in one JSON file.
 // =====================================================================================================
 (function () {
     'use strict';
@@ -17,6 +22,32 @@
     if (!plan || window.__mnAuto === plan.id) return;
     try { if (sessionStorage.getItem('mnAutoDone') === String(plan.id)) return; } catch (e) { }
     window.__mnAuto = plan.id;
+    var Q = plan.mode === 'questions';
+    // questions plan: watch the page's own requests for its login header and its exam-list answers
+    if (Q && !window.__mnNet) {
+        window.__mnNet = { auth: '', lists: [] };
+        var keep = function (url, text) {
+            try { if (/\/api\/exam/i.test(url) && !/\/questions/i.test(url) && text && text.charAt(0) === '{') window.__mnNet.lists.push({ at: Date.now(), j: JSON.parse(text) }); } catch (e) { }
+            if (window.__mnNet.lists.length > 30) window.__mnNet.lists.shift();
+        };
+        var sh = XMLHttpRequest.prototype.setRequestHeader, op = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function (m, u) { this.__mnUrl = String(u || ''); return op.apply(this, arguments); };
+        XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+            if (/^authorization$/i.test(k) && v) window.__mnNet.auth = String(v);
+            if (!this.__mnWatch) { this.__mnWatch = 1; var x = this; x.addEventListener('load', function () { try { keep(x.__mnUrl, typeof x.response === 'string' ? x.response : JSON.stringify(x.response)); } catch (e) { } }); }
+            return sh.apply(this, arguments);
+        };
+        var f0 = window.fetch;
+        window.fetch = function (input, init) {
+            try {
+                var h = (init && init.headers) || (input && input.headers);
+                var a = h && (typeof h.get === 'function' ? h.get('Authorization') : (h.Authorization || h.authorization));
+                if (a) window.__mnNet.auth = String(a);
+            } catch (e) { }
+            var url = String((input && input.url) || input || '');
+            return f0.apply(this, arguments).then(function (r) { try { r.clone().text().then(function (t) { keep(url, t); }); } catch (e) { } return r; });
+        };
+    }
     var stopped = false;
     // one count per file the page makes for a download (a PDF / ZIP blob, or a link with "download")
     if (!window.__mnCount) {
@@ -79,7 +110,7 @@
     }
     // app 2.8: the app asks the teacher again (download the rest by hand, or go back with the papers caught)
     function tellApp() { try { if (window.AndroidKiosk && typeof window.AndroidKiosk.mpAutoStopped === 'function') window.AndroidKiosk.mpAutoStopped(); } catch (e) { } }
-    function fail(t) { stopped = true; tellApp(); say(t + ' Please do this step by hand: the app still catches the paper when you press Download.', true); }
+    function fail(t) { stopped = true; tellApp(); say(t + (Q ? ' Press the back button and try again, or crop the questions from the PDF.' : ' Please do this step by hand: the app still catches the paper when you press Download.'), true); }
 
     // ---------- the page parts ----------
     function searchBox() {
@@ -257,5 +288,68 @@
         stopBtn.style.display = 'none';
     }
 
-    (function start() { if (document.body) run().catch(function (e) { if (!stopped) fail('Something went wrong (' + (e && e.message) + ').'); }); else setTimeout(start, 300); })();
+    // ---------- questions plan ----------
+    function loginHeader() {
+        if (window.__mnNet && window.__mnNet.auth) return window.__mnNet.auth;
+        // not seen yet: the login the page keeps (a JWT in its own storage)
+        var jwt = /(eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})/, found = '';
+        [localStorage, sessionStorage].forEach(function (st) {
+            try { for (var i = 0; i < st.length && !found; i++) { var m = jwt.exec(String(st.getItem(st.key(i)) || '')); if (m) found = m[1]; } } catch (e) { }
+        });
+        return found;
+    }
+    // the exam number of the exam named <tail> in the list answers seen after <since>
+    function examIdOf(tail, since) {
+        var want = U(tail).replace(/\s+/g, ''), hits = {};
+        (window.__mnNet.lists || []).filter(function (l) { return l.at >= since; }).forEach(function (l) {
+            (function walk(o, d) {
+                if (!o || typeof o !== 'object' || d > 6) return;
+                if (Array.isArray(o)) { o.forEach(function (x) { walk(x, d + 1); }); return; }
+                var id = o.id != null ? o.id : o.examId;
+                if (id != null && /^\d+$/.test(String(id)) && Object.keys(o).some(function (k) { return typeof o[k] === 'string' && U(o[k]).replace(/\s+/g, '') === want; })) hits[String(id)] = 1;
+                Object.keys(o).forEach(function (k) { if (o[k] && typeof o[k] === 'object') walk(o[k], d + 1); });
+            })(l.j, 0);
+        });
+        return Object.keys(hits);
+    }
+    async function runQuestions() {
+        var out = { minervaMp: 1, at: Date.now(), subjects: [] };
+        say('Opening Exams… (log in first if mp.minerva.academy asks; it goes on by itself)');
+        await waitFor(function () { return searchBox() || examsLink(); }, 10 * 60 * 1000);
+        if (!searchBox()) press(examsLink());
+        var box = await waitFor(searchBox, 20000).catch(function () { return null; });
+        if (!box) return fail('Could not find "Search exams".');
+        for (var i = 0; i < plan.items.length; i++) {
+            if (stopped) return;
+            var it = plan.items[i], rec = { subject: it.subject, tail: it.tail };
+            out.subjects.push(rec);
+            if (!it.tail) { rec.error = 'no mp exam name saved for this subject'; continue; }
+            say('Questions ' + (i + 1) + ' of ' + plan.items.length + ': searching ' + it.tail + ' …');
+            var since = Date.now();
+            box = searchBox() || box;
+            type(box, ''); await sleep(400); type(box, it.tail);
+            var ids = await waitFor(function () { var x = examIdOf(it.tail, since); return x.length ? x : null; }, 15000).catch(function () { return []; });
+            if (ids.length !== 1) { rec.error = ids.length ? ids.length + ' exams on mp are named ' + it.tail : 'exam ' + it.tail + ' was not found on mp'; continue; }
+            rec.examId = ids[0];
+            var auth = loginHeader();
+            try {
+                var r = await fetch(location.origin + '/api/exam/' + encodeURIComponent(rec.examId) + '/questions?groupBy=subject-section&sortByQuestionNumber=true',
+                    { headers: auth ? { Accept: 'application/json, text/plain, */*', Authorization: auth } : { Accept: 'application/json, text/plain, */*' }, credentials: 'include' });
+                if (!r.ok) throw new Error('mp answered ' + r.status);
+                var j = await r.json();
+                if (!j || !j.data || typeof j.data !== 'object') throw new Error('no questions in the answer');
+                rec.data = j.data;
+            } catch (e) { rec.error = String((e && e.message) || e); }
+        }
+        var ok = out.subjects.filter(function (x) { return x.data; }).length;
+        if (!ok) return fail('No questions could be fetched (' + out.subjects.map(function (x) { return x.subject + ': ' + x.error; }).join('; ') + ').');
+        try { sessionStorage.setItem('mnAutoDone', String(plan.id)); } catch (e) { }
+        say('Questions of ' + ok + ' of ' + out.subjects.length + ' subjects fetched: taking you back…');
+        stopBtn.style.display = 'none';
+        var b64 = btoa(unescape(encodeURIComponent(JSON.stringify(out))));
+        try { window.AndroidKiosk.mpPaperData('data:application/json;base64,' + b64, 'mp-questions-' + plan.id + '.json'); }
+        catch (e) { fail('The app could not take the questions (' + (e && e.message) + '). Update the app.'); }
+    }
+
+    (function start() { if (document.body) (Q ? runQuestions() : run()).catch(function (e) { if (!stopped) fail('Something went wrong (' + (e && e.message) + ').'); }); else setTimeout(start, 300); })();
 })();
