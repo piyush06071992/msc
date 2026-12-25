@@ -1434,6 +1434,13 @@ exports.onlineExam = onRequest({
     const r = await onlineExamHandle(tok, body);
     res.status(r.status).send(r.json);
 });
+// online exam: attempts not submitted by their end time (+ extra minutes) are submitted by the server with the
+// answers it has, so their answer sheet and result appear like everyone else's
+exports.onlineExamFinish = onSchedule({ schedule: "every 5 minutes", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "512MiB", timeoutSeconds: 240 }, async () => {
+    if (!onlineExamHandle) onlineExamHandle = onlineExamSrv.createOnlineExam({ admin });
+    const done = await onlineExamHandle.finishOpen();
+    if (done.length) console.log("[online-exam] finished by the server:", done.length);
+});
 // IT Security: study-hours lock for the institute PCs (functions/it-security.js)
 //   POST + login: the admin page / delegated staff;  GET ?b=BRANCH&k=KEY[&seb=1]: the PCs
 const itSecuritySrv = require("./it-security");

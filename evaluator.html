@@ -23,7 +23,7 @@
     <script src="omr-sheet.js?v=22"></script>
     <script src="omr-reader.js?v=23"></script>
     <script src="exam-score.js?v=4"></script>
-    <script src="omr-qreport.js?v=6"></script>
+    <script src="omr-qreport.js?v=7"></script>
     <!-- Chart.js for Beautiful Analytics -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
@@ -5799,6 +5799,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                     percentage: percentage,
                         hasSubmission: Object.keys(submissionData).length > 0,
                         submissionId: submissionData.__id || null,
+                        online: submissionData.source === 'online' ? (submissionData.online || {}) : null,      // written on our own exam screen
                         marksOverride: submissionData.marksOverride || null,
                         editLog: submissionData.editLog || [],
                         updatedAt: submissionData.updatedAt || null,
@@ -5940,6 +5941,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                         <td class="p-3.5 text-center font-mono font-black">${stu.isCancelled ? '—' : (stu.hasSubmission ? `${stu.percentage}%` : '—')}</td>
                       <td class="p-3.5 text-center flex flex-col sm:flex-row gap-1 justify-center items-center">
                             <button onclick="openStudentAnalytics('${stu.rollNo}', '${stu.name.replace(/'/g, "\\'")}')" class="w-full bg-blue-600 hover:bg-blue-500 text-white px-2 py-1.5 rounded text-[9px] font-black uppercase tracking-wider shadow-sm transition-transform active:scale-95 text-center" title="View Performance Trend">📈 Trend</button>
+                            ${stu.online && !stu.isCancelled ? `<button onclick="evOnlineReport('${stu.rollNo}')" class="w-full bg-teal-600 hover:bg-teal-500 text-white px-2 py-1.5 rounded text-[9px] font-black uppercase tracking-wider shadow-sm">🕒 Time</button>` : ''}
                             ${stu.submissionId && (isAdmin || (activeStaff && document.getElementById('tab-btn-eval').style.display !== 'none')) ? `<button onclick="openEditResultModal('${stu.rollNo}')" class="w-full bg-purple-600 hover:bg-purple-500 text-white px-2 py-1.5 rounded text-[9px] font-black uppercase tracking-wider shadow-sm transition-transform active:scale-95 text-center" title="Correct this result (a note is required; who and when are recorded)">✏️ Correct</button>${isAdmin ? `<button onclick="evOpenStudentRc('${stu.rollNo}')" class="w-full mt-1 bg-fuchsia-50 hover:bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-200 px-2 py-1 rounded text-[9px] font-black uppercase tracking-wider text-center" title="Open this student's report card">🎓 Card</button>` : ''}${(stu.editLog || []).length ? `<div class="text-[8px] font-bold text-amber-600 mt-0.5 text-center" title="${evEsc(stu.editLog.map(l => (l.by || '') + ': ' + (l.reason || '')).join(' | '))}">✎ corrected ${stu.editLog.length}×</div>` : ''}` : ''}
                         </td>
                     </tr>
@@ -6266,6 +6268,41 @@ const promises = subSnap.docs.map(async (doc) => {
         let evEditTable = null;
         const evEsc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
         function evWho() { return (activeStaff && (activeStaff.name || activeStaff.email)) || 'Admin'; }
+
+        // the key of one student's result (series key over the paper's key), as the correction window uses it
+        function evKeyOf(stu) {
+            const sub = Object.values(evResCache).map(c => Object.values(c.submissionsMap).concat(Object.values(c.subsBC || {})).find(x => x.__id === stu.submissionId)).find(Boolean) || {};
+            const key0 = globalKeysCache[activeSelectedGroupId] || {};
+            const skc = (Object.values(evResCache).find(c => c.sk && ExamScore.keyFor(c.sk, sub.groupId, sub)) || {}).sk;
+            const sk = skc ? ExamScore.keyFor(skc, sub.groupId, sub) : null;
+            return sk ? { ...key0, answers: sk.answers || key0.answers, structure: (sk.structure && sk.structure.length) ? sk.structure : key0.structure, bonusConfig: sk.bonusConfig || key0.bonusConfig, choiceRules: sk.choiceRules || key0.choiceRules } : key0;
+        }
+        // online exam: time on each subject and question + a short analysis, against the whole paper (read only)
+        function evOnlineReport(rollNo) {
+            const stu = currentExamResults.find(s => String(s.rollNo) === String(rollNo));
+            if (!stu || !stu.online) return;
+            const paper = {}, acc = {};
+            currentExamResults.forEach(x => {
+                if (!x.hasSubmission || x.isCancelled || x.isDirectImport) return;
+                const sc = MinervaQ.score(evKeyOf(x), x.rawResponses || {}, x.marksOverride || {}), tm = x.online && x.online.time;
+                sc.rows.forEach(r => { if (r.status === 'drop') return; const a = acc[r.q] || (acc[r.q] = { n: 0, c: 0, t: 0, tn: 0 }); a.n++; if (r.ok) a.c++; if (tm) { a.t += +tm[r.q] || 0; a.tn++; } });
+            });
+            Object.keys(acc).forEach(q => { const a = acc[q]; paper[q] = { cp: Math.round(a.c / a.n * 100), ct: a.tn ? Math.round(a.t / a.tn / 1000) : 0 }; });
+            const sc = MinervaQ.score(evKeyOf(stu), stu.rawResponses || {}, stu.marksOverride || {});
+            let m = document.getElementById('ev-online-modal');
+            if (!m) {
+                m = document.createElement('div'); m.id = 'ev-online-modal';
+                m.className = 'fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[400] flex items-center justify-center p-4 no-print';
+                m.onclick = (e) => { if (e.target === m) m.remove(); };
+                document.body.appendChild(m);
+            }
+            m.innerHTML = `<div class="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] overflow-y-auto p-5">
+                <div class="flex items-start gap-3 mb-3"><div class="flex-1"><div class="text-lg font-black text-slate-800">🕒 Online exam: time and analysis</div>
+                <div class="text-xs font-bold text-slate-500">${evEsc(stu.name)} · Roll ${evEsc(stu.rollNo)} · ${evEsc(stu.className)} ${evEsc(stu.section)} · ${evEsc(stu.averageScore)} / ${evEsc(stu.maxMarks)}</div></div>
+                <button onclick="document.getElementById('ev-online-modal').remove()" class="bg-slate-100 hover:bg-slate-200 rounded-lg px-3 py-1 font-black">✕</button></div>
+                ${MinervaQ.timeReport(sc, stu.online.time, paper, stu.online)}
+                <div class="text-[10px] font-bold text-slate-400 mt-2">Paper ✓ = students of this paper (in this list) who got it right. Avg time = students who wrote online.</div></div>`;
+        }
 
         function openEditResultModal(rollNo) {
             const stu = currentExamResults.find(s => String(s.rollNo) === String(rollNo));

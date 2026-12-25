@@ -10,13 +10,14 @@
 //
 // Saved copy: one paper is worked out once and kept in results_cache/{paper} (server only: students
 // cannot read it). Any change to its answer sheets or key deletes the copy (triggers in index.js),
-// so the next tap works it out again: always live, no admin step. Only exams before today are shown.
+// so the next tap works it out again: always live, no admin step. Only exams before today are shown, and an online
+// exam (our own exam screen) from the end of the exam for everyone (its answer sheets carry online.resultAt).
 // =====================================================================================
 require("./shared/exam-score.js");
 require("./shared/omr-qreport.js");
 const ExamScore = globalThis.ExamScore, MinervaQ = globalThis.MinervaQ;
 
-const VERSION = 1;                       // bump to rebuild every saved copy after a rules change here
+const VERSION = 2;                       // bump to rebuild every saved copy after a rules change here
 const U = (x) => String(x === undefined || x === null ? "" : x).trim().toUpperCase();
 const todayIST = (now) => new Date(now + 5.5 * 3600e3).toISOString().slice(0, 10);
 const branchOfPrefix = (p) => p ? p.replace(/_+$/, "").split("_")[0].toUpperCase() : "GHUMARWIN";
@@ -71,6 +72,7 @@ function scoreStudent(sub, keyData, sk, structure, optSubs, stuOpt) {
         });
     } else {
         const sc = MinervaQ.score(keyOf(keyData, sk, sub), sub.responses || {}, sub.marksOverride || {});
+        bd.__rows = sc.rows;                  // taken out again by the caller (never saved)
         structure.forEach(sec => {
             if (optSubs.includes(U(sec.subject || "UNKNOWN")) && stuOpt !== U(sec.subject || "UNKNOWN")) { s[sec.subject] = "—"; return; }
             const r = range(sc, sec);
@@ -82,6 +84,23 @@ function scoreStudent(sub, keyData, sk, structure, optSubs, stuOpt) {
         });
     }
     return { s, m, bd, tot: r2(tot), max: r2(max) };
+}
+// whole-paper figures of each question: how many attempted / got it right, and the online students' time on it
+//   qStats[q] = { n: students, a: attempted, c: correct, t: total ms (online), tn: online students with a time }
+function addQ(qs, rows, time) {
+    (rows || []).forEach(r => {
+        if (r.status === "drop") return;
+        const x = qs[r.q] || (qs[r.q] = { n: 0, a: 0, c: 0, t: 0, tn: 0 });
+        x.n++; if (r.at) { x.a++; if (r.ok) x.c++; }
+        const ms = time && +time[r.q];
+        if (time) { x.t += ms > 0 ? ms : 0; x.tn++; }
+    });
+}
+// results of a paper are shown from the day after the exam; an online exam's from the end of the exam for everyone
+function visible(c, t) {
+    if (!c || !c.date || c.superseded) return false;
+    const today = todayIST(t);
+    return c.date < today || (c.date === today && c.openAt > 0 && t >= c.openAt);
 }
 function denseRank(rows, score, set) {
     const list = rows.filter(r => !r.can).sort((a, b) => score(b) - score(a));
@@ -150,7 +169,8 @@ function createStudentResults({ admin, now = () => Date.now() }) {
         // students of the paper's sections + their optional subjects
         const byBC = {};
         keys.forEach(k => { const [b, c, s] = k.split("|"); (byBC[b + "|" + c] = byBC[b + "|" + c] || new Set()).add(s); });
-        const rows = [];
+        const rows = [], qStats = {};
+        let openAt = 0;
         await Promise.all(Object.entries(byBC).map(async ([bc, secs]) => {
             const [b, cls] = bc.split("|"), p = prefixOf(b, own);
             const variants = [...new Set([cls, cls.toLowerCase()])];
@@ -172,7 +192,11 @@ function createStudentResults({ admin, now = () => Date.now() }) {
                 const row = { b, coll: p + "students", sid: d.id, roll, name: String(st.name || ""), cls: String(st.className || ""), sec: String(st.section || ""),
                     sub: sub.__id, dir: sub.isDirectImport === true, can: sub.isCancelled === true, why: sub.isCancelled ? String(sub.cancelReason || "Cancelled by Administration") : "" };
                 if (row.can) Object.assign(row, { s: {}, m: {}, bd: {}, tot: 0, max: 0 });
-                else Object.assign(row, scoreStudent(sub, kd, sk, structure, optBySec[sec] || [], U(st.optionalSubject)));
+                else {
+                    Object.assign(row, scoreStudent(sub, kd, sk, structure, optBySec[sec] || [], U(st.optionalSubject)));
+                    addQ(qStats, row.bd.__rows, sub.online && sub.online.time); delete row.bd.__rows;
+                }
+                if (sub.online) { row.on = 1; openAt = Math.max(openAt, +sub.online.resultAt || 0); }
                 row.pct = row.max > 0 ? +((row.tot / row.max) * 100).toFixed(1) : 0;
                 rows.push(row);
             }));
@@ -187,7 +211,8 @@ function createStudentResults({ admin, now = () => Date.now() }) {
             v: VERSION, unitId: unit.id, groupIds, date, superseded: !!(pg && pg.superseded),
             examType: String((pg && pg.examType) || (sch && sch.type) || "EXAM"),
             title: (pg && pg.combinedCode ? pg.combinedCode + " · " : "") + subjects.join(" + "),
-            subjects, clubbed: keys.length > 1, allN, secN, rows, builtAt: now()
+            subjects, clubbed: keys.length > 1, allN, secN, rows, builtAt: now(),
+            openAt, qStats
         };
     }
     async function cacheFor(unit, own, have) {
@@ -236,13 +261,13 @@ function createStudentResults({ admin, now = () => Date.now() }) {
             const u = await resolve(g, own, memo);
             if (!u) continue;
             const date = u.pg ? u.pg.date : u.sch.date;
-            if (!date || date >= today || (u.pg && u.pg.superseded)) continue;
+            if (!date || date > today || (u.pg && u.pg.superseded)) continue;      // today's: only an online exam that has ended (below)
             if (!caches[u.id] || caches[u.id].v !== VERSION) caches[u.id] = await cacheFor(u, own, null);
             units[u.id] = true;
         }
         Object.keys(units).forEach(id => {
             const c = caches[id];
-            if (!c || c.superseded || !c.date || c.date >= today) return;
+            if (!visible(c, now())) return;
             const r = mine(c, coll, sid);
             if (!r) return;
             const ranks = {};
@@ -267,7 +292,7 @@ function createStudentResults({ admin, now = () => Date.now() }) {
             if (!u) return {};
             c = await cacheFor(u, own, null);
         }
-        if (!c.date || c.date >= todayIST(now()) || c.superseded) return {};
+        if (!visible(c, now())) return {};
         return { c, r: mine(c, coll, sid), own };
     }
     async function board(id, scope, coll, sid) {
@@ -300,7 +325,14 @@ function createStudentResults({ admin, now = () => Date.now() }) {
         });
         const sk = {}; await ExamScore.loadSeriesKeys(db, [sub], sk);
         const sc = MinervaQ.score(keyOf(kd, sk, sub), sub.responses || {}, sub.marksOverride || {});
-        const rows = sc.rows.map(x => ({ q: x.q, s: x.subject, r: x.resp === undefined ? "" : String(x.resp), k: x.key === undefined || x.key === null ? "" : String(x.key), st: x.status, m: r2(x.marks) }));
+        const tm = (sub.online && sub.online.time) || null, qs = c.qStats || {};
+        const rows = sc.rows.map(x => {
+            const o = { q: x.q, s: x.subject, r: x.resp === undefined ? "" : String(x.resp), k: x.key === undefined || x.key === null ? "" : String(x.key), st: x.status, m: r2(x.marks) };
+            if (tm) o.t = Math.round((+tm[x.q] || 0) / 1000);                                        // my seconds on it
+            const g = qs[x.q];
+            if (g && g.n) { o.cp = Math.round(g.c / g.n * 100); if (g.tn) o.ct = Math.round(g.t / g.tn / 1000); }   // % of the paper right, their average seconds
+            return o;
+        });
         let scanUrl = "";
         if (sub.scanPath) {
             try {        // a download link of MY picture only (same kind of link the Evaluator opens)
@@ -311,7 +343,7 @@ function createStudentResults({ admin, now = () => Date.now() }) {
                 scanUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(sub.scanPath)}?alt=media&token=${tok}`;
             } catch (e) { scanUrl = ""; }          // pictures are kept 7 days
         }
-        return { rows, scanUrl };
+        return { rows, scanUrl, online: !!sub.online };
     }
 
     // ---------- the web request ----------

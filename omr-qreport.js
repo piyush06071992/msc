@@ -6,6 +6,8 @@
 //     bonusConfig[q]: 'ALL' (full marks to everyone) | 'ATTEMPTED' (full marks if attempted) | 'DROP' (question removed: no marks, not in the total)
 //     overrides[q]  : marks typed by admin / exam editor for this student (wins over everything except DROP)
 //   MinervaQ.stats(sc)  -> the omrStats object saved with a result
+//   MinervaQ.timeReport(sc, time, paper, info) -> HTML: online exam time per subject + question, short analysis
+//     time[q] = ms on the question (online answer sheet: online.time); paper[q] = { cp: % right, ct: average seconds }
 //   MinervaQ.table(el, opts) -> Q | Subject | Student | Key | Result | Marks table with filters,
 //     editable answers (opts.canEditAnswers) and marks (opts.canOverride); opts.onChange(resp, overrides)
 // The evaluator applies the same rules when it works results out from the saved answers.
@@ -113,5 +115,36 @@
         return { get: () => ({ resp: { ...st.resp }, overrides: { ...st.ov } }), score: () => score(opts.key, st.resp, st.ov) };
     }
 
-    global.MinervaQ = { score, stats, table };
+    // ---------------- online exam: time and analysis (read only) ----------------
+    const mmss = (sec) => { sec = Math.round(+sec || 0); return sec >= 60 ? Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's' : sec + 's'; };
+    function timeReport(sc, time, paper, info) {
+        css(); time = time || {}; paper = paper || {}; info = info || {};
+        const sec = (q) => Math.round((+time[q] || 0) / 1000);
+        const rows = sc.rows.filter(r => r.status !== 'drop' && r.status !== 'notcounted');
+        const good = (r) => r.status === 'right' || r.status === 'bonus' || r.status === 'partial' || (r.status === 'manual' && r.marks > 0);
+        const att = (r) => r.at;
+        const tot = rows.reduce((t, r) => t + sec(r.q), 0);
+        const subs = [...new Set(rows.map(r => r.subject))];
+        const line = (name, list, bold) => { const t = list.reduce((a, r) => a + sec(r.q), 0), a = list.filter(att), w = a.filter(r => !good(r));
+            return `<tr${bold ? ' style="font-weight:900;background:#f8fafc"' : ''}><td style="text-align:left;font-weight:700">${esc(name)}</td><td>${mmss(t)}${tot && !bold ? ` <span style="color:#94a3b8">(${Math.round(t / tot * 100)}%)</span>` : ''}</td><td>${a.length}/${list.length}</td><td style="color:#047857">${list.filter(good).length}</td><td style="color:#be123c">${w.length}</td><td>${a.length ? mmss(a.reduce((x, r) => x + sec(r.q), 0) / a.length) : '—'}</td><td style="color:#be123c">${mmss(w.reduce((x, r) => x + sec(r.q), 0))}</td></tr>`; };
+        const tips = [];
+        const sinks = rows.filter(r => att(r) && !good(r) && sec(r.q) >= 120).sort((a, b) => sec(b.q) - sec(a.q)).slice(0, 3);
+        if (sinks.length) tips.push(`⏳ Long time but wrong: ${sinks.map(r => `Q${r.q} (${mmss(sec(r.q))})`).join(', ')}`);
+        const easy = rows.filter(r => !good(r) && paper[r.q] && paper[r.q].cp >= 60).sort((a, b) => paper[b.q].cp - paper[a.q].cp).slice(0, 5);
+        if (easy.length) tips.push(`🎯 Most of the paper got these right, this student did not: ${easy.map(r => `Q${r.q} (${paper[r.q].cp}%)`).join(', ')}`);
+        const fast = rows.filter(r => good(r) && paper[r.q] && paper[r.q].ct && sec(r.q) && sec(r.q) < paper[r.q].ct / 2).length;
+        if (fast) tips.push(`⚡ ${fast} right in less than half the average time`);
+        const unseen = rows.filter(r => !sec(r.q)).length;
+        if (unseen) tips.push(`👁 ${unseen} question${unseen > 1 ? 's' : ''} never opened`);
+        const t = (ms) => ms ? new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+        const head = `<div style="font-size:11px;font-weight:700;color:#475569;margin-bottom:6px">Started ${t(info.startedAt)} · submitted ${t(info.submittedAt)}${info.by === 'server' ? ' <b style="color:#b45309">(by the server at the end time: the device did not submit)</b>' : ''}${info.late ? ' <b style="color:#be123c">· late</b>' : ''}${info.code ? ` · check code <b style="font-family:ui-monospace,monospace">${esc(info.code)}</b>` : ''}</div>`;
+        return head + `<div style="overflow-x:auto"><table class="mq-sum" style="white-space:nowrap"><thead><tr><th style="text-align:left">Subject</th><th>Time spent</th><th>Attempted</th><th>Right</th><th>Wrong</th><th>Avg per attempt</th><th>Time on wrong</th></tr></thead><tbody>
+            ${subs.map(x => line(x, rows.filter(r => r.subject === x))).join('')}${subs.length > 1 ? line('TOTAL', rows, true) : ''}</tbody></table></div>
+            ${tips.length ? `<div style="background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;padding:8px 10px;margin:8px 0;font-size:12px;font-weight:700;color:#312e81">${tips.map(x => `<div>${x}</div>`).join('')}</div>` : ''}
+            <div style="max-height:46vh;overflow:auto;border:1px solid #e2e8f0;border-radius:8px;margin-top:8px"><table class="mq-t" style="white-space:nowrap"><thead><tr><th>Q</th><th>Subject</th><th>Student</th><th>Key</th><th>Result</th><th style="text-align:right">Marks</th><th>Time</th><th title="Students of this paper who got it right">Paper ✓</th><th title="Average time of the students who wrote online">Avg time</th></tr></thead><tbody>
+            ${sc.rows.map(r => { const p = paper[r.q] || {}; return `<tr class="mq-${r.status}"><td><b>${r.q}</b></td><td class="text-[11px]">${esc(r.subject)}</td><td><b class="font-mono">${esc(r.resp || '—')}</b></td><td class="font-mono font-bold">${esc(r.key == null ? '' : r.key)}</td><td class="text-[11px] font-bold whitespace-nowrap">${LABEL[r.status] || ''}</td><td style="text-align:right"><b>${r.status === 'drop' || r.status === 'notcounted' ? '—' : (r.marks > 0 ? '+' : '') + r2(r.marks)}</b></td><td class="font-mono">${sec(r.q) ? mmss(sec(r.q)) : '—'}</td><td style="color:#64748b">${p.cp === undefined ? '' : p.cp + '%'}</td><td class="font-mono" style="color:#64748b">${p.ct ? mmss(p.ct) : '—'}</td></tr>`; }).join('')}
+            </tbody></table></div>`;
+    }
+
+    global.MinervaQ = { score, stats, table, timeReport };
 })(typeof window !== 'undefined' ? window : globalThis);
