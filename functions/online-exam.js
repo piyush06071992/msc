@@ -66,6 +66,17 @@ function ptWidth(e) {
 function createOnlineExam({ admin, now = () => Date.now() }) {
     const db = admin.firestore();
     const bundles = new Map();       // pg -> { sig, iv, data }  (built once per instance and paper version)
+    // records that do not change during an exam are kept in memory for a short time (fewer database reads per save)
+    const memo = new Map();
+    function cached(key, ms, load) {
+        const t = now(), hit = memo.get(key);
+        if (hit && t - hit.at < ms) return hit.p;
+        const p = Promise.resolve().then(load);
+        memo.set(key, { at: t, p });
+        p.catch(() => memo.delete(key));
+        if (memo.size > 5000) { for (const [k, v] of memo) if (t - v.at > 600000) memo.delete(k); }
+        return p;
+    }
 
     async function who(idToken) {
         let claims;
@@ -82,12 +93,11 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const date = String(body.date || "");
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { err: { status: 400, json: { ok: false, message: "Bad request." } } };
         const t = now();
-        const stuSnap = await db.collection(w.coll).doc(w.sid).get();
-        if (!stuSnap.exists) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
-        const stu = stuSnap.data(), roll = String(stu.rollNo || "").trim(), bypass = BYPASS_ROLLS.includes(roll);
+        const stu = await cached("stu:" + w.coll + "/" + w.sid, 600000, async () => { const d = await db.collection(w.coll).doc(w.sid).get(); return d.exists ? d.data() : null; });
+        if (!stu) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
+        const roll = String(stu.rollNo || "").trim(), bypass = BYPASS_ROLLS.includes(roll);
         if (date !== todayIST(t) && !bypass) return { err: { status: 403, json: { ok: false, message: "This exam is not today." } } };
-        const secSnap = await db.collection(w.prefix + "exam_security").doc(date).get();
-        const sec = secSnap.exists ? secSnap.data() : null;
+        const sec = await cached("sec:" + w.prefix + date, 30000, async () => { const d = await db.collection(w.prefix + "exam_security").doc(date).get(); return d.exists ? d.data() : null; });
         if (!sec || sec.onlineScreen !== "own") return { err: { status: 409, json: { ok: false, code: "other", message: "This exam is not on this screen." } } };
         const timing = (sec.sections || {})[secKey(stu.className, stu.section)];
         if (!timing || !timing.start || !timing.end) return { err: { status: 403, json: { ok: false, message: "Your section has no exam time set. Tell your invigilator." } } };
@@ -97,16 +107,17 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const closeMs = timing.closeAt ? istMs(date, timing.closeAt) : endMs;
         // the paper of the student's section (the same paper group rule as the seating plan)
         const branch = branchOfPrefix(w.prefix), want = `${N(branch)}|${N(stu.className)}|${N(stu.section)}`;
-        const gs = await db.collection("admin_paper_groups").where("date", "==", date).get();
+        const gs = await cached("pg:" + date, 60000, async () => { const q = await db.collection("admin_paper_groups").where("date", "==", date).get(); const out = []; q.forEach((d) => out.push({ id: d.id, g: d.data() })); return out; });
         let pg = null;
-        gs.forEach((d) => { const g = d.data(); if (pg || g.superseded || g.isExtra || g.isOptionalPaper || g.optionalSubject) return;
+        gs.forEach((d) => { const g = d.g; if (pg || g.superseded || g.isExtra || g.isOptionalPaper || g.optionalSubject) return;
             if ((g.sectionKeys || []).some((k) => { const [b, c, s] = String(k).split("|"); return `${N(b)}|${N(c)}|${N(s)}` === want; })) pg = { id: d.id, g }; });
         if (!pg) return { err: { status: 404, json: { ok: false, message: "No online paper for your section today. Tell your invigilator." } } };
-        const opRef = db.collection("online_papers").doc(pg.id), op = await opRef.get();
-        const meta = op.exists ? op.data().meta : null;
+        const opRef = db.collection("online_papers").doc(pg.id);
+        const op = await cached("op:" + pg.id, 60000, async () => { const d = await opRef.get(); return d.exists ? d.data() : null; });
+        const meta = op ? op.meta : null;
         if (!meta || !Array.isArray(meta.questions) || !meta.questions.length) return { err: { status: 409, json: { ok: false, message: "The online paper is not ready yet. Tell your invigilator." } } };
         const attRef = db.collection(w.prefix + "online_attempts").doc(`${date}_${w.sid}`);
-        return { ...w, date, t, stu, roll, bypass, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op: op.data(), meta, attRef };
+        return { ...w, date, t, stu, roll, bypass, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op, meta, attRef };
     }
 
     async function paperKey(c) {
@@ -117,7 +128,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             const k = crypto.randomBytes(32).toString("hex");
             tx.update(c.opRef, { bundleKey: k });
             return k;
-        });
+        }).then((k) => { c.op.bundleKey = k; return k; });
     }
     // the locked paper: { imgs: { n: "data:image/webp;base64,..." } }, AES-256-GCM (tag at the end, as WebCrypto reads it)
     async function bundleOf(c, keyHex) {
@@ -139,7 +150,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         bundles.set(c.pg.id, { ...out, raw: sig });
         return out;
     }
-    const extraMin = async (c) => { try { const p = await db.collection(c.prefix + "exam_presence").doc(`${c.date}_${c.sid}`).get(); return Math.max(0, +((p.exists && p.data().extraMin) || 0)); } catch (e) { return 0; } };
+    const extraMin = (c) => cached("x:" + c.prefix + c.date + c.sid, 30000, async () => { try { const p = await db.collection(c.prefix + "exam_presence").doc(`${c.date}_${c.sid}`).get(); return Math.max(0, +((p.exists && p.data().extraMin) || 0)); } catch (e) { return 0; } });
     const ownEnd = (c, startedAt, extra) => Math.min(startedAt + c.durMs, Math.max(c.closeMs, c.endMs)) + extra * 60000;
 
     async function prep(idToken, body) {
@@ -151,7 +162,9 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             name: c.stu.name || "", rollNo: c.roll, className: c.stu.className || "", section: c.stu.section || "",
             startMs: c.bypass ? Math.min(c.startMs, c.t) : c.startMs, lastStartMs: c.bypass ? Math.max(c.lastStartMs, c.t + 3600e3) : c.lastStartMs, durationMin: Math.round(c.durMs / 60000),
             minSubmitMin: +c.timing.minSubmitMin || 0, now: c.t, questions: c.meta.questions.map((q) => ({ ...q, pw: ptWidth((c.op.questions || {})[q.n]) })), bundle: { sig: b.sig, iv: b.iv, data: b.data, missing: b.missing },
-            started: !!(att && att.startedAt), submitted: !!(att && att.submittedAt) } };
+            started: !!(att && att.startedAt), submitted: !!(att && att.submittedAt),
+            // the invigilator PIN as a protected hash (as the exam devices get it): opens the answers saved on the device
+            pin: c.sec.pinHash ? { salt: c.sec.pinSalt, hash: c.sec.pinHash, iter: c.sec.pinIter || 150000 } : null } };
     }
 
     async function start(idToken, body) {
