@@ -195,6 +195,8 @@ jobs:
                         }
                         // floating window / split screen / minimised bubble: the app is not full screen
                         if (isArmed && !isTerminated && notFullScreen()) triggerViolation("ERR_04", "The exam was made a floating window or split screen.");
+                        // the exam guard (accessibility) was on at the start and has been turned off
+                        if (isArmed && !isTerminated && lockPrefs().getBoolean("guard", false) && !guardEnabled()) triggerViolation("ERR_05", "The Minerva Exam Guard was turned off.");
                     }
                     securityHandler.postDelayed(this, 1000);
                 }
@@ -433,6 +435,7 @@ jobs:
                 if (isConfiguringWifi) {
                     isConfiguringWifi = false;
                     isArmed = false;
+                    lockPrefs().edit().remove("wifiUntil").commit();
                 }
                 ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
                 if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
@@ -506,6 +509,7 @@ jobs:
 
             private void openWifiSettings() {
                 isConfiguringWifi = true;
+                lockPrefs().edit().putLong("wifiUntil", System.currentTimeMillis() + 120000).commit();
                 isArmed = false;
                 hideOverlay();
                 try { stopLockTask(); } catch (Exception ignored) {}
@@ -672,6 +676,18 @@ jobs:
             }
 
             // The pin stays on: the student cannot use the phone for anything else until the invigilator comes
+            // Minerva Exam Guard (accessibility service, ExamGuardService): on in Settings > Accessibility?
+            private boolean guardEnabled() {
+                try {
+                    String on = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                    if (on == null) return false;
+                    String me = new ComponentName(this, ExamGuardService.class).flattenToString();
+                    String meShort = new ComponentName(this, ExamGuardService.class).flattenToShortString();
+                    for (String part : on.split(":")) if (part.equalsIgnoreCase(me) || part.equalsIgnoreCase(meShort)) return true;
+                } catch (Exception ignored) {}
+                return false;
+            }
+
             private boolean notFullScreen() {
                 try {
                     if (Build.VERSION.SDK_INT >= 24 && isInMultiWindowMode()) return true;
@@ -717,6 +733,7 @@ jobs:
 
             private void resumeExam() {
                 if (notFullScreen()) { Toast.makeText(this, "Make the app full screen first (close the floating / split window), then enter the PIN again.", Toast.LENGTH_LONG).show(); return; }
+                if (lockPrefs().getBoolean("guard", false) && !guardEnabled()) { Toast.makeText(this, "Turn the Minerva Exam Guard back on (Settings > Accessibility), then enter the PIN again.", Toast.LENGTH_LONG).show(); return; }
                 getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                 lockPrefs().edit().remove("violation").commit();
                 isTerminated = false;
@@ -892,6 +909,7 @@ jobs:
                                 .putString("seat", o.optString("seat", ""))
                                 .putString("room", o.optString("room", ""))
                                 .putString("examUrl", o.optString("examUrl", EXAM_HOME))
+                                .putBoolean("guard", guardEnabled())
                                 .commit();
                             lockActive = true;
                             lastPingAt = 0;
@@ -904,6 +922,26 @@ jobs:
 
                 @JavascriptInterface
                 public boolean examLockOn() { return lockRunning(); }
+
+                @JavascriptInterface
+                public boolean guardOn() { return guardEnabled(); }
+
+                @JavascriptInterface
+                public void openGuardSettings() {
+                    runOnUiThread(() -> {
+                        try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                        catch (Exception e) { Toast.makeText(MainActivity.this, "Open Settings > Accessibility > Minerva Exam Guard", Toast.LENGTH_LONG).show(); }
+                    });
+                }
+
+                // Android 13+: an app installed from a link needs "Allow restricted settings" (App info > 3 dots) before the guard can be turned on
+                @JavascriptInterface
+                public void openAppInfo() {
+                    runOnUiThread(() -> {
+                        try { startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                        catch (Exception ignored) {}
+                    });
+                }
 
                 @JavascriptInterface
                 public void enableKiosk() {
@@ -1124,6 +1162,137 @@ jobs:
             }
         }
         EOF
+
+    - name: Minerva Exam Guard (accessibility service)
+      run: |
+        MAIN_ACTIVITY=$(find android/app/src/main/java -name "MainActivity.java")
+        DIR=$(dirname "$MAIN_ACTIVITY")
+        grep "^package " "$MAIN_ACTIVITY" > "$DIR/ExamGuardService.java"
+        cat >> "$DIR/ExamGuardService.java" <<'JAVA'
+
+        import android.accessibilityservice.AccessibilityService;
+        import android.content.Intent;
+        import android.content.SharedPreferences;
+        import android.os.Build;
+        import android.provider.Settings;
+        import android.view.accessibility.AccessibilityEvent;
+        import android.view.accessibility.AccessibilityWindowInfo;
+        import java.util.List;
+
+        // Active only while the exam lock is on (MinervaExamLock prefs written by MainActivity).
+        // Another app / Settings in front -> the exam is brought back; notification panel / quick settings
+        // / user switcher -> closed; another app next to the exam (split screen) -> split screen toggled off.
+        // Outside exam time it does nothing.
+        public class ExamGuardService extends AccessibilityService {
+            private long lastBounce = 0, lastSplit = 0;
+
+            private boolean active() {
+                SharedPreferences p = getSharedPreferences("MinervaExamLock", MODE_PRIVATE);
+                if (!p.getBoolean("on", false)) return false;
+                long now = System.currentTimeMillis();
+                if (now + p.getLong("offset", 0) >= p.getLong("endMs", 0)) return false;
+                return now >= p.getLong("wifiUntil", 0);   // the invigilator opened Wi-Fi: leave Settings alone for 2 minutes
+            }
+
+            private boolean isKeyboard(String pkg) {
+                try {
+                    String ime = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+                    return ime != null && ime.startsWith(pkg + "/");
+                } catch (Exception e) { return false; }
+            }
+
+            private void bringExamBack() {
+                long now = System.currentTimeMillis();
+                if (now - lastBounce < 700) return;
+                lastBounce = now;
+                try {
+                    Intent i = new Intent(this, MainActivity.class);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    startActivity(i);
+                } catch (Exception ignored) {}
+            }
+
+            private void closePanel() {
+                if (Build.VERSION.SDK_INT >= 31) performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE);
+                else performGlobalAction(GLOBAL_ACTION_BACK);
+            }
+
+            @Override
+            public void onAccessibilityEvent(AccessibilityEvent e) {
+                if (e == null || !active()) return;
+                String me = getPackageName();
+                CharSequence pc = e.getPackageName();
+                String pkg = pc == null ? "" : pc.toString();
+                String cls = e.getClassName() == null ? "" : e.getClassName().toString().toLowerCase();
+                if (e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    if (pkg.isEmpty() || pkg.equals(me) || isKeyboard(pkg)) { checkSplit(); return; }
+                    if (pkg.equals("com.android.systemui")) {
+                        // panel / quick settings / user switcher; anything else from the system (e.g. the "Pin this app?" prompt) is left alone
+                        if (cls.contains("shade") || cls.contains("quicksettings") || cls.contains("qs") || cls.contains("userswitch")) closePanel();
+                        return;
+                    }
+                    if (pkg.equals("android")) return;   // system dialogs (power menu is handled by Android)
+                    bringExamBack();                      // any other app, Settings, launcher, browser
+                    return;
+                }
+                if (e.getEventType() == AccessibilityEvent.TYPE_WINDOWS_CHANGED) checkSplit();
+            }
+
+            // another app's window visible together with the exam -> split screen / pop-up view
+            private void checkSplit() {
+                if (Build.VERSION.SDK_INT < 24) return;
+                try {
+                    List<AccessibilityWindowInfo> ws = getWindows();
+                    boolean mine = false, other = false;
+                    for (AccessibilityWindowInfo w : ws) {
+                        if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                        CharSequence p = w.getRoot() != null ? w.getRoot().getPackageName() : null;
+                        if (p == null) continue;
+                        String s = p.toString();
+                        if (s.equals(getPackageName())) mine = true;
+                        else if (!isKeyboard(s) && !s.equals("com.android.systemui") && !s.equals("android")) other = true;
+                    }
+                    if (mine && other) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastSplit > 3000) { lastSplit = now; performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN); }
+                        bringExamBack();
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            @Override public void onInterrupt() { }
+        }
+        JAVA
+        mkdir -p android/app/src/main/res/xml
+        cat > android/app/src/main/res/xml/exam_guard.xml <<'XML'
+        <?xml version="1.0" encoding="utf-8"?>
+        <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
+            android:accessibilityFeedbackType="feedbackGeneric"
+            android:accessibilityFlags="flagRetrieveInteractiveWindows"
+            android:canRetrieveWindowContent="true"
+            android:notificationTimeout="100"
+            android:description="@string/exam_guard_desc" />
+        XML
+        sed -i '1{/^ *$/d}' android/app/src/main/res/xml/exam_guard.xml
+        sed -i 's/^        //' android/app/src/main/res/xml/exam_guard.xml
+        python3 - <<'PY'
+        m = 'android/app/src/main/AndroidManifest.xml'
+        s = open(m).read()
+        if 'ExamGuardService' not in s:
+            s = s.replace('</application>', '''    <service android:name=".ExamGuardService" android:label="Minerva Exam Guard" android:exported="true"
+                android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/exam_guard" />
+            </service>
+        </application>''', 1)
+            open(m, 'w').write(s)
+        st = 'android/app/src/main/res/values/strings.xml'
+        v = open(st).read()
+        if 'exam_guard_desc' not in v:
+            v = v.replace('</resources>', '    <string name="exam_guard_desc">Works only during a Minerva online exam: keeps the exam in front and closes other apps, the notification panel and split screen until the exam ends. It does nothing outside exam time.</string>\n</resources>')
+            open(st, 'w').write(v)
+        PY
 
     - name: Links, website relation and version
       run: |
