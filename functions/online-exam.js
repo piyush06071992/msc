@@ -89,13 +89,15 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
     // everything the actions need: the student, the date's security, the section timing, the paper
     async function context(idToken, body) {
         const w = await who(idToken); if (w.err) return w;
-        const date = String(body.date || "");
+        return contextOf(w, String(body.date || ""), false);
+    }
+    async function contextOf(w, date, anyDay) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { err: { status: 400, json: { ok: false, message: "Bad request." } } };
         const t = now();
         const stu = await cached("stu:" + w.coll + "/" + w.sid, 600000, async () => { const d = await db.collection(w.coll).doc(w.sid).get(); return d.exists ? d.data() : null; });
         if (!stu) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
         const roll = String(stu.rollNo || "").trim();
-        if (date !== todayIST(t)) return { err: { status: 403, json: { ok: false, message: "This exam is not today." } } };
+        if (date !== todayIST(t) && !anyDay) return { err: { status: 403, json: { ok: false, message: "This exam is not today." } } };
         const sec = await cached("sec:" + w.prefix + date, 30000, async () => { const d = await db.collection(w.prefix + "exam_security").doc(date).get(); return d.exists ? d.data() : null; });
         if (!sec || sec.onlineScreen !== "own") return { err: { status: 409, json: { ok: false, code: "other", message: "This exam is not on this screen." } } };
         const timing = (sec.sections || {})[secKey(stu.className, stu.section)];
@@ -116,7 +118,9 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const meta = op ? op.meta : null;
         if (!meta || !Array.isArray(meta.questions) || !meta.questions.length) return { err: { status: 409, json: { ok: false, message: "The online paper is not ready yet. Tell your invigilator." } } };
         const attRef = db.collection(w.prefix + "online_attempts").doc(`${date}_${w.sid}`);
-        return { ...w, date, t, stu, roll, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op, meta, attRef };
+        const openRef = db.collection("online_open").doc(`${w.prefix}${date}_${w.sid}`);
+        const sheetRef = db.collection("omr_submissions").doc(`${pg.id}_${roll.toUpperCase()}`);
+        return { ...w, date, t, stu, roll, branch, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op, meta, attRef, openRef, sheetRef };
     }
 
     async function paperKey(c) {
@@ -175,6 +179,8 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             att = { date: c.date, sid: c.sid, pg: c.pg.id, rollNo: c.roll, name: c.stu.name || "", className: c.stu.className || "", section: c.stu.section || "",
                 startedAt: c.t, ver: 0, ans: {}, mark: {}, time: {}, saves: 0, ua: String(body.ua || "").slice(0, 160) };
             await c.attRef.set(att, { merge: true });
+            // started and not submitted yet: the server finishes it at the end time if the device never submits
+            await c.openRef.set({ prefix: c.prefix, coll: c.coll, sid: c.sid, date: c.date, endAt: ownEnd(c, att.startedAt, 0) });
         }
         const key = await paperKey(c), extra = await extraMin(c);
         return { status: 200, json: { ok: true, key, order: orderFor(c.meta.questions, key, c.sid), startedAt: att.startedAt, endMs: ownEnd(c, att.startedAt, extra),
@@ -192,12 +198,29 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         return { ans, mark, time };
     }
 
+    // the answer sheet of a submitted attempt, in the same place as the OMR results (omr_submissions): the Evaluator,
+    // Results Hub, key corrections and the students' results use it as they use a checked OMR sheet
+    function sheetOf(c, att, upd, by) {
+        const a = { ...att, ...upd };
+        return {
+            groupId: c.pg.id, rollNo: c.roll.toUpperCase(), responses: a.ans || {}, source: "online", series: "", answerKeyId: c.pg.id,
+            studentId: c.sid, studentName: c.stu.name || "", className: c.stu.className || "", section: c.stu.section || "",
+            center: c.branch, examDate: c.date, checkedBy: "Online exam", updatedAt: c.t,
+            online: { startedAt: a.startedAt || 0, submittedAt: a.submittedAt || 0, by, timeUp: !!a.timeUp, late: !!a.submitLate, lateSaves: a.lateSaves || 0,
+                code: a.code || "", time: a.time || {}, marked: Object.keys(a.mark || {}).length, saves: a.saves || 0,
+                // when the students see the result: the end of the exam for everyone in the section
+                resultAt: Math.max(c.closeMs, c.endMs) } };
+    }
+    // a sheet saved by OMR checking or typed by a teacher is never replaced by the online one
+    const sheetFree = (snap) => !snap.exists || snap.data().source === "online";
+
     async function save(idToken, body) {
         const c = await context(idToken, body); if (c.err) return c.err;
         const ver = Math.floor(+body.ver || 0), submit = body.submit === true;
         const extra = await extraMin(c);
         const out = await db.runTransaction(async (tx) => {
             const snap = await tx.get(c.attRef), att = snap.exists ? snap.data() : null;
+            const sheet = submit && att && !att.submittedAt ? await tx.get(c.sheetRef) : null;
             if (!att || !att.startedAt) return { status: 409, json: { ok: false, code: "notstarted", message: "Start the exam first." } };
             const endMs = ownEnd(c, att.startedAt, extra), minSubmitAt = att.startedAt + (+c.timing.minSubmitMin || 0) * 60000;
             const base = { ok: true, endMs, minSubmitAt, now: c.t };
@@ -214,7 +237,9 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             let code = att.code || "", submittedAt = att.submittedAt || 0;
             if (submit && !att.submittedAt && have === ver) {
                 submittedAt = c.t; code = checkCode(upd.ans || att.ans || {});
-                Object.assign(upd, { submittedAt, code, timeUp: !!body.timeUp, submitLate: c.t > endMs + LATE_GRACE, deviceSubmitAt: Math.round(+body.deviceAt || 0) || null });
+                Object.assign(upd, { submittedAt, code, timeUp: !!body.timeUp, submitLate: c.t > endMs + LATE_GRACE, deviceSubmitAt: Math.round(+body.deviceAt || 0) || null, by: "student" });
+                if (sheet && sheetFree(sheet)) tx.set(c.sheetRef, sheetOf(c, att, upd, "student")); else upd.sheetKept = true;
+                tx.delete(c.openRef);
             }
             if (Object.keys(upd).length > 1 || c.t - (att.lastSeenAt || 0) > 60000) tx.update(c.attRef, upd);
             return { status: 200, json: { ...base, ver: have, ...(submittedAt ? { submittedAt, code } : {}) } };
@@ -222,7 +247,37 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         return out;
     }
 
-    return async function handle(idToken, body) {
+    // every few minutes: attempts whose own end time (+ extra minutes + 3 minutes) has passed without a submit are
+    // submitted by the server with the answers it has (the device died, the battery ran out, the page was closed)
+    async function finishOpen() {
+        const t = now(), done = [];
+        const snap = await db.collection("online_open").where("endAt", "<=", t - LATE_GRACE - 60000).limit(300).get();
+        for (const d of snap.docs) {
+            const o = d.data();
+            try {
+                if (!validColl(o.coll) || !o.sid) { await d.ref.delete(); continue; }
+                const c = await contextOf({ coll: o.coll, sid: o.sid, prefix: o.coll.slice(0, -"students".length) }, o.date, true);
+                if (c.err) { await d.ref.delete(); continue; }
+                const extra = await extraMin(c);
+                const r = await db.runTransaction(async (tx) => {
+                    const a = await tx.get(c.attRef), att = a.exists ? a.data() : null;
+                    if (!att || !att.startedAt || att.submittedAt) { tx.delete(c.openRef); return "gone"; }
+                    const endMs = ownEnd(c, att.startedAt, extra);
+                    if (c.t < endMs + LATE_GRACE + 60000) { tx.update(c.openRef, { endAt: endMs }); return "later"; }     // extra minutes given
+                    const sheet = await tx.get(c.sheetRef);
+                    const upd = { submittedAt: c.t, code: checkCode(att.ans || {}), timeUp: true, by: "server", submitLate: false };
+                    if (sheetFree(sheet)) tx.set(c.sheetRef, sheetOf(c, att, upd, "server")); else upd.sheetKept = true;
+                    tx.update(c.attRef, upd);
+                    tx.delete(c.openRef);
+                    return "done";
+                });
+                if (r === "done") done.push(d.id);
+            } catch (e) { console.error("[online-exam] finish", d.id, e.message); }
+        }
+        return done;
+    }
+
+    async function handle(idToken, body) {
         body = body || {};
         try {
             if (body.action === "prep") return await prep(idToken, body);
@@ -233,7 +288,9 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             console.error("[online-exam]", body.action, e);
             return { status: 500, json: { ok: false, message: "Exam server problem. Your answers stay on this device." } };
         }
-    };
+    }
+    handle.finishOpen = finishOpen;
+    return handle;
 }
 
 module.exports = { createOnlineExam, checkCode, orderFor, ptWidth };
