@@ -663,4 +663,6 @@ function createItSecurity({ admin, now = () => Date.now() }) {
 }
 
 module.exports = { createItSecurity, liveState, dayEndOf, buildSeb, buildExamSeb, cleanHost, cleanWindows, cleanExtra, periodsOn, PORTAL_HOSTS,
-    examWindowsOf, examStateOf, labToken, labSig, roomKey, pcName };
+    examWindowsOf, examStateOf, labToken, labSig, roomKey, pcName,
+    // for the students' own-device exam file (exam-live.js)
+    setKey, rulesXml, procXml, xmlEsc, TEMPLATE, SEB_REMOTE_TOOLS, SEB_CLOSE_APPS };

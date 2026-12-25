@@ -1407,8 +1407,16 @@ exports.examLive = onRequest({
     concurrency: 80,
     cors: true
 }, async (req, res) => {
-    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
     if (!examLiveHandle) examLiveHandle = examLiveSrv.createExamLive({ admin, sendPush: (d) => pushSrv.sendOutbox(admin, d) });
+    // Safe Exam Browser downloads the exam settings for a one-time pass (sebs://…/examLive?seb=1&c=…)
+    if (req.method === "GET" && req.query && req.query.seb) {
+        const r = await examLiveHandle.sebFile(req.query);
+        res.set("Cache-Control", "no-store");
+        if (r.seb) { res.set("Content-Type", "application/seb"); res.set("Content-Disposition", 'attachment; filename="minerva-exam.seb"'); res.status(200).send(r.seb); }
+        else res.status(r.status).type("text/plain").send(r.text);
+        return;
+    }
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
     const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
     let body = req.body || {};
     if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
