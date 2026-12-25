@@ -34,7 +34,6 @@ const istMs = (date, hhmm) => {
     if (!m || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return 0;
     return Date.parse(`${date}T${m[1].padStart(2, "0")}:${m[2]}:00+05:30`);
 };
-const BYPASS_ROLLS = ["2391"];
 // a lab PC's token from its exam browser (it-security.js labToken): "PCNAME.DATE.SIG", checked with the branch's PC key
 const { labSig } = require("./it-security");
 const endOf = (d) => (d.endMs ? d.endMs + Math.max(0, +d.extraMin || 0) * 60000 : 0);   // + the invigilator's extra minutes         // test roll: may check in on any date (same as the student portal)
@@ -95,7 +94,7 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         if (!stuSnap.exists) return { status: 404, json: { ok: false, message: "Student record not found." } };
         const stu = stuSnap.data();
         const t = now();
-        if (date !== todayIST(t) && !BYPASS_ROLLS.includes(String(stu.rollNo || "").trim()))
+        if (date !== todayIST(t))
             return { status: 403, json: { ok: false, message: "This exam is not today." } };
 
         const secSnap = await db.collection(prefix + "exam_security").doc(date).get();
@@ -107,7 +106,7 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         const id = `${date}_${sid}`;
         const ref = db.collection(prefix + "exam_presence").doc(id);
         const old = (await ref.get()).data() || {};
-        if (sec && timing && endMs && t > endOf({ endMs, extraMin: old.extraMin }) && !BYPASS_ROLLS.includes(String(stu.rollNo || "").trim()))
+        if (sec && timing && endMs && t > endOf({ endMs, extraMin: old.extraMin }))
             return { status: 403, json: { ok: false, message: "This exam is over." } };
 
         // seat + room from the seating plan of the date

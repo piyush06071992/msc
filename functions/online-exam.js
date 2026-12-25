@@ -30,7 +30,6 @@ const istMs = (date, hhmm) => {
     if (!m || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return 0;
     return Date.parse(`${date}T${m[1].padStart(2, "0")}:${m[2]}:00+05:30`);
 };
-const BYPASS_ROLLS = ["2391"];         // test roll: any date, any time (same as the student portal)
 const LATE_GRACE = 2 * 60000;          // a save this long after the end time is kept but marked late
 
 // the check code of a set of answers: the same on the student's screen (online-exam.html checkCode)
@@ -95,8 +94,8 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const t = now();
         const stu = await cached("stu:" + w.coll + "/" + w.sid, 600000, async () => { const d = await db.collection(w.coll).doc(w.sid).get(); return d.exists ? d.data() : null; });
         if (!stu) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
-        const roll = String(stu.rollNo || "").trim(), bypass = BYPASS_ROLLS.includes(roll);
-        if (date !== todayIST(t) && !bypass) return { err: { status: 403, json: { ok: false, message: "This exam is not today." } } };
+        const roll = String(stu.rollNo || "").trim();
+        if (date !== todayIST(t)) return { err: { status: 403, json: { ok: false, message: "This exam is not today." } } };
         const sec = await cached("sec:" + w.prefix + date, 30000, async () => { const d = await db.collection(w.prefix + "exam_security").doc(date).get(); return d.exists ? d.data() : null; });
         if (!sec || sec.onlineScreen !== "own") return { err: { status: 409, json: { ok: false, code: "other", message: "This exam is not on this screen." } } };
         const timing = (sec.sections || {})[secKey(stu.className, stu.section)];
@@ -117,7 +116,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const meta = op ? op.meta : null;
         if (!meta || !Array.isArray(meta.questions) || !meta.questions.length) return { err: { status: 409, json: { ok: false, message: "The online paper is not ready yet. Tell your invigilator." } } };
         const attRef = db.collection(w.prefix + "online_attempts").doc(`${date}_${w.sid}`);
-        return { ...w, date, t, stu, roll, bypass, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op, meta, attRef };
+        return { ...w, date, t, stu, roll, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op, meta, attRef };
     }
 
     async function paperKey(c) {
@@ -160,7 +159,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const att = (await c.attRef.get()).data() || null;
         return { status: 200, json: { ok: true, pg: c.pg.id, title: c.meta.title || c.pg.g.combinedCode || "", sub: c.meta.sub || "", instructions: c.meta.instructions || "",
             name: c.stu.name || "", rollNo: c.roll, className: c.stu.className || "", section: c.stu.section || "",
-            startMs: c.bypass ? Math.min(c.startMs, c.t) : c.startMs, lastStartMs: c.bypass ? Math.max(c.lastStartMs, c.t + 3600e3) : c.lastStartMs, durationMin: Math.round(c.durMs / 60000),
+            startMs: c.startMs, lastStartMs: c.lastStartMs, durationMin: Math.round(c.durMs / 60000),
             minSubmitMin: +c.timing.minSubmitMin || 0, now: c.t, questions: c.meta.questions.map((q) => ({ ...q, pw: ptWidth((c.op.questions || {})[q.n]) })), bundle: { sig: b.sig, iv: b.iv, data: b.data, missing: b.missing },
             started: !!(att && att.startedAt), submitted: !!(att && att.submittedAt),
             // the invigilator PIN as a protected hash (as the exam devices get it): opens the answers saved on the device
@@ -171,8 +170,8 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const c = await context(idToken, body); if (c.err) return c.err;
         let att = (await c.attRef.get()).data() || null;
         if (!att || !att.startedAt) {
-            if (!c.bypass && c.t < c.startMs) return { status: 403, json: { ok: false, code: "early", startMs: c.startMs, now: c.t, message: "The exam has not started yet." } };
-            if (!c.bypass && c.t > c.lastStartMs) return { status: 403, json: { ok: false, code: "late", message: "The time to start this exam is over. Tell your invigilator." } };
+            if (c.t < c.startMs) return { status: 403, json: { ok: false, code: "early", startMs: c.startMs, now: c.t, message: "The exam has not started yet." } };
+            if (c.t > c.lastStartMs) return { status: 403, json: { ok: false, code: "late", message: "The time to start this exam is over. Tell your invigilator." } };
             att = { date: c.date, sid: c.sid, pg: c.pg.id, rollNo: c.roll, name: c.stu.name || "", className: c.stu.className || "", section: c.stu.section || "",
                 startedAt: c.t, ver: 0, ans: {}, mark: {}, time: {}, saves: 0, ua: String(body.ua || "").slice(0, 160) };
             await c.attRef.set(att, { merge: true });
@@ -203,7 +202,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             const endMs = ownEnd(c, att.startedAt, extra), minSubmitAt = att.startedAt + (+c.timing.minSubmitMin || 0) * 60000;
             const base = { ok: true, endMs, minSubmitAt, now: c.t };
             if (att.submittedAt && !submit) return { status: 200, json: { ...base, ver: att.ver || 0, submittedAt: att.submittedAt, code: att.code || "" } };
-            if (submit && !att.submittedAt && !c.bypass && c.t < minSubmitAt && !body.timeUp) return { status: 403, json: { ...base, ok: false, code: "early", ver: att.ver || 0, message: "Submit is not allowed yet." } };
+            if (submit && !att.submittedAt && c.t < minSubmitAt && !body.timeUp) return { status: 403, json: { ...base, ok: false, code: "early", ver: att.ver || 0, message: "Submit is not allowed yet." } };
             const upd = { lastSeenAt: c.t };
             let have = att.ver || 0;
             if (ver > have && !att.submittedAt) {
