@@ -140,4 +140,42 @@ async function setTopics(admin, b) {
     return { status: 200, json: { ok: true, topics: now } };
 }
 
-module.exports = { sendOutbox, setTopics, cleanLog, linkOf, TOPIC_RE, LOG_DAYS };
+// "📱 Setup check" test alert (setup-check.js): one fixed alert to the phone that asked, about 6 seconds later
+// (time to lock the phone / go to the Home Screen, so the alert shows on the screen). Signed-in students and staff
+// only; at most 5 a person in 10 minutes. Tapping it opens the portal with ?setupTest=1 (= received).
+const testTimes = new Map();
+const TEST_PAGES = /^(student-portal|teacher-portal)\.html$/;
+async function sendTest(admin, idToken, b, wait) {
+    let t;
+    try { t = await admin.auth().verifyIdToken(String(idToken || "")); }
+    catch (e) { return { status: 401, json: { ok: false, message: "दोबारा लॉग इन करें · Please sign in again." } }; }
+    if (t.student !== true && t.staff !== true && (t.firebase || {}).sign_in_provider !== "password")
+        return { status: 403, json: { ok: false, message: "Not allowed." } };
+    const token = String((b && b.token) || "");
+    if (token.length < 20 || token.length > 4096 || /\s/.test(token)) return { status: 400, json: { ok: false, message: "पहले सूचनाएँ चालू करें · Turn on notifications first." } };
+    const now = Date.now(), list = (testTimes.get(t.uid) || []).filter((x) => now - x < 600000);
+    if (list.length >= 5) return { status: 429, json: { ok: false, message: "बहुत बार भेजा, 10 मिनट बाद · Too many tests, try again in 10 minutes." } };
+    list.push(now); testTimes.set(t.uid, list);
+    if (testTimes.size > 5000) testTimes.clear();
+    const page = TEST_PAGES.test(String((b && b.page) || "")) ? b.page : (t.student === true ? "student-portal.html" : "teacher-portal.html");
+    const link = SITE + page + "?setupTest=1";
+    await new Promise((r) => setTimeout(r, wait == null ? 6000 : wait));
+    try {
+        await admin.messaging().send({
+            token,
+            notification: { title: "✅ Minerva टेस्ट सूचना · Test alert", body: "सूचनाएँ ठीक काम कर रही हैं। इस पर टैप करें। · Alerts are working. Tap here." },
+            webpush: { headers: { Urgency: "high" }, fcmOptions: { link }, notification: { icon: SITE + "logo.png", badge: SITE + "notification-icon.png" } },
+            android: { priority: "high", notification: { sound: "default", icon: "ic_stat_minerva", color: "#4F46E5", channelId: "minerva_important" } },
+            data: { link, kind: "SETUP_TEST" }
+        });
+    } catch (e) {
+        const c = e && e.code;
+        if (c === "messaging/registration-token-not-registered" || c === "messaging/invalid-registration-token" || c === "messaging/invalid-argument")
+            return { status: 400, json: { ok: false, message: "इस फ़ोन का सूचना पता पुराना है। ऐप बंद करके दोबारा खोलें, फिर भेजें। · This phone's alert address is old. Close and reopen the app, then send again." } };
+        console.error("[push-test]", e && e.message);
+        return { status: 500, json: { ok: false, message: "अभी नहीं भेज सके, फिर कोशिश करें · Could not send now, try again." } };
+    }
+    return { status: 200, json: { ok: true } };
+}
+
+module.exports = { sendOutbox, setTopics, cleanLog, sendTest, linkOf, TOPIC_RE, LOG_DAYS };
