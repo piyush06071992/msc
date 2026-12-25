@@ -1,6 +1,7 @@
 // Online exam security helpers shared by Exam Manager (admin-exam.html) and the live room screen (exam-live.html).
 //   ExamSec.secKey(cls, sec)                  -> "CLASS|SEC" key (letters + digits only, same as the server)
 //   ExamSec.onlineSections(db, date, branch, schedColl) -> { key: {className, section} } sections writing Online (paper group, else staging)
+//   ExamSec.onlineDates(db, branch, schedColl, from) -> ['YYYY-MM-DD', ...] dates (from 'from' on) that have an Online section
 //   ExamSec.examTimings(getCollection, date, keys) -> { key: {start:'HH:MM', end:'HH:MM'} } from the timetable exam slot
 //   ExamSec.randomPin() / randomPassword()    -> 8-digit invigilator PIN / 12-character SEB quit password
 //   ExamSec.hashPin(pin)                      -> {pinSalt, pinHash, pinIter} (PBKDF2-SHA256; devices only ever get these)
@@ -39,6 +40,19 @@
             });
         });
         return out;
+    }
+
+    // Dates that have at least one Online section for the branch (same rule as onlineSections, checked per date).
+    async function onlineDates(db, branch, schedColl, from) {
+        const MODES = ['Online', 'ONLINE', 'online'], cand = new Set();
+        const [g, sc] = await Promise.all([
+            db.collection('admin_paper_groups').where('mode', 'in', MODES).get(),
+            schedColl ? schedColl.where('mode', 'in', MODES).get().catch(() => null) : Promise.resolve(null)]);
+        g.forEach(d => { const x = d.data(); if (x.date && !x.superseded && (!branch || (x.sectionKeys || []).some(k => N(String(k).split('|')[0]) === N(branch)))) cand.add(x.date); });
+        if (sc) sc.forEach(d => { const x = d.data(); if (x.date && !x.isLegacyImport) cand.add(x.date); });
+        const list = [...cand].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d) && (!from || d >= from)).sort();
+        const ok = await Promise.all(list.map(d => onlineSections(db, d, branch, schedColl).then(o => Object.keys(o).length > 0).catch(() => true)));
+        return list.filter((d, i) => ok[i]);
     }
 
     // same source order as the seating plan: date override -> newest future master -> weekly timetable
@@ -139,5 +153,5 @@
         return bytes;
     }
 
-    window.ExamSec = { N, secKey, onlineSections, examTimings, randomPin, randomPassword, hashPin, pbkdf2, sha256hex, sebXml, sebWithQuitPassword, PIN_ITER };
+    window.ExamSec = { N, secKey, onlineSections, onlineDates, examTimings, randomPin, randomPassword, hashPin, pbkdf2, sha256hex, sebXml, sebWithQuitPassword, PIN_ITER };
 })();
