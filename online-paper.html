@@ -343,7 +343,9 @@
             const above = p.lines.filter(l => l.col === L0.col && !l.hf && l !== L0 && l.y < L0.y).sort((a, b) => b.y - a.y);
             let below = L0;
             for (let i = 0; i < above.length; i++) {
-                const l = above[i], up = above[i + 1];
+                const l = above[i], lh = Math.max(4, l.bot - l.top);
+                // the line above it: skip its own small powers / indices (x², {…}ⁿ) sitting just over it
+                const up = above.slice(i + 1).find(u => l.y - u.y > lh * 0.75);
                 if (l.bot < top - fh * 0.45) break;                                   // a normal gap: the question before ends here
                 if (l.x <= L0.x + fh * 1.5 || out.markers.some(o => o.line === l) || HEAD_RX.test(l.text) || /[A-Za-z]{4,}/.test(l.text)) break;   // margin text, a heading or a worded line: not ours
                 // nearer to the line above than to ours: it belongs above (the lower half of a fraction in option C / D of the question before)
@@ -420,12 +422,63 @@
             else { const off = regions.length ? list[0].n - regions[0].num : 0;
                 list.forEach(q => { const r = regions.find(r => r.num + off === q.n); if (r) found[q.n] = r; }); }
             miss = list.filter(q => !found[q.n]).map(q => q.n);
-            Object.keys(found).forEach(n => { S.auto[n] = { pieces: found[n].pieces, printed: found[n].num }; });
+            Object.keys(found).forEach(n => { S.auto[n] = { pieces: found[n].pieces, printed: found[n].num }; delete PREV[n]; });
+            const fixed = await applyLearn(srcKey());
             const got = Object.keys(found).length;
-            setRes(`<b style="color:${miss.length ? '#b91c1c' : '#166534'}">${miss.length ? '❌' : '✅'} Found ${got} of ${list.length}</b>${miss.length ? ` · missing: ${miss.map(n => 'Q' + n).join(', ')} (crop those by hand)` : ''}<br>Check the blue boxes on the paper (tap a question number to see its picture), redraw any wrong one, then save.`);
+            setRes(`<b style="color:${miss.length ? '#b91c1c' : '#166534'}">${miss.length ? '❌' : '✅'} Found ${got} of ${list.length}</b>${miss.length ? ` · missing: ${miss.map(n => 'Q' + n).join(', ')} (crop those by hand)` : ''}<br>Check the blue boxes on the paper (tap a question number to see its picture), redraw any wrong one, then save.${fixed ? `<br>🧠 ${fixed} box${fixed > 1 ? 'es' : ''} moved to take in lines just above the question number, as you cropped before.` : ''}`);
             drawGrid(); drawBoxes(); drawAutoBar(); drawCard();
         } catch (e) { console.error(e); setRes('<span style="color:#b91c1c">Could not read: ' + esc(e.message) + '</span>'); }
         finally { btn.disabled = false; btn.textContent = '⚡ Auto-find questions in this PDF'; }
+    }
+    // ---------- learning from a hand crop: the line between two questions ----------
+    // When an auto-found question is cropped again by hand and its top moved up (or the question above ended higher),
+    // the distance is remembered for this PDF; every auto box not saved yet then takes in the maths lines just above
+    // its "Qn." within that distance (never an option line "D)", a question number or a heading), and the box above
+    // it ends there. Pictures are trimmed afterwards, so extra white space does not show.
+    const OPT_RX = /^\s*\(?\s*(?:[A-Da-d]|[1-4]|i{1,3}|iv)\s*[).]/;
+    const learnKey = (src) => 'oplearn:' + PG + ':' + src;
+    function learnedUp(src) { try { return +(localStorage.getItem(learnKey(src)) || 0); } catch (e) { return 0; } }
+    function learnFrom(n, pieces) {
+        const a = S.auto[n]; if (!a || !a.pieces.length || !pieces.length) return 0;
+        const af = a.pieces[0], mf = pieces[0];
+        let up = 0;
+        if (mf.src === af.src && mf.page === af.page) up = Math.max(up, af.y - mf.y);                       // the top moved up
+        const al = a.pieces[a.pieces.length - 1], ml = pieces[pieces.length - 1];
+        const nx = S.auto[Object.keys(S.auto).map(Number).sort((x, y) => x - y).find(k => k > n)], nf = nx && nx.pieces[0];
+        if (ml.src === al.src && ml.page === al.page && nf && nf.src === al.src && nf.page === al.page && Math.abs(nf.y - (al.y + al.h)) < 0.012)
+            up = Math.max(up, (al.y + al.h) - (ml.y + ml.h));                                               // the bottom moved up: it held the next question's top
+        if (!(up > 0.003 && up < 0.08)) return 0;                                                          // a tiny nudge or a whole different box: nothing to learn
+        const src = af.src; up = Math.max(up, learnedUp(src));
+        try { localStorage.setItem(learnKey(src), String(up)); } catch (e) { }
+        return up;
+    }
+    // move the line between auto-found questions (pieces of S.auto, not saved ones) by what was learned
+    async function applyLearn(src) {
+        const up = learnedUp(src), doc = DOCS[src]; if (!(up > 0) || !doc) return 0;
+        const A = await analyse(doc); let changed = 0;
+        const nums = Object.keys(S.auto).map(Number).sort((x, y) => x - y);
+        nums.forEach((n, k) => {
+            const a = S.auto[n]; if (S.doc[n] || !a.pieces.length) return;
+            const f = a.pieces[0]; if (f.src !== src) return;
+            const p = A.pages[f.page - 1]; if (!p) return;
+            const col = p.two && (f.x + f.w / 2) * p.W >= p.mid ? 1 : 0;
+            const top0 = f.y * p.H, limit = top0 - up * p.H;
+            const above = p.lines.filter(l => l.col === col && !l.hf && l.bot <= top0 + 4 && l.top < top0).sort((x, y) => y.top - x.top);
+            let top = top0;
+            for (const l of above) {
+                if (l.top < limit - 1) break;                                                        // farther than learned
+                if (A.markers.some(m => m.line === l) || OPT_RX.test(l.text) || HEAD_RX.test(l.text)) break;   // the question above / a heading
+                top = Math.min(top, l.top - 2);
+            }
+            if (top >= top0 - 0.5) return;
+            f.h += (f.y - top / p.H); f.y = top / p.H; changed++; delete PREV[n];
+            // the question above ends where this one now starts (same page and column)
+            const prevN = nums[k - 1], pa = prevN != null && S.auto[prevN];
+            if (pa && !S.doc[prevN]) pa.pieces.forEach(pc => {
+                if (pc.src === src && pc.page === f.page && Math.abs(pc.x - f.x) < 0.02 && pc.y < f.y && pc.y + pc.h > f.y) { pc.h = f.y - pc.y - 0.001; delete PREV[prevN]; }
+            });
+        });
+        return changed;
     }
     function drawAutoBar() {
         const box = $('auto-bar'); if (!box) return;
@@ -593,8 +646,10 @@
     async function saveOne(n, pieces, auto) {
         const btn = $(auto ? 'okauto' : 'save'); if (btn) { btn.disabled = true; btn.textContent = '⏳ Saving…'; }
         try {
+            const learnt = !auto && learnFrom(n, pieces);
             await store(n, pieces, auto);
             S.step = null;
+            if (learnt) { const c = await applyLearn(pieces[0].src); if (c) setRes(`🧠 Learnt from your crop of Q${n}: ${c} other box${c > 1 ? 'es' : ''} now take in the lines just above their question number. Check them.`); }
             const nx = S.qs.find(x => x.n > n && !S.doc[x.n] && x.subject === S.subj) || null;
             if (nx) { S.cur = nx.n; if (S.auto[nx.n]) { drawGrid(); drawCard(); drawBoxes(); jumpTo(nx.n); } else beginEdit(nx.n); } else { drawGrid(); drawCard(); drawBoxes(); }
         } catch (e) { if (btn) { btn.disabled = false; btn.textContent = auto ? '✅ Right, save & next' : '💾 Save & next'; } say('Could not save: ' + esc(e.message), 'e'); }
