@@ -51,6 +51,18 @@ function orderFor(questions, keyHex, sid) {
     return out;
 }
 
+// A question picture's width on the printed page, in points (for one text size on every question of the exam screen).
+// New crops store img.ppt (picture pixels per printed point). Older crops: drawn at 3 px per point (an A4 page), and
+// pictures wider than 1600 px were shrunk to 1600: then the widest piece (a share of the page width) × 595 points.
+// (the same rule as online-exam-plan.js ptWidth)
+function ptWidth(e) {
+    const im = e && e.img; if (!im || !im.w) return 0;
+    if (im.ppt > 0) return Math.round(im.w / im.ppt);
+    if (im.w < 1599) return Math.round(im.w / 3);
+    const pm = Math.max(0, ...((e.pieces || []).map((p) => +p.w || 0)));
+    return Math.round(pm ? pm * 595 : im.w / 3);
+}
+
 function createOnlineExam({ admin, now = () => Date.now() }) {
     const db = admin.firestore();
     const bundles = new Map();       // pg -> { sig, iv, data }  (built once per instance and paper version)
@@ -138,7 +150,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         return { status: 200, json: { ok: true, pg: c.pg.id, title: c.meta.title || c.pg.g.combinedCode || "", sub: c.meta.sub || "", instructions: c.meta.instructions || "",
             name: c.stu.name || "", rollNo: c.roll, className: c.stu.className || "", section: c.stu.section || "",
             startMs: c.bypass ? Math.min(c.startMs, c.t) : c.startMs, lastStartMs: c.bypass ? Math.max(c.lastStartMs, c.t + 3600e3) : c.lastStartMs, durationMin: Math.round(c.durMs / 60000),
-            minSubmitMin: +c.timing.minSubmitMin || 0, now: c.t, questions: c.meta.questions, bundle: { sig: b.sig, iv: b.iv, data: b.data, missing: b.missing },
+            minSubmitMin: +c.timing.minSubmitMin || 0, now: c.t, questions: c.meta.questions.map((q) => ({ ...q, pw: ptWidth((c.op.questions || {})[q.n]) })), bundle: { sig: b.sig, iv: b.iv, data: b.data, missing: b.missing },
             started: !!(att && att.startedAt), submitted: !!(att && att.submittedAt) } };
     }
 
@@ -212,4 +224,4 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
     };
 }
 
-module.exports = { createOnlineExam, checkCode, orderFor };
+module.exports = { createOnlineExam, checkCode, orderFor, ptWidth };
