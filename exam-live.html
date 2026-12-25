@@ -155,7 +155,7 @@
             const d = document.getElementById('pick-date');
             d.value = Q.get('date') || todayIso();
             d.onchange = () => load();
-            document.getElementById('pick-room').onchange = (e) => { S.room = e.target.value; render(); };
+            document.getElementById('pick-room').onchange = (e) => { S.room = e.target.value; subscribe(); render(); };
             const u = await waitAuth();
             if (!u) return showMsg('Not signed in to the database. Log in again.', 'bad');
             await load();
@@ -210,16 +210,31 @@
                 else if (!S.rooms.length) showMsg('No online students in the seating plan of this date.');
                 else if (!isAdmin && !S.myRooms.length) showMsg('You are not on the exam duty chart for this date. Pick a room above.');
 
-                const prefix = MinervaStaffCtx.prefix(activeCenter);
-                S.unsub = db.collection(prefix + 'exam_presence').where('date', '==', S.date).onSnapshot(snap => {
-                    snap.docChanges().forEach(ch => {
-                        if (ch.type === 'removed') delete S.presence[ch.doc.data().sid];
-                        else S.presence[ch.doc.data().sid] = { ...ch.doc.data(), _id: ch.doc.id };
-                    });
-                    render();
-                }, err => showMsg('Live updates stopped: ' + esc(err.message), 'bad'));
+                subscribe();
                 render();
             } catch (e) { showMsg('Could not load: ' + esc(e.message), 'bad'); }
+        }
+
+        // live updates: one room -> only its seated students (30 per listener), so a screen does not receive
+        // every student of the branch every 15 s; "All rooms" -> the whole date
+        function subscribe() {
+            if (S.unsub) { S.unsub(); S.unsub = null; }
+            S.presence = {};
+            const col = db.collection(MinervaStaffCtx.prefix(activeCenter) + 'exam_presence');
+            const onSnap = (snap) => {
+                snap.docChanges().forEach(ch => {
+                    if (ch.type === 'removed') delete S.presence[ch.doc.data().sid];
+                    else S.presence[ch.doc.data().sid] = { ...ch.doc.data(), _id: ch.doc.id };
+                });
+                render();
+            };
+            const onErr = (err) => showMsg('Live updates stopped: ' + esc(err.message), 'bad');
+            const room = S.room && S.room !== '__all' ? S.rooms.find(r => r.id === S.room) : null;
+            if (!room) { S.unsub = col.where('date', '==', S.date).onSnapshot(onSnap, onErr); return; }
+            const ids = [...new Set(room.seats.map(x => S.date + '_' + x.sid))], offs = [];
+            for (let i = 0; i < ids.length; i += 30)
+                offs.push(col.where(firebase.firestore.FieldPath.documentId(), 'in', ids.slice(i, i + 30)).onSnapshot(onSnap, onErr));
+            S.unsub = () => offs.forEach(f => f());
         }
 
         function fillRoomPicker() {
