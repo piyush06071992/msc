@@ -88,6 +88,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
 
     // everything the actions need: the student, the date's security, the section timing, the paper
     async function context(idToken, body) {
+        if (body.test && body.seat) return testContextOf(null, String(body.test), body.seat);
         const w = await who(idToken); if (w.err) return w;
         if (body.test) return testContextOf(w, String(body.test));
         return contextOf(w, String(body.date || ""), false);
@@ -95,14 +96,19 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
     // 🧪 TEST RUN (admin-exam → Exam security → Test run): any cropped paper, chosen students, any time. Nothing of the
     // real exam is used or written: no timetable, staging, Exam security or results. test_online_papers/{id} and its
     // attempts are blocked for students by the rules (like online_papers); the result is shown at once after submit.
-    async function testContextOf(w, id) {
+    async function testContextOf(w, id, seat) {
         if (!/^[A-Za-z0-9_-]{4,60}$/.test(id)) return { err: { status: 400, json: { ok: false, message: "Bad request." } } };
         const t = now();
         const tRef = db.collection("test_online_papers").doc(id);
         const test = await cached("test:" + id, 15000, async () => { const d = await tRef.get(); return d.exists ? d.data() : null; });
         if (!test || !test.active) return { err: { status: 404, json: { ok: false, message: "This test run has ended or was removed." } } };
-        if (!(test.who || []).includes(w.coll + "/" + w.sid)) return { err: { status: 403, json: { ok: false, message: "You are not in this test run." } } };
-        const stu = await cached("stu:" + w.coll + "/" + w.sid, 600000, async () => { const d = await db.collection(w.coll).doc(w.sid).get(); return d.exists ? d.data() : null; });
+        // 🎲 demo seats: a made-up roll number + PIN from the admin's seat cards; no student account at all
+        if (seat) {
+            const roll = String(seat.roll || "").trim(), pin = String(seat.pin || "").trim(), seats = test.seats || {};
+            if (!/^\d{3,8}$/.test(roll) || !seats[roll] || String(seats[roll]) !== pin) return { err: { status: 403, json: { ok: false, code: "seat", message: "Wrong roll number or PIN for this test run." } } };
+            w = { coll: "seats", sid: "seat_" + roll, prefix: "", seatStu: { rollNo: roll, name: "Seat " + roll, className: "TEST", section: "" } };
+        } else if (!(test.who || []).includes(w.coll + "/" + w.sid)) return { err: { status: 403, json: { ok: false, message: "You are not in this test run." } } };
+        const stu = w.seatStu || await cached("stu:" + w.coll + "/" + w.sid, 600000, async () => { const d = await db.collection(w.coll).doc(w.sid).get(); return d.exists ? d.data() : null; });
         if (!stu) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
         const opRef = db.collection("online_papers").doc(test.pg);
         const op = await cached("op:" + test.pg, 60000, async () => { const d = await opRef.get(); return d.exists ? d.data() : null; });
@@ -118,7 +124,8 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
     // marks of a test-run attempt against the paper's answer key (the same marks rules as the Evaluator)
     async function testResult(c, ans, time) {
         require("./shared/exam-score.js"); require("./shared/omr-qreport.js");
-        const k = await db.collection("exam_answer_keys").doc(c.pg.id).get();
+        // a demo copy of a paper (✂️ crop practice) is marked with the real paper's key
+        const k = await db.collection("exam_answer_keys").doc(String(c.testDoc.keyPg || c.op.demoOf || c.pg.id)).get();
         const key = k.exists ? k.data() : null;
         if (!key || !key.structure || !key.structure.length || !key.answers || !Object.keys(key.answers).length) return { noKey: true };
         const sc = globalThis.MinervaQ.score(key, ans || {}, {});
@@ -126,6 +133,16 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         Object.keys(sc.subjects).forEach((x) => { const v = sc.subjects[x]; subjects[x] = { obt: r2(v.obt), max: v.max, a: v.attempted, c: v.correct, w: v.wrong }; });
         return { tot: r2(sc.obt), max: sc.max, subjects,
             rows: sc.rows.map((x) => ({ q: x.q, s: x.subject, r: x.resp === undefined ? "" : String(x.resp), k: x.key == null ? "" : String(x.key), st: x.status, m: r2(x.marks), t: Math.round((+(time || {})[x.q] || 0) / 1000) })) };
+    }
+    // the seat cards' link carries a short code that stays the same when the admin presses "Run again": the newest active run
+    async function resolveCode(body) {
+        const code = String(body.code || "").toUpperCase();
+        if (!/^[A-Z0-9]{4,10}$/.test(code)) return { status: 400, json: { ok: false, message: "Bad link." } };
+        const snap = await db.collection("test_online_papers").where("code", "==", code).where("active", "==", true).get();
+        let best = null;
+        snap.forEach((d) => { const x = d.data(); if (!best || (x.createdAt || 0) > best.createdAt) best = { id: d.id, createdAt: x.createdAt || 0, title: x.title || "" }; });
+        if (!best) return { status: 404, json: { ok: false, message: "This test run has ended. Ask the admin for a new one." } };
+        return { status: 200, json: { ok: true, id: best.id, title: best.title } };
     }
     // the test runs of this student (the student portal shows a 🧪 button)
     async function myTests(idToken) {
@@ -341,6 +358,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             if (body.action === "start") return await start(idToken, body);
             if (body.action === "save") return await save(idToken, body);
             if (body.action === "tests") return await myTests(idToken);
+            if (body.action === "resolve") return await resolveCode(body);
             return { status: 400, json: { ok: false, message: "Unknown action." } };
         } catch (e) {
             console.error("[online-exam]", body.action, e);
