@@ -261,6 +261,8 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         const upd = { updatedAt: t, [`devices.${device}.lastAt`]: t };
         // Android app 2.10+: internet lock (VPN) on / off; only a change is written
         if (device === "android" && (body.net === "locked" || body.net === "open") && dev.net !== body.net) upd[`devices.${device}.net`] = body.net;
+        // Android app 2.11+: Minerva Exam Guard (separate app) on / off / not installed
+        if (device === "android" && ["on", "off", "none"].includes(body.guard) && dev.guard !== body.guard) upd[`devices.${device}.guard`] = body.guard;
         // a new note on the same state is news too: "left" (left the app) -> "left" + "pin" (closed with the PIN)
         const note = String(body.note || "").slice(0, 80);
         const lastEv = (d.events || []).filter(e => e.device === device).pop();

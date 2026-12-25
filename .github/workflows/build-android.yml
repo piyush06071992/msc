@@ -187,6 +187,10 @@ jobs:
                         if (!isTerminated && !isConfiguringWifi && lockPrefs().getBoolean("vpn", false) && !ExamVpn.up
                                 && !lockPrefs().getBoolean("submitted", false) && System.currentTimeMillis() - vpnStartedAt > 6000)
                             triggerViolation("ERR_05", "The internet lock (VPN) was turned off.");
+                        // Exam Guard was on at the start: turned off / removed during the exam
+                        if (!isTerminated && !isConfiguringWifi && lockPrefs().getBoolean("guard", false) && !guardEnabled()
+                                && !lockPrefs().getBoolean("submitted", false))
+                            triggerViolation("ERR_06", "The Exam Guard was turned off or removed.");
                     }
                     if (!isTerminated && !isConfiguringWifi) {
                         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
@@ -440,6 +444,7 @@ jobs:
                     isConfiguringWifi = false;
                     isArmed = false;
                     lockPrefs().edit().remove("wifiUntil").commit();
+                    armGuard();
                 }
                 ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
                 if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
@@ -514,6 +519,7 @@ jobs:
             private void openWifiSettings() {
                 isConfiguringWifi = true;
                 lockPrefs().edit().putLong("wifiUntil", System.currentTimeMillis() + 120000).commit();
+                sendGuard("PAUSE", 120000);
                 isArmed = false;
                 hideOverlay();
                 try { stopLockTask(); } catch (Exception ignored) {}
@@ -739,7 +745,8 @@ jobs:
                 if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
                     try { startLockTask(); } catch (Exception ignored) {}
                 }
-                if (lockActive) startVpn();
+                if (lockPrefs().getBoolean("guard", false) && !guardEnabled()) { Toast.makeText(this, "Turn Minerva Exam Guard back on (Settings > Accessibility), then enter the PIN again.", Toast.LENGTH_LONG).show(); return; }
+                if (lockActive) { startVpn(); armGuard(); }
                 lastPingAt = 0;
                 securityHandler.removeCallbacks(securityRunnable);
                 securityHandler.postDelayed(securityRunnable, 2000);
@@ -751,6 +758,7 @@ jobs:
                 sendPing("left", why.contains("over") ? "end" : "unlock");
                 runOnUiThread(() -> {
                     stopVpn();
+                    sendGuard("DISARM", 0);
                     lockPrefs().edit().clear().commit();
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                     lockActive = false;
@@ -766,6 +774,7 @@ jobs:
                     getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
                     if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl("https://minervaacademy.web.app");
                     Toast.makeText(this, why, Toast.LENGTH_LONG).show();
+                    askRemoveGuard();
                 });
             }
 
@@ -799,6 +808,7 @@ jobs:
                     o.put("device", "android");
                     o.put("mode", "pinned");
                     o.put("net", ExamVpn.up ? "locked" : "open");
+                    o.put("guard", guardEnabled() ? "on" : guardInstalled() ? "off" : "none");
                     o.put("state", state);
                     if (forceNote != null) o.put("note", forceNote);
                     else if (isTerminated) o.put("note", p.getString("violation", ""));
@@ -904,11 +914,46 @@ jobs:
                 try { startService(new Intent(this, ExamVpn.class).setAction("stop")); } catch (Exception ignored) {}
             }
 
+            // ---- Minerva Exam Guard: a separate small app, installed only for exams (Play Protect off while installing) ----
+            // Signed with our key; it takes orders only from us (signature permission): ARM until the end time, PAUSE, DISARM.
+            private static final String GUARD_PKG = "com.minervastudycircle.examguard";
+            private boolean guardInstalled() {
+                try { getPackageManager().getPackageInfo(GUARD_PKG, 0); return true; } catch (Exception e) { return false; }
+            }
+            private boolean guardEnabled() {
+                try {
+                    String on = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                    return on != null && on.toLowerCase().contains(GUARD_PKG + "/");
+                } catch (Exception e) { return false; }
+            }
+            private void sendGuard(String what, long v) {
+                if (!guardInstalled()) return;
+                try {
+                    Intent i = new Intent(GUARD_PKG + "." + what).setPackage(GUARD_PKG).putExtra("v", v);
+                    i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                    sendBroadcast(i);
+                } catch (Exception ignored) {}
+            }
+            private void armGuard() {
+                if (lockActive) sendGuard("ARM", lockPrefs().getLong("endMs", 0) - lockPrefs().getLong("offset", 0));
+            }
+            private void askRemoveGuard() {
+                if (!guardInstalled()) return;
+                try {
+                    new android.app.AlertDialog.Builder(this)
+                        .setTitle("Exam over")
+                        .setMessage("Remove Minerva Exam Guard now?\n\nThen turn Play Protect back on: Play Store > your photo > Play Protect > settings > Scan apps ON (Samsung: also Auto Blocker ON).")
+                        .setPositiveButton("Remove now", (d, w) -> { try { startActivity(new Intent(Intent.ACTION_DELETE, android.net.Uri.parse("package:" + GUARD_PKG))); } catch (Exception ignored) {} })
+                        .setNegativeButton("Later", null)
+                        .show();
+                } catch (Exception ignored) {}
+            }
+
             private void startLockNow() {
                 isExamActive = true;
                 isTerminated = false;
                 isArmed = false;
-                if (lockActive) startVpn();
+                if (lockActive) { startVpn(); armGuard(); }
                 applyKioskFlags();
                 if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
                 try { startLockTask(); } catch (Exception ignored) {}
@@ -942,6 +987,7 @@ jobs:
                                 .putString("seat", o.optString("seat", ""))
                                 .putString("room", o.optString("room", ""))
                                 .putString("examUrl", o.optString("examUrl", EXAM_HOME))
+                                .putBoolean("guard", guardEnabled())
                                 .commit();
                             lockActive = true;
                             lastPingAt = 0;
@@ -968,6 +1014,35 @@ jobs:
                         } catch (Exception e) {
                             Toast.makeText(MainActivity.this, "Turn off any other VPN app (Settings > VPN), then try again.", Toast.LENGTH_LONG).show();
                         }
+                    });
+                }
+
+                // Exam Guard: "none" (not installed) / "off" (installed, not on in Accessibility) / "on"
+                @JavascriptInterface
+                public String guardState() { return guardEnabled() ? "on" : guardInstalled() ? "off" : "none"; }
+
+                @JavascriptInterface
+                public void openGuardSettings() {
+                    runOnUiThread(() -> {
+                        try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                        catch (Exception e) { Toast.makeText(MainActivity.this, "Open Settings > Accessibility > Minerva Exam Guard", Toast.LENGTH_LONG).show(); }
+                    });
+                }
+
+                // Android 13+: the guard (installed from a link) needs "Allow restricted settings" in its App info
+                @JavascriptInterface
+                public void openAppInfo() {
+                    runOnUiThread(() -> {
+                        try { startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + (guardInstalled() ? GUARD_PKG : getPackageName()))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                        catch (Exception ignored) {}
+                    });
+                }
+
+                @JavascriptInterface
+                public void removeGuard() {
+                    runOnUiThread(() -> {
+                        if (lockRunning() || !guardInstalled()) return;
+                        try { startActivity(new Intent(Intent.ACTION_DELETE, android.net.Uri.parse("package:" + GUARD_PKG))); } catch (Exception ignored) {}
                     });
                 }
 
@@ -1220,6 +1295,19 @@ jobs:
                 <intent-filter><action android:name="android.app.action.DEVICE_ADMIN_ENABLED" /></intent-filter>
             </receiver>
         </application>''', 1)
+            open(m, 'w').write(s)
+        PY
+
+    - name: Exam Guard link (separate app)
+      run: |
+        python3 - <<'PY'
+        m = 'android/app/src/main/AndroidManifest.xml'
+        s = open(m).read()
+        if 'examguard.CONTROL' not in s:
+            s = s.replace('<application', '''<permission android:name="com.minervastudycircle.examguard.CONTROL" android:protectionLevel="signature" />
+            <uses-permission android:name="com.minervastudycircle.examguard.CONTROL" />
+            <queries><package android:name="com.minervastudycircle.examguard" /></queries>
+            <application''', 1)
             open(m, 'w').write(s)
         PY
 
