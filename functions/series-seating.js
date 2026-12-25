@@ -30,7 +30,7 @@ function isWorkingDay(dIso, hol, skipSundays) {
 function lastOpenDay(examIso, days, hol, skipSundays) {
     const d = new Date(examIso + "T00:00:00Z");
     let left = days;
-    if (left <= 0) { d.setUTCDate(d.getUTCDate() - 1); return iso(d); }
+    if (left <= 0) return iso(d);                 // 0 days: open until the exam day itself
     for (let guard = 0; guard < 120 && left > 0; guard++) {
         d.setUTCDate(d.getUTCDate() - 1);
         if (isWorkingDay(iso(d), hol, skipSundays)) left--;
