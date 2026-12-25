@@ -157,6 +157,7 @@ jobs:
             private long lastPingAt = 0;
             private String pingStateOnce = null;
             private String overlayMode = "";
+            private long vpnStartedAt = 0;
 
             private FrameLayout overlayLayout;
             private LinearLayout overlayContainer;
@@ -182,6 +183,10 @@ jobs:
                         if (!lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
                         checkSubmitted();
                         if (System.currentTimeMillis() - lastPingAt > 20000) sendPing();
+                        // internet lock: only this app has internet during the exam (ExamVpn)
+                        if (!isTerminated && !isConfiguringWifi && lockPrefs().getBoolean("vpn", false) && !ExamVpn.up
+                                && !lockPrefs().getBoolean("submitted", false) && System.currentTimeMillis() - vpnStartedAt > 6000)
+                            triggerViolation("ERR_05", "The internet lock (VPN) was turned off.");
                     }
                     if (!isTerminated && !isConfiguringWifi) {
                         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
@@ -425,6 +430,7 @@ jobs:
             @Override
             public void onResume() {
                 super.onResume();
+                if (!lockRunning()) retireKiosk();
                 if (!isExamActive && mpArmed()) mpStartHook();
                 if (!isExamActive) return;
                 if (lockActive && !lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
@@ -733,6 +739,7 @@ jobs:
                 if (am != null && am.getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE) {
                     try { startLockTask(); } catch (Exception ignored) {}
                 }
+                if (lockActive) startVpn();
                 lastPingAt = 0;
                 securityHandler.removeCallbacks(securityRunnable);
                 securityHandler.postDelayed(securityRunnable, 2000);
@@ -743,7 +750,7 @@ jobs:
                 // last report to the live screen: why the lock ended (end time / invigilator)
                 sendPing("left", why.contains("over") ? "end" : "unlock");
                 runOnUiThread(() -> {
-                    kioskRelease();
+                    stopVpn();
                     lockPrefs().edit().clear().commit();
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                     lockActive = false;
@@ -790,7 +797,8 @@ jobs:
                     o.put("id", p.getString("id", ""));
                     o.put("key", p.getString("key", ""));
                     o.put("device", "android");
-                    o.put("mode", isKioskOwner() ? "kiosk" : "pinned");
+                    o.put("mode", "pinned");
+                    o.put("net", ExamVpn.up ? "locked" : "open");
                     o.put("state", state);
                     if (forceNote != null) o.put("note", forceNote);
                     else if (isTerminated) o.put("note", p.getString("violation", ""));
@@ -816,6 +824,11 @@ jobs:
                             br.close();
                             JSONObject r = new JSONObject(sb.toString());
                             if (forceState == null && r.optBoolean("unlock", false)) endExamLock("Unlocked by the invigilator.");
+                            // the exam server saw the submit (our own exam screen): cover the screen, tell the student
+                            else if (r.optBoolean("submitted", false) && lockActive && !lockPrefs().getBoolean("submitted", false)) {
+                                lockPrefs().edit().putBoolean("submitted", true).putLong("submittedAt", serverNow()).commit();
+                                runOnUiThread(() -> { if (!isTerminated) showSubmitted(); });
+                            }
                         }
                     } catch (Exception ignored) {
                     } finally { if (c != null) c.disconnect(); }
@@ -859,41 +872,43 @@ jobs:
                 } catch (Exception e) { return ""; }
             }
 
-            // ---- Full kiosk (device owner, set once by USB: dpm set-device-owner .../.KioskAdmin) ----
-            // Android itself then blocks unpinning, the status bar, user switching and safe mode during the exam.
-            private android.app.admin.DevicePolicyManager dpm() { return (android.app.admin.DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE); }
-            private ComponentName kioskAdmin() { return new ComponentName(this, KioskAdmin.class); }
-            private boolean isKioskOwner() {
-                try { return dpm() != null && dpm().isDeviceOwnerApp(getPackageName()); } catch (Exception e) { return false; }
-            }
-            private void kioskPrepare() {
-                if (!isKioskOwner()) return;
+            // ---- Full kiosk (app 2.9.0, device owner by USB) is no longer used ----
+            // A phone set up then gives it up by itself (never during an exam): it is a normal phone again.
+            private void retireKiosk() {
                 try {
-                    android.app.admin.DevicePolicyManager d = dpm(); ComponentName a = kioskAdmin();
-                    d.setLockTaskPackages(a, new String[]{ getPackageName() });
-                    if (Build.VERSION.SDK_INT >= 28) d.setLockTaskFeatures(a, android.app.admin.DevicePolicyManager.LOCK_TASK_FEATURE_NONE);
-                    d.setStatusBarDisabled(a, true);
-                    d.addUserRestriction(a, android.os.UserManager.DISALLOW_SAFE_BOOT);
-                    d.addUserRestriction(a, android.os.UserManager.DISALLOW_ADD_USER);
-                    if (Build.VERSION.SDK_INT >= 28) d.addUserRestriction(a, android.os.UserManager.DISALLOW_USER_SWITCH);
+                    android.app.admin.DevicePolicyManager d = (android.app.admin.DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+                    if (d == null || !d.isDeviceOwnerApp(getPackageName())) return;
+                    ComponentName a = new ComponentName(this, KioskAdmin.class);
+                    try { d.setStatusBarDisabled(a, false); } catch (Exception ignored) {}
+                    try { d.clearUserRestriction(a, android.os.UserManager.DISALLOW_SAFE_BOOT); } catch (Exception ignored) {}
+                    try { d.clearUserRestriction(a, android.os.UserManager.DISALLOW_ADD_USER); } catch (Exception ignored) {}
+                    if (Build.VERSION.SDK_INT >= 28) try { d.clearUserRestriction(a, android.os.UserManager.DISALLOW_USER_SWITCH); } catch (Exception ignored) {}
+                    try { d.setLockTaskPackages(a, new String[0]); } catch (Exception ignored) {}
+                    d.clearDeviceOwnerApp(getPackageName());
                 } catch (Exception ignored) {}
             }
-            private void kioskRelease() {
-                if (!isKioskOwner()) return;
+
+            // ---- Internet lock (VPN): during the exam every other app has no internet, on Wi-Fi and mobile data ----
+            private boolean vpnAllowed() {
+                try { return android.net.VpnService.prepare(this) == null; } catch (Exception e) { return false; }
+            }
+            private void startVpn() {
+                if (!vpnAllowed()) { lockPrefs().edit().putBoolean("vpn", false).commit(); return; }
                 try {
-                    android.app.admin.DevicePolicyManager d = dpm(); ComponentName a = kioskAdmin();
-                    d.setStatusBarDisabled(a, false);
-                    d.clearUserRestriction(a, android.os.UserManager.DISALLOW_SAFE_BOOT);
-                    d.clearUserRestriction(a, android.os.UserManager.DISALLOW_ADD_USER);
-                    if (Build.VERSION.SDK_INT >= 28) d.clearUserRestriction(a, android.os.UserManager.DISALLOW_USER_SWITCH);
-                } catch (Exception ignored) {}
+                    vpnStartedAt = System.currentTimeMillis();
+                    startService(new Intent(this, ExamVpn.class));
+                    lockPrefs().edit().putBoolean("vpn", true).commit();
+                } catch (Exception e) { lockPrefs().edit().putBoolean("vpn", false).commit(); }
+            }
+            private void stopVpn() {
+                try { startService(new Intent(this, ExamVpn.class).setAction("stop")); } catch (Exception ignored) {}
             }
 
             private void startLockNow() {
                 isExamActive = true;
                 isTerminated = false;
                 isArmed = false;
-                kioskPrepare();
+                if (lockActive) startVpn();
                 applyKioskFlags();
                 if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.VISIBLE);
                 try { startLockTask(); } catch (Exception ignored) {}
@@ -940,21 +955,25 @@ jobs:
                 @JavascriptInterface
                 public boolean examLockOn() { return lockRunning(); }
 
-                // full kiosk (device owner) on this phone?
+                // internet lock: has Android allowed our VPN on this phone? (asked once: "Allow Minerva to set up a VPN?")
                 @JavascriptInterface
-                public boolean kioskOn() { return isKioskOwner(); }
+                public boolean vpnReady() { return vpnAllowed(); }
 
-                // take the full kiosk off this phone (never during an exam); the phone is then a normal phone again
                 @JavascriptInterface
-                public boolean removeKiosk() {
-                    if (lockRunning() || !isKioskOwner()) return false;
-                    try {
-                        kioskRelease();
-                        dpm().setLockTaskPackages(kioskAdmin(), new String[0]);
-                        dpm().clearDeviceOwnerApp(getPackageName());
-                        return true;
-                    } catch (Exception e) { return false; }
+                public void askVpn() {
+                    runOnUiThread(() -> {
+                        try {
+                            Intent i = android.net.VpnService.prepare(MainActivity.this);
+                            if (i != null) startActivityForResult(i, 7311);
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "Turn off any other VPN app (Settings > VPN), then try again.", Toast.LENGTH_LONG).show();
+                        }
+                    });
                 }
+
+                // our own exam screen after a submit: ask the server now (it decides, the page cannot unlock anything)
+                @JavascriptInterface
+                public void examSubmitted() { lastPingAt = 0; }
 
                 @JavascriptInterface
                 public void enableKiosk() {
@@ -1185,9 +1204,8 @@ jobs:
 
         import android.app.admin.DeviceAdminReceiver;
 
-        // Device owner for the full exam kiosk. Set once per phone with a USB cable (no reset when all accounts are
-        // removed first): adb shell dpm set-device-owner com.minervastudycircle.academy/.KioskAdmin
-        // Removed from the app (Remove full exam lock) or by a factory reset.
+        // Full kiosk (app 2.9.0) is no longer used. The receiver stays so a phone set up with 2.9.0 can update;
+        // the app then gives up device owner by itself (retireKiosk), and the phone is a normal phone again.
         public class KioskAdmin extends DeviceAdminReceiver { }
         JAVA
         mkdir -p android/app/src/main/res/xml
@@ -1201,6 +1219,85 @@ jobs:
                 <meta-data android:name="android.app.device_admin" android:resource="@xml/kiosk_admin" />
                 <intent-filter><action android:name="android.app.action.DEVICE_ADMIN_ENABLED" /></intent-filter>
             </receiver>
+        </application>''', 1)
+            open(m, 'w').write(s)
+        PY
+
+    - name: Internet lock (VPN service)
+      run: |
+        MAIN_ACTIVITY=$(find android/app/src/main/java -name "MainActivity.java")
+        DIR=$(dirname "$MAIN_ACTIVITY")
+        grep "^package " "$MAIN_ACTIVITY" > "$DIR/ExamVpn.java"
+        cat >> "$DIR/ExamVpn.java" <<'JAVA'
+
+        import android.content.Intent;
+        import android.content.SharedPreferences;
+        import android.net.VpnService;
+        import android.os.Build;
+        import android.os.Handler;
+        import android.os.Looper;
+        import android.os.ParcelFileDescriptor;
+
+        // Exam internet lock: a VPN that goes nowhere. Every app except ours sends its traffic here, so Chrome,
+        // Google, YouTube, WhatsApp... have no internet during the exam (Wi-Fi and mobile data). Our app is left out
+        // of the VPN, so the exam, autosave and the live screen keep working. Ends with the exam lock, and by itself
+        // a minute after the exam end time even if the app is never opened again.
+        public class ExamVpn extends VpnService {
+            public static volatile boolean up = false;
+            private ParcelFileDescriptor tun;
+            private final Handler h = new Handler(Looper.getMainLooper());
+            private final Runnable check = new Runnable() {
+                @Override public void run() {
+                    if (!lockOn()) { close(); stopSelf(); return; }
+                    h.postDelayed(this, 30000);
+                }
+            };
+
+            private boolean lockOn() {
+                SharedPreferences p = getSharedPreferences("MinervaExamLock", MODE_PRIVATE);
+                long end = p.getLong("endMs", 0) - p.getLong("offset", 0);
+                return p.getBoolean("on", false) && System.currentTimeMillis() < end + 60000;
+            }
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+                if ((intent != null && "stop".equals(intent.getAction())) || !lockOn()) { close(); stopSelf(); return START_NOT_STICKY; }
+                if (tun == null) {
+                    try {
+                        Builder b = new Builder();
+                        b.setSession("Minerva exam: internet locked");
+                        b.addAddress("10.111.222.1", 32);
+                        b.addRoute("0.0.0.0", 0);
+                        try { b.addAddress("fd00:111:222::1", 128); b.addRoute("::", 0); } catch (Exception ignored) {}
+                        b.addDisallowedApplication(getPackageName());   // never lock our own app (throws if it cannot)
+                        if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);
+                        tun = b.establish();
+                    } catch (Exception e) { tun = null; }
+                    up = tun != null;
+                }
+                h.removeCallbacks(check);
+                h.postDelayed(check, 30000);
+                return START_STICKY;
+            }
+
+            private void close() {
+                up = false;
+                h.removeCallbacks(check);
+                try { if (tun != null) tun.close(); } catch (Exception ignored) {}
+                tun = null;
+            }
+
+            @Override public void onRevoke() { close(); stopSelf(); }
+            @Override public void onDestroy() { close(); super.onDestroy(); }
+        }
+        JAVA
+        python3 - <<'PY'
+        m = 'android/app/src/main/AndroidManifest.xml'
+        s = open(m).read()
+        if 'ExamVpn' not in s:
+            s = s.replace('</application>', '''    <service android:name=".ExamVpn" android:permission="android.permission.BIND_VPN_SERVICE" android:exported="false">
+                <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
+            </service>
         </application>''', 1)
             open(m, 'w').write(s)
         PY
