@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <script src="admin-guard.js?v=4"></script>
+    <script src="admin-guard.js?v=5"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Minerva | Exam Manager</title>
@@ -345,7 +345,7 @@
                 <div class="bg-white p-4 rounded-2xl border border-slate-200">
                     <div class="flex items-center justify-between gap-2 mb-1"><h4 class="font-black text-slate-800 text-xs uppercase tracking-widest">4. Online papers ready?</h4>
                         <button type="button" onclick="xsReadiness()" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-black uppercase tracking-widest">🔄 Check again</button></div>
-                    <p class="text-[11px] font-bold text-slate-500 mb-3">For every online paper of this date: the question paper PDF of each series in use (every section) and its answer key (question count must match the exam pattern).</p>
+                    <p class="text-[11px] font-bold text-slate-500 mb-3">For every online paper of this date: are all its questions cropped for the online screen (✂️ Crop questions, Series A paper; each student later gets their own shuffled order) and does its answer key fit the exam pattern?</p>
                     <div id="xs-ready" class="text-xs"></div>
                 </div>
                 <label class="flex items-start gap-2 text-[11px] font-bold text-slate-600 bg-white p-3 rounded-2xl border border-slate-200"><input type="checkbox" id="xs-startportal" checked class="mt-0.5">
@@ -2540,60 +2540,48 @@
             finally { btn.disabled = false; btn.innerHTML = orig; }
         }
 
-        // ── 4. Online papers ready? (question paper PDF per series + answer key that fits the pattern) ──
+        // ── 4. Online papers ready? (questions cropped for the online screen + an answer key that fits the pattern) ──
         async function xsReadiness() {
             const box = document.getElementById('xs-ready'), date = xsState && xsState.date; if (!box || !date) return;
             box.innerHTML = '<span class="text-slate-400 font-bold">⏳ Checking papers…</span>';
             try {
                 const N = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
                 const C = N(activeCenter);
-                const [gs, qs, seatSnap, useDoc, patterns] = await Promise.all([
-                    db.collection('admin_paper_groups').where('date', '==', date).get(),
-                    getCollection('question_papers').where('date', '==', date).get(),
-                    db.collection('exam_series_seats').where('date', '==', date).get().catch(() => ({ forEach() {} })),
-                    db.collection('exam_settings').doc('series_use').get().catch(() => null),
-                    window.MinervaPatterns ? MinervaPatterns.list().catch(() => []) : Promise.resolve([])
-                ]);
+                const [gs, patterns] = await Promise.all([db.collection('admin_paper_groups').where('date', '==', date).get(),
+                    window.MinervaPatterns ? MinervaPatterns.list().catch(() => []) : Promise.resolve([])]);
                 const groups = [];
                 gs.forEach(d => { const g = d.data();
                     if (g.superseded || g.isExtra || g.isOptionalPaper || g.optionalSubject || String(g.mode || '').toUpperCase() !== 'ONLINE') return;
-                    const secs = (g.sectionKeys || []).map(k => String(k).split('|')).filter(p => N(p[0]) === C).map(p => ({ cls: p[1], sec: p[2] }));
-                    if (secs.length) groups.push({ id: d.id, g, secs }); });
+                    if ((g.sectionKeys || []).some(k => N(String(k).split('|')[0]) === C)) groups.push({ id: d.id, g }); });
                 if (!groups.length) { box.innerHTML = '<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-500">No online paper for ' + xsEsc(activeCenter) + ' on this date.</div>'; return; }
-                // series in use: what the seating gave this branch's students (no seating yet: the series of this date)
-                const used = new Set(['A']); let seated = false;
-                seatSnap.forEach(d => { const x = d.data(); if (N(x.center) !== C) return; seated = true; Object.values(x.seats || {}).forEach(L => used.add(PaperPublish.seriesOf(L))); });
-                const nUse = (useDoc && useDoc.exists && (useDoc.data().dates || {})[date]) || 4;
-                const papers = []; qs.forEach(d => { const x = d.data(); if ((x.url || x.storagePath) && !x.isOptionalPaper) papers.push(x); });
                 const nm = (x) => String(x || '').replace(/["'<>\\]/g, '').trim().toUpperCase();
+                const px = (window.ExamCtx && ExamCtx.prefix) ? ExamCtx.prefix() : '';
                 const rows = [];
-                for (const { id, g, secs } of groups) {
+                for (const { id, g } of groups) {
                     const t = nm(g.examType), p = (patterns || []).find(p => !p.archived && (nm(p.name) === t || (p.code && nm(p.code) === t))) || null;
-                    const letters = seated ? [...used].sort() : MinervaPatterns && p ? MinervaPatterns.SERIES.slice(0, Math.min(nUse, MinervaPatterns.seriesCount(p))) : ['A'];
-                    const subjects = p && MinervaPatterns.isOpen(p) ? (g.subjects || []).map(x => String(x).trim().toUpperCase()) : null;
-                    const lines = [];
-                    for (const L of letters) {
-                        const mine = papers.filter(x => PaperPublish.seriesOf(x.series) === L && (x.paperGroupId === id || (g.combinedCode && N(x.sharedGroupCode) === N(g.combinedCode)) || (!x.paperGroupId && secs.some(s2 => N(s2.cls) === N(x.className) && N(s2.sec) === N(x.section)))));
-                        const missing = secs.filter(s2 => !mine.some(x => N(x.className) === N(s2.cls) && N(x.section) === N(s2.sec))).map(s2 => s2.cls + ' ' + s2.sec);
-                        const pdfOk = !missing.length;
-                        let keyOk = false, keyTxt = 'no answer key';
-                        try {
-                            const k = await db.collection('exam_answer_keys').doc(PaperPublish.masterId(id, L)).get();
-                            if (k.exists && k.data().answers && Object.keys(k.data().answers).length) {
-                                const kd = k.data(), have = (kd.omr && kd.omr.total) || Math.max(0, ...Object.keys(kd.answers).map(Number).filter(n => n > 0));
-                                if (p) { const want = MinervaPatterns.seriesPlan(p, L, subjects).total; keyOk = have === want; keyTxt = keyOk ? have + ' questions ✓' : have + ' questions, pattern needs ' + want; }
-                                else { keyOk = true; keyTxt = have + ' questions (no pattern to compare)'; }
-                            }
-                        } catch (e) { keyTxt = 'key not read'; }
-                        lines.push({ L, pdfOk, missing, keyOk, keyTxt });
+                    const r = { id, g, p, subj: [], keyOk: false, keyTxt: 'no answer key', ok: false };
+                    if (p) {
+                        const subjects = MinervaPatterns.isOpen(p) ? (g.subjects || []).map(x => String(x).trim().toUpperCase()) : null;
+                        const plan = MinervaPatterns.seriesPlan(p, 'A', subjects);
+                        const [op, k] = await Promise.all([db.collection('online_papers').doc(id).get().catch(() => null), db.collection('exam_answer_keys').doc(id).get().catch(() => null)]);
+                        const done = (op && op.exists && op.data().questions) || {};
+                        const bySub = {}; plan.sections.forEach(sx => { const o = bySub[sx.subject] || (bySub[sx.subject] = { name: sx.subject, total: 0, done: 0 }); for (let n = sx.start; n <= sx.end; n++) { o.total++; if (done[n]) o.done++; } });
+                        r.subj = Object.values(bySub);
+                        if (k && k.exists && k.data().answers && Object.keys(k.data().answers).length) {
+                            const kd = k.data(), have = (kd.omr && kd.omr.total) || Math.max(0, ...Object.keys(kd.answers).map(Number).filter(n => n > 0));
+                            r.keyOk = have === plan.total; r.keyTxt = r.keyOk ? have + ' questions ✓' : have + ' questions, pattern needs ' + plan.total;
+                        }
+                        r.ok = r.keyOk && r.subj.every(x => x.done === x.total);
                     }
-                    rows.push({ g, p, lines, ok: lines.every(l => l.pdfOk && l.keyOk) });
+                    rows.push(r);
                 }
                 const ok = rows.filter(r => r.ok).length;
-                box.innerHTML = `<div class="mb-2 font-black ${ok === rows.length ? 'text-emerald-700' : 'text-rose-700'}">${ok === rows.length ? '✅' : '❌'} ${ok} of ${rows.length} online papers ready${seated ? '' : ' <span class="text-amber-600 font-bold">(seating not done yet: series of this date assumed)</span>'}</div>`
+                box.innerHTML = `<div class="mb-2 font-black ${ok === rows.length ? 'text-emerald-700' : 'text-rose-700'}">${ok === rows.length ? '✅' : '❌'} ${ok} of ${rows.length} online papers ready</div>`
                     + rows.map(r => `<div class="p-2.5 mb-2 rounded-xl border ${r.ok ? 'border-emerald-200 bg-emerald-50' : 'border-rose-200 bg-rose-50'}">
-                        <div class="font-black text-slate-800">${r.ok ? '✅' : '❌'} ${xsEsc(r.g.combinedCode || r.g.groupKey)} <span class="text-[10px] font-bold text-slate-500">· ${xsEsc((r.g.subjects || []).join(', '))}${r.p ? ' · 📐 ' + xsEsc(r.p.name) : ' · no exam pattern'}</span></div>
-                        ${r.lines.map(l => `<div class="text-[11px] font-bold mt-1"><b>Series ${l.L}</b> · ${l.pdfOk ? '<span class="text-emerald-700">📄 PDF ✓</span>' : '<span class="text-rose-700">📄 PDF missing: ' + xsEsc(l.missing.join(', ')) + '</span>'} · ${l.keyOk ? '<span class="text-emerald-700">🔑 ' + xsEsc(l.keyTxt) + '</span>' : '<span class="text-rose-700">🔑 ' + xsEsc(l.keyTxt) + '</span>'}</div>`).join('')}
+                        <div class="flex flex-wrap items-center gap-2"><div class="flex-1 font-black text-slate-800">${r.ok ? '✅' : '❌'} ${xsEsc(r.g.combinedCode || r.g.groupKey)} <span class="text-[10px] font-bold text-slate-500">· ${xsEsc((r.g.subjects || []).join(', '))}${r.p ? ' · 📐 ' + xsEsc(r.p.name) : ''}</span></div>
+                        ${r.p ? `<a href="online-paper.html?pg=${encodeURIComponent(r.id)}&px=${encodeURIComponent(px)}" target="_blank" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase tracking-widest">✂️ Crop questions</a>` : ''}</div>
+                        ${r.p ? `<div class="text-[11px] font-bold mt-1">${r.subj.map(x => `<span class="${x.done === x.total ? 'text-emerald-700' : 'text-rose-700'}">✂️ ${xsEsc(x.name)} ${x.done}/${x.total}</span>`).join(' · ')} · <span class="${r.keyOk ? 'text-emerald-700' : 'text-rose-700'}">🔑 ${xsEsc(r.keyTxt)}</span></div>`
+                            : `<div class="text-[11px] font-bold mt-1 text-rose-700">Exam type "${xsEsc(r.g.examType || '—')}" has no 📐 Exam Pattern: an online exam needs one (Settings → Exam Patterns).</div>`}
                     </div>`).join('');
             } catch (e) { box.innerHTML = '<span class="text-rose-600 font-bold">Could not check: ' + xsEsc(e.message) + '</span>'; }
         }
