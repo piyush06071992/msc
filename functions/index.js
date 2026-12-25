@@ -1422,7 +1422,7 @@ exports.onlineExam = onRequest({
     region: "asia-south1",
     memory: "1GiB",
     timeoutSeconds: 60,
-    maxInstances: 20,
+    maxInstances: 50,            // up to about 2000 students at the same moment
     concurrency: 40,
     cors: true
 }, async (req, res) => {
