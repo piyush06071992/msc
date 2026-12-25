@@ -143,11 +143,11 @@
         if (skipSundays && d.getDay() === 0) return false;
         return !hol.some(h => dIso >= h.startDate && dIso <= (h.endDate || h.startDate));
     }
-    // the last day teachers can upload: the Nth working day before the exam (uploads close at its end)
+    // the last day teachers can upload: the Nth working day before the exam (uploads close at its end); 0 = the exam day
     function lockDateSync(examDateIso, days, hol, skipSundays) {
         const d = new Date(examDateIso + 'T00:00:00');
         let left = days;
-        if (left <= 0) { d.setDate(d.getDate() - 1); return iso(d); }
+        if (left <= 0) return iso(d);                 // 0 days: teachers can still upload on the exam day itself
         for (let guard = 0; guard < 120 && left > 0; guard++) {
             d.setDate(d.getDate() - 1);
             if (isWorkingDay(iso(d), hol, skipSundays)) left--;
