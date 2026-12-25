@@ -89,53 +89,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
     // everything the actions need: the student, the date's security, the section timing, the paper
     async function context(idToken, body) {
         const w = await who(idToken); if (w.err) return w;
-        if (body.test) return testContextOf(w, String(body.test));
         return contextOf(w, String(body.date || ""), false);
-    }
-    // 🧪 TEST RUN (admin-exam → Exam security → Test run): any cropped paper, chosen students, any time. Nothing of the
-    // real exam is used or written: no timetable, staging, Exam security or results. test_online_papers/{id} and its
-    // attempts are blocked for students by the rules (like online_papers); the result is shown at once after submit.
-    async function testContextOf(w, id) {
-        if (!/^[A-Za-z0-9_-]{4,60}$/.test(id)) return { err: { status: 400, json: { ok: false, message: "Bad request." } } };
-        const t = now();
-        const tRef = db.collection("test_online_papers").doc(id);
-        const test = await cached("test:" + id, 15000, async () => { const d = await tRef.get(); return d.exists ? d.data() : null; });
-        if (!test || !test.active) return { err: { status: 404, json: { ok: false, message: "This test run has ended or was removed." } } };
-        if (!(test.who || []).includes(w.coll + "/" + w.sid)) return { err: { status: 403, json: { ok: false, message: "You are not in this test run." } } };
-        const stu = await cached("stu:" + w.coll + "/" + w.sid, 600000, async () => { const d = await db.collection(w.coll).doc(w.sid).get(); return d.exists ? d.data() : null; });
-        if (!stu) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
-        const opRef = db.collection("online_papers").doc(test.pg);
-        const op = await cached("op:" + test.pg, 60000, async () => { const d = await opRef.get(); return d.exists ? d.data() : null; });
-        const meta = op ? op.meta : null;
-        if (!meta || !Array.isArray(meta.questions) || !meta.questions.length) return { err: { status: 409, json: { ok: false, message: "The paper of this test run is not ready." } } };
-        const durMs = (+test.durationMin || 60) * 60000, startMs = +test.startMs || t, lastStartMs = +test.lastStartMs || startMs;
-        const closeMs = +test.closeMs || (lastStartMs + durMs);
-        return { ...w, test: id, testDoc: test, date: test.date || todayIST(t), t, stu, roll: String(stu.rollNo || "").trim(), branch: branchOfPrefix(w.prefix),
-            sec: {}, timing: { minSubmitMin: +test.minSubmitMin || 0 }, startMs, endMs: closeMs, durMs, lastStartMs, closeMs,
-            pg: { id: test.pg, g: {} }, opRef, op, meta: { ...meta, title: "🧪 " + (test.title || meta.title || "Test run") },
-            attRef: tRef.collection("attempts").doc(w.sid), openRef: null, sheetRef: null };
-    }
-    // marks of a test-run attempt against the paper's answer key (the same marks rules as the Evaluator)
-    async function testResult(c, ans, time) {
-        require("./shared/exam-score.js"); require("./shared/omr-qreport.js");
-        const k = await db.collection("exam_answer_keys").doc(c.pg.id).get();
-        const key = k.exists ? k.data() : null;
-        if (!key || !key.structure || !key.structure.length || !key.answers || !Object.keys(key.answers).length) return { noKey: true };
-        const sc = globalThis.MinervaQ.score(key, ans || {}, {});
-        const r2 = (x) => +Number(x || 0).toFixed(2), subjects = {};
-        Object.keys(sc.subjects).forEach((x) => { const v = sc.subjects[x]; subjects[x] = { obt: r2(v.obt), max: v.max, a: v.attempted, c: v.correct, w: v.wrong }; });
-        return { tot: r2(sc.obt), max: sc.max, subjects,
-            rows: sc.rows.map((x) => ({ q: x.q, s: x.subject, r: x.resp === undefined ? "" : String(x.resp), k: x.key == null ? "" : String(x.key), st: x.status, m: r2(x.marks), t: Math.round((+(time || {})[x.q] || 0) / 1000) })) };
-    }
-    // the test runs of this student (the student portal shows a 🧪 button)
-    async function myTests(idToken) {
-        const w = await who(idToken); if (w.err) return w.err;
-        const t = now(), me = w.coll + "/" + w.sid;
-        const snap = await db.collection("test_online_papers").where("active", "==", true).get();
-        const tests = [];
-        snap.forEach((d) => { const x = d.data(); if ((x.who || []).includes(me) && (+x.closeMs || 0) > t - 6 * 3600e3)
-            tests.push({ id: d.id, title: x.title || "", startMs: x.startMs, lastStartMs: x.lastStartMs, durationMin: x.durationMin, closeMs: x.closeMs }); });
-        return { status: 200, json: { ok: true, tests, now: t } };
     }
     async function contextOf(w, date, anyDay) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { err: { status: 400, json: { ok: false, message: "Bad request." } } };
@@ -228,12 +182,12 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
                 startedAt: c.t, ver: 0, ans: {}, mark: {}, time: {}, saves: 0, ua: String(body.ua || "").slice(0, 160) };
             await c.attRef.set(att, { merge: true });
             // started and not submitted yet: the server finishes it at the end time if the device never submits
-            if (c.openRef) await c.openRef.set({ prefix: c.prefix, coll: c.coll, sid: c.sid, date: c.date, endAt: ownEnd(c, att.startedAt, 0) });
+            await c.openRef.set({ prefix: c.prefix, coll: c.coll, sid: c.sid, date: c.date, endAt: ownEnd(c, att.startedAt, 0) });
         }
         const key = await paperKey(c), extra = await extraMin(c);
         return { status: 200, json: { ok: true, key, order: orderFor(c.meta.questions, key, c.sid), startedAt: att.startedAt, endMs: ownEnd(c, att.startedAt, extra),
             minSubmitAt: att.startedAt + (+c.timing.minSubmitMin || 0) * 60000, now: c.t,
-            server: { ver: att.ver || 0, ans: att.ans || {}, mark: att.mark || {}, submittedAt: att.submittedAt || 0, code: att.code || "", ...(c.test && att.result ? { result: att.result } : {}) } } };
+            server: { ver: att.ver || 0, ans: att.ans || {}, mark: att.mark || {}, submittedAt: att.submittedAt || 0, code: att.code || "" } } };
     }
 
     // answers from the device: only known question numbers, short values of answer characters
@@ -269,7 +223,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
         const extra = await extraMin(c);
         const out = await db.runTransaction(async (tx) => {
             const snap = await tx.get(c.attRef), att = snap.exists ? snap.data() : null;
-            const sheet = submit && att && !att.submittedAt && c.sheetRef ? await tx.get(c.sheetRef) : null;
+            const sheet = submit && att && !att.submittedAt ? await tx.get(c.sheetRef) : null;
             if (!att || !att.startedAt) return { status: 409, json: { ok: false, code: "notstarted", message: "Start the exam first." } };
             const endMs = ownEnd(c, att.startedAt, extra), minSubmitAt = att.startedAt + (+c.timing.minSubmitMin || 0) * 60000;
             const base = { ok: true, endMs, minSubmitAt, now: c.t };
@@ -287,20 +241,12 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             if (submit && !att.submittedAt && have === ver) {
                 submittedAt = c.t; code = checkCode(upd.ans || att.ans || {});
                 Object.assign(upd, { submittedAt, code, timeUp: !!body.timeUp, submitLate: c.t > endMs + LATE_GRACE, deviceSubmitAt: Math.round(+body.deviceAt || 0) || null, by: "student" });
-                if (c.test) { /* a test run: no answer sheet, no results (marks below) */ }
-                else if (sheet && sheetFree(sheet)) tx.set(c.sheetRef, sheetOf(c, att, upd, "student")); else upd.sheetKept = true;
-                if (c.openRef) tx.delete(c.openRef);
+                if (sheet && sheetFree(sheet)) tx.set(c.sheetRef, sheetOf(c, att, upd, "student")); else upd.sheetKept = true;
+                tx.delete(c.openRef);
             }
             if (Object.keys(upd).length > 1 || c.t - (att.lastSeenAt || 0) > 60000) tx.update(c.attRef, upd);
-            return { status: 200, json: { ...base, ver: have, ...(submittedAt ? { submittedAt, code } : {}) }, ans: upd.ans || att.ans || {}, time: upd.time || att.time || {}, result: att.result || null };
+            return { status: 200, json: { ...base, ver: have, ...(submittedAt ? { submittedAt, code } : {}) } };
         });
-        // test run: the marks at once after submit (worked out once, kept on the attempt)
-        if (c.test && out.json && out.json.submittedAt) {
-            let result = out.result;
-            if (!result) { result = await testResult(c, out.ans, out.time); await c.attRef.update({ result }); }
-            out.json.result = result;
-        }
-        delete out.ans; delete out.time; delete out.result;
         return out;
     }
 
@@ -340,7 +286,6 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
             if (body.action === "prep") return await prep(idToken, body);
             if (body.action === "start") return await start(idToken, body);
             if (body.action === "save") return await save(idToken, body);
-            if (body.action === "tests") return await myTests(idToken);
             return { status: 400, json: { ok: false, message: "Unknown action." } };
         } catch (e) {
             console.error("[online-exam]", body.action, e);
