@@ -161,6 +161,8 @@
     if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
     const API = window.ONLINE_EXAM_URL || 'https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/onlineExam';
     const Q = new URLSearchParams(location.search);
+    // inside Safe Exam Browser (SEB 3 names itself "SEB/3.x"; it has window.SafeExamBrowser)
+    const IN_SEB = (() => { try { if (window.SafeExamBrowser) return true; } catch (e) { } const ua = navigator.userAgent || ''; return /SafeExamBrowser/i.test(ua) || /\bSEB(\/|\b)/.test(ua); })();
     const PREVIEW = String(Q.get('preview') || '').replace(/[^A-Za-z0-9_]/g, '');
     const DATE = /^\d{4}-\d{2}-\d{2}$/.test(Q.get('date') || '') ? Q.get('date') : '';
     const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -517,9 +519,9 @@
             <h3 style="margin:14px 0 2px;font-size:15px">Your answer sheet</h3><div class="note">By question number in the paper (the same numbers as the answer key).</div>
             ${sheetHtml(meta, code)}
             ${qr ? `<div class="qr"><img src="${qr}" alt="Answer sheet QR"><div class="note">Invigilator: scan or photograph this QR if the answers did not reach the server.</div></div>` : ''}
-            <div class="acts" style="justify-content:center">${meta.preview ? '<button style="background:#4338ca;color:#fff" id="fin-again">Preview again</button>' : ''}<button style="background:#0f172a;color:#fff" id="fin-dl">📥 Download answer sheet</button>${st.ok ? '' : '<button style="background:#ea580c;color:#fff" id="fin-retry">🔄 Send again</button>'}</div>
+            <div class="acts" style="justify-content:center">${meta.preview ? '<button style="background:#4338ca;color:#fff" id="fin-again">Preview again</button>' : ''}${IN_SEB ? '<span class="note" style="font-weight:800">✅ Your answer sheet is saved on the server. (Downloads are off in Safe Exam Browser.)</span>' : '<button style="background:#0f172a;color:#fff" id="fin-dl">📥 Download answer sheet</button>'}${st.ok ? '' : '<button style="background:#ea580c;color:#fff" id="fin-retry">🔄 Send again</button>'}</div>
         </div></div>`;
-        $('fin-dl').onclick = () => downloadSheet(meta, code, qr);
+        if ($('fin-dl')) $('fin-dl').onclick = () => downloadSheet(meta, code, qr);
         if ($('fin-again')) $('fin-again').onclick = () => location.reload();
         if ($('fin-retry')) $('fin-retry').onclick = () => meta.retry && meta.retry();
         $('timer').textContent = 'Submitted'; $('timer').classList.remove('low');
@@ -597,6 +599,7 @@
         db: null,
         open() { if (this.db) return Promise.resolve(this.db); return new Promise((res, rej) => { const r = indexedDB.open('minerva-online-exam', 1); r.onupgradeneeded = () => r.result.createObjectStore('p', { keyPath: 'id' }); r.onsuccess = () => { this.db = r.result; res(this.db); }; r.onerror = () => rej(r.error); }); },
         async get(id) { const db = await this.open(); return new Promise((res, rej) => { const r = db.transaction('p').objectStore('p').get(id); r.onsuccess = () => res(r.result || null); r.onerror = () => rej(r.error); }); },
+        async del(id) { const db = await this.open(); return new Promise((res) => { const t = db.transaction('p', 'readwrite'); t.objectStore('p').delete(id); t.oncomplete = () => res(); t.onerror = () => res(); }); },
         async put(v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('p', 'readwrite'); t.objectStore('p').put(v); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
     };
     const ST = { id: '', rec: null, local: null, user: null, inflight: false, retryT: 0, backoff: 3000 };
@@ -694,9 +697,23 @@
         try { localStorage.setItem(LKEY(), JSON.stringify(ST.local)); } catch (e) { }
     }
     async function refreshStart() {   // after a reload: newer end time (invigilator's extra minutes), server copy
-        try { const j = await call('start', { ua: navigator.userAgent }); ST.rec.start.endMs = j.endMs; S.endAt = j.endMs; mergeAck(j.server); await IDB.put(ST.rec).catch(() => { }); }
-        catch (e) { S.offline = !!e.net; syncChip(); }
+        try {
+            const j = await call('start', { ua: navigator.userAgent });
+            if (ST.rec.start.startedAt && j.startedAt && j.startedAt !== ST.rec.start.startedAt) return forgetDevice();   // a new attempt on the server
+            ST.rec.start.endMs = j.endMs; S.endAt = j.endMs; mergeAck(j.server); await IDB.put(ST.rec).catch(() => { });
+        }
+        catch (e) { if (e.code === 'early') return forgetDevice(); S.offline = !!e.net; syncChip(); }
         sync();
+    }
+    // the exam office cleared this student's attempt (test sections: Exam Manager → Re-run test):
+    // this device's copy is old, so remove it and open the exam fresh
+    let forgetting = false;
+    async function forgetDevice() {
+        if (forgetting) return; forgetting = true; S.over = true;
+        try { localStorage.removeItem(LKEY()); } catch (e) { }
+        await IDB.del(ST.id).catch(() => { });
+        full('🔄 This exam was reset by the exam office. Opening it again…');
+        setTimeout(() => location.reload(), 1200);
     }
     function mergeAck(sv) { if (!sv) return; if ((sv.ver || 0) > S.ack && (sv.ver || 0) <= S.ver) { S.ack = sv.ver; saveLocal(); syncChip(); drawPal(); } }
 
@@ -785,6 +802,7 @@
             saveLocal();
             if (S.ack < S.ver || (ST.local.submitted && !ST.local.serverAt)) ST.again = true;
         } catch (e) {
+            if (e.code === 'notstarted') return forgetDevice();   // the attempt is gone on the server (reset by the exam office)
             if (e.code === 'early' && ST.local && ST.local.submitted && !ST.local.timeUp) {
                 // submitted before the earliest submit time (device clock): back to the exam
                 ST.local.submitted = false; saveLocal(); S.over = false; location.reload(); return;
