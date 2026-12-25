@@ -298,6 +298,7 @@ function buildExamSeb(cfg, quitPassword, adminPassword, startUrl) {
     let xml = buildSeb(c, quitPassword, adminPassword);
     xml = setKey(xml, "browserWindowAllowAddressBar", "<false/>");
     xml = setKey(xml, "newBrowserWindowAllowAddressBar", "<false/>");
+    xml = setKey(xml, "allowBrowsingBackForward", "<false/>");     // no Back button (it led to the login page)
     return xml;
 }
 

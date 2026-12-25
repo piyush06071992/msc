@@ -58,6 +58,7 @@ function buildStudentSeb(startUrl, quitPassword) {
     xml = setKey(xml, "newBrowserWindowAllowAddressBar", "<false/>");
     xml = setKey(xml, "allowDownUploads", "<false/>");
     xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>0</integer>");      // links open in the same window
+    xml = setKey(xml, "allowBrowsingBackForward", "<false/>");                     // no Back button (it led to the login page)
     xml = setKey(xml, "allowQuit", "<true/>");
     if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
     xml = setKey(xml, "allowWlan", "<true/>");                                     // pick / reconnect Wi-Fi without quitting
