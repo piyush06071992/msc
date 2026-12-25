@@ -1164,7 +1164,7 @@ exports.studentAuth = onRequest({
     region: "asia-south1",
     memory: "256MiB",
     timeoutSeconds: 60,
-    maxInstances: 10,
+    maxInstances: 60,            // one login per machine at a time: 500 students logging in for an exam within minutes
     cors: true
 }, async (req, res) => {
     if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
