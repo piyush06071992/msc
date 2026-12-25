@@ -4060,7 +4060,9 @@ function omrSeatOrder(a, b) {
     const x = m(a), y = m(b); return x[0] - y[0] || x[1] - y[1] || a.localeCompare(b);
 }
 // seats -> sheets. Returns { sheets, problems, useOld }
-async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named: one sheet per seat with name, roll and QR; forcePaper: seat ids of online students switched to paper
+async function omrBuildSheets(seatIds, date, named, forcePaper, opt) {      // named: one sheet per seat with name, roll and QR; forcePaper: seat ids of online students switched to paper; opt.backup: 🛟 backup sheets of online students (Series A, marked BACKUP, no print record)
+    const backup = !!(opt && opt.backup);
+    const serOf = (k, stu) => backup ? omrSeriesOf(k, null) : omrSeriesOf(k, stu);     // backup sheets: Series A design (null = A)
     // every print reads the answer keys again: a key changed after this page was opened (digits, answers…) is used at once
     Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);
     await loadSeries(date);         // and the series, fresh (same as the question papers made on the server)
@@ -4090,7 +4092,7 @@ async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named:
     // Sheets without names need it only when the series have their own sheet designs (the design printed is the series').
     {
         const needs = (it) => { const k = keys[it.paper.groupKey]; return omrIsNewKey(k) && (named ? multiSer[it.paper.groupKey] : omrSeriesOf(k, null) !== ''); };
-        const noSer = () => offline.filter(it => needs(it) && !savedSeriesOf(it.stu, date));
+        const noSer = () => backup ? [] : offline.filter(it => needs(it) && !savedSeriesOf(it.stu, date));
         if (noSer().length) await seriesRefresh(date, true);
         noSer().forEach(it => problems.push(`Seat ${it.seatId}: Roll ${it.stu.rollNo || '-'} (${it.stu.className} ${it.stu.section}, ${it.paper.subject}) — series not saved in the seating plan (never guessed). Check the seating / series of this room, then print again`));
     }
@@ -4122,7 +4124,7 @@ async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named:
     offline.forEach(it => {
         const k = keys[it.paper.groupKey]; if (!omrIsNewKey(k)) return;
         const rd = rollDigitsOf(it.stu);
-        const gk = it.paper.groupKey, sl = omrSeriesOf(k, it.stu), lk = gk + '|' + rd + (sl ? '|S' + sl : '');
+        const gk = it.paper.groupKey, sl = serOf(k, it.stu), lk = gk + '|' + rd + (sl ? '|S' + sl : '');
         const spec = sl ? k.omr.seriesSpecs[sl] : k.omr;
         if (!layouts[lk]) layouts[lk] = MinervaOMR.layout({ questions: omrQuestions(k, spec), numericDigits: spec.numericDigits, rollDigits: rd, mcqLabels: spec.mcqLabels, seriesBox: multiSer[gk] !== false || !!sl, choiceNotes: window.ExamScore ? ExamScore.choiceNotes((sl && spec.choiceRules) || k.choiceRules) : [], ...(sl ? { seriesLabel: sl } : {}) });
         if (!layouts[lk].fits) problems.push(`${it.paper.subject}: ${layouts[lk].reason}`);
@@ -4144,20 +4146,20 @@ async function omrBuildSheets(seatIds, date, named, forcePaper) {      // named:
         const list = [];
         offline.forEach(it => {
             const k = keys[it.paper.groupKey]; if (!omrIsNewKey(k)) return;
-            const gk = it.paper.groupKey, rd = rollDigitsOf(it.stu), sl = omrSeriesOf(k, it.stu), lay = layouts[gk + '|' + rd + (sl ? '|S' + sl : '')];
+            const gk = it.paper.groupKey, rd = rollDigitsOf(it.stu), sl = serOf(k, it.stu), lay = layouts[gk + '|' + rd + (sl ? '|S' + sl : '')];
             const st = (globalStructureData || []).find(x => norm(x.className) === norm(it.stu.className) && norm(x.sectionName || x.section) === norm(it.stu.section));
             const classLabel = (st && (st.registerName || '').trim()) || it.stu.section;
             const seatM = it.seatId.match(/^(.*)-(R\d+-S\d+)$/);
             list.push({ seatId: it.seatId, layout: lay, data: { name: it.stu.name || '', rollNo: String(it.stu.rollNo || ''), className: it.stu.className, section: it.stu.section, classLabel,
-                room: seatM ? seatM[1] : '', seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date,
+                room: backup ? 'BACKUP · Series A' : (seatM ? seatM[1] : ''), seat: seatM ? seatM[2] : it.seatId, date: prettyDate, dateISO: date,
                 paperCode: ((k.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.subject,
-                seriesFill: lay && lay.series ? savedSeriesOf(it.stu, date) : '',     // the seat's series, pre-filled
+                seriesFill: lay && lay.series ? (backup ? 'A' : savedSeriesOf(it.stu, date)) : '',     // the seat's series, pre-filled (backup: always A)
                 seriesCount: +seriesUse[date] || 4,       // series used on the date: only those bubbles are printed
                 branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
                 qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll: omrNum(it.stu.rollNo), rollDigits: rd }) } });
         });
         list.sort((a, b) => omrSeatOrder(a.seatId, b.seatId));
-        return { sheets: list, summary: [], problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length, record: omrRecordOf(plan, offline, keys, forced) };
+        return { sheets: list, summary: [], problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length, record: backup ? null : omrRecordOf(plan, offline, keys, forced) };
     }
     const ord = [...bundles.values()].sort((x, y) => String(x.className).localeCompare(String(y.className), undefined, { numeric: true })
         || String(x.section).localeCompare(String(y.section), undefined, { numeric: true }) || ((x.type === 'NORMAL' || !x.type) ? -1 : (y.type === 'NORMAL' || !y.type) ? 1 : x.type.localeCompare(y.type)));
@@ -4397,11 +4399,14 @@ function prOmrAsk() {
     box.className = 'p-3 rounded-2xl border-2 border-indigo-300 bg-white grid gap-2';
     box.innerHTML = `<div class="text-[11px] font-black uppercase tracking-widest text-indigo-800">Which OMR sheets?</div>
         ${b('named', '📝 OMR with names', 'One sheet per student in seat order: name · roll no · seat printed, QR code', named)}
-        ${b('plain', '📄 OMR without names', 'Plain sheets by class and section (Copy 1 / N): students fill their roll no', !named)}`;
+        ${b('plain', '📄 OMR without names', 'Plain sheets by class and section (Copy 1 / N): students fill their roll no', !named)}
+        ${b('backup', '🛟 Backup OMR · online students', 'Only the students of this room with an ONLINE exam: Series A, name · roll no · QR, marked BACKUP. Kept ready in case a device or the system fails. Not counted as printed: OMR Checking expects a sheet only from a student who hands one in.', false)}`;
     const btn = [...document.querySelectorAll('#pr-modal button')].find(x => (x.getAttribute('onclick') || '') === 'prOmrAsk()');
     btn.insertAdjacentElement('afterend', box);
     box.querySelectorAll('[data-omr]').forEach(x => x.onclick = () => {
+        if (x.dataset.omr === 'backup') { window.__prOmrBackup = true; runPrintRoom('omr'); return; }
         const cb = document.getElementById('pr-omr-named'); if (cb) cb.checked = x.dataset.omr === 'named';
+        window.__prOmrBackup = false;
         runPrintRoom('omr');
     });
 }
@@ -4661,6 +4666,7 @@ async function prPartsNotReady(date, seats) {
 }
 async function runPrintRoom(kind, checked) {
     { const t = document.getElementById('pr-omr-named'); if (t) window.__prOmrNamed = t.checked; }   // OMR with names: read before the menu closes
+    const backupOmr = kind === 'omr' && !!window.__prOmrBackup; window.__prOmrBackup = false;          // 🛟 online students only, Series A
     const NAMES = { att: 'Attendance sheet', omr: 'OMR sheets', qp: 'Question papers', qpcopy: 'Papers to photocopy', qprows: 'Question papers row-wise', qpnames: 'Question papers with names', qpnamesrows: 'Question papers with names, row-wise', ak: 'Answer key chits', bundle: 'Whole room in one file', zip: 'Whole room ZIP print set' };
     const zip = kind === 'zip', bundle = kind === 'bundle' || zip;
     const named = kind === 'qpnames' || kind === 'qpnamesrows' || bundle;
@@ -4727,6 +4733,18 @@ async function runPrintRoom(kind, checked) {
 
         const omrBytes = async (from, span) => {
             say('Reading answer keys…', from);
+            if (backupOmr) {
+                const online = seats.filter(({ stu }) => seatPapersToCheck(stu).some(p => p.mode === 'Online')).map(s => s.seatId);
+                if (!online.length) throw new Error('No student in this room has an online exam on this date: no backup OMR is needed.');
+                await seriesRefresh(date, true);              // online students are always Series A
+                const r = await omrBuildSheets(online, date, true, online, { backup: true });
+                if (r.useOld) throw new Error('The answer key of these papers has no OMR settings yet (Exam Manager → Manage Uploads → 🔑 Answer Key).');
+                if (r.problems.length) throw new Error(`OMR sheets:\n- ${r.problems.slice(0, 12).join('\n- ')}`);
+                if (!r.sheets.length) throw new Error('No backup OMR sheets to print.');
+                notes.push(`🛟 ${r.sheets.length} backup OMR sheet(s), Series A, for the online students. Not counted as printed: hand one only to a student who switches to paper.`);
+                omrBytes.sheets = r.sheets.map(x => x && x.data || {});
+                return MinervaOMR.toPdf(r.sheets, (d, t) => say(`Making backup OMR sheets: ${d} / ${t}`, from + 5 + span * d / t));
+            }
             const omrRes = await omrBuildSheets(seats.map(s => s.seatId), date, !!window.__prOmrNamed);
             if (omrRes.useOld) {
                 say('Making OMR sheets on the cloud…', 20);
