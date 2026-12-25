@@ -25,5 +25,15 @@
         return { questions, title: String((g && (g.combinedCode || g.groupKey)) || ''), sub: `${pattern.name} · ${questions.length} questions`,
             durationMin: +pattern.duration || 0, instructions: String(pattern.instructions || '').slice(0, 4000) };
     }
-    window.OnlineExamPlan = { questionsOf, meta };
+    // A question picture's width on the printed page, in points (for one text size on every question of the exam screen).
+    // New crops store img.ppt (picture pixels per printed point). Older crops: drawn at 3 px per point (an A4 page), and
+    // pictures wider than 1600 px were shrunk to 1600: then the widest piece (a share of the page width) × 595 points.
+    function ptWidth(e) {
+        const im = e && e.img; if (!im || !im.w) return 0;
+        if (im.ppt > 0) return Math.round(im.w / im.ppt);
+        if (im.w < 1599) return Math.round(im.w / 3);
+        const pm = Math.max(0, ...((e.pieces || []).map(p => +p.w || 0)));
+        return Math.round(pm ? pm * 595 : im.w / 3);
+    }
+    window.OnlineExamPlan = { questionsOf, meta, ptWidth };
 })();
