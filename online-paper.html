@@ -279,9 +279,14 @@
                 items.push({ s: it.str, x: t[4], y: t[5], w: it.width * (vp.scale || 1), fh }); });
             if (items.length) out.hasText = true;
             items.sort((a, b) => a.y - b.y || a.x - b.x);
-            const right = items.filter(t => t.x > W * 0.5).length;
-            const two = items.length > 10 && right / items.length > 0.2;
-            const mid = W / 2;
+            out.pages.push({ i, W, H, mid: W / 2, items, right: items.filter(t => t.x >= W * 0.5).length });
+        }
+        // two columns: decided for the whole paper (a page whose right column holds one short question is still two columns)
+        const allItems = out.pages.reduce((s, p) => s + p.items.length, 0), allRight = out.pages.reduce((s, p) => s + p.right, 0);
+        const twoDoc = allItems > 20 && allRight / allItems > 0.15;
+        out.pages.forEach(P => {
+            const { W, H, mid, items } = P;
+            const two = twoDoc ? P.right > 0 : (items.length > 10 && P.right / items.length > 0.2);
             // lines per column (an item belongs to the column where it starts)
             const lines = [];
             items.forEach(t => { const col = two && t.x >= mid ? 1 : 0;
@@ -290,8 +295,8 @@
             lines.forEach(L => { L.items.sort((a, b) => a.x - b.x); L.x = L.items[0].x; const fh = Math.max(...L.items.map(t => t.fh));
                 L.top = L.y - fh * 0.9; L.bot = L.y + fh * 0.3; L.text = L.items.map(t => t.s).join('').replace(/\s+/g, ' ').trim(); });
             lines.sort((a, b) => a.col - b.col || a.y - b.y);
-            out.pages.push({ i, W, H, two, mid, lines });
-        }
+            P.two = two; P.lines = lines; delete P.items;
+        });
         // headers / footers: lines near the top / bottom that repeat on other pages (numbers ignored)
         const key = (t) => t.replace(/\d+/g, '#').toLowerCase();
         const count = {};
@@ -322,6 +327,19 @@
         const x0 = l.items[0].x - 1.5; x1 += 1.5;
         return { x: x0 / p.W, y: (l.top - 1) / p.H, w: (x1 - x0) / p.W, h: (l.bot - l.top + 2) / p.H };
     }
+    // lowest horizontal line across (almost) the whole page width above y (page units); 0 when there is none
+    async function ruleAbove(doc, p, yMax) {
+        try {
+            const page = await doc.getPage(p.i), k = 1.5, vp = page.getViewport({ scale: k });
+            const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(Math.min(vp.height, yMax * k));
+            if (c.height < 4) return 0;
+            const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+            await page.render({ canvasContext: ctx, viewport: vp }).promise;
+            const d = ctx.getImageData(0, 0, c.width, c.height).data, x0 = Math.round(c.width * 0.05), x1 = Math.round(c.width * 0.95);
+            for (let y = c.height - 1; y >= 0; y--) { let n = 0; for (let x = x0; x < x1; x++) { const i = (y * c.width + x) * 4; if (d[i] + d[i + 1] + d[i + 2] < 450) n++; } if (n > (x1 - x0) * 0.8) return (y + 2) / k; }
+        } catch (e) { }
+        return 0;
+    }
     // a box drawn by hand: hide the printed number if one sits at its top-left
     async function numberInside(piece) {
         try { const doc = DOCS[piece.src]; if (!doc) return []; const A = await analyse(doc), p = A.pages[piece.page - 1];
@@ -342,13 +360,16 @@
             // columns in reading order
             const cols = []; A.pages.forEach(p => p.cols.forEach((c, ci) => cols.push({ p, ci, ...c })));
             const colIdx = (m) => cols.findIndex(c => c.p.i === m.page && c.ci === m.col);
+            // page of the first question: a title box above the columns ends at the lowest full-width ruled line above "Q1"
+            const bodyTop = await ruleAbove(curDoc, A.pages[ms[0].page - 1], ms[0].line.top);
+            const colTop = (c) => c.p.i === ms[0].page ? Math.max(c.p.top, bodyTop) : c.p.top;
             const headIn = (c, y0, y1) => c.p.lines.find(l => l.col === c.ci && !l.hf && l.top > y0 + 1 && l.top < y1 && HEAD_RX.test(l.text) && !A.markers.some(m => m.line === l));
             const regions = ms.map((m, k) => {
                 const nx = ms[k + 1], a = colIdx(m), b = nx ? colIdx(nx) : Math.min(cols.length - 1, a + 2);
                 const pieces = [];
                 for (let ci = a; ci <= b; ci++) {
                     const c = cols[ci], p = c.p;
-                    let y0 = ci === a ? m.line.top - 3 : p.top, y1 = (nx && ci === b) ? nx.line.top - 3 : p.bottom;
+                    let y0 = ci === a ? m.line.top - 3 : colTop(c), y1 = (nx && ci === b) ? nx.line.top - 3 : p.bottom;
                     const hd = headIn(c, y0, y1); if (hd) y1 = hd.top - 2;
                     if (y1 - y0 > 4) pieces.push({ src: srcKey(), page: p.i, x: c.x0 / p.W, y: y0 / p.H, w: (c.x1 - c.x0) / p.W, h: (y1 - y0) / p.H, hide: ci === a ? [hideRect(p, m.line, m.len)] : [] });
                     if (hd) break;
@@ -380,7 +401,28 @@
     }
 
     // ---------- the picture: each piece drawn again from the PDF at 3x, number hidden, white edges trimmed, pieces joined ----------
+    // page frame / column divider: long straight lines near the edges of the box are painted white before trimming
+    function eraseFrame(canvas) {
+        const ctx = canvas.getContext('2d'), { width: w, height: h } = canvas; if (w < 20 || h < 20) return;
+        const img = ctx.getImageData(0, 0, w, h), d = img.data, dark = (i) => d[i] + d[i + 1] + d[i + 2] < 690;   // also the grey edges of a line
+        const bandY = Math.max(6, Math.round(h * 0.12)), bandX = Math.max(6, Math.round(w * 0.12));
+        const rows = [], cols = [];
+        for (let y = 0; y < h; y++) { if (y > bandY && y < h - bandY) continue; let n = 0; for (let x = 0; x < w; x++) if (dark((y * w + x) * 4)) n++; if (n > w * 0.6) rows.push(y); }
+        for (let x = 0; x < w; x++) { if (x > bandX && x < w - bandX) continue; let n = 0; for (let y = 0; y < h; y++) if (dark((y * w + x) * 4)) n++; if (n > h * 0.6) cols.push(x); }
+        if (!rows.length && !cols.length) return;
+        // only thin lines (a run of at most 10 px): a filled figure or table at the edge is never touched
+        const thin = (list) => { const out = []; let run = [];
+            const flush = () => { if (run.length && run.length <= 10) out.push(...run); run = []; };
+            list.forEach(v => { if (run.length && v !== run[run.length - 1] + 1) flush(); run.push(v); }); flush(); return out; };
+        rows.splice(0, rows.length, ...thin(rows)); cols.splice(0, cols.length, ...thin(cols));
+        if (!rows.length && !cols.length) return;
+        const grow = (list, max) => [...new Set(list.flatMap(v => [v - 1, v, v + 1]).filter(v => v >= 0 && v < max))];   // 1 px either side
+        grow(rows, h).forEach(y => { for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; d[i] = d[i + 1] = d[i + 2] = 255; } });
+        grow(cols, w).forEach(x => { for (let y = 0; y < h; y++) { const i = (y * w + x) * 4; d[i] = d[i + 1] = d[i + 2] = 255; } });
+        ctx.putImageData(img, 0, 0);
+    }
     function trim(canvas) {
+        eraseFrame(canvas);
         const ctx = canvas.getContext('2d'), { width: w, height: h } = canvas, d = ctx.getImageData(0, 0, w, h).data;
         const white = (i) => d[i] > 235 && d[i + 1] > 235 && d[i + 2] > 235;
         let t = 0, b = h - 1, l = 0, r = w - 1;
