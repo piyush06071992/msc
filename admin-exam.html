@@ -359,6 +359,7 @@
                 <div class="flex flex-wrap gap-3">
                     <button id="xs-save" onclick="xsSave()" class="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black uppercase tracking-widest text-[11px]">💾 Save security for this date</button>
                     <button onclick="xsOpenLive()" class="py-3 px-5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-black uppercase tracking-widest text-[11px]">📡 Live rooms</button>
+                    <button onclick="oaOpen()" class="py-3 px-5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl font-black uppercase tracking-widest text-[11px]">📋 Online attempts</button>
                 </div>
                 <div id="xs-saved" class="text-[11px] font-bold text-slate-600"></div>
             </div>
@@ -2624,6 +2625,166 @@
                             : `<div class="text-[11px] font-bold mt-1 text-rose-700">Exam type "${xsEsc(r.g.examType || '—')}" has no 📐 Exam Pattern: an online exam needs one (Settings → Exam Patterns).</div>`}
                     </div>`).join('');
             } catch (e) { box.innerHTML = '<span class="text-rose-600 font-bold">Could not check: ' + xsEsc(e.message) + '</span>'; }
+        }
+        // ── ONLINE ATTEMPTS (our own exam screen): who has the paper, who is writing, who submitted; recover answers ──
+        // {prefix}online_attempts/{date}_{studentId}: written only by the onlineExam server (students cannot read it)
+        const OA = { date: '', unsub: null, att: {}, stu: [], filter: 'all', q: '', tick: null };
+        const oaT = (ms) => ms ? new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—';
+        const oaAgo = (ms) => { if (!ms) return '—'; const m = Math.floor((Date.now() - ms) / 60000); return m < 1 ? 'now' : m < 60 ? m + ' min ago' : oaT(ms); };
+        const oaRoll = (r) => String(r == null ? '' : r).trim().toUpperCase();
+        function oaStatus(a) {
+            if (!a) return ['none', 'Not opened', 'bg-slate-100 text-slate-500'];
+            if (a.submittedAt) return a.by === 'server' ? ['server', 'Submitted by the server', 'bg-amber-100 text-amber-800'] : ['done', 'Submitted', 'bg-emerald-100 text-emerald-800'];
+            if (a.startedAt) return Date.now() - (a.lastSeenAt || a.startedAt) > 4 * 60000 ? ['quiet', 'Writing · no contact', 'bg-rose-100 text-rose-700'] : ['writing', 'Writing', 'bg-sky-100 text-sky-800'];
+            return ['ready', 'Paper downloaded', 'bg-indigo-100 text-indigo-800'];
+        }
+        async function oaOpen() {
+            const date = document.getElementById('xs-date').value;
+            if (!date) return alert('Choose the exam date first.');
+            if (!xsState || xsState.date !== date) await xsLoad();
+            OA.date = date; OA.att = {}; OA.stu = []; OA.filter = 'all'; OA.q = '';
+            let m = document.getElementById('oa-modal');
+            if (!m) {
+                m = document.createElement('div'); m.id = 'oa-modal';
+                m.className = 'fixed inset-0 bg-slate-900/80 z-[400] flex items-center justify-center p-3';
+                document.body.appendChild(m);
+            }
+            m.innerHTML = `<div class="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[94vh] flex flex-col">
+                <div class="p-4 border-b border-slate-200 flex flex-wrap items-center gap-2">
+                    <div class="flex-1 min-w-[200px]"><div class="text-lg font-black text-slate-800">📋 Online attempts · ${xsEsc(date)}</div><div class="text-[11px] font-bold text-slate-500">${xsEsc(activeCenter)} · updates by itself</div></div>
+                    <input id="oa-q" placeholder="Search roll / name" class="p-2 border border-slate-300 rounded-xl text-xs font-bold w-44">
+                    <button onclick="oaRecover()" class="py-2 px-4 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-black text-[11px] uppercase">🧾 Recover answers</button>
+                    <button onclick="oaClose()" class="py-2 px-3 bg-slate-100 hover:bg-slate-200 rounded-xl font-black">✕</button></div>
+                <div id="oa-sum" class="px-4 pt-3 flex flex-wrap gap-1.5"></div>
+                <div class="flex-1 overflow-auto p-4"><div id="oa-list" class="text-xs"><span class="text-slate-400 font-bold">⏳ Loading…</span></div></div></div>`;
+            document.getElementById('oa-q').oninput = (e) => { OA.q = e.target.value.trim().toUpperCase(); oaDraw(); };
+            // students of the online sections (to show who has not opened the exam at all)
+            const secs = Object.values(xsState.sections || {});
+            const byClass = {}; secs.forEach(x => { (byClass[x.className] = byClass[x.className] || new Set()).add(String(x.section).toUpperCase()); });
+            try {
+                const snaps = await Promise.all(Object.keys(byClass).map(c => getCollection('students').where('className', '==', c).get()));
+                snaps.forEach((sn, i) => { const c = Object.keys(byClass)[i]; sn.forEach(d => { const x = d.data();
+                    if (!byClass[c].has(String(x.section || '').toUpperCase()) || x.isActive === false || x.admissionStatus === 'PENDING') return;
+                    OA.stu.push({ id: d.id, roll: x.rollNo || '', name: x.name || '', cls: x.className || '', sec: x.section || '' }); }); });
+            } catch (e) { console.warn('[attempts] students', e); }
+            if (OA.unsub) OA.unsub();
+            OA.unsub = getCollection('online_attempts').where('date', '==', date).onSnapshot(sn => {
+                OA.att = {}; sn.forEach(d => { OA.att[d.data().sid || d.id.split('_').pop()] = { id: d.id, ...d.data() }; });
+                oaDraw();
+            }, e => { document.getElementById('oa-list').innerHTML = '<div class="text-rose-600 font-bold">Could not read the attempts: ' + xsEsc(e.message) + '</div>'; });
+            clearInterval(OA.tick); OA.tick = setInterval(oaDraw, 30000);
+        }
+        function oaClose() { if (OA.unsub) OA.unsub(); OA.unsub = null; clearInterval(OA.tick); const m = document.getElementById('oa-modal'); if (m) m.remove(); }
+        function oaRows() {
+            const seen = new Set(), rows = [];
+            OA.stu.forEach(s => { seen.add(s.id); rows.push({ ...s, a: OA.att[s.id] || null }); });
+            Object.values(OA.att).forEach(a => { if (!seen.has(a.sid)) rows.push({ id: a.sid, roll: a.rollNo || '', name: a.name || '', cls: a.className || '', sec: a.section || '', a }); });
+            return rows.sort((x, y) => String(x.cls + x.sec).localeCompare(String(y.cls + y.sec)) || String(x.roll).localeCompare(String(y.roll), undefined, { numeric: true }));
+        }
+        function oaDraw() {
+            const box = document.getElementById('oa-list'); if (!box) return;
+            const rows = oaRows(), cnt = {};
+            rows.forEach(r => { const k = oaStatus(r.a)[0]; cnt[k] = (cnt[k] || 0) + 1; if (r.a && (r.a.lateSaves || r.a.submitLate)) cnt.late = (cnt.late || 0) + 1; if (r.a && r.a.sheetKept) cnt.kept = (cnt.kept || 0) + 1; if (r.a && r.a.recoveredAt) cnt.rec = (cnt.rec || 0) + 1; });
+            const F = [['all', 'All', rows.length], ['none', 'Not opened', cnt.none], ['ready', 'Paper downloaded', cnt.ready], ['writing', 'Writing', cnt.writing], ['quiet', 'No contact', cnt.quiet], ['done', 'Submitted', cnt.done], ['server', 'By the server', cnt.server], ['late', 'Late saves', cnt.late], ['kept', 'Paper result kept', cnt.kept], ['rec', 'Recovered', cnt.rec]];
+            document.getElementById('oa-sum').innerHTML = F.filter(f => f[0] === 'all' || f[2]).map(([k, l, n]) => `<button onclick="OA.filter='${k}';oaDraw()" class="px-3 py-1 rounded-full text-[11px] font-black border ${OA.filter === k ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-600 border-slate-200'}">${l} ${n || 0}</button>`).join('');
+            const show = rows.filter(r => {
+                const st = oaStatus(r.a)[0];
+                if (OA.filter === 'late' ? !(r.a && (r.a.lateSaves || r.a.submitLate)) : OA.filter === 'kept' ? !(r.a && r.a.sheetKept) : OA.filter === 'rec' ? !(r.a && r.a.recoveredAt) : (OA.filter !== 'all' && st !== OA.filter)) return false;
+                return !OA.q || oaRoll(r.roll).includes(OA.q) || String(r.name).toUpperCase().includes(OA.q);
+            });
+            box.innerHTML = show.length ? `<table class="w-full"><thead class="sticky top-0 bg-slate-50"><tr class="text-[10px] uppercase tracking-widest text-slate-500 text-left">
+                <th class="p-2">Roll</th><th class="p-2">Name</th><th class="p-2">Class</th><th class="p-2">Status</th><th class="p-2">Started</th><th class="p-2">Answers on server</th><th class="p-2">Last contact</th><th class="p-2">Submitted</th><th class="p-2">Check code</th><th class="p-2">Notes</th></tr></thead><tbody>
+                ${show.map(r => { const a = r.a, st = oaStatus(a), n = a && a.ans ? Object.keys(a.ans).length : 0;
+                    const notes = [a && a.lateSaves ? `${a.lateSaves} late save${a.lateSaves > 1 ? 's' : ''}` : '', a && a.submitLate ? 'submitted late' : '', a && a.sheetKept ? 'paper (OMR) result kept' : '', a && a.recoveredAt ? `recovered by ${xsEsc(a.recoveredBy || '')} ${oaT(a.recoveredAt)}` : ''].filter(Boolean).join(' · ');
+                    return `<tr class="border-t border-slate-100"><td class="p-2 font-mono font-black">${xsEsc(r.roll)}</td><td class="p-2 font-bold">${xsEsc(r.name)}</td><td class="p-2">${xsEsc(r.cls)} ${xsEsc(r.sec)}</td>
+                    <td class="p-2"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${st[2]}">${st[1]}</span></td><td class="p-2">${oaT(a && a.startedAt)}</td>
+                    <td class="p-2 font-black">${a && a.startedAt ? n : '—'}</td><td class="p-2">${a && a.startedAt && !a.submittedAt ? oaAgo(a.lastSeenAt || a.startedAt) : '—'}</td>
+                    <td class="p-2">${oaT(a && a.submittedAt)}</td><td class="p-2 font-mono font-black">${xsEsc((a && a.code) || '')}</td><td class="p-2 text-[10px] font-bold text-rose-700">${notes}</td></tr>`; }).join('')}</tbody></table>`
+                : '<div class="text-slate-400 font-bold p-4">Nobody here.</div>';
+        }
+
+        // recover: the device's answers (invigilator's QR photo, the downloaded sheet, or the text) -> compare -> admin accepts
+        async function oaSha(text) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)); const h = Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 8).toUpperCase(); return h.slice(0, 4) + '-' + h.slice(4); }
+        function oaParse(text) {
+            const m = String(text || '').match(/MINERVA-OE\|1\|(\d{4}-\d{2}-\d{2})\|([^|]*)\|([^|]*)\|([0-9A-F]{4}-[0-9A-F]{4})\|([^\s<"]*)/);
+            if (!m) return null;
+            const canonText = m[5].replace(/&amp;/g, '&'), ans = {};
+            canonText.split(';').forEach(p => { const i = p.indexOf('='); if (i > 0) { const n = p.slice(0, i).trim(), v = p.slice(i + 1).trim().toUpperCase(); if (/^\d+$/.test(n) && v && /^[A-H0-9:.,\-]+$/.test(v)) ans[n] = v; } });
+            return { date: m[1], pg: m[2], roll: m[3], code: m[4], canon: canonText, ans };
+        }
+        async function oaQrFromImage(file) {
+            const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = URL.createObjectURL(file); });
+            if ('BarcodeDetector' in window) { try { const r = await new BarcodeDetector({ formats: ['qr_code'] }).detect(img); if (r && r[0]) return r[0].rawValue; } catch (e) { } }
+            if (typeof window.jsQR !== 'function') await new Promise((ok, no) => { const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js'; sc.onload = ok; sc.onerror = no; document.head.appendChild(sc); });
+            for (const max of [1600, 1000, 2400]) {
+                const k = Math.min(1, max / Math.max(img.width, img.height)), c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+                const x = c.getContext('2d'); x.drawImage(img, 0, 0, c.width, c.height);
+                const r = window.jsQR(x.getImageData(0, 0, c.width, c.height).data, c.width, c.height, { inversionAttempts: 'attemptBoth' });
+                if (r && r.data) return r.data;
+            }
+            return '';
+        }
+        function oaRecover() {
+            const m = document.createElement('div'); m.id = 'oa-rec';
+            m.className = 'fixed inset-0 bg-slate-900/70 z-[410] flex items-center justify-center p-3';
+            m.innerHTML = `<div class="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] overflow-y-auto p-5">
+                <div class="flex items-start gap-2 mb-3"><div class="flex-1"><div class="text-lg font-black text-slate-800">🧾 Recover answers from the student's device</div>
+                <div class="text-[11px] font-bold text-slate-500">Use the invigilator's photo of the QR on the student's screen, the downloaded answer sheet, or its recovery code. The server's answers are shown next to them; nothing changes until an admin presses Accept.</div></div>
+                <button onclick="document.getElementById('oa-rec').remove()" class="bg-slate-100 hover:bg-slate-200 rounded-lg px-3 py-1 font-black">✕</button></div>
+                <div class="grid sm:grid-cols-2 gap-2 mb-2">
+                    <label class="p-3 rounded-xl border-2 border-dashed border-slate-300 text-center text-xs font-black text-slate-600 cursor-pointer hover:bg-slate-50">📷 Photo of the QR<input type="file" accept="image/*" id="oa-img" class="hidden"></label>
+                    <label class="p-3 rounded-xl border-2 border-dashed border-slate-300 text-center text-xs font-black text-slate-600 cursor-pointer hover:bg-slate-50">📄 Downloaded answer sheet (.html)<input type="file" accept=".html,.htm,text/html" id="oa-file" class="hidden"></label></div>
+                <textarea id="oa-text" rows="2" placeholder="…or paste the recovery code (MINERVA-OE|1|…)" class="w-full p-2 border border-slate-300 rounded-xl font-mono text-[11px]"></textarea>
+                <button id="oa-go" class="mt-2 py-2 px-4 bg-slate-800 text-white rounded-xl font-black text-[11px] uppercase">Read</button>
+                <div id="oa-out" class="mt-3 text-xs"></div></div>`;
+            document.body.appendChild(m);
+            const out = document.getElementById('oa-out');
+            document.getElementById('oa-img').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; out.innerHTML = '⏳ Reading the QR…'; try { const t = await oaQrFromImage(f); if (!t) { out.innerHTML = '<div class="text-rose-600 font-bold">No QR found in this photo. Take a sharper photo, straight on, with the whole QR in it.</div>'; return; } oaShow(t); } catch (err) { out.innerHTML = '<div class="text-rose-600 font-bold">Could not read the photo.</div>'; } };
+            document.getElementById('oa-file').onchange = async (e) => { const f = e.target.files[0]; if (f) oaShow(await f.text()); };
+            document.getElementById('oa-go').onclick = () => oaShow(document.getElementById('oa-text').value);
+        }
+        async function oaShow(text) {
+            const out = document.getElementById('oa-out');
+            const d = oaParse(text);
+            if (!d) { out.innerHTML = '<div class="text-rose-600 font-bold">This is not an online exam answer sheet (no MINERVA-OE code found).</div>'; return; }
+            const sameCode = (await oaSha(d.canon)) === d.code;
+            if (d.date !== OA.date) { out.innerHTML = `<div class="text-rose-600 font-bold">This sheet is for ${xsEsc(d.date)}. Open the attempts of that date.</div>`; return; }
+            const a = Object.values(OA.att).find(x => oaRoll(x.rollNo) === oaRoll(d.roll) && (!d.pg || x.pg === d.pg));
+            if (!a) { out.innerHTML = `<div class="text-rose-600 font-bold">No online attempt of roll ${xsEsc(d.roll)} on ${xsEsc(d.date)} in ${xsEsc(activeCenter)}.</div>`; return; }
+            let sheet = null; try { const sd = await db.collection('omr_submissions').doc(`${a.pg}_${oaRoll(a.rollNo)}`).get(); sheet = sd.exists ? sd.data() : null; } catch (e) { }
+            const srv = (sheet && sheet.source === 'online' ? sheet.responses : a.ans) || {};
+            const qs = [...new Set(Object.keys(d.ans).concat(Object.keys(srv)))].map(Number).sort((x, y) => x - y);
+            const diff = qs.filter(q => (d.ans[q] || '') !== (srv[q] || ''));
+            const blocked = sheet && sheet.source !== 'online';
+            const canAccept = !!sessionStorage.getItem('minervaAdminRole');
+            OA.pending = { d, a, sheet };
+            out.innerHTML = `<div class="p-3 rounded-xl border ${sameCode ? 'border-emerald-200 bg-emerald-50' : 'border-rose-200 bg-rose-50'} font-bold mb-2">
+                Roll <b>${xsEsc(a.rollNo)}</b> · ${xsEsc(a.name || '')} · ${xsEsc(a.className || '')} ${xsEsc(a.section || '')}<br>
+                Device: ${Object.keys(d.ans).length} answers · check code <b class="font-mono">${xsEsc(d.code)}</b> ${sameCode ? '✅ matches its answers' : '⚠️ does NOT match its answers (the code was changed by hand)'}<br>
+                Server: ${Object.keys(srv).length} answers${a.code ? ` · check code <b class="font-mono">${xsEsc(a.code)}</b>` : ''} · ${a.submittedAt ? (a.by === 'server' ? 'submitted by the server ' : 'submitted ') + oaT(a.submittedAt) : 'not submitted'}${a.recoveredAt ? ` · already recovered by ${xsEsc(a.recoveredBy || '')}` : ''}</div>
+                ${diff.length ? `<div class="font-black text-slate-700 mb-1">${diff.length} question${diff.length > 1 ? 's' : ''} different</div>
+                <div class="max-h-60 overflow-auto border border-slate-200 rounded-xl mb-2"><table class="w-full text-center"><thead class="bg-slate-50 text-[10px] uppercase text-slate-500"><tr><th class="p-1.5">Q</th><th class="p-1.5">Device</th><th class="p-1.5">Server</th></tr></thead>
+                <tbody>${diff.map(q => `<tr class="border-t border-slate-100"><td class="p-1.5 font-black">${q}</td><td class="p-1.5 font-mono font-black text-indigo-700">${xsEsc(d.ans[q] || '—')}</td><td class="p-1.5 font-mono">${xsEsc(srv[q] || '—')}</td></tr>`).join('')}</tbody></table></div>`
+                : '<div class="p-2 rounded-xl bg-emerald-50 text-emerald-800 font-black mb-2">The device and the server have the same answers: nothing to recover.</div>'}
+                ${blocked ? '<div class="text-rose-700 font-black">This student has a paper (OMR) result saved for this paper: it is not replaced here. Change it in the Evaluator if needed.</div>'
+                : diff.length ? (canAccept ? `<button onclick="oaAccept()" class="py-2.5 px-5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-[11px] uppercase">✅ Accept the device answers</button>
+                    <div class="text-[10px] font-bold text-slate-500 mt-1">The result then uses the device answers; who accepted, when and both check codes are kept.</div>` : '<div class="text-amber-700 font-black">Only an admin (owner / sub admin) can accept.</div>') : ''}`;
+        }
+        async function oaAccept() {
+            const P = OA.pending; if (!P || !sessionStorage.getItem('minervaAdminRole')) return;
+            const { d, a, sheet } = P, who = sessionStorage.getItem('minervaAdminName') || ((firebase.auth().currentUser || {}).email) || 'Admin';
+            if (!confirm(`Use the device answers (${Object.keys(d.ans).length}) for roll ${a.rollNo}?`)) return;
+            const now = Date.now(), ref = db.collection('omr_submissions').doc(`${a.pg}_${oaRoll(a.rollNo)}`);
+            const rec = { by: who, at: now, deviceCode: d.code, serverCode: a.code || '', before: (sheet && sheet.responses) || a.ans || {} };
+            try {
+                const cur = await ref.get();
+                if (cur.exists && cur.data().source !== 'online') return alert('This student has a paper (OMR) result: not replaced.');
+                const base = cur.exists ? cur.data() : { groupId: a.pg, rollNo: oaRoll(a.rollNo), source: 'online', series: '', answerKeyId: a.pg, studentId: a.sid, studentName: a.name || '', className: a.className || '', section: a.section || '',
+                    center: activeCenter, examDate: d.date, checkedBy: 'Online exam', online: { startedAt: a.startedAt || 0, submittedAt: a.submittedAt || 0, by: a.by || '', time: a.time || {}, code: a.code || '', resultAt: now } };
+                await ref.set({ ...base, responses: d.ans, updatedAt: now, online: { ...(base.online || {}), recovered: rec } });
+                await getCollection('online_attempts').doc(a.id).update({ recoveredAt: now, recoveredBy: who, recoveredCode: d.code });
+                document.getElementById('oa-out').innerHTML = '<div class="p-3 rounded-xl bg-emerald-50 text-emerald-800 font-black">✅ Saved. The result uses the device answers now (Evaluator and the student\'s result update by themselves).</div>';
+            } catch (e) { alert('Could not save: ' + e.message); }
         }
         function xsOpenLive() { const d = document.getElementById('xs-date').value; window.open('exam-live.html?date=' + encodeURIComponent(d) + '&all=1', '_blank'); }
 
