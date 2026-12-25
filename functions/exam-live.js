@@ -101,7 +101,9 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         const secSnap = await db.collection(prefix + "exam_security").doc(date).get();
         const sec = secSnap.exists ? secSnap.data() : null;
         const timing = sec && sec.sections ? sec.sections[secKey(stu.className, stu.section)] : null;
-        const startMs = timing ? istMs(date, timing.start) : 0, endMs = timing ? istMs(date, timing.end) : 0;
+        // our own exam screen: each student writes from their own start (late entry), so the lock lasts until the close time
+        const own = !!(sec && sec.onlineScreen === "own");
+        const startMs = timing ? istMs(date, timing.start) : 0, endMs = timing ? ((own && timing.closeAt && istMs(date, timing.closeAt)) || istMs(date, timing.end)) : 0;
         const id = `${date}_${sid}`;
         const ref = db.collection(prefix + "exam_presence").doc(id);
         const old = (await ref.get()).data() || {};
@@ -146,7 +148,7 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         }, { merge: true });
 
         const out = { ok: true, secured: !!(sec && timing), id, prefix, key, seat, room, startMs, endMs: endOf({ endMs, extraMin: old.extraMin }), now: t, lab,
-            name: stu.name || "", rollNo: String(stu.rollNo || "") };
+            name: stu.name || "", rollNo: String(stu.rollNo || ""), screen: own ? "own" : "" };
         if (sec && sec.pinHash) out.pin = { salt: sec.pinSalt, hash: sec.pinHash, iter: sec.pinIter || 150000 };
         return { status: 200, json: out };
     }
