@@ -1,0 +1,215 @@
+// =====================================================================================
+// ONLINE EXAM (our own exam screen, online-exam.html). Used only on a date where Exam Manager → Exam security
+// says "Students write on: our own exam screen" (exam_security/{date}.onlineScreen === "own").
+//
+//   prep   (student, signed in, exam day) -> the paper of the student's section, LOCKED (AES-256-GCM): the questions
+//                                            list (types, marks, sections: written by Exam security when saved) + every
+//                                            cropped picture. The key is not sent. Downloaded before the start.
+//   start  (from the start time, until the last start = start + late entry) -> the key, the student's own question
+//                                            order (shuffled within the same subject + section, the same on every
+//                                            device), the own end time (own start + duration, at most the close time,
+//                                            + the invigilator's extra minutes) and the answers the server already has.
+//   save   {ver, st, submit} -> keeps the answers only when ver is newer than the server's. Answers "{n: value}" by the
+//                                            number in the paper (the answer key's numbers). Replies with the version it
+//                                            holds: the screen says "on server" only for that version.
+//   submit (save with submit: true) -> also the submit time and the check code (made from the answers; the student's
+//                                            answer sheet shows the same code when the server has the same answers).
+//
+// Records (branch + session prefix; written only here): online_attempts/{date}_{sid}
+// =====================================================================================
+const crypto = require("crypto");
+
+const N = (x) => String(x || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const secKey = (cls, sec) => `${N(cls)}|${N(sec)}`;
+const validColl = (c) => /^[a-z0-9_]{0,40}students$/.test(c || "");
+const branchOfPrefix = (p) => p ? p.replace(/_+$/, "").split("_")[0].toUpperCase() : "GHUMARWIN";
+const IST = 5.5 * 3600e3;
+const todayIST = (now) => new Date(now + IST).toISOString().slice(0, 10);
+const istMs = (date, hhmm) => {
+    const m = String(hhmm || "").match(/^(\d{1,2}):(\d{2})$/);
+    if (!m || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return 0;
+    return Date.parse(`${date}T${m[1].padStart(2, "0")}:${m[2]}:00+05:30`);
+};
+const BYPASS_ROLLS = ["2391"];         // test roll: any date, any time (same as the student portal)
+const LATE_GRACE = 2 * 60000;          // a save this long after the end time is kept but marked late
+
+// the check code of a set of answers: the same on the student's screen (online-exam.html checkCode)
+function checkCode(ans) {
+    const s = Object.keys(ans || {}).filter((n) => ans[n] != null && ans[n] !== "").map(Number).sort((a, b) => a - b).map((n) => `${n}=${ans[n]}`).join(";");
+    const h = crypto.createHash("sha256").update(s).digest("hex").slice(0, 8).toUpperCase();
+    return h.slice(0, 4) + "-" + h.slice(4);
+}
+// the student's own order: shuffled within each section (same subject + section), seeded by the paper key + student
+function orderFor(questions, keyHex, sid) {
+    const seed = crypto.createHmac("sha256", keyHex).update("order:" + sid).digest();
+    let a = seed.readUInt32LE(0) || 1;
+    const rnd = () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const groups = [];
+    questions.forEach((q) => { let g = groups[groups.length - 1]; if (!g || g.sec !== q.sec) groups.push(g = { sec: q.sec, ns: [] }); g.ns.push(q.n); });
+    const out = [];
+    groups.forEach((g) => { const x = g.ns.slice(); for (let i = x.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [x[i], x[j]] = [x[j], x[i]]; } out.push(...x); });
+    return out;
+}
+
+function createOnlineExam({ admin, now = () => Date.now() }) {
+    const db = admin.firestore();
+    const bundles = new Map();       // pg -> { sig, iv, data }  (built once per instance and paper version)
+
+    async function who(idToken) {
+        let claims;
+        try { claims = await admin.auth().verifyIdToken(String(idToken || "")); }
+        catch (e) { return { err: { status: 401, json: { ok: false, message: "Please log in again." } } }; }
+        const coll = claims.coll, sid = claims.sid;
+        if (claims.student !== true || !validColl(coll) || !sid) return { err: { status: 403, json: { ok: false, message: "Students only." } } };
+        return { coll, sid, prefix: coll.slice(0, -"students".length) };
+    }
+
+    // everything the actions need: the student, the date's security, the section timing, the paper
+    async function context(idToken, body) {
+        const w = await who(idToken); if (w.err) return w;
+        const date = String(body.date || "");
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { err: { status: 400, json: { ok: false, message: "Bad request." } } };
+        const t = now();
+        const stuSnap = await db.collection(w.coll).doc(w.sid).get();
+        if (!stuSnap.exists) return { err: { status: 404, json: { ok: false, message: "Student record not found." } } };
+        const stu = stuSnap.data(), roll = String(stu.rollNo || "").trim(), bypass = BYPASS_ROLLS.includes(roll);
+        if (date !== todayIST(t) && !bypass) return { err: { status: 403, json: { ok: false, message: "This exam is not today." } } };
+        const secSnap = await db.collection(w.prefix + "exam_security").doc(date).get();
+        const sec = secSnap.exists ? secSnap.data() : null;
+        if (!sec || sec.onlineScreen !== "own") return { err: { status: 409, json: { ok: false, code: "other", message: "This exam is not on this screen." } } };
+        const timing = (sec.sections || {})[secKey(stu.className, stu.section)];
+        if (!timing || !timing.start || !timing.end) return { err: { status: 403, json: { ok: false, message: "Your section has no exam time set. Tell your invigilator." } } };
+        const startMs = istMs(date, timing.start), endMs = istMs(date, timing.end);
+        const durMs = (+timing.durationMin || Math.round((endMs - startMs) / 60000)) * 60000;
+        const lastStartMs = timing.lastStart ? istMs(date, timing.lastStart) : startMs;
+        const closeMs = timing.closeAt ? istMs(date, timing.closeAt) : endMs;
+        // the paper of the student's section (the same paper group rule as the seating plan)
+        const branch = branchOfPrefix(w.prefix), want = `${N(branch)}|${N(stu.className)}|${N(stu.section)}`;
+        const gs = await db.collection("admin_paper_groups").where("date", "==", date).get();
+        let pg = null;
+        gs.forEach((d) => { const g = d.data(); if (pg || g.superseded || g.isExtra || g.isOptionalPaper || g.optionalSubject) return;
+            if ((g.sectionKeys || []).some((k) => { const [b, c, s] = String(k).split("|"); return `${N(b)}|${N(c)}|${N(s)}` === want; })) pg = { id: d.id, g }; });
+        if (!pg) return { err: { status: 404, json: { ok: false, message: "No online paper for your section today. Tell your invigilator." } } };
+        const opRef = db.collection("online_papers").doc(pg.id), op = await opRef.get();
+        const meta = op.exists ? op.data().meta : null;
+        if (!meta || !Array.isArray(meta.questions) || !meta.questions.length) return { err: { status: 409, json: { ok: false, message: "The online paper is not ready yet. Tell your invigilator." } } };
+        const attRef = db.collection(w.prefix + "online_attempts").doc(`${date}_${w.sid}`);
+        return { ...w, date, t, stu, roll, bypass, sec, timing, startMs, endMs, durMs, lastStartMs, closeMs, pg, opRef, op: op.data(), meta, attRef };
+    }
+
+    async function paperKey(c) {
+        if (c.op.bundleKey && /^[a-f0-9]{64}$/.test(c.op.bundleKey)) return c.op.bundleKey;
+        return db.runTransaction(async (tx) => {
+            const d = (await tx.get(c.opRef)).data() || {};
+            if (d.bundleKey && /^[a-f0-9]{64}$/.test(d.bundleKey)) return d.bundleKey;
+            const k = crypto.randomBytes(32).toString("hex");
+            tx.update(c.opRef, { bundleKey: k });
+            return k;
+        });
+    }
+    // the locked paper: { imgs: { n: "data:image/webp;base64,..." } }, AES-256-GCM (tag at the end, as WebCrypto reads it)
+    async function bundleOf(c, keyHex) {
+        const qs = c.op.questions || {};
+        const sig = c.meta.questions.map((q) => (qs[q.n] && qs[q.n].img && qs[q.n].img.path) || "").join("|") + "|" + keyHex.slice(0, 8);
+        const hit = bundles.get(c.pg.id);
+        if (hit && hit.raw === sig) return hit;
+        const bucket = admin.storage().bucket(), imgs = {};
+        await Promise.all(c.meta.questions.map(async (q) => {
+            const p = qs[q.n] && qs[q.n].img && qs[q.n].img.path;
+            if (!p || !/^online_papers\//.test(p)) return;
+            const [buf] = await bucket.file(p).download();
+            const mime = /\.jpe?g$/i.test(p) ? "image/jpeg" : /\.png$/i.test(p) ? "image/png" : "image/webp";
+            imgs[q.n] = `data:${mime};base64,` + buf.toString("base64");
+        }));
+        const iv = crypto.randomBytes(12), ci = crypto.createCipheriv("aes-256-gcm", Buffer.from(keyHex, "hex"), iv);
+        const enc = Buffer.concat([ci.update(JSON.stringify({ imgs }), "utf8"), ci.final(), ci.getAuthTag()]);
+        const out = { sig: crypto.createHash("sha256").update(sig).digest("hex").slice(0, 16), iv: iv.toString("base64"), data: enc.toString("base64"), missing: c.meta.questions.filter((q) => !imgs[q.n]).length };
+        bundles.set(c.pg.id, { ...out, raw: sig });
+        return out;
+    }
+    const extraMin = async (c) => { try { const p = await db.collection(c.prefix + "exam_presence").doc(`${c.date}_${c.sid}`).get(); return Math.max(0, +((p.exists && p.data().extraMin) || 0)); } catch (e) { return 0; } };
+    const ownEnd = (c, startedAt, extra) => Math.min(startedAt + c.durMs, Math.max(c.closeMs, c.endMs)) + extra * 60000;
+
+    async function prep(idToken, body) {
+        const c = await context(idToken, body); if (c.err) return c.err;
+        const key = await paperKey(c);
+        const b = await bundleOf(c, key);
+        const att = (await c.attRef.get()).data() || null;
+        return { status: 200, json: { ok: true, pg: c.pg.id, title: c.meta.title || c.pg.g.combinedCode || "", sub: c.meta.sub || "", instructions: c.meta.instructions || "",
+            name: c.stu.name || "", rollNo: c.roll, className: c.stu.className || "", section: c.stu.section || "",
+            startMs: c.bypass ? Math.min(c.startMs, c.t) : c.startMs, lastStartMs: c.bypass ? Math.max(c.lastStartMs, c.t + 3600e3) : c.lastStartMs, durationMin: Math.round(c.durMs / 60000),
+            minSubmitMin: +c.timing.minSubmitMin || 0, now: c.t, questions: c.meta.questions, bundle: { sig: b.sig, iv: b.iv, data: b.data, missing: b.missing },
+            started: !!(att && att.startedAt), submitted: !!(att && att.submittedAt) } };
+    }
+
+    async function start(idToken, body) {
+        const c = await context(idToken, body); if (c.err) return c.err;
+        let att = (await c.attRef.get()).data() || null;
+        if (!att || !att.startedAt) {
+            if (!c.bypass && c.t < c.startMs) return { status: 403, json: { ok: false, code: "early", startMs: c.startMs, now: c.t, message: "The exam has not started yet." } };
+            if (!c.bypass && c.t > c.lastStartMs) return { status: 403, json: { ok: false, code: "late", message: "The time to start this exam is over. Tell your invigilator." } };
+            att = { date: c.date, sid: c.sid, pg: c.pg.id, rollNo: c.roll, name: c.stu.name || "", className: c.stu.className || "", section: c.stu.section || "",
+                startedAt: c.t, ver: 0, ans: {}, mark: {}, time: {}, saves: 0, ua: String(body.ua || "").slice(0, 160) };
+            await c.attRef.set(att, { merge: true });
+        }
+        const key = await paperKey(c), extra = await extraMin(c);
+        return { status: 200, json: { ok: true, key, order: orderFor(c.meta.questions, key, c.sid), startedAt: att.startedAt, endMs: ownEnd(c, att.startedAt, extra),
+            minSubmitAt: att.startedAt + (+c.timing.minSubmitMin || 0) * 60000, now: c.t,
+            server: { ver: att.ver || 0, ans: att.ans || {}, mark: att.mark || {}, submittedAt: att.submittedAt || 0, code: att.code || "" } } };
+    }
+
+    // answers from the device: only known question numbers, short values of answer characters
+    function clean(c, st) {
+        const ok = new Set(c.meta.questions.map((q) => String(q.n))), ans = {}, mark = {}, time = {};
+        const a = (st && st.ans) || {}, m = (st && st.mark) || {}, tm = (st && st.time) || {};
+        Object.keys(a).forEach((n) => { const v = String(a[n] == null ? "" : a[n]).toUpperCase(); if (ok.has(n) && v && v.length <= 40 && /^[A-H0-9:.,\-]+$/.test(v)) ans[n] = v; });
+        Object.keys(m).forEach((n) => { if (ok.has(n) && m[n]) mark[n] = true; });
+        Object.keys(tm).forEach((n) => { const v = Math.round(+tm[n] || 0); if (ok.has(n) && v > 0) time[n] = Math.min(v, 24 * 3600e3); });
+        return { ans, mark, time };
+    }
+
+    async function save(idToken, body) {
+        const c = await context(idToken, body); if (c.err) return c.err;
+        const ver = Math.floor(+body.ver || 0), submit = body.submit === true;
+        const extra = await extraMin(c);
+        const out = await db.runTransaction(async (tx) => {
+            const snap = await tx.get(c.attRef), att = snap.exists ? snap.data() : null;
+            if (!att || !att.startedAt) return { status: 409, json: { ok: false, code: "notstarted", message: "Start the exam first." } };
+            const endMs = ownEnd(c, att.startedAt, extra), minSubmitAt = att.startedAt + (+c.timing.minSubmitMin || 0) * 60000;
+            const base = { ok: true, endMs, minSubmitAt, now: c.t };
+            if (att.submittedAt && !submit) return { status: 200, json: { ...base, ver: att.ver || 0, submittedAt: att.submittedAt, code: att.code || "" } };
+            if (submit && !att.submittedAt && !c.bypass && c.t < minSubmitAt && !body.timeUp) return { status: 403, json: { ...base, ok: false, code: "early", ver: att.ver || 0, message: "Submit is not allowed yet." } };
+            const upd = { lastSeenAt: c.t };
+            let have = att.ver || 0;
+            if (ver > have && !att.submittedAt) {
+                const x = clean(c, body.st);
+                Object.assign(upd, { ans: x.ans, mark: x.mark, time: x.time, ver, lastSaveAt: c.t, saves: (att.saves || 0) + 1 });
+                if (c.t > endMs + LATE_GRACE) { upd.lateSaves = (att.lateSaves || 0) + 1; upd.lastLateAt = c.t; }
+                have = ver;
+            }
+            let code = att.code || "", submittedAt = att.submittedAt || 0;
+            if (submit && !att.submittedAt && have === ver) {
+                submittedAt = c.t; code = checkCode(upd.ans || att.ans || {});
+                Object.assign(upd, { submittedAt, code, timeUp: !!body.timeUp, submitLate: c.t > endMs + LATE_GRACE, deviceSubmitAt: Math.round(+body.deviceAt || 0) || null });
+            }
+            if (Object.keys(upd).length > 1 || c.t - (att.lastSeenAt || 0) > 60000) tx.update(c.attRef, upd);
+            return { status: 200, json: { ...base, ver: have, ...(submittedAt ? { submittedAt, code } : {}) } };
+        });
+        return out;
+    }
+
+    return async function handle(idToken, body) {
+        body = body || {};
+        try {
+            if (body.action === "prep") return await prep(idToken, body);
+            if (body.action === "start") return await start(idToken, body);
+            if (body.action === "save") return await save(idToken, body);
+            return { status: 400, json: { ok: false, message: "Unknown action." } };
+        } catch (e) {
+            console.error("[online-exam]", body.action, e);
+            return { status: 500, json: { ok: false, message: "Exam server problem. Your answers stay on this device." } };
+        }
+    };
+}
+
+module.exports = { createOnlineExam, checkCode, orderFor };

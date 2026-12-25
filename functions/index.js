@@ -1415,6 +1415,25 @@ exports.examLive = onRequest({
     const r = await examLiveHandle(tok, body);
     res.status(r.status).send(r.json);
 });
+// our own online exam screen: locked paper, start key + own order, answers with versions (functions/online-exam.js)
+const onlineExamSrv = require("./online-exam");
+let onlineExamHandle = null;
+exports.onlineExam = onRequest({
+    region: "asia-south1",
+    memory: "1GiB",
+    timeoutSeconds: 60,
+    maxInstances: 20,
+    concurrency: 40,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    if (!onlineExamHandle) onlineExamHandle = onlineExamSrv.createOnlineExam({ admin });
+    const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+    let body = req.body || {};
+    if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
+    const r = await onlineExamHandle(tok, body);
+    res.status(r.status).send(r.json);
+});
 // IT Security: study-hours lock for the institute PCs (functions/it-security.js)
 //   POST + login: the admin page / delegated staff;  GET ?b=BRANCH&k=KEY[&seb=1]: the PCs
 const itSecuritySrv = require("./it-security");
