@@ -184,8 +184,9 @@ jobs:
                         checkSubmitted();
                         if (System.currentTimeMillis() - lastPingAt > 20000) sendPing();
                         // internet lock: only this app has internet during the exam (ExamVpn)
+                        // also after the submit: the internet stays locked until the end time
                         if (!isTerminated && !isConfiguringWifi && lockPrefs().getBoolean("vpn", false) && !ExamVpn.up
-                                && !lockPrefs().getBoolean("submitted", false) && System.currentTimeMillis() - vpnStartedAt > 6000)
+                                && System.currentTimeMillis() - vpnStartedAt > 6000)
                             triggerViolation("ERR_05", "The internet lock (VPN) was turned off.");
                     }
                     if (!isTerminated && !isConfiguringWifi) {
@@ -749,8 +750,10 @@ jobs:
             private void endExamLock(String why) {
                 // last report to the live screen: why the lock ended (end time / invigilator)
                 sendPing("left", why.contains("over") ? "end" : "unlock");
+                // unlocked after the submit: the screen is free, the internet stays locked until the exam end time
+                final boolean keepNet = lockPrefs().getBoolean("submitted", false) && !why.contains("over");
                 runOnUiThread(() -> {
-                    stopVpn();
+                    if (!keepNet) stopVpn();
                     lockPrefs().edit().clear().commit();
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().commit();
                     lockActive = false;
@@ -765,7 +768,7 @@ jobs:
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
                     if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl("https://minervaacademy.web.app");
-                    Toast.makeText(this, why, Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, keepNet ? why + " Internet stays off until the exam ends." : why, Toast.LENGTH_LONG).show();
                 });
             }
 
@@ -787,7 +790,7 @@ jobs:
                 SharedPreferences p = lockPrefs();
                 final String url = p.getString("pingUrl", "");
                 if (url.isEmpty()) return;
-                String state = forceState != null ? forceState : pingStateOnce != null ? pingStateOnce : p.getBoolean("submitted", false) ? "submitted" : isTerminated ? "left" : "writing";
+                String state = forceState != null ? forceState : pingStateOnce != null ? pingStateOnce : isTerminated ? "left" : p.getBoolean("submitted", false) ? "submitted" : "writing";
                 if (forceState == null) pingStateOnce = null;
                 final String body;
                 try {
@@ -896,11 +899,15 @@ jobs:
                 if (!vpnAllowed()) { lockPrefs().edit().putBoolean("vpn", false).commit(); return; }
                 try {
                     vpnStartedAt = System.currentTimeMillis();
+                    // the internet lock has its own end time (exam end), so it can outlast an Unlock after the submit
+                    getSharedPreferences("MinervaExamNet", MODE_PRIVATE).edit()
+                        .putLong("until", lockPrefs().getLong("endMs", 0) - lockPrefs().getLong("offset", 0)).commit();
                     startService(new Intent(this, ExamVpn.class));
                     lockPrefs().edit().putBoolean("vpn", true).commit();
                 } catch (Exception e) { lockPrefs().edit().putBoolean("vpn", false).commit(); }
             }
             private void stopVpn() {
+                getSharedPreferences("MinervaExamNet", MODE_PRIVATE).edit().clear().commit();
                 try { startService(new Intent(this, ExamVpn.class).setAction("stop")); } catch (Exception ignored) {}
             }
 
@@ -1253,10 +1260,10 @@ jobs:
                 }
             };
 
+            // on until the exam end time (+1 minute), also after an Unlock following the submit
             private boolean lockOn() {
-                SharedPreferences p = getSharedPreferences("MinervaExamLock", MODE_PRIVATE);
-                long end = p.getLong("endMs", 0) - p.getLong("offset", 0);
-                return p.getBoolean("on", false) && System.currentTimeMillis() < end + 60000;
+                SharedPreferences p = getSharedPreferences("MinervaExamNet", MODE_PRIVATE);
+                return System.currentTimeMillis() < p.getLong("until", 0) + 60000;
             }
 
             @Override
