@@ -75,7 +75,7 @@
 <div id="wrap">
     <div id="viewer"><div id="blocked">⏳ Loading…</div></div>
     <div id="side">
-        <div class="sec"><h3>Question paper (Series A)</h3><div class="src" id="sources"><span style="font-size:12px;color:#94a3b8;font-weight:700">Looking for the uploaded paper…</span></div></div>
+        <div class="sec"><h3>Subject PDFs (Series A)</h3><div class="src" id="sources"><span style="font-size:12px;color:#94a3b8;font-weight:700">Looking for the uploaded paper…</span></div></div>
         <div class="sec"><h3>Questions <span id="tot"></span></h3><div class="tabs" id="subj-tabs"></div><div class="grid" id="qgrid"></div><div class="prog"><div id="progbar" style="width:0"></div></div></div>
         <div class="sec" id="qcard-sec"><div id="qcard"></div></div>
     </div>
@@ -101,6 +101,11 @@
     // ---------- who may crop: admin, or staff with Exam access (editor) ----------
     async function allowed(u) {
         try { if (sessionStorage.getItem('minervaAdminAuth') === 'true' && sessionStorage.getItem('minervaAdminRole')) return true; } catch (e) { }
+        // an admin login that is not in this tab's session (e.g. opened in a new tab): ask the same server as admin-guard
+        try {
+            const r = await fetch('https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/adminAccess', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + await u.getIdToken() }, body: JSON.stringify({ action: 'whoami' }) });
+            if (r.ok) { const j = await r.json().catch(() => ({})); if (j && j.role) return true; }
+        } catch (e) { }
         let me = null; try { me = JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null'); } catch (e) { }
         const email = (me && me.email) || (u && u.email) || '';
         if (!email) return false;
@@ -136,59 +141,78 @@
         db.collection('exam_answer_keys').doc(PG).get().then(k => { S.key = (k.exists && k.data().answers) || {}; drawCard(); }).catch(() => { });
         db.collection('online_papers').doc(PG).onSnapshot(d => { S.doc = (d.exists && d.data().questions) || {}; drawGrid(); if (!S.step) drawCard(); drawBoxes(); },
             e => { $('qcard').innerHTML = `<div class="msg e">Could not read saved crops: ${esc(e.message)}</div>`; });
-        blocked('Choose the question paper on the right (or 📂 a PDF from this computer).');
+        blocked('⏳ Finding the subject PDFs…');
         loadSources();
         const first = S.qs.find(q => !S.doc[q.n]) || S.qs[0];
         S.cur = first.n; drawGrid(); drawCard();
     }
 
-    // ---------- the uploaded paper (Series A): full paper upload and / or teacher parts ----------
+    // ---------- the uploaded paper (Series A), one PDF per subject: teacher parts and subject uploads; a full paper only as fallback ----------
+    const SRC = {};            // SUBJECT -> {path, label} ; '' -> full paper
+    let curSrc = '';           // path (or 'local:<name>') of the PDF on screen
     async function loadSources() {
-        const box = $('sources'), out = [];
         try {
             const [qs, ps] = await Promise.all([
                 db.collection(PX + 'question_papers').where('date', '==', S.g.date).get().catch(() => ({ forEach() { } })),
-                db.collection('paper_parts').where('paperGroupId', '==', PG).get().catch(() => ({ forEach() { } }))]);
+                db.collection('paper_parts').where('date', '==', S.g.date).where('groupKey', '==', S.g.groupKey || '').get().catch(() => ({ forEach() { } }))]);
             const secs = (S.g.sectionKeys || []).map(k => String(k).split('|'));
-            const seen = new Set();
+            const subs = new Set(S.qs.map(q => q.subject));
+            ps.forEach(d => { const x = d.data(), sub = String(x.subject || '').trim().toUpperCase();
+                if (!x.storagePath || x.deletedAt || (String(x.series || 'A').toUpperCase().replace(/[^A-D]/g, '') || 'A') !== 'A') return;
+                if (subs.has(sub)) SRC[sub] = { path: x.storagePath, label: 'teacher part' }; });
             qs.forEach(d => { const x = d.data(); const ser = String(x.series || 'A').toUpperCase().replace(/[^A-D]/g, '') || 'A';
-                if (ser !== 'A' || !x.storagePath || x.isOptionalPaper || seen.has(x.storagePath)) return;
+                if (ser !== 'A' || !x.storagePath || x.isOptionalPaper) return;
                 const mine = x.paperGroupId === PG || (S.g.combinedCode && N(x.sharedGroupCode) === N(S.g.combinedCode)) || secs.some(p => N(p[1]) === N(x.className) && N(p[2]) === N(x.section));
-                if (!mine) return; seen.add(x.storagePath);
-                out.push({ label: '📄 ' + (x.subject && x.subject !== 'FULL PAPER' ? x.subject : 'Full paper'), path: x.storagePath }); });
-            ps.forEach(d => { const x = d.data(); if (!x.storagePath || x.deletedAt || String(x.series || 'A').toUpperCase() !== 'A' || seen.has(x.storagePath)) return; seen.add(x.storagePath);
-                out.push({ label: '📘 ' + (x.subject || 'Part'), path: x.storagePath }); });
+                if (!mine) return;
+                const sub = String(x.subject || '').trim().toUpperCase();
+                if (subs.has(sub)) { if (!SRC[sub]) SRC[sub] = { path: x.storagePath, label: 'uploaded' }; }
+                else if (!SRC['']) SRC[''] = { path: x.storagePath, label: 'full paper' }; });
         } catch (e) { console.warn(e); }
-        if (!out.length) { box.innerHTML = '<span style="font-size:12px;color:#b91c1c;font-weight:800">No Series A paper uploaded for this online paper yet. Upload it in Manage Uploads, or use 📂 PDF from this computer.</span>'; return; }
-        box.innerHTML = out.map((s, i) => `<button class="chip" data-i="${i}">${esc(s.label)}</button>`).join('');
-        box.querySelectorAll('.chip').forEach(b => b.onclick = async () => {
-            box.querySelectorAll('.chip').forEach(c => c.classList.remove('on')); b.classList.add('on');
-            const s = out[+b.dataset.i];
-            blocked('⏳ Opening the paper…');
-            try { const url = await st.ref(s.path).getDownloadURL(); await openPdf({ url }); } catch (e) { blocked('Could not open: ' + esc(e.message)); }
-        });
-        if (out.length === 1) box.querySelector('.chip').click();
+        $('sources').dataset.done = '1'; drawSources(); showSubjectPdf();
     }
-    $('local-pdf').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; $('sources').querySelectorAll('.chip').forEach(c => c.classList.remove('on')); blocked('⏳ Opening the paper…'); await openPdf({ data: new Uint8Array(await f.arrayBuffer()) }); };
+    function drawSources() {
+        const box = $('sources'), subs = [...new Set(S.qs.map(q => q.subject))];
+        box.innerHTML = subs.map(sb => { const x = SRC[sb] || SRC[''];
+            return `<span class="chip ${sb === S.subj ? 'on' : ''}" style="cursor:default">${x ? '📄' : '⚠️'} ${esc(sb)}: ${x ? esc(SRC[sb] ? x.label : 'full paper') : 'no PDF'}</span>`; }).join('')
+            + `<div style="width:100%;font-size:11px;color:#64748b;font-weight:700;margin-top:4px">Each subject opens its own PDF when you choose its tab below. Missing one? Use 📂 PDF from this computer.</div>`;
+    }
+    const pdfCache = {};
+    async function showSubjectPdf() {
+        const x = SRC[S.subj] || SRC[''];
+        if (!x) { curSrc = ''; return blocked(`No Series A PDF of <b>${esc(S.subj)}</b> uploaded for this paper. Ask the subject teacher to upload it, or use 📂 PDF from this computer.`); }
+        if (curSrc === x.path && pages.length) return;
+        curSrc = x.path; blocked(`⏳ Opening ${esc(S.subj)}…`);
+        try {
+            if (!pdfCache[x.path]) pdfCache[x.path] = st.ref(x.path).getDownloadURL().then(url => pdfjsLib.getDocument({ url, disableAutoFetch: false }).promise);
+            const doc = await pdfCache[x.path];
+            if (curSrc === x.path) await showPdf(doc);
+        } catch (e) { delete pdfCache[x.path]; if (curSrc === x.path) blocked('Could not open: ' + esc(e.message)); }
+    }
+    $('local-pdf').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; curSrc = 'local:' + f.name; blocked('⏳ Opening the paper…');
+        try { await showPdf(await pdfjsLib.getDocument({ data: new Uint8Array(await f.arrayBuffer()) }).promise); } catch (er) { blocked('Could not read this PDF: ' + esc(er.message)); } e.target.value = ''; };
 
     // ---------- PDF viewer: pages drawn sharp, a box is drawn with the mouse / finger ----------
-    let pdfDoc = null, pages = [];
-    async function openPdf(src) {
-        try { pdfDoc = await pdfjsLib.getDocument(src).promise; } catch (e) { return blocked('Could not read this PDF: ' + esc(e.message)); }
+    let pages = [], seen = null;
+    async function showPdf(doc) {
         const v = $('viewer'); v.innerHTML = ''; pages = [];
-        const width = Math.min(v.clientWidth - 30, 1000);
-        for (let i = 1; i <= pdfDoc.numPages; i++) {
-            const page = await pdfDoc.getPage(i);
-            const vp1 = page.getViewport({ scale: 1 });
-            const scale = (width / vp1.width) * Math.max(2, window.devicePixelRatio || 1);
-            const vp = page.getViewport({ scale });
-            const div = document.createElement('div'); div.className = 'pg'; div.style.width = width + 'px';
-            const c = document.createElement('canvas'); c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
-            div.appendChild(c); div.insertAdjacentHTML('beforeend', `<span class="no">p${i}</span>`);
+        if (seen) seen.disconnect();
+        const width = Math.min(v.clientWidth - 30, 1000), mine = curSrc;
+        const first = await doc.getPage(1), vp1 = first.getViewport({ scale: 1 });
+        seen = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { const pg = pages.find(p => p.div === en.target); if (pg) draw(pg); } }), { root: v, rootMargin: '800px 0px' });
+        for (let i = 1; i <= doc.numPages; i++) {
+            const div = document.createElement('div'); div.className = 'pg'; div.style.width = width + 'px'; div.style.height = Math.round(width * vp1.height / vp1.width) + 'px';
+            const c = document.createElement('canvas'); div.appendChild(c); div.insertAdjacentHTML('beforeend', `<span class="no">p${i}</span>`);
             v.appendChild(div);
-            await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-            pages.push({ i, div, c });
-            bindDraw(div, c, i);
+            const pg = { i, div, c, done: false };
+            pages.push(pg); bindDraw(div, c, i); seen.observe(div);
+        }
+        async function draw(pg) {
+            if (pg.done) return; pg.done = true;
+            const page = await doc.getPage(pg.i); if (mine !== curSrc) return;
+            const scale = (width / page.getViewport({ scale: 1 }).width) * Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
+            const vp = page.getViewport({ scale });
+            pg.c.width = Math.floor(vp.width); pg.c.height = Math.floor(vp.height); pg.div.style.height = 'auto';
+            await page.render({ canvasContext: pg.c.getContext('2d'), viewport: vp }).promise;
         }
         drawBoxes();
     }
@@ -197,6 +221,7 @@
         const pt = (e) => { const r = div.getBoundingClientRect(); return { x: Math.max(0, Math.min(r.width, e.clientX - r.left)), y: Math.max(0, Math.min(r.height, e.clientY - r.top)), w: r.width, h: r.height }; };
         div.addEventListener('pointerdown', (e) => {
             if (!S.step) { say('Choose a question on the right first.', 'e'); return; }
+            if (!c.width) return;
             div.setPointerCapture(e.pointerId); s0 = pt(e);
             el = document.createElement('div'); el.className = 'box'; div.appendChild(el);
         });
@@ -207,14 +232,14 @@
             const x = Math.min(a.x, p.x), y = Math.min(a.y, p.y), w = Math.abs(p.x - a.x), h = Math.abs(p.y - a.y);
             if (w < 12 || h < 8) return;
             const k = c.width / p.w;
-            cropped(c, Math.round(x * k), Math.round(y * k), Math.round(w * k), Math.round(h * k), { page: pageNo, x: x / p.w, y: y / p.h, w: w / p.w, h: h / p.h });
+            cropped(c, Math.round(x * k), Math.round(y * k), Math.round(w * k), Math.round(h * k), { src: curSrc.startsWith('local:') ? 'local' : curSrc, page: pageNo, x: x / p.w, y: y / p.h, w: w / p.w, h: h / p.h });
         });
     }
     // the boxes already saved (green) on the pages, so nothing is cropped twice
     function drawBoxes() {
         pages.forEach(pg => pg.div.querySelectorAll('.box.done').forEach(b => b.remove()));
         if (!pages.length) return;
-        const put = (r, label) => { const pg = pages.find(p => p.i === r.page); if (!pg) return;
+        const put = (r, label) => { if (r.src && r.src !== 'local' && r.src !== curSrc) return; const pg = pages.find(p => p.i === r.page); if (!pg) return;
             const b = document.createElement('div'); b.className = 'box done';
             Object.assign(b.style, { left: r.x * 100 + '%', top: r.y * 100 + '%', width: r.w * 100 + '%', height: r.h * 100 + '%' });
             b.innerHTML = `<span>${esc(label)}</span>`; pg.div.appendChild(b); };
@@ -276,13 +301,14 @@
         const subs = [...new Set(S.qs.map(q => q.subject))];
         $('subj-tabs').innerHTML = subs.map(sb => { const list = S.qs.filter(q => q.subject === sb), done = list.filter(q => S.doc[q.n]).length;
             return `<button class="chip ${sb === S.subj ? 'on' : ''}" data-s="${esc(sb)}">${esc(sb)} ${done}/${list.length}</button>`; }).join('');
-        $('subj-tabs').querySelectorAll('.chip').forEach(b => b.onclick = () => { S.subj = b.dataset.s; drawGrid(); });
+        $('subj-tabs').querySelectorAll('.chip').forEach(b => b.onclick = () => { if (b.dataset.s === S.subj) return; if (S.step && (S.step.q.length || Object.keys(S.step.opts).length) && !confirm('Leave this question without saving?')) return; S.step = null; S.subj = b.dataset.s; const f = S.qs.find(q => q.subject === S.subj && !S.doc[q.n]) || S.qs.find(q => q.subject === S.subj); S.cur = f.n; drawGrid(); drawCard(); subjectChanged(); });
         $('qgrid').innerHTML = S.qs.filter(q => q.subject === S.subj).map(q => `<div class="qn ${S.doc[q.n] ? 'ok' : ''} ${q.n === S.cur ? 'cur' : ''}" data-n="${q.n}" title="${esc(S.doc[q.n] ? 'cropped by ' + (S.doc[q.n].by || '') : 'not cropped')}">${q.n}</div>`).join('');
         $('qgrid').querySelectorAll('.qn').forEach(d => d.onclick = () => { if (S.step && (S.step.q.length || Object.keys(S.step.opts).length) && !confirm('Leave this question without saving?')) return; S.step = null; S.cur = +d.dataset.n; drawGrid(); drawCard(); });
         const done = S.qs.filter(q => S.doc[q.n]).length;
         $('tot').textContent = `· ${done}/${S.qs.length} cropped`;
         $('progbar').style.width = (done / S.qs.length * 100) + '%';
     }
+    function subjectChanged() { if (Object.keys(SRC).length || $('sources').dataset.done) { drawSources(); if (!curSrc.startsWith('local:')) showSubjectPdf(); } }
     function say(t, k) { const m = document.querySelector('#qcard .msg'); if (m) { m.className = 'msg ' + (k || 'i'); m.innerHTML = t; } }
 
     async function urlOf(path) { if (!S.urls[path]) S.urls[path] = st.ref(path).getDownloadURL(); return S.urls[path]; }
@@ -332,7 +358,7 @@
     function go(d) {
         const list = S.qs.filter(q => q.subject === S.subj); let i = list.findIndex(q => q.n === S.cur);
         const nx = list[i + d] || S.qs[S.qs.findIndex(q => q.n === S.cur) + d];
-        if (!nx) return; S.cur = nx.n; S.subj = nx.subject; S.step = null; drawGrid(); drawCard();
+        if (!nx) return; const ch = nx.subject !== S.subj; S.cur = nx.n; S.subj = nx.subject; S.step = null; drawGrid(); drawCard(); if (ch) subjectChanged();
     }
 
     // ---------- save: pictures to storage (staff only, no public links), the list in online_papers/{paper} ----------
@@ -353,7 +379,7 @@
             if (old) oldPaths(old).forEach(p => st.ref(p).delete().catch(() => { }));
             S.step = null;
             const nx = S.qs.find(x => x.n > s.n && !S.doc[x.n] && x.n !== s.n) || null;
-            if (nx) { S.cur = nx.n; S.subj = nx.subject; beginEdit(nx.n); } else { drawGrid(); drawCard(); }
+            if (nx) { const ch = nx.subject !== S.subj; S.cur = nx.n; S.subj = nx.subject; beginEdit(nx.n); if (ch) subjectChanged(); } else { drawGrid(); drawCard(); }
         } catch (e) { btn.disabled = false; btn.textContent = '💾 Save & next'; say('Could not save: ' + esc(e.message), 'e'); }
     }
     const oldPaths = (q) => (q.q || []).map(p => p.path).concat(Object.values(q.opts || {}).map(o => o.path)).filter(Boolean);
