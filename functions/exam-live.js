@@ -245,7 +245,7 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
     async function ping(body) {
         const prefix = String(body.prefix || ""), id = String(body.id || ""), key = String(body.key || "");
         const device = DEVICES.includes(body.device) ? body.device : "";
-        const state = STATES.includes(body.state) ? body.state : "writing";
+        const sent = STATES.includes(body.state) ? body.state : "writing";
         if (!validPrefix(prefix) || !/^\d{4}-\d{2}-\d{2}_[A-Za-z0-9_-]{1,80}$/.test(id) || key.length < 20 || !device)
             return { status: 400, json: { ok: false } };
         const ref = db.collection(prefix + "exam_presence").doc(id);
@@ -253,6 +253,10 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         if (!snap.exists) return { status: 404, json: { ok: false } };
         const d = snap.data(), dev = (d.devices || {})[device];
         if (!dev || dev.keyHash !== sha(key)) return { status: 403, json: { ok: false, code: "replaced" } };
+        // submitted stays submitted: the server marks it on the submit (online-exam.js), and a device that does not
+        // know yet (Android app, SEB) keeps sending "writing" / "left" until the end time.
+        const done = dev.state === "submitted" || !!d.submittedAt;
+        const state = done ? "submitted" : sent;
         const t = now();
         const upd = { updatedAt: t, [`devices.${device}.lastAt`]: t };
         // Android app 2.9+: "kiosk" = full exam lock (device owner, set up by the institute), "pinned" = app pinning
@@ -272,14 +276,14 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         // remote unlock from the invigilator screen: delivered once to each device
         let unlock = false;
         if (d.unlockAt && !(dev.unlockSeen >= d.unlockAt)) { unlock = true; upd[`devices.${device}.unlockSeen`] = d.unlockAt; }
-        if (dev.lastAt && t - dev.lastAt < 4000 && !changed && !unlock) return { status: 200, json: { ok: true, endMs: endOf(d), now: t } };   // too often: no write
+        if (dev.lastAt && t - dev.lastAt < 4000 && !changed && !unlock) return { status: 200, json: { ok: true, endMs: endOf(d), now: t, ...(done ? { submitted: true } : {}) } };   // too often: no write
         await ref.update(upd);
         if (alarm) {
             try {
                 await Promise.race([alarmPush(prefix, d, device, state), new Promise(r => setTimeout(r, 6000))]);
             } catch (e) { console.warn("[exam-live] alert push", e.message); }
         }
-        return { status: 200, json: { ok: true, endMs: endOf(d), now: t, unlock } };
+        return { status: 200, json: { ok: true, endMs: endOf(d), now: t, unlock, ...(done || state === "submitted" ? { submitted: true } : {}) } };
     }
 
     async function handle(idToken, body) {

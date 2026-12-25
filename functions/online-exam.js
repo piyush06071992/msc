@@ -217,11 +217,33 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
     // replaced by a later submit
     const sheetFree = (snap) => !snap.exists || (snap.data().source === "online" && !(snap.data().online || {}).recovered);
 
+    // the invigilator's live screen (exam_presence) learns about the submit from here, not from the device:
+    // the Android app / SEB may keep reporting "writing" (ping in exam-live.js keeps "submitted" once set)
+    async function presenceSubmitted(c, at) {
+        try {
+            const ref = db.collection(c.prefix + "exam_presence").doc(`${c.date}_${c.sid}`);
+            await db.runTransaction(async (tx) => {
+                const s = await tx.get(ref); if (!s.exists) return;
+                const d = s.data(), devs = d.devices || {}, upd = { updatedAt: at, submittedAt: at };
+                const events = (d.events || []).slice(-39);
+                for (const k of Object.keys(devs)) {
+                    if (!devs[k] || devs[k].state === "submitted") continue;
+                    upd[`devices.${k}.state`] = "submitted"; upd[`devices.${k}.since`] = at;
+                    events.push({ at, device: k, ev: "submitted", note: "" });
+                }
+                upd.events = events.slice(-40);
+                tx.update(ref, upd);
+            });
+        } catch (e) { console.warn("[online-exam] presence", e.message); }
+    }
+
     async function save(idToken, body) {
         const c = await context(idToken, body); if (c.err) return c.err;
         const ver = Math.floor(+body.ver || 0), submit = body.submit === true;
         const extra = await extraMin(c);
+        let newly = 0;
         const out = await db.runTransaction(async (tx) => {
+            newly = 0;
             const snap = await tx.get(c.attRef), att = snap.exists ? snap.data() : null;
             const sheet = submit && att && !att.submittedAt ? await tx.get(c.sheetRef) : null;
             if (!att || !att.startedAt) return { status: 409, json: { ok: false, code: "notstarted", message: "Start the exam first." } };
@@ -243,10 +265,12 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
                 Object.assign(upd, { submittedAt, code, timeUp: !!body.timeUp, submitLate: c.t > endMs + LATE_GRACE, deviceSubmitAt: Math.round(+body.deviceAt || 0) || null, by: "student" });
                 if (sheet && sheetFree(sheet)) tx.set(c.sheetRef, sheetOf(c, att, upd, "student")); else upd.sheetKept = true;
                 tx.delete(c.openRef);
+                newly = c.t;
             }
             if (Object.keys(upd).length > 1 || c.t - (att.lastSeenAt || 0) > 60000) tx.update(c.attRef, upd);
             return { status: 200, json: { ...base, ver: have, ...(submittedAt ? { submittedAt, code } : {}) } };
         });
+        if (newly) await presenceSubmitted(c, newly);
         return out;
     }
 
@@ -274,7 +298,7 @@ function createOnlineExam({ admin, now = () => Date.now() }) {
                     tx.delete(c.openRef);
                     return "done";
                 });
-                if (r === "done") done.push(d.id);
+                if (r === "done") { done.push(d.id); await presenceSubmitted(c, c.t); }
             } catch (e) { console.error("[online-exam] finish", d.id, e.message); }
         }
         return done;
