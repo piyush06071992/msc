@@ -91,6 +91,8 @@
     const PX = /^[a-z0-9_]*$/.test(Q.get('px') || '') ? (Q.get('px') || '') : '';
     const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const N = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const ALIAS = { MATHS: 'MATHEMATICS', MATH: 'MATHEMATICS', PHY: 'PHYSICS', CHEM: 'CHEMISTRY', BIO: 'BIOLOGY' };
+    const SK = (x) => { const k = N(x); return ALIAS[k] || k; };   // subject key
     const TNAME = { SINGLE: 'Single correct', MULTI: 'One or more correct', INTEGER: 'Integer', DECIMAL: 'Decimal', MATRIX: 'Matrix match' };
     const HAS_OPTS = (t) => t === 'SINGLE' || t === 'MULTI';
     const LET = ['A', 'B', 'C', 'D'];
@@ -156,15 +158,15 @@
                 db.collection(PX + 'question_papers').where('date', '==', S.g.date).get().catch(() => ({ forEach() { } })),
                 db.collection('paper_parts').where('date', '==', S.g.date).where('groupKey', '==', S.g.groupKey || '').get().catch(() => ({ forEach() { } }))]);
             const secs = (S.g.sectionKeys || []).map(k => String(k).split('|'));
-            const subs = new Set(S.qs.map(q => q.subject));
-            ps.forEach(d => { const x = d.data(), sub = String(x.subject || '').trim().toUpperCase();
+            const subs = new Set(S.qs.map(q => SK(q.subject)));
+            ps.forEach(d => { const x = d.data(), sub = SK(x.subject);
                 if (!x.storagePath || x.deletedAt || (String(x.series || 'A').toUpperCase().replace(/[^A-D]/g, '') || 'A') !== 'A') return;
                 if (subs.has(sub)) SRC[sub] = { path: x.storagePath, label: 'teacher part' }; });
             qs.forEach(d => { const x = d.data(); const ser = String(x.series || 'A').toUpperCase().replace(/[^A-D]/g, '') || 'A';
                 if (ser !== 'A' || !x.storagePath || x.isOptionalPaper) return;
                 const mine = x.paperGroupId === PG || (S.g.combinedCode && N(x.sharedGroupCode) === N(S.g.combinedCode)) || secs.some(p => N(p[1]) === N(x.className) && N(p[2]) === N(x.section));
                 if (!mine) return;
-                const sub = String(x.subject || '').trim().toUpperCase();
+                const sub = SK(x.subject);
                 if (subs.has(sub)) { if (!SRC[sub]) SRC[sub] = { path: x.storagePath, label: 'uploaded' }; }
                 else if (!SRC['']) SRC[''] = { path: x.storagePath, label: 'full paper' }; });
         } catch (e) { console.warn(e); }
@@ -172,13 +174,13 @@
     }
     function drawSources() {
         const box = $('sources'), subs = [...new Set(S.qs.map(q => q.subject))];
-        box.innerHTML = subs.map(sb => { const x = SRC[sb] || SRC[''];
-            return `<span class="chip ${sb === S.subj ? 'on' : ''}" style="cursor:default">${x ? '📄' : '⚠️'} ${esc(sb)}: ${x ? esc(SRC[sb] ? x.label : 'full paper') : 'no PDF'}</span>`; }).join('')
+        box.innerHTML = subs.map(sb => { const x = SRC[SK(sb)] || SRC[''];
+            return `<span class="chip ${sb === S.subj ? 'on' : ''}" style="cursor:default">${x ? '📄' : '⚠️'} ${esc(sb)}: ${x ? esc(SRC[SK(sb)] ? x.label : 'full paper') : 'no PDF'}</span>`; }).join('')
             + `<div style="width:100%;font-size:11px;color:#64748b;font-weight:700;margin-top:4px">Each subject opens its own PDF when you choose its tab below. Missing one? Use 📂 PDF from this computer.</div>`;
     }
     const pdfCache = {};
     async function showSubjectPdf() {
-        const x = SRC[S.subj] || SRC[''];
+        const x = SRC[SK(S.subj)] || SRC[''];
         if (!x) { curSrc = ''; return blocked(`No Series A PDF of <b>${esc(S.subj)}</b> uploaded for this paper. Ask the subject teacher to upload it, or use 📂 PDF from this computer.`); }
         if (curSrc === x.path && pages.length) return;
         curSrc = x.path; blocked(`⏳ Opening ${esc(S.subj)}…`);
@@ -192,12 +194,14 @@
         try { await showPdf(await pdfjsLib.getDocument({ data: new Uint8Array(await f.arrayBuffer()) }).promise); } catch (er) { blocked('Could not read this PDF: ' + esc(er.message)); } e.target.value = ''; };
 
     // ---------- PDF viewer: pages drawn sharp, a box is drawn with the mouse / finger ----------
-    let pages = [], seen = null;
+    let pages = [], seen = null, run = 0;
     async function showPdf(doc) {
-        const v = $('viewer'); v.innerHTML = ''; pages = [];
+        const me = ++run, v = $('viewer');
         if (seen) seen.disconnect();
-        const width = Math.min(v.clientWidth - 30, 1000), mine = curSrc;
         const first = await doc.getPage(1), vp1 = first.getViewport({ scale: 1 });
+        if (me !== run) return;
+        v.innerHTML = ''; pages = [];
+        const width = Math.min(v.clientWidth - 30, 1000), mine = curSrc;
         seen = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { const pg = pages.find(p => p.div === en.target); if (pg) draw(pg); } }), { root: v, rootMargin: '800px 0px' });
         for (let i = 1; i <= doc.numPages; i++) {
             const div = document.createElement('div'); div.className = 'pg'; div.style.width = width + 'px'; div.style.height = Math.round(width * vp1.height / vp1.width) + 'px';
@@ -208,11 +212,14 @@
         }
         async function draw(pg) {
             if (pg.done) return; pg.done = true;
-            const page = await doc.getPage(pg.i); if (mine !== curSrc) return;
+            try {
+            const page = await doc.getPage(pg.i); if (mine !== curSrc || me !== run) return;
             const scale = (width / page.getViewport({ scale: 1 }).width) * Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
             const vp = page.getViewport({ scale });
             pg.c.width = Math.floor(vp.width); pg.c.height = Math.floor(vp.height); pg.div.style.height = 'auto';
             await page.render({ canvasContext: pg.c.getContext('2d'), viewport: vp }).promise;
+            pg.drawn = true;
+            } catch (e) { pg.done = false; console.error('page', pg.i, e); pg.div.insertAdjacentHTML('beforeend', `<div style="position:absolute;inset:40px 10px auto;color:#b91c1c;font-weight:800;font-size:13px">Page ${pg.i} could not be drawn: ${esc(e && e.message)}. Scroll away and back to try again.</div>`); }
         }
         drawBoxes();
     }
@@ -221,7 +228,7 @@
         const pt = (e) => { const r = div.getBoundingClientRect(); return { x: Math.max(0, Math.min(r.width, e.clientX - r.left)), y: Math.max(0, Math.min(r.height, e.clientY - r.top)), w: r.width, h: r.height }; };
         div.addEventListener('pointerdown', (e) => {
             if (!S.step) { say('Choose a question on the right first.', 'e'); return; }
-            if (!c.width) return;
+            const pgx = pages.find(p => p.div === div); if (!pgx || !pgx.drawn) { say('This page is still being drawn. Wait a second and try again.', 'e'); return; }
             div.setPointerCapture(e.pointerId); s0 = pt(e);
             el = document.createElement('div'); el.className = 'box'; div.appendChild(el);
         });
