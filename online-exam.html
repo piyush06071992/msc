@@ -523,7 +523,7 @@
             <h3 style="margin:14px 0 2px;font-size:15px">Your answer sheet</h3><div class="note">By question number in the paper (the same numbers as the answer key).</div>
             ${sheetHtml(meta, code)}
             ${qr ? `<div class="qr"><img src="${qr}" alt="Answer sheet QR"><div class="note">Invigilator: scan or photograph this QR if the answers did not reach the server.</div></div>` : ''}
-            <div class="acts" style="justify-content:center">${meta.preview ? '<button style="background:#4338ca;color:#fff" id="fin-again">Preview again</button>' : ''}${IN_SEB ? '<span class="note" style="font-weight:800">✅ Your answer sheet is saved on the server. (Downloads are off in Safe Exam Browser.)</span>' : '<button style="background:#0f172a;color:#fff" id="fin-dl">📥 Download answer sheet</button>'}${st.ok ? '' : '<button style="background:#ea580c;color:#fff" id="fin-retry">🔄 Send again</button>'}</div>
+            <div class="acts" style="justify-content:center">${meta.preview ? '<button style="background:#4338ca;color:#fff" id="fin-again">Preview again</button>' : ''}${IN_SEB ? (st.ok ? '<span class="note" style="font-weight:800">✅ Your answer sheet is saved on the server. (Downloads are off in Safe Exam Browser.)</span>' : '') : '<button style="background:#0f172a;color:#fff" id="fin-dl">📥 Download answer sheet</button>'}${st.ok ? '' : '<button style="background:#ea580c;color:#fff" id="fin-retry">🔄 Send again</button>'}</div>
         </div></div>`;
         if ($('fin-dl')) $('fin-dl').onclick = () => downloadSheet(meta, code, qr);
         if ($('fin-again')) $('fin-again').onclick = () => location.reload();
@@ -611,20 +611,31 @@
     function saveLocal() {
         const L = { ver: S.ver, ack: S.ack, qver: S.qver, ans: S.ans, mark: S.mark, time: S.time, seen: S.seen, i: S.i,
             submitted: ST.local && ST.local.submitted, deviceAt: ST.local && ST.local.deviceAt, timeUp: ST.local && ST.local.timeUp,
-            serverAt: ST.local && ST.local.serverAt, serverCode: ST.local && ST.local.serverCode };
+            serverAt: ST.local && ST.local.serverAt, serverCode: ST.local && ST.local.serverCode, serverClosed: !!(ST.local && ST.local.serverClosed) };
         ST.local = L;
         try { localStorage.setItem(LKEY(), JSON.stringify(L)); } catch (e) { }
     }
     function loadLocal() { try { return JSON.parse(localStorage.getItem(LKEY()) || 'null'); } catch (e) { return null; } }
 
+    // every server call gives up after 20 s: after a Wi-Fi change an open request could hang for minutes, and while
+    // it hung nothing else was sent (Send again did nothing). "Send again" also stops a request that is still waiting.
+    const CALL_MS = 20000;
+    const netErr = () => { const er = new Error('No internet connection.'); er.net = true; return er; };
+    const within = (p, ms) => new Promise((res, rej) => { const t = setTimeout(() => rej(netErr()), ms); p.then(v => { clearTimeout(t); res(v); }, e => { clearTimeout(t); rej(e); }); });
     async function call(action, extra) {
         const u = ST.user || await authUser();
         let tok;
-        try { tok = await u.getIdToken(); } catch (e) { const er = new Error('No internet connection.'); er.net = true; throw er; }
-        let r;
-        try { r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok }, body: JSON.stringify({ action, date: DATE, ...(extra || {}) }) }); }
-        catch (e) { const er = new Error('No internet connection.'); er.net = true; throw er; }
-        const j = await r.json().catch(() => ({}));
+        try { tok = await within(u.getIdToken(), CALL_MS); } catch (e) { throw netErr(); }
+        const ctl = window.AbortController ? new AbortController() : null;
+        ST.ctl = ctl;
+        const kill = setTimeout(() => { try { ctl && ctl.abort(); } catch (e) { } }, CALL_MS);
+        let r, j;
+        try {
+            r = await within(fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok }, body: JSON.stringify({ action, date: DATE, ...(extra || {}) }), ...(ctl ? { signal: ctl.signal } : {}) }), CALL_MS + 1000);
+            j = await within(r.json(), CALL_MS).catch(e => { if (e && e.net) throw e; return {}; });
+        }
+        catch (e) { throw netErr(); }
+        finally { clearTimeout(kill); if (ST.ctl === ctl) ST.ctl = null; }
         if (j && j.now) { S.offset = j.now - Date.now(); if (ST.rec) ST.rec.offset = S.offset; }
         if (!r.ok || !j.ok) { const er = new Error(j.message || 'Exam server problem.'); er.status = r.status; er.code = j.code; er.data = j; throw er; }
         return j;
@@ -778,11 +789,16 @@
     function finalStatus() {
         const L = ST.local || {};
         if (L.serverAt && S.ack >= S.ver) return { ok: true, html: `✅ Submitted: confirmed by the server at ${hms(L.serverAt)}. Server check code <b>${esc(L.serverCode || '')}</b>.` };
+        if (L.serverAt && L.serverClosed) return { ok: true, html: `✅ Submitted: the server had already closed your exam at ${hms(L.serverAt)} with the answers it had received then. Server check code <b>${esc(L.serverCode || '')}</b>. Answers changed after that could not be added: show this sheet to your invigilator if needed.` };
         return { ok: false, html: `⚠️ Submitted on this device; <b>not yet received by the server.</b> Keep this page open and connect to the internet: it is sent automatically. Or show this answer sheet to your invigilator.${S.offline ? ' (No internet now.)' : ''}` };
     }
     function showFinal() {
         const p = ST.rec.prep, L = ST.local || {};
-        finalScreen({ timeUp: L.timeUp, date: DATE, pg: p.pg, roll: p.rollNo, name: p.name, deviceAt: L.deviceAt, status: finalStatus, retry: () => { ST.backoff = 3000; sync(); } });
+        finalScreen({ timeUp: L.timeUp, date: DATE, pg: p.pg, roll: p.rollNo, name: p.name, deviceAt: L.deviceAt, status: finalStatus, retry: () => {
+            ST.backoff = 3000; clearTimeout(ST.retryT);
+            const b = $('fin-retry'); if (b) { b.textContent = '⏳ Sending…'; b.disabled = true; setTimeout(() => { if ($('fin-retry')) { $('fin-retry').textContent = '🔄 Send again'; $('fin-retry').disabled = false; } }, 4000); }
+            if (ST.inflight && ST.ctl) { ST.again = true; try { ST.ctl.abort(); } catch (e) { } } else sync();
+        } });
     }
     function updateFinal() {
         const el = $('fin-st'); if (!el) return;
@@ -803,9 +819,12 @@
             S.offline = false; S.lastOk = now(); ST.backoff = 3000;
             if (j.ver >= ver) S.ack = Math.max(S.ack, ver); else if (j.ver > S.ack) S.ack = j.ver;
             if (j.endMs && !S.over) { S.endAt = j.endMs; ST.rec.start.endMs = j.endMs; }
+            // the server's submit is final: answers it did not get before it (newer version here) cannot be added any more,
+            // so stop sending (before: this kept trying for ever and the screen never said "received")
+            if (j.submittedAt && (+j.ver || 0) < ver) ST.local.serverClosed = true;
             if (j.submittedAt) { ST.local.serverAt = j.submittedAt; ST.local.serverCode = j.code; try { window.AndroidKiosk && AndroidKiosk.examSubmitted && AndroidKiosk.examSubmitted(); } catch (e) { } }
             saveLocal();
-            if (S.ack < S.ver || (ST.local.submitted && !ST.local.serverAt)) ST.again = true;
+            if (!ST.local.serverClosed && (S.ack < S.ver || (ST.local.submitted && !ST.local.serverAt))) ST.again = true;
         } catch (e) {
             if (e.code === 'notstarted') return forgetDevice();   // the attempt is gone on the server (reset by the exam office)
             if (e.code === 'early' && ST.local && ST.local.submitted && !ST.local.timeUp) {
