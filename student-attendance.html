@@ -8703,10 +8703,29 @@ async function tdBuild(secs) {
         const rq = await getCollection("attendance_edit_requests").where("date", "==", ds).where("status", "==", "PENDING").get().catch(() => ({ forEach() {} }));
         rq.forEach(d => { const r = d.data(); if (r.requestType === 'CORRECTION') pend.add(`${r.date}|${normMatch(r.className)}|${normMatch(r.section)}|${normMatch(r.subject)}|${r.studentId}`); });
     }
+    // authorised leaves + school duties of these dates, read fresh from the server (reception may add them after this page opened)
+    let specials = [];
+    try {
+        for (const ds of dates) {
+            const sp = await getCollection("special_leaves").where("date", "==", ds).get({ source: 'server' });
+            sp.forEach(d => { const x = d.data(); if (x.status === 'ACTIVE') specials.push({ id: d.id, ...x }); });
+        }
+    } catch (e) { console.warn('authorised leaves: using the list loaded with the page', e); specials = (typeof specialLeavesData !== 'undefined' ? specialLeavesData : []).filter(x => dates.includes(x.date) && x.status === 'ACTIVE'); }
+    const hm = (t) => { const m = /^(\d{1,2}):(\d{2})/.exec(String(t || '')); return m ? (+m[1]) * 60 + (+m[2]) : NaN; };
+    const escT = (x) => String(x == null ? '' : x).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    // does an authorised leave / duty cover a period (whole day, or its time overlaps the period)?
+    const covers = (sp, time) => {
+        if (sp.type !== 'PARTIAL') return true;
+        const [a, b] = String(time || '').split('–').map(hm), ls = hm(sp.startTime), le = hm(sp.endTime) || 24 * 60;
+        if (isNaN(a) || isNaN(b) || isNaN(ls)) return false;
+        return a < le && b > ls;
+    };
+    const spLine = (sp) => `<div class="mt-1.5 text-[10px] font-black ${sp.category === 'DUTY' ? 'text-sky-800 bg-sky-50 border-sky-200' : 'text-emerald-800 bg-emerald-50 border-emerald-200'} border rounded-lg px-2 py-1">${sp.category === 'DUTY' ? '🏫 School duty' : '🟢 Authorised leave'} · ${sp.type === 'PARTIAL' ? `${escT(sp.startTime)}–${escT(sp.endTime || 'end of day')}` : 'full day'}${sp.reason ? ' · ' + escT(sp.reason) : ''}${sp.authorizerName ? ' · by ' + escT(sp.authorizerName) + (sp.authorizerDept ? ' (' + escT(sp.authorizerDept) + ')' : '') : ''}</div>`;
     window._tdCtx = {};
-    let html = '', n = 0;
+    let html = '', n = 0, nExplained = 0;
     for (const ds of dates) {
         const label = ds === dates[0] ? 'Today' : 'Yesterday';
+        let explainedHtml = '';
         const dayName = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date(ds + 'T00:00:00').getDay()];
         let dayHtml = '';
         for (const sec of secs) {
@@ -8721,7 +8740,7 @@ async function tdBuild(secs) {
                     .sort((a, b) => (a.start24 || '').localeCompare(b.start24 || ''));
             } catch (e) { slots = []; }
             const list = Object.keys(map).filter(stu => {
-                const fullDuty = (typeof specialLeavesData !== 'undefined' ? specialLeavesData : []).some(x => x.studentId === stu && x.date === ds && x.status === 'ACTIVE' && x.category === 'DUTY' && x.type === 'FULL');
+                const fullDuty = specials.some(x => x.studentId === stu && x.date === ds && x.category === 'DUTY' && x.type === 'FULL');
                 const v = Object.values(map[stu]);
                 return !fullDuty && v.includes('P') && (v.includes('L') || v.includes('A'));
             }).map(stu => ({ stu, info: (studentsData || []).find(x => x.id === stu) || { name: 'Unknown student', rollNo: '' } }))
@@ -8734,8 +8753,20 @@ async function tdBuild(secs) {
                     if (k && !done.has(k)) { done.add(k); rows.push({ sub: k, st: subs[k], time: `${sl.start24 || ''}–${sl.end24 || ''}`, teacher: (window.MinervaTeacher && MinervaTeacher.nameOf(sl)) || '' }); }
                 });
                 Object.keys(subs).forEach(k => { if (!done.has(k)) rows.push({ sub: k, st: subs[k], time: '', teacher: '' }); });
+                // authorised leave / duty of this student that day: shown on the card; when it covers every Leave / Absent period, it is not a discrepancy
+                const mySp = specials.filter(x => x.studentId === stu && x.date === ds);
+                const offRows = rows.filter(r => r.st === 'L' || r.st === 'A');
+                if (mySp.length && offRows.length && offRows.every(r => mySp.some(sp => covers(sp, r.time)))) {
+                    n--; nExplained++;
+                    explainedHtml += `<div class="border border-emerald-200 bg-emerald-50/40 rounded-2xl p-3">
+                        <div class="font-black text-slate-900 text-xs uppercase">#${info.rollNo || '-'} ${info.name} <span class="text-[10px] text-slate-500">· ${sec.c}-${sec.s}</span></div>
+                        <div class="text-[10px] font-bold text-slate-600 mt-1">${rows.map(r => `${escT(r.sub)}: <b class="${r.st === 'P' ? 'text-emerald-700' : 'text-rose-700'}">${r.st === 'P' ? 'Present' : r.st === 'A' ? 'Absent' : 'Leave'}</b>${r.time ? ' (' + r.time + ')' : ''}`).join(' · ')}</div>
+                        ${mySp.map(spLine).join('')}</div>`;
+                    return;
+                }
                 dayHtml += `<div class="border-2 border-rose-200 bg-rose-50/50 rounded-2xl p-3 sm:p-4">
                     <div class="font-black text-slate-900 text-sm uppercase">#${info.rollNo || '-'} ${info.name} <span class="text-[10px] text-slate-500">· ${sec.c}-${sec.s}</span></div>
+                    ${mySp.map(spLine).join('')}
                     <div class="mt-2 space-y-1.5">${rows.map(r => {
                         const id = 'td' + Object.keys(window._tdCtx).length;
                         window._tdCtx[id] = { date: ds, c: sec.c, s: sec.s, sub: r.sub, stu, name: info.name || '', roll: info.rollNo || '', old: r.st };
@@ -8751,6 +8782,7 @@ async function tdBuild(secs) {
         }
         html += `<div class="mt-4"><div class="text-xs font-black uppercase tracking-widest text-slate-600 mb-2">${label} · ${new Date(ds + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' })}</div>
             ${dayHtml || '<div class="text-center py-6 text-emerald-600 font-black uppercase text-xs border-2 border-dashed border-emerald-200 rounded-2xl bg-emerald-50">✅ No discrepancies</div>'}
+            ${explainedHtml ? `<div class="mt-3"><div class="text-[10px] font-black uppercase tracking-widest text-emerald-700 mb-1.5">🟢 Explained by authorised leave / school duty (no correction needed)</div><div class="space-y-2">${explainedHtml}</div></div>` : ''}
 </div>`;
     }
     return html;
