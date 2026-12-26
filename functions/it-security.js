@@ -249,8 +249,9 @@ function buildSeb(cfg, quitPassword, adminPassword) {
     // "Prohibited Display Configuration". It carries on when the count fails; a second screen it can see is still refused
     xml = setKey(xml, "allowedDisplaysMaxNumber", "<integer>1</integer>");
     xml = setKey(xml, "allowedDisplaysIgnoreFailure", "<true/>");
-    // apps: no "please close AnyDesk…" question (an own uploaded .seb keeps its own list)
-    if (!/<key>prohibitedProcesses<\/key>/.test(xml)) xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
+    // apps: no "please close AnyDesk…" question, also with an own uploaded .seb (its own list asked the student):
+    // remote tools may run, the other listed apps are closed by SEB itself
+    xml = setKey(xml, "prohibitedProcesses", prohibitedXml());
     return xml;
 }
 
