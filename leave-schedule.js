@@ -260,7 +260,7 @@
                         if (!sh || sh.status !== "ASSIGNED" || !sh.staff) return;
                         const se = String(sh.staff.email || "").trim().toLowerCase();
                         // same person: email, else name (older charts saved without an email)
-                        if (!((email && se === email) || names.has(nm(sh.staff.name)))) return;
+                        if (!(se && email ? se === email : names.has(nm(sh.staff.name)))) return;   // email first: two staff can share a name
                         if (dutyDateOf(roster, colKey) !== dateIso) return;
                         let s = Number.isFinite(sh.rawStart) ? sh.rawStart : NaN, e = Number.isFinite(sh.rawEnd) ? sh.rawEnd : NaN;
                         if (!(s < e)) {
@@ -390,9 +390,10 @@
     function placeLeaveSubs(rows, dateIso, leave) {
         const day = dayNameOf(dateIso);
         const teacherN = normTxt(leave.teacherName), teacherE = String(leave.teacherEmail || "").toLowerCase();
-        const isHers = (r) => normTxt(r.teacherName || r.teacher) === teacherN ||
-                              (teacherE && String(r.teacherEmail || "").toLowerCase() === teacherE) ||
-                              (r.origTeacherName && normTxt(r.origTeacherName) === teacherN);
+        // same teacher: by email when both sides have one (two staff can share a name), else by name
+        const same = (e, n) => { e = String(e || "").trim().toLowerCase(); return e && teacherE ? e === teacherE.trim() : normTxt(n) === teacherN; };
+        const isHers = (r) => same(r.teacherEmail, r.teacherName || r.teacher) ||
+                              (r.origTeacherName && same(r.origTeacherEmail, r.origTeacherName));
         const out = [];
         const groups = new Map();
         (leave.adjustments || []).forEach((adj, idx) => {
