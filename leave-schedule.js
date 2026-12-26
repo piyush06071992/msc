@@ -425,5 +425,5 @@
 
     global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins, recoverBakedSubs, SUBFOR,
         adjClass, isClassAdj, adjMatchesClass, adjCovers, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
-        VERSION: 4 };
+        VERSION: 5 };
 })(typeof window !== "undefined" ? window : globalThis);
