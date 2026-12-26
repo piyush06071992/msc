@@ -26,7 +26,8 @@
     }
     // a teacher with delegated access (no admin role) may open only the screens of that access, never the admin dashboard
     //   exam access ('exam', teacher-exam.html): the exam manager + seating plan;  attendance access ('true'): no admin page
-    const DELEGATED_PAGES = get('minervaDelegatedAdmin') === 'exam' ? ['admin-exam.html', 'admin-seating-plan.html', 'online-paper.html'] : [];
+    //   the Master Duty Chart checks the teacher's own duty-chart permission itself, so it is open with any delegated access
+    const DELEGATED_PAGES = (get('minervaDelegatedAdmin') === 'exam' ? ['admin-exam.html', 'admin-seating-plan.html', 'online-paper.html'] : []).concat(['admin-duty-chart.html']);
     if (adminSession && delegated && !role && !DELEGATED_PAGES.includes(page)) {
         location.replace(get('minervaDelegatedAdmin') === 'exam' ? 'teacher-exam.html' : 'teacher-portal.html');
         return;
