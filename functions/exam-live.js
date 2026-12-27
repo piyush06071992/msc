@@ -69,8 +69,9 @@ function buildStudentSeb(startUrl, quitPassword) {
     xml = setKey(xml, "mobileEnableModernAAC", "<true/>");
     xml = setKey(xml, "allowSiri", "<false/>");
     xml = setKey(xml, "allowDictation", "<false/>");
-    // remote-control tools must be closed (SEB asks, and does not start while one runs); the rest SEB closes by itself
-    xml = setKey(xml, "prohibitedProcesses", "<array>\n" + SEB_REMOTE_TOOLS.map(e => procXml(e, true).replace("<key>strongKill</key>\n            <true/>", "<key>strongKill</key>\n            <false/>")).join("") +
+    // remote-control tools (AnyDesk, TeamViewer ...) and the other listed apps: SEB closes them by itself, without asking
+    // the student. (A remote tool running as a Windows service cannot be closed by SEB: the student must quit it.)
+    xml = setKey(xml, "prohibitedProcesses", "<array>\n" + SEB_REMOTE_TOOLS.map(e => procXml(e, true)).join("") +
         SEB_CLOSE_APPS.filter(e => !/ResetUtility/i.test(e)).map(e => procXml(e, true)).join("") + "    </array>");
     return xml;
 }
