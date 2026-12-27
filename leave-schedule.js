@@ -594,7 +594,7 @@
     //   who   = { email, name, dutyStartTime?, dutyEndTime? }
     //   opts.isOff(slot) -> holiday / event that cancels this class (or null)
     //   items = [{ s, e, kind, title, detail, off?, offWhy? }] in time order. kind:
-    //     CLASS (that date's timetable) | CLASS_LIVE (live timetable only) | EXAM_DUTY | LUNCH_DUTY |
+    //     CLASS (the timetable that applies on that date) | EXAM_DUTY | LUNCH_DUTY |
     //     SUB (accepted) | SUB_ASKED (not answered yet) | LEAVE
     // The date must be loaded with sched.ensureDates (with duty charts).
     // ------------------------------------------------------------------------
@@ -623,7 +623,8 @@
                 off: !!off, offWhy: off ? (off.title || off.type || "holiday / event") : "" });
         };
         sched.dayRows(dateIso).filter(mine).forEach(r => addClass(r, "CLASS"));
-        sched.subRows(dateIso).filter(r => r.fromLive && mine(r)).forEach(r => addClass(r, "CLASS_LIVE"));
+        // (the live timetable still counts when deciding who is free, but is not listed here: the day
+        //  view shows only the timetable that applies on that date, so incharge / admin are not confused)
         // duty charts (exam / lunch)
         const duties = sched.dutySpans(dateIso, { email: me.email, names: [me.name] });
         duties.forEach(d => items.push({ s: d.s, e: d.e, kind: d.cls === "Exam duty" ? "EXAM_DUTY" : "LUNCH_DUTY", title: `${d.cls} · ${d.sec}`,
