@@ -4,7 +4,7 @@
 // Loaded right after firebase-firestore-compat.js. Remove this file and its script tags when the audit is done.
 (function () {
     "use strict";
-    var AUDIT_UNTIL = "2026-12-27";          // last day (India time) of the audit; after it this file does nothing
+    var AUDIT_UNTIL = "2027-01-10";          // last day (India time) of the audit; after it this file does nothing
     var IST = 5.5 * 3600e3;
     var day = function () { return new Date(Date.now() + IST).toISOString().slice(0, 10); };
     if (day() > AUDIT_UNTIL) return;
@@ -16,14 +16,25 @@
     var path = function (r) { try { return r.path || r._delegate._query.path.canonicalString(); } catch (e) { return "?"; } };
     // collection names only ("ghumarwin_students/abc" -> "ghumarwin_students")
     var coll = function (p) { return String(p).split("/").filter(function (_, i) { return i % 2 === 0; }).join("/").slice(0, 80) || "?"; };
-    var add = function (p, n, kind) { var k = coll(p) + " [" + kind + "]"; pending[k] = (pending[k] || 0) + n; any = true; };
-    var qGet = Q.get; Q.get = function () { var p = path(this); return qGet.apply(this, arguments).then(function (s) { add(p, Math.max(1, s.size), s.metadata && s.metadata.fromCache ? "cache" : "get"); return s; }); };
-    var dGet = D.get; D.get = function () { var p = this.path; return dGet.apply(this, arguments).then(function (s) { add(p, 1, s.metadata && s.metadata.fromCache ? "cache" : "get"); return s; }); };
+    // which line of the website made the read ("student-attendance.html:1313"): file name + line number only
+    var site = function () {
+        try {
+            var lines = String(new Error().stack || "").split("\n");
+            for (var i = 0; i < lines.length; i++) {
+                var m = /\/([A-Za-z0-9_.-]+\.(?:html|js)):(\d+):\d+/.exec(lines[i]);
+                if (m && m[1] !== "read-audit.js" && !/firebase/i.test(m[1])) return m[1] + ":" + m[2];
+            }
+        } catch (e) { }
+        return "";
+    };
+    var add = function (p, n, kind, at) { var k = coll(p) + " [" + kind + "]" + (at ? " @ " + at : ""); pending[k] = (pending[k] || 0) + n; any = true; };
+    var qGet = Q.get; Q.get = function () { var p = path(this), at = site(); return qGet.apply(this, arguments).then(function (s) { add(p, Math.max(1, s.size), s.metadata && s.metadata.fromCache ? "cache" : "get", at); return s; }); };
+    var dGet = D.get; D.get = function () { var p = this.path, at = site(); return dGet.apply(this, arguments).then(function (s) { add(p, 1, s.metadata && s.metadata.fromCache ? "cache" : "get", at); return s; }); };
     function wrapLive(proto, isQuery) {
         var orig = proto.onSnapshot;
         proto.onSnapshot = function () {
-            var p = isQuery ? path(this) : this.path;
-            var count = function (s) { if (s.metadata && s.metadata.fromCache) return; add(p, isQuery ? Math.max(1, s.docChanges().length) : 1, "live"); };
+            var p = isQuery ? path(this) : this.path, at = site();
+            var count = function (s) { if (s.metadata && s.metadata.fromCache) return; add(p, isQuery ? Math.max(1, s.docChanges().length) : 1, "live", at); };
             var a = Array.prototype.map.call(arguments, function (x) {
                 if (typeof x === "function") return function (s) { try { count(s); } catch (e) { } return x(s); };
                 if (x && typeof x.next === "function") { var o = {}; for (var k in x) o[k] = x[k]; o.next = function (s) { try { count(s); } catch (e) { } return x.next(s); }; return o; }
@@ -39,7 +50,7 @@
         if (!any) return;
         var u = firebase.auth && firebase.auth().currentUser; if (!u) return;       // not signed in: nothing saved
         var inc = F.FieldValue.increment, counts = {}, total = 0;
-        Object.keys(pending).forEach(function (k) { counts[k] = inc(pending[k]); if (!/\[cache\]$/.test(k)) total += pending[k]; });   // cache: not billed
+        Object.keys(pending).forEach(function (k) { counts[k] = inc(pending[k]); if (!/\[cache\]/.test(k)) total += pending[k]; });   // cache: not billed
         var data = { page: page, date: day(), counts: counts, reads: inc(total), at: Date.now() };
         if (firstSend) data.visits = inc(1);
         pending = {}; any = false; firstSend = false;
