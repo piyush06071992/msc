@@ -75,6 +75,7 @@
         const docIdField = () => global.firebase.firestore.FieldPath.documentId();
 
         const dayRowsByDate = new Map();      // dateIso -> rows for that weekday
+        const liveRowsByDate = new Map();     // dateIso -> live timetable rows of that weekday (when the date has its own saved timetable)
         const sourceByDate = new Map();       // dateIso -> "OVERRIDE" | "FUTURE_MASTER" | "LIVE" | "PAST_MASTER"
         const datePromises = new Map();       // dateIso -> loading promise
         const liveByDay = new Map();          // dayName -> promise of live rows
@@ -200,7 +201,13 @@
             const unique = [...new Set((dates || []).filter(Boolean))];
             await Promise.all(unique.map(dateIso => {
                 if (!datePromises.has(dateIso)) {
-                    const p = loadDate(dateIso).then(r => { dayRowsByDate.set(dateIso, r.rows); sourceByDate.set(dateIso, r); });
+                    // the live timetable of that weekday too, when the date uses another (saved day / future / past master):
+                    // a possible substitute is busy if EITHER timetable gives them a class (subRows)
+                    const p = loadDate(dateIso).then(async r => {
+                        const live = r.source === "LIVE" ? null : await liveRows(dayNameOf(dateIso));
+                        dayRowsByDate.set(dateIso, r.rows); sourceByDate.set(dateIso, r);
+                        liveRowsByDate.set(dateIso, live ? forDay(live, dayNameOf(dateIso)) : []);
+                    });
                     p.catch(() => datePromises.delete(dateIso)); // allow a retry after a failure
                     datePromises.set(dateIso, p);
                 }
@@ -215,6 +222,15 @@
             const rows = dayRowsByDate.get(dateIso);
             if (!rows) throw new Error("Timetable for " + dateIso + " is not loaded yet.");
             return rows.slice();
+        }
+
+        // Rows to check when asking "is this teacher free to substitute?": that date's timetable
+        // (saved day / master / live) PLUS the live timetable of that weekday when they differ.
+        // Rows from the live timetable carry fromLive: true. Not for the absent teacher's own classes.
+        function subRows(dateIso) {
+            const rows = dayRows(dateIso);
+            (liveRowsByDate.get(dateIso) || []).forEach(r => rows.push(Object.assign({}, r, { fromLive: true })));
+            return rows;
         }
 
         // Duty charts that cover these dates
@@ -282,7 +298,7 @@
             return r ? { source: r.source, fromDate: r.fromDate } : null;
         }
 
-        return { ensureDates, isLoaded, dayRows, dayInfo, dutyRosters, dutyDateOf, dutySpans };
+        return { ensureDates, isLoaded, dayRows, subRows, dayInfo, dutyRosters, dutyDateOf, dutySpans };
     }
 
     // ------------------------------------------------------------------------
@@ -387,6 +403,38 @@
         return n;
     }
 
+    // More busy times of a possible substitute on one date (minutes from midnight):
+    //   - substitutions already asked of them in any pending / approved leave, answered or not
+    //     (not declined, not "needs re-assign", not the incharge placeholder)
+    //   - outside their shift (Staff Config dutyStartTime / dutyEndTime), marked off: true
+    // staff = { email, name, dutyStartTime?, dutyEndTime? }; opts.skipLeaveId = the leave being managed
+    function subBusySpans(dateIso, staff, leaves, opts) {
+        opts = opts || {};
+        const email = String((staff && staff.email) || "").trim().toLowerCase();
+        const name = normTxt(staff && staff.name);
+        const out = [];
+        (leaves || []).forEach(l => {
+            if (!l || (l.status !== "PENDING" && l.status !== "APPROVED")) return;
+            if (opts.skipLeaveId && l.id === opts.skipLeaveId) return;
+            (l.adjustments || []).forEach(a => {
+                if (!a || a.date !== dateIso || a.adjustedTo === "INCHARGE") return;
+                const r = a.substituteResponse;
+                if (r === "DECLINED" || r === "BROKEN_BY_ADMIN") return;
+                const ae = String(a.adjustedEmail || "").trim().toLowerCase();
+                const mine = ae && ae !== "admin" && email ? ae === email : (!!name && normTxt(a.adjustedTo) === name);
+                if (!mine) return;
+                const s = Number(a.start), e = Number(a.end);
+                if (s < e) out.push({ s, e, cls: r === "ACCEPTED" ? "Substitution" : "Substitution asked", sec: String(a.sub || "").split("|")[1] ? String(a.sub).split("|")[1].trim() : "" });
+            });
+        });
+        const st = staff && staff.dutyStartTime, en = staff && staff.dutyEndTime;
+        if (st && en && slotMins(st) < slotMins(en)) {
+            if (slotMins(st) > 0) out.push({ s: 0, e: slotMins(st), cls: "Before shift", sec: "", off: true });
+            if (slotMins(en) < 1440) out.push({ s: slotMins(en), e: 1440, cls: "After shift", sec: "", off: true });
+        }
+        return out;
+    }
+
     function placeLeaveSubs(rows, dateIso, leave) {
         const day = dayNameOf(dateIso);
         const teacherN = normTxt(leave.teacherName), teacherE = String(leave.teacherEmail || "").toLowerCase();
@@ -424,6 +472,6 @@
     }
 
     global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins, recoverBakedSubs, SUBFOR,
-        adjClass, isClassAdj, adjMatchesClass, adjCovers, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
-        VERSION: 5 };
+        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
+        VERSION: 6 };
 })(typeof window !== "undefined" ? window : globalThis);
