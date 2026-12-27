@@ -16,7 +16,7 @@
     <script src="teacher-match.js?v=2"></script>
     <script src="staff-cache.js?v=3"></script>
     <script src="planner-date-rules.js?v=2"></script>
-    <script src="leave-schedule.js?v=7"></script>
+    <script src="leave-schedule.js?v=8"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; -webkit-tap-highlight-color: transparent; }
@@ -730,7 +730,8 @@ async function loadDatabases() {
                     name: nameKey ? det[nameKey] : docData.email, 
                     mobile: docData.mobile || "0", 
                     center: staffCenter, 
-                    dept: (det.Department || det.Subject || "General").toString() 
+                    dept: (det.Department || det.Subject || "General").toString(),
+                    dutyStartTime: docData.dutyStartTime || "", dutyEndTime: docData.dutyEndTime || ""   // shift (Staff Config)
                 };
             }).filter(s => s.center === center);
         }
@@ -1033,6 +1034,8 @@ async function loadDatabases() {
            // (Broad holiday check removed. We now evaluate suspensions per individual class slot below.)
 
                 let activeSchedule = getScheduleForDate(tDate, dayName);
+                // Substitutes: busy if that date's saved timetable OR the live timetable gives them a class
+                const candRows = leaveSched.subRows(tDate);
 
                 // --- INJECT ACCEPTED SUBSTITUTIONS ---
                 let virtualSchedule = [...activeSchedule];
@@ -1187,7 +1190,7 @@ async function loadDatabases() {
                             let lStart = 720; 
                             let lEnd = 840;   
                             
-                            const staffTt = activeSchedule.filter(s => MinervaTeacher.isMine(s, MinervaTeacher.me(staff)));   // by email
+                            const staffTt = candRows.filter(s => MinervaTeacher.isMine(s, MinervaTeacher.me(staff)));   // by email; saved day + live
                             staffTt.forEach(slot => {
                                 const sStr = slot.start24 || slot.startTime || (slot.timeRange ? slot.timeRange.split(' - ')[0] : "00:00");
                                 const eStr = slot.end24 || slot.endTime || (slot.timeRange ? slot.timeRange.split(' - ')[1] : "00:00");
@@ -1229,6 +1232,19 @@ async function loadDatabases() {
                                     }
                                 }
                                 busySpans.push({ s: ls, e: le, cls: l.type + ' LEAVE', sec: 'Unavailable' });
+                            });
+
+                            // Exam / lunch duties (duty chart), substitutions already asked of them (answered or not),
+                            // and hours outside their shift also keep a teacher busy
+                            try {
+                                leaveSched.dutySpans(tDate, { email: staff.email, names: [staff.name] }).forEach(d => {
+                                    busySpans.push(d);
+                                    if (d.s < lEnd && d.e > lStart) windowClasses.push({ s: d.s, e: d.e });
+                                });
+                            } catch (e) { console.warn('Duty check skipped', e); }
+                            MinervaLeaveSchedule.subBusySpans(tDate, staff, allLeaves).forEach(b => {
+                                busySpans.push(b);
+                                if (!b.off && b.s < lEnd && b.e > lStart) windowClasses.push({ s: b.s, e: b.e });
                             });
 
                             busySpans.sort((a, b) => a.s - b.s);
@@ -1285,6 +1301,7 @@ async function loadDatabases() {
                                     let lb = null, fa = null;
                                     
                                     busySpans.forEach(b => {
+                                        if (b.off) return;   // shift start / end is not a class
                                         if (b.e <= span.s) { if (!lb || b.e > lb.e) lb = b; }
                                         if (b.s >= span.e) { if (!fa || b.s < fa.s) fa = b; }
                                     });
@@ -1649,6 +1666,8 @@ async function loadDatabases() {
             const email = (staff.email || "").trim().toLowerCase();
             const nm = (x) => String(x || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
             const overlaps = (s, e) => adj.start < e && adj.end > s;
+            // outside their shift (Staff Config)
+            if (MinervaLeaveSchedule.subBusySpans(adj.date, staff, []).some(b => overlaps(b.s, b.e))) return true;
             try {
                 if (leaveSched.dutySpans(adj.date, { email, names: [staff.name] }).some(d => overlaps(d.s, d.e))) return true;
             } catch (e) { console.warn("Duty check skipped", e); }
@@ -1778,7 +1797,7 @@ async function loadDatabases() {
                                     const dayName = localDateObj.toLocaleDateString('en-US', { weekday: 'long' });
                                     
                                     let activeSchedule = null;
-                                    try { activeSchedule = getScheduleForDate(adj.date, dayName); } catch (e) { activeSchedule = null; }
+                                    try { activeSchedule = leaveSched.subRows(adj.date); } catch (e) { activeSchedule = null; }   // saved day + live
 
                                     const subs = !activeSchedule ? [] : staffData.filter(staff => {
                                         if (req.teacherEmail && staff.email ? String(staff.email).trim().toLowerCase() === String(req.teacherEmail).trim().toLowerCase()
