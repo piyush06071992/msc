@@ -449,6 +449,133 @@
         return out;
     }
 
+    // ------------------------------------------------------------------------
+    // DUTY CHART FOLLOWS THE LEAVE SUBSTITUTE
+    // A leave entry for an exam / lunch duty (type "DUTY", sub "Room: <room> | Shift: <column>") that the
+    // substitute ACCEPTED (or an incharge assigned) puts the substitute on that shift of the duty chart
+    // (duty_rosters). The teacher on leave is kept on the shift as leaveSub.from, so the chart can show
+    // "for X (leave)" and put X back when the leave is cancelled / rejected or the substitute removed.
+    // A shift someone has since changed by hand on the duty chart is left as it is.
+    //   syncDutyChart({ db, prefix, dates, staff, by })   (leaves are read fresh)  -> number of chart documents changed
+    // ------------------------------------------------------------------------
+    function rosterDutyDate(id, colKey) {
+        if (id.startsWith("exam_duty_")) return id.substr("exam_duty_".length, 10);
+        if (id.startsWith("lunch_duty_")) {
+            const offsets = { Monday: 0, Tuesday: 1, Wednesday: 2, Thursday: 3, Friday: 4, Saturday: 5 };
+            if (offsets[colKey] === undefined) return "";
+            return addDays(mondayOf(id.substr("lunch_duty_".length, 10)), offsets[colKey]);
+        }
+        return "";
+    }
+    function dutyAdjPlace(adj) {
+        if (!adj || (adj.type && adj.type !== "DUTY")) return null;
+        const m = /^\s*Room:\s*(.*?)\s*\|\s*Shift:\s*(.*?)\s*$/i.exec(String(adj.sub || ""));
+        return m ? { room: m[1], col: m[2] } : null;
+    }
+    const lowEmail = (e) => String(e || "").trim().toLowerCase();
+    function samePerson(a, b) {           // { email, name } — email first: two staff can share a name
+        const ea = lowEmail(a && a.email), eb = lowEmail(b && b.email);
+        if (ea && eb) return ea === eb;
+        return !!normTxt(a && a.name) && normTxt(a && a.name) === normTxt(b && b.name);
+    }
+    // The new shift contents for one chart document (pure; used by syncDutyChart and the tests)
+    //   roster = { id, rosterData }; returns { changed, rosterData, notes: [text] }
+    function applyDutySubs(roster, leaves, staffList, dates, now) {
+        const want = new Set(dates || []);
+        const data = JSON.parse(JSON.stringify(roster.rosterData || {}));
+        let changed = false; const notes = [];
+        const staffBy = (email) => (staffList || []).find(x => lowEmail(x.email) === lowEmail(email));
+        Object.keys(data).forEach(room => {
+            const cols = (data[room] || {}).columns || {};
+            Object.keys(cols).forEach(colKey => {
+                const sh = cols[colKey];
+                if (!sh || !sh.staff) return;
+                const dDate = rosterDutyDate(roster.id, colKey);
+                if (!dDate || !want.has(dDate)) return;
+                // changed by hand on the duty chart since the substitute was put in: leave it alone
+                if (sh.leaveSub && !samePerson(sh.staff, { email: sh.leaveSub.toEmail, name: sh.leaveSub.toName })) {
+                    delete sh.leaveSub; changed = true; return;
+                }
+                const orig = sh.leaveSub ? sh.leaveSub.from : sh.staff;
+                const s0 = Number(sh.rawStart), e0 = Number(sh.rawEnd);
+                let best = null;
+                (leaves || []).forEach(l => {
+                    if (!l || (l.status !== "APPROVED" && l.status !== "PENDING")) return;
+                    if (!samePerson({ email: l.teacherEmail, name: l.teacherName }, orig)) return;
+                    (l.adjustments || []).forEach(a => {
+                        if (!a || a.date !== dDate || a.substituteResponse !== "ACCEPTED" || a.subFlag) return;
+                        if (!a.adjustedTo || a.adjustedTo === "INCHARGE") return;
+                        const pl = dutyAdjPlace(a);
+                        if (!pl || normTxt(pl.room) !== normTxt(room) || normTxt(pl.col) !== normTxt(colKey)) return;
+                        const ov = (isFinite(s0) && isFinite(e0) && s0 < e0) ? Math.min(e0, a.end) - Math.max(s0, a.start) : 1;
+                        if (ov <= 0) return;
+                        if (!best || ov > best.ov) best = { ov, a, l };
+                    });
+                });
+                if (best) {
+                    const a = best.a, st = staffBy(a.adjustedEmail) || {};
+                    const to = { email: a.adjustedEmail || st.email || "", name: a.adjustedTo || st.name || "" };
+                    if (sh.leaveSub && sh.leaveSub.adjId === a.id && samePerson(sh.staff, to)) return;   // already there
+                    sh.staff = Object.assign({}, orig, { email: to.email, name: to.name, rawDept: String(st.rawDept || st.dept || "General"),
+                        id: st.id || "", canManageDutyChart: false, isHOD: false });
+                    sh.leaveSub = { from: orig, toEmail: lowEmail(to.email), toName: to.name, leaveId: best.l.id || "", adjId: a.id || "",
+                        assignedBy: a.assignedBy || "APPLICANT", at: now || Date.now() };
+                    changed = true; notes.push(`${room} ${colKey} (${dDate}): ${to.name} for ${orig.name || orig.email}`);
+                } else if (sh.leaveSub) {
+                    sh.staff = sh.leaveSub.from; delete sh.leaveSub;
+                    changed = true; notes.push(`${room} ${colKey} (${dDate}): back to ${sh.staff.name || sh.staff.email}`);
+                }
+            });
+        });
+        return { changed, rosterData: data, notes };
+    }
+    async function syncDutyChart(o) {
+        const db = o.db, prefix = o.prefix || "";
+        const today = localIso(new Date());
+        const dates = [...new Set((o.dates || []).filter(d => d && d >= today))];
+        if (!dates.length) return 0;
+        // the leaves are read fresh (a page's own copy can be a moment behind the save that was just made)
+        const minDate = dates.slice().sort()[0];
+        const leaves = (await db.collection(prefix + "leave_requests").where("endDate", ">=", minDate).get())
+            .docs.map(d => Object.assign({ id: d.id }, d.data()));
+        const col = db.collection(prefix + "duty_rosters");
+        const ids = new Set();
+        const docId = global.firebase.firestore.FieldPath.documentId();
+        await Promise.all(dates.map(async d => {
+            const ex = await col.where(docId, ">=", "exam_duty_" + d).where(docId, "<", "exam_duty_" + d + "\uf8ff").get();
+            ex.docs.forEach(x => ids.add(x.id));
+            const mon = mondayOf(d);
+            ["lunch_duty_" + mon, "lunch_duty_" + addDays(mon, -1)].forEach(x => ids.add(x));
+        }));
+        let n = 0;
+        for (const id of ids) {
+            const ref = col.doc(id);
+            const notes = await db.runTransaction(async tx => {
+                const snap = await tx.get(ref);
+                if (!snap.exists) return null;
+                const r = applyDutySubs({ id, rosterData: snap.data().rosterData }, leaves, o.staff, dates);
+                if (!r.changed) return null;
+                tx.update(ref, { rosterData: r.rosterData, leaveSubSyncedAt: Date.now() });
+                return r.notes;
+            });
+            if (notes) {
+                n++;
+                try {
+                    await db.collection(prefix + "duty_roster_history").add({ targetDocId: id, dutyType: id.startsWith("exam_duty_") ? "EXAM" : "LUNCH",
+                        date: id.replace(/^(exam|lunch)_duty_/, "").substr(0, 10), savedByEmail: lowEmail(o.by && o.by.email) || "leave-system",
+                        savedByName: "Leave substitution" + (o.by && o.by.name ? ` (${o.by.name})` : ""), changes: notes, timestamp: Date.now() });
+                } catch (e) { /* the chart is already right; the history line is extra */ }
+            }
+        }
+        return n;
+    }
+    // Dates (today or later) of the duty entries in these leaves
+    function dutyDatesOf(leaves) {
+        const out = new Set();
+        (leaves || []).forEach(l => (l && l.adjustments || []).forEach(a => { if (dutyAdjPlace(a) && a.date) out.add(a.date); }));
+        return [...out];
+    }
+
     function placeLeaveSubs(rows, dateIso, leave) {
         const day = dayNameOf(dateIso);
         const teacherN = normTxt(leave.teacherName), teacherE = String(leave.teacherEmail || "").toLowerCase();
@@ -486,6 +613,6 @@
     }
 
     global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins, recoverBakedSubs, SUBFOR,
-        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, declineList, refusedBy, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
+        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, declineList, refusedBy, applyDutySubs, syncDutyChart, dutyDatesOf, dutyAdjPlace, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
         VERSION: 6 };
 })(typeof window !== "undefined" ? window : globalThis);
