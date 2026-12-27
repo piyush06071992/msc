@@ -215,6 +215,17 @@
             }));
         }
 
+        // Forget what was loaded for these dates, so the next ensureDates reads them again
+        // (the day view always shows the current timetable and duty chart)
+        function forgetDates(dates) {
+            (dates || []).forEach(d => {
+                datePromises.delete(d); dayRowsByDate.delete(d); liveRowsByDate.delete(d); sourceByDate.delete(d);
+                rosterPromises.delete("d|" + d);
+                [...rosterById.keys()].forEach(id => { if (id.startsWith("exam_duty_" + d) || id === "lunch_duty_" + mondayOf(d) || id === "lunch_duty_" + addDays(mondayOf(d), -1)) rosterById.delete(id); });
+            });
+            liveByDay.clear(); fullLivePromise = null; futureMastersPromise = null;
+        }
+
         function isLoaded(dateIso) { return dayRowsByDate.has(dateIso); }
 
         // Copy of the rows for that date's weekday (callers may add to it)
@@ -285,7 +296,8 @@
                             if (m) { s = to(m[1], m[2], m[3] || m[6]); e = to(m[4], m[5], m[6] || m[3]); }
                         }
                         if (!(s < e)) { s = 720; e = 750; }
-                        out.push({ s, e, cls: isExam ? "Exam duty" : "Lunch duty", sec: room });
+                        out.push({ s, e, cls: isExam ? "Exam duty" : "Lunch duty", sec: room, col: colKey,
+                                   forName: sh.leaveSub && sh.leaveSub.from ? (sh.leaveSub.from.name || sh.leaveSub.from.email || "") : "" });
                     });
                 });
             });
@@ -298,7 +310,7 @@
             return r ? { source: r.source, fromDate: r.fromDate } : null;
         }
 
-        return { ensureDates, isLoaded, dayRows, subRows, dayInfo, dutyRosters, dutyDateOf, dutySpans };
+        return { ensureDates, forgetDates, isLoaded, dayRows, subRows, dayInfo, dutyRosters, dutyDateOf, dutySpans };
     }
 
     // ------------------------------------------------------------------------
@@ -576,6 +588,116 @@
         return [...out];
     }
 
+    // ------------------------------------------------------------------------
+    // ONE TEACHER'S WHOLE DAY (the 👁️ day view on the leave pages)
+    //   teacherDay(sched, dateIso, who, leaves, opts) -> { items, shift, source }
+    //   who   = { email, name, dutyStartTime?, dutyEndTime? }
+    //   opts.isOff(slot) -> holiday / event that cancels this class (or null)
+    //   items = [{ s, e, kind, title, detail, off?, offWhy? }] in time order. kind:
+    //     CLASS (that date's timetable) | CLASS_LIVE (live timetable only) | EXAM_DUTY | LUNCH_DUTY |
+    //     SUB (accepted) | SUB_ASKED (not answered yet) | LEAVE
+    // The date must be loaded with sched.ensureDates (with duty charts).
+    // ------------------------------------------------------------------------
+    const SOURCE_TEXT = { OVERRIDE: "timetable saved for this date", FUTURE_MASTER: "new timetable", LIVE: "live timetable", PAST_MASTER: "timetable of that time" };
+    function teacherDay(sched, dateIso, who, leaves, opts) {
+        opts = opts || {};
+        const me = { email: lowEmail(who && who.email), name: (who && who.name) || "" };
+        const mine = (r) => samePerson({ email: r.teacherEmail, name: r.teacherName || r.teacher }, me);
+        const info = sched.dayInfo(dateIso) || {};
+        const srcText = SOURCE_TEXT[info.source] || "timetable";
+        const items = [];
+        const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+        const rowTimes = (r) => {
+            const a = r.start24 || r.startTime || (r.timeRange ? String(r.timeRange).split(" - ")[0] : "");
+            const b = r.end24 || r.endTime || (r.timeRange ? String(r.timeRange).split(" - ")[1] : "");
+            return { s: slotMins(a), e: slotMins(b) };
+        };
+        const key = (r, t) => `${normTxt(r.className)}|${normTxt(r.section)}|${t.s}|${t.e}`;
+        const seen = new Set();
+        const addClass = (r, kind) => {
+            const t = rowTimes(r); if (!(t.s < t.e)) return;
+            const k = key(r, t); if (seen.has(k)) return; seen.add(k);
+            const off = opts.isOff ? opts.isOff({ className: r.className, section: r.section, start24: hhmm(t.s), end24: hhmm(t.e) }) : null;
+            items.push({ s: t.s, e: t.e, kind, title: `${r.className || ""}${r.section ? " | " + r.section : ""}`.trim() || "Class",
+                detail: [r.subject, kind === "CLASS" ? srcText : "live timetable (not in " + srcText + ")"].filter(Boolean).join(" · "),
+                off: !!off, offWhy: off ? (off.title || off.type || "holiday / event") : "" });
+        };
+        sched.dayRows(dateIso).filter(mine).forEach(r => addClass(r, "CLASS"));
+        sched.subRows(dateIso).filter(r => r.fromLive && mine(r)).forEach(r => addClass(r, "CLASS_LIVE"));
+        // duty charts (exam / lunch)
+        const duties = sched.dutySpans(dateIso, { email: me.email, names: [me.name] });
+        duties.forEach(d => items.push({ s: d.s, e: d.e, kind: d.cls === "Exam duty" ? "EXAM_DUTY" : "LUNCH_DUTY", title: `${d.cls} · ${d.sec}`,
+            detail: [d.col, d.forName ? `substitute for ${d.forName} (leave)` : ""].filter(Boolean).join(" · ") }));
+        // substitutions in leaves (a duty already written into the chart is shown once, from the chart)
+        (leaves || []).forEach(l => {
+            if (!l || (l.status !== "PENDING" && l.status !== "APPROVED")) return;
+            const forWho = l.teacherName || l.teacherEmail || "";
+            (l.adjustments || []).forEach(a => {
+                if (!a || a.date !== dateIso || a.adjustedTo === "INCHARGE") return;
+                const r = a.substituteResponse;
+                if (r === "DECLINED" || r === "BROKEN_BY_ADMIN") return;
+                if (!samePerson({ email: a.adjustedEmail, name: a.adjustedTo }, me)) return;
+                const pl = dutyAdjPlace(a);
+                if (pl && r === "ACCEPTED" && duties.some(d => normTxt(d.sec) === normTxt(pl.room) && d.s < a.end && d.e > a.start)) return;
+                items.push({ s: a.start, e: a.end, kind: r === "ACCEPTED" ? "SUB" : "SUB_ASKED", title: a.title || (pl ? "Duty" : "Substitution"),
+                    detail: [String(a.sub || "").trim(), `for ${forWho}`, r === "ACCEPTED" ? "" : "not answered yet"].filter(Boolean).join(" · ") });
+            });
+        });
+        // own leave that day
+        (leaves || []).forEach(l => {
+            if (!l || (l.status !== "PENDING" && l.status !== "APPROVED")) return;
+            if (!samePerson({ email: l.teacherEmail, name: l.teacherName }, me)) return;
+            if (!(dateIso >= l.startDate && dateIso <= (l.endDate || l.startDate))) return;
+            let s = 0, e = 1440;
+            if (l.type !== "FULL" && l.startTime && l.endTime) { s = slotMins(l.startTime); e = slotMins(l.endTime); }
+            items.push({ s, e, kind: "LEAVE", title: l.type === "FULL" ? "On leave (full day)" : "On leave", detail: l.status === "PENDING" ? "leave pending approval" : "leave approved" });
+        });
+        items.sort((a, b) => a.s - b.s || a.e - b.e);
+        const st = who && who.dutyStartTime, en = who && who.dutyEndTime;
+        const shift = st && en && slotMins(st) < slotMins(en) ? { s: slotMins(st), e: slotMins(en) } : null;
+        return { items, shift, source: srcText };
+    }
+    // HTML for the day view. hl = { s, e } (the time being assigned), fmt(m) -> "09:00 AM"
+    function teacherDayHtml(day, hl, fmt) {
+        const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+        const T = (m) => esc(fmt(m)).replace(/ (AM|PM)/g, "<span class='text-[8px]'> $1</span>");
+        const ICON = { CLASS: ["📘", "Class", "sky"], CLASS_LIVE: ["📗", "Class (live)", "emerald"], EXAM_DUTY: ["📝", "Exam duty", "violet"],
+            LUNCH_DUTY: ["🍽️", "Lunch duty", "orange"], SUB: ["🔁", "Substitution", "amber"], SUB_ASKED: ["⏳", "Asked", "yellow"], LEAVE: ["🌴", "Leave", "rose"] };
+        const busy = day.items.filter(i => !i.off);
+        let html = "";
+        if (day.shift) html += `<div class="text-[10px] font-black text-slate-500 uppercase tracking-widest bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">🕘 Shift: ${T(day.shift.s)} – ${T(day.shift.e)}</div>`;
+        if (hl && hl.s < hl.e) {
+            const clash = busy.filter(i => i.s < hl.e && i.e > hl.s);
+            const before = busy.filter(i => i.e <= hl.s && hl.s - i.e <= 10).sort((a, b) => b.e - a.e)[0];
+            const after = busy.filter(i => i.s >= hl.e && i.s - hl.e <= 10).sort((a, b) => a.s - b.s)[0];
+            const offShift = day.shift && (hl.s < day.shift.s || hl.e > day.shift.e);
+            const warn = [];
+            clash.forEach(i => warn.push(`❌ Busy: ${esc(i.title)} ${T(i.s)} – ${T(i.e)}`));
+            if (offShift) warn.push(`❌ Outside shift`);
+            if (before) warn.push(`⚠️ Back-to-back: ${esc(i18(before))} ends ${T(before.e)}`);
+            if (after) warn.push(`⚠️ Back-to-back: ${esc(i18(after))} starts ${T(after.s)}`);
+            html += `<div class="rounded-xl px-3 py-2 border-2 ${clash.length || offShift ? "bg-rose-50 border-rose-300 text-rose-800" : "bg-sky-50 border-sky-300 text-sky-800"} text-[10px] font-black">
+                👉 Assigning ${T(hl.s)} – ${T(hl.e)}${clash.length || offShift ? "" : " · ✅ Free"}${warn.length ? "<br>" + warn.join("<br>") : ""}</div>`;
+        }
+        function i18(i) { return i.title; }
+        if (!day.items.length) {
+            html += `<div class="p-6 text-center bg-slate-50 rounded-xl border border-slate-100"><p class="text-2xl mb-2">🌴</p><p class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Nothing scheduled this day (${esc(day.source)}, duty chart, substitutions).</p></div>`;
+            return html;
+        }
+        html += day.items.map(i => {
+            const [ic, label, col] = ICON[i.kind] || ["•", i.kind, "slate"];
+            const hit = hl && !i.off && i.s < hl.e && i.e > hl.s;
+            return `<div class="bg-${col}-50 border ${hit ? "border-rose-400 ring-2 ring-rose-200" : "border-" + col + "-200"} p-3 rounded-xl flex justify-between items-center gap-2 shadow-sm ${i.off ? "opacity-50" : ""}">
+                <div class="min-w-0">
+                    <h4 class="font-black text-slate-800 text-xs uppercase">${ic} ${esc(i.title)} <span class="bg-white text-${col}-700 px-1.5 py-0.5 rounded text-[8px] uppercase tracking-widest font-black ml-1 border border-${col}-200">${esc(label)}</span></h4>
+                    <p class="text-[10px] font-bold text-slate-500 mt-0.5">${esc(i.detail)}${i.off ? ` · <span class="text-rose-600">off: ${esc(i.offWhy)}</span>` : ""}</p>
+                </div>
+                <div class="text-[10px] font-black bg-white px-2 py-1 rounded-lg border border-slate-200 text-slate-600 shadow-sm whitespace-nowrap">${i.kind === "LEAVE" && i.s === 0 && i.e === 1440 ? "All day" : `${T(i.s)} – ${T(i.e)}`}</div>
+            </div>`;
+        }).join("");
+        return html;
+    }
+
     function placeLeaveSubs(rows, dateIso, leave) {
         const day = dayNameOf(dateIso);
         const teacherN = normTxt(leave.teacherName), teacherE = String(leave.teacherEmail || "").toLowerCase();
@@ -613,6 +735,6 @@
     }
 
     global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins, recoverBakedSubs, SUBFOR,
-        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, declineList, refusedBy, applyDutySubs, syncDutyChart, dutyDatesOf, dutyAdjPlace, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
+        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, declineList, refusedBy, applyDutySubs, syncDutyChart, dutyDatesOf, dutyAdjPlace, teacherDay, teacherDayHtml, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
         VERSION: 6 };
 })(typeof window !== "undefined" ? window : globalThis);
