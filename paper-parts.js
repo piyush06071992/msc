@@ -414,6 +414,17 @@
         return out;
     }
 
+    // numerical answers the OMR sheet cannot take: its numerical boxes are digits 0-9 only (no decimal point, no minus).
+    // -> [{ q, v }] (Dec 2026: a key with 0.2 could not be filled or read; the question had to be a bonus)
+    function notWholeAnswers(info) {
+        const a = (info && info.answers) || {};
+        return Object.keys(a).map(Number).sort((x, y) => x - y).map(q => ({ q, v: String(a[q] == null ? '' : a[q]).trim() }))
+            .filter(x => /\d/.test(x.v) && !/^[A-Da-d1-4]+$/.test(x.v) && !/^\d+$/.test(x.v));
+    }
+    function notWholeMsg(list) {
+        return `Numerical answers must be whole numbers (0, 1, 2 …): the OMR sheet has no decimal point or minus sign, so students cannot fill them and the OMR cannot read them. Check ${list.slice(0, 6).map(x => 'Q' + x.q).join(', ')}${list.length > 6 ? '…' : ''}. Change the question on the website so the answer is a whole number (e.g. "nearest integer", or "the value is x × 10⁻¹, find x"), then download the PDF with the key again.`;
+    }
+
     // checks of a read part: [{ ok, msg }]. want: { title, code, subject, taken: [{subject, start, end}] }.
     // The teacher numbers the questions (Physics Q1–25, Chemistry Q26–50 ...): the portal keeps these numbers,
     // it only checks they do not clash with a subject uploaded already (taken: other subjects, in the paper's order).
@@ -423,6 +434,8 @@
         if (!info.questionPages) add(false, 'The PDF has only the answer key page, no questions.');
         const gaps = []; for (let q = info.firstQ; q <= info.lastQ; q++) if (!(q in info.answers)) gaps.push(q);
         if (gaps.length) add(false, `Answer key has no answer for Q${gaps.slice(0, 5).join(', Q')}${gaps.length > 5 ? '…' : ''}.`);
+        const nw = notWholeAnswers(info);
+        if (nw.length) add(false, notWholeMsg(nw));
         // the other subjects uploaded already: numbers must not clash, and follow the paper's subject order
         const order = (want.order || []).map(norm), me = order.indexOf(norm(want.subject));
         const bad = (want.taken || []).filter(t => t && t.end >= t.start && norm(t.subject) !== norm(want.subject)).filter(t => {
@@ -736,5 +749,5 @@
         return true;
     }
 
-    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, examStartOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, examStartOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, notWholeAnswers, notWholeMsg, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
