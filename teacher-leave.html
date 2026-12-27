@@ -16,7 +16,7 @@
     <script src="teacher-match.js?v=2"></script>
     <script src="staff-cache.js?v=3"></script>
     <script src="planner-date-rules.js?v=2"></script>
-    <script src="leave-schedule.js?v=8"></script>
+    <script src="leave-schedule.js?v=9"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
         body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #0f172a; -webkit-tap-highlight-color: transparent; }
@@ -1660,6 +1660,16 @@ async function loadDatabases() {
             if (latestLeavesSnap) renderAdjustmentRequests(latestLeavesSnap);
         }
 
+        // Refusals of one substitution entry: [{ name, email, reason, at }]. Entries declined before this list
+        // existed have only the last refusal (adjustedTo + substituteMessage).
+        function declineList(adj) { return MinervaLeaveSchedule.declineList(adj); }
+        // Waiting on the Incharge Desk: "Emergency: Request Incharge" not yet assigned, or refused by the substitute
+        function needsIncharge(adj) {
+            const r = adj.substituteResponse;
+            if (r === 'DECLINED') return true;
+            return !!adj.isEmergency && (!r || r === 'PENDING');
+        }
+
         // Force replacement list: besides classes, a teacher is NOT free when at that time they have
         //   an exam / lunch duty (duty chart), a leave (pending or approved), or already cover another class.
         function inchargeBusyElsewhere(staff, adj, snap, thisReqId) {
@@ -1704,7 +1714,7 @@ async function loadDatabases() {
                           const r = doc.data();
                           if (r.status !== "PENDING" && r.status !== "APPROVED") return;
                           (r.adjustments || []).forEach(a => {
-                              if (a.isEmergency && a.date >= tIso && (!a.substituteResponse || a.substituteResponse === "PENDING")) need.push(a.date);
+                              if (a.date >= tIso && needsIncharge(a)) need.push(a.date);
                           });
                       });
                       try { await leaveSched.ensureDates(need); } catch (e) { console.warn("Incharge timetable load failed", e); }   // with duty charts
@@ -1763,7 +1773,8 @@ async function loadDatabases() {
                             const adjEmail = (adj.adjustedEmail || "").trim().toLowerCase();
                             
                             const isMySub = adjEmail === myEmail && (!adj.substituteResponse || adj.substituteResponse === "PENDING");
-                            const isInchargeReq = activeStaff.isLeaveIncharge && adj.isEmergency && (!adj.substituteResponse || adj.substituteResponse === "PENDING");
+                            const isInchargeReq = activeStaff.isLeaveIncharge && needsIncharge(adj);
+                            const refusals = isInchargeReq ? declineList(adj) : [];
 
                             if(isMySub || isInchargeReq) {
                                 hasPending = true;
@@ -1773,6 +1784,7 @@ async function loadDatabases() {
                                             <div>
                                                 <span class="text-[9px] font-black bg-rose-100 text-rose-700 px-2 py-0.5 rounded uppercase tracking-widest">${adj.date}</span>
                                                 ${isInchargeReq ? `<span class="text-[9px] font-black bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded uppercase tracking-widest ml-1 shadow-sm border border-indigo-200">Incharge Duty</span>` : ''}
+                                                ${isInchargeReq && adj.substituteResponse === 'DECLINED' ? `<span class="text-[9px] font-black bg-rose-600 text-white px-2 py-0.5 rounded uppercase tracking-widest ml-1 shadow-sm">❌ Declined by substitute</span>` : ''}
                                                 <h4 class="font-black text-slate-800 text-sm uppercase mt-1">${adj.title}</h4>
                                                 <p class="text-[10px] font-bold text-slate-500 uppercase">${adj.sub} | ${minsTo12H(adj.start)} - ${minsTo12H(adj.end)}</p>
                                             </div>
@@ -1792,6 +1804,13 @@ async function loadDatabases() {
                                         </div>
                                     `;
                                 } else if(isInchargeReq) {
+                                    if (refusals.length) {
+                                        const escR = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+                                        cardHtml += `<div class="bg-rose-50 border border-rose-200 rounded-xl p-3 text-[10px] font-bold text-rose-800">
+                                            <p class="font-black uppercase tracking-widest text-[9px] mb-1">Refused by (${refusals.length})</p>
+                                            ${refusals.map(x => `<p class="mb-0.5">• ${escR(x.name || x.email || '?')}${x.email ? ` <span class="text-rose-500">(${escR(getStaffDept(x.email))})</span>` : ''}: <span class="font-semibold">${escR(x.reason || 'no reason given')}</span></p>`).join('')}
+                                        </div>`;
+                                    }
                                   const dParts = adj.date.split('-');
                                     const localDateObj = new Date(dParts[0], dParts[1] - 1, dParts[2]);
                                     const dayName = localDateObj.toLocaleDateString('en-US', { weekday: 'long' });
@@ -1800,6 +1819,8 @@ async function loadDatabases() {
                                     try { activeSchedule = leaveSched.subRows(adj.date); } catch (e) { activeSchedule = null; }   // saved day + live
 
                                     const subs = !activeSchedule ? [] : staffData.filter(staff => {
+                                        // a teacher who already refused this class is not offered again
+                                        if (MinervaLeaveSchedule.refusedBy([adj], staff)) return false;
                                         if (req.teacherEmail && staff.email ? String(staff.email).trim().toLowerCase() === String(req.teacherEmail).trim().toLowerCase()
                                             : (staff.name || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() === (req.teacherName || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase()) return false;
                                         const staffTt = activeSchedule.filter(s => MinervaTeacher.isMine(s, MinervaTeacher.me(staff)));   // by email
@@ -1819,7 +1840,9 @@ async function loadDatabases() {
                                     let deptMap = {};
                                     subs.forEach(s => { let d = s.dept.split(',')[0].trim(); if(!deptMap[d]) deptMap[d] = []; deptMap[d].push(s); });
                                     
-                                    let staffOptions = activeSchedule ? `<option value="">-- Assign Force Replacement --</option>` : `<option value="">⚠️ Timetable not loaded - reopen this page</option>`;
+                                    let staffOptions = !activeSchedule ? `<option value="">⚠️ Timetable not loaded - reopen this page</option>`
+                                        : subs.length ? `<option value="">-- Assign Force Replacement (${subs.length} free for the whole class) --</option>`
+                                        : `<option value="">No teacher is free for the whole class — use Custom / Split below</option>`;
                                     Object.keys(deptMap).sort().forEach(dN => {
                                         staffOptions += `<optgroup label="${dN} (${deptMap[dN].length} Free)">`;
                                         deptMap[dN].forEach(s => { const twins = subs.filter(x => String(x.name || '').trim().toUpperCase() === String(s.name || '').trim().toUpperCase()).length > 1; staffOptions += `<option value="${s.email}|${s.name}">${s.name}${twins ? ' (' + String(s.dept || '').split(',')[0].trim() + ')' : ''}</option>`; });
@@ -1928,6 +1951,11 @@ async function loadDatabases() {
                     pushLeave = null; pushAdj = null;
                     
                     if(adjIndex > -1) {
+                        if (responseStatus === 'DECLINED') {
+                            // keep every refusal with its reason (shown on the Incharge Desk; those teachers are not offered again)
+                            const a0 = data.adjustments[adjIndex];
+                            a0.declines = [...declineList(a0), { name: activeStaff.name || '', email: (activeStaff.email || '').trim().toLowerCase(), reason: String(reasonMsg || '').slice(0, 300), at: Date.now() }];
+                        }
                         data.adjustments[adjIndex].substituteResponse = responseStatus;
                         data.adjustments[adjIndex].substituteMessage = reasonMsg;
                         transaction.update(docRef, { adjustments: data.adjustments });

@@ -403,6 +403,20 @@
         return n;
     }
 
+    // Refusals of one substitution entry: [{ name, email, reason, at }]. Entries declined before this list
+    // existed have only the last refusal (adjustedTo + substituteMessage).
+    function declineList(adj) {
+        if (adj && Array.isArray(adj.declines)) return adj.declines;
+        if (adj && adj.substituteResponse === "DECLINED" && adj.adjustedTo && adj.adjustedTo !== "INCHARGE")
+            return [{ name: adj.adjustedTo, email: String(adj.adjustedEmail || "").trim().toLowerCase(), reason: adj.substituteMessage || "", at: 0 }];
+        return [];
+    }
+    // Did this staff member refuse any of these entries? staff = { email, name }
+    function refusedBy(adjs, staff) {
+        const em = String((staff && staff.email) || "").trim().toLowerCase(), nm = normTxt(staff && staff.name);
+        return (adjs || []).some(a => declineList(a).some(x => x.email ? (em && x.email === em) : (nm && normTxt(x.name) === nm)));
+    }
+
     // More busy times of a possible substitute on one date (minutes from midnight):
     //   - substitutions already asked of them in any pending / approved leave, answered or not
     //     (not declined, not "needs re-assign", not the incharge placeholder)
@@ -472,6 +486,6 @@
     }
 
     global.MinervaLeaveSchedule = { create, localIso, dayNameOf, mondayOf, addDays, placeLeaveSubs, slotMins, recoverBakedSubs, SUBFOR,
-        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
+        adjClass, isClassAdj, adjMatchesClass, adjCovers, subBusySpans, declineList, refusedBy, isWaitingForIncharge, adjStatusText, assignedByOf, assignedByText, subLine,
         VERSION: 6 };
 })(typeof window !== "undefined" ? window : globalThis);
