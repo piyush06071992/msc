@@ -1389,8 +1389,14 @@ async function onExamDateChange() {
                 if (qpSnap) {
                     qpSnap.forEach(doc => {
                         const data = doc.data();
+                        // a Series B/C/D file is never a paper's own file here (section paper, optional subject, extra paper):
+                        // the paper is its Series A file and each series' key is read by its letter (28 Dec 2026: the newest
+                        // upload was the Series C file, so Series A chits printed the Series C key)
+                        if (/^(SERIES|SET)?\s*[B-D]$/.test(String(data.series || '').trim().toUpperCase())) return;
                         const ex = data.sharedGroupCode && extraByCode[norm(data.sharedGroupCode)];
                         if (ex) {            // the extra paper's own upload: never replaces the section's normal paper
+                            if (ex._at && ex._at > (Number(data.uploadedAt) || 0)) return;     // two uploads: the newest
+                            ex._at = Number(data.uploadedAt) || 0;
                             ex.groupKey = btoa(encodeURIComponent((data.storagePath || "NO_QP") + "|||" + (data.omrStoragePath || "NO_OMR"))).replace(/=/g, '');
                             return;
                         }
@@ -1401,10 +1407,6 @@ async function onExamDateChange() {
                                 groupKey: btoa(encodeURIComponent((data.storagePath || "NO_QP") + "|||" + (data.omrStoragePath || "NO_OMR"))).replace(/=/g, '') };
                             return;
                         }
-                        // a Series B/C/D file is never the section's paper: the section's paper is its Series A file and each
-                        // series' key is read by its letter (28 Dec 2026: the newest upload was the Series C file, so Series A
-                        // chits printed the Series C key)
-                        if (/^(SERIES|SET)?\s*[B-D]$/.test(String(data.series || '').trim().toUpperCase())) return;
                         const key = `${norm(data.className)}|${norm(data.section)}`;
                         if(!uploadedPapersMap[key]) uploadedPapersMap[key] = {};
                         
@@ -4028,7 +4030,9 @@ function omrPapersForStudent(stu) {
         common.forEach(x => { if (x.groupKey && !out.some(o => o.groupKey === x.groupKey)) out.push(x); });   // separately uploaded common subjects
     }
     const live = stu.id && typeof allApprovedStudents !== 'undefined' ? allApprovedStudents.find(x => x.id === stu.id) : null;   // the latest choice (Students Manager)
-    const myOpt = (live && live.optionalSubject) || stu.optionalSubject || '';
+    // the seat's optional subject first: the question paper print (server) uses it, so the OMR sheet and the chit match
+    // the printed paper (the live choice only when the seat has none)
+    const myOpt = stu.optionalSubject || (live && live.optionalSubject) || '';
     const mine = optEntries.find(x => omrOptMatch(x.optionalSubject, myOpt));
     if (mine) out.push(mine);
     return { papers: out, missingOptional: mine ? null : optEntries.map(x => x.optionalSubject).join(' / ') };
@@ -5635,7 +5639,9 @@ async function printRoomAnswerKeys(returnDoc) {
             const list = [...new Set(still.map(it => `Seat ${it.seatId.replace(/^.*-(R\d+-S\d+)$/, '$1')} · Roll ${it.stu.rollNo || '-'} · ${it.stu.className} ${it.stu.section} (${it.paper.subject})`))];
             return fail(`🚨 CANNOT PRINT ANSWER KEY CHITS\n\nThese students write a paper with more than one series, but their series is not saved in the seating plan:\n\n- ${list.slice(0, 20).join('\n- ')}${list.length > 20 ? `\n…and ${list.length - 20} more` : ''}\n\nTheir series is never guessed. Check the seating of this room (seat lock / series), then print again.`);
         }
-        items.forEach(it => { if (!it.ser) it.ser = 'A'; it.multi = !!multi[it.paper.groupKey]; });
+        // a paper with only Series A: Series A for everyone (a student's letter of another paper never asks for a key
+        // this paper does not have)
+        items.forEach(it => { it.multi = !!multi[it.paper.groupKey]; if (!it.ser || !it.multi) it.ser = 'A'; });
         for (const it of items) {
             const b = base[it.paper.groupKey], label = `Class ${it.stu.className} Sec ${it.stu.section} (${it.paper.subject})`;
             if (!b) { missing.add(label); continue; }

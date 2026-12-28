@@ -325,14 +325,16 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         const og = qp.sharedGroupCode && optByCode[norm(qp.sharedGroupCode)];
         if (og) {                                   // an optional paper's own upload
             const series = seriesKeyOf(qp.series);
-            og._papers[series] = { qp: qp.url };
+            if (og._papers[series] && (og._papers[series].at || 0) > (Number(qp.uploadedAt) || 0)) return;   // the newest upload of this series
+            og._papers[series] = { qp: qp.url, at: Number(qp.uploadedAt) || 0 };
             if (qp.layout) og._layout = qp.layout;
             return;
         }
         const os = osById[qp.paperGroupId] || (qp.sharedGroupCode && osByCode[norm(qp.sharedGroupCode)]);
         if (os) {                                   // an optional subject's own upload: never replaces the common paper
             const series = seriesKeyOf(qp.series);
-            os._papers[series] = { qp: qp.url };
+            if (os._papers[series] && (os._papers[series].at || 0) > (Number(qp.uploadedAt) || 0)) return;   // the newest upload of this series
+            os._papers[series] = { qp: qp.url, at: Number(qp.uploadedAt) || 0 };
             if (qp.layout) os._layout = qp.layout;
             return;
         }
@@ -350,9 +352,14 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         }
 
         const series = seriesKeyOf(qp.series);
+        // two uploads of the same paper and series: the NEWEST is printed (the same rule as the seating page; it was
+        // "whichever was read last", so the printed paper could differ from the chit / OMR sheet)
+        const prevP = papersBySection[secKey][subKey][series];
+        if (prevP && (prevP.at || 0) > (Number(qp.uploadedAt) || 0)) return;
         papersBySection[secKey][subKey][series] = {
             qp: qp.url,
-            omr: permanentOmrs[secKey] || qp.omrUrl
+            omr: permanentOmrs[secKey] || qp.omrUrl,
+            at: Number(qp.uploadedAt) || 0
         };
     });
 
@@ -444,6 +451,12 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         return ser;
     };
 
+    // ONE SERIES PER STUDENT (Dec 2026): the letter saved in the seating plan is used for EVERY paper the student writes
+    // (main, optional-subject, optional / extra paper), the same letter the page prints on the chit and the OMR sheet.
+    // (Optional papers had their own count, so the question paper and the chit could carry different series.)
+    const seriesOwn = {};
+    const okList = (list) => { const f = list.filter(serOk); return f.length ? f : list; };      // the date's series setting (A only / A–C …)
+    const fixedOf = (student) => (student && student.id && fixedSeries[student.id] ? "SERIES " + fixedSeries[student.id] : "");
     // PASS 1: Map Subjects, Validate OMR Availability, and Build Processing Tasks
     for (let i = 0; i < roomOccupants.length; i++) {
         const { seatId, student } = roomOccupants[i];
@@ -459,19 +472,20 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             optionalSeats++;
             if (docType === 'omr' || part === 'normal') continue;          // OMR sheets come from the answer key (seating page); 'normal' part leaves them out
             const optPapers = og._papers;
-            const optSeries = Object.keys(optPapers).sort();
+            const optSeries = okList(Object.keys(optPapers).sort());
             if (!optSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${(og.subjects || []).join(', ')} optional paper not uploaded`); continue; }
             const optLayout = og._layout || 'A4_STANDARD';
             const trackerKey = 'OPT|' + og.id;
-            const assignedSeries = pickSeries(trackerKey, optSeries, seatId);
+            const assignedSeries = pickSeries(trackerKey, optSeries, seatId, fixedOf(student));
             const subLabel = `${(og.subjects || [])[0] || ''} · OPTIONAL PAPER`;
             if (optLayout === 'A4_HALF_SPLIT') {
                 const bufferKey = optPapers[assignedSeries].qp;
                 if (!bulkSplitCounts[bufferKey]) bulkSplitCounts[bufferKey] = { pdfUrl: bufferKey, layout: optLayout, count: 0, matchedSubKey: subLabel };
                 bulkAdd(bufferKey, student);
             } else {
-                seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl: optPapers[assignedSeries].qp, layout: optLayout, matchedSubKey: subLabel });
+                seatSpecificTasks.push({ seatId, student, assignedSeries, pdfUrl: optPapers[assignedSeries].qp, layout: optLayout, matchedSubKey: subLabel, own: optSeries.length > 1 });
             }
+            if (optLayout === 'A4_HALF_SPLIT' && optSeries.length > 1) seriesOwn[student.id] = assignedSeries;
             continue;
         }
         if (part === 'optional') continue;                                  // 'optional' part: only the optional papers
@@ -480,12 +494,13 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         let osg = docType === 'qp' ? optSubjectFor(student) : null;
         if (osg && replacesFor(osg, student) && !writesFullOptional(student)) osg = null;   // not ticked: the NORMAL main paper only
         if (osg && replacesFor(osg, student)) {      // ticked + optional subject: writes only the full optional paper
-            const osSeries = Object.keys(osg._papers).sort();
+            const osSeries = okList(Object.keys(osg._papers).sort());
             if (!osSeries.length) { missingOptional.add(`${student.name || ''} (${student.rollNo || seatId}) — ${osg.optionalSubject} students' optional paper not uploaded`); continue; }
             const osLayout = osg._layout || 'A4_STANDARD';
             const tk = 'OPTSUB|' + osg.id;
-            const ser = pickSeries(tk, osSeries, seatId);
+            const ser = pickSeries(tk, osSeries, seatId, fixedOf(student));
             const lbl = String(osg.optionalSubject || '').toUpperCase() + ' · OPTIONAL PAPER';
+            if (osSeries.length > 1) seriesOwn[student.id] = ser;
             if (osLayout === 'A4_HALF_SPLIT') {
                 const bk = osg._papers[ser].qp;
                 if (!bulkSplitCounts[bk]) bulkSplitCounts[bk] = { pdfUrl: bk, layout: osLayout, count: 0, matchedSubKey: lbl };
@@ -494,11 +509,11 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             continue;
         }
         if (osg) {
-            const osSeries = Object.keys(osg._papers).sort();
+            const osSeries = okList(Object.keys(osg._papers).sort());
             if (osSeries.length) {
                 const osLayout = osg._layout || 'A4_STANDARD';
                 const tk = 'OPTSUB|' + osg.id;
-                const ser = pickSeries(tk, osSeries, seatId);
+                const ser = pickSeries(tk, osSeries, seatId, fixedOf(student));
                 const lbl = String(osg.optionalSubject || '').toUpperCase();
                 if (osLayout === 'A4_HALF_SPLIT') {
                     const bk = osg._papers[ser].qp;
@@ -522,7 +537,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
                 });
             }
             if (!matchedSubKey) {
-                matchedSubKey = availableSubjects.find(sub => sub === "FULL PAPER" || sub === "UNMAPPED EXAM") || availableSubjects[0];
+                // (the subject keys are written without spaces: "FULLPAPER" — "FULL PAPER" never matched, so the first one read won)
+                matchedSubKey = availableSubjects.find(sub => sub === "FULLPAPER" || sub === "UNMAPPEDEXAM") || availableSubjects[0];
             }
         }
 
@@ -555,7 +571,7 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
             // SEAT SPECIFIC MODE (Standard, Booklet, and all OMRs)
             // Track by basePdfUrl so combined sections sharing the same paper alternate series correctly
             const trackerKey = basePdfUrl;
-            const fixed = student.id && fixedSeries[student.id] ? "SERIES " + fixedSeries[student.id] : "";
+            const fixed = fixedOf(student);
             const online = isOnlineSeat(student, matchedSubKey);
             const assignedSeries = online ? (roomSeriesList.includes("SERIES A") ? "SERIES A" : roomSeriesList[0]) : pickSeries(trackerKey, roomSeriesList, seatId, fixed);
             
@@ -575,6 +591,9 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
     if (opts.seriesOnly) {                       // series-seating.js: every student's main-paper series, nothing printed
         const out = {};
+        // a student who writes only an optional / extra paper with more than one series: that paper's letter is saved
+        Object.keys(seriesOwn).forEach((id) => { const m = String(seriesOwn[id] || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); if (m) out[id] = m[1]; });
+        seatSpecificTasks.filter(t => t.own && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); if (m) out[t.student.id] = m[1]; });
         seatSpecificTasks.filter(t => t.main && t.student && t.student.id).forEach(t => { const m = String(t.assignedSeries || '').toUpperCase().match(/^(?:SERIES|SET)?\s*([A-D])$/); out[t.student.id] = m ? m[1] : 'A'; });
         return { series: out };
     }
