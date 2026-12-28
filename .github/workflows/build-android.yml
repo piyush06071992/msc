@@ -5,6 +5,8 @@ name: Build Android APK
 # https://firebasestorage.googleapis.com/v0/b/shop-portal-bbbbb.firebasestorage.app/o/app%2Fminerva-app.apk?alt=media
 # A GitHub release is still made as the build history.
 # Runs when app-version.json (the app version) or this file changes on main, or by hand (Actions -> Run workflow).
+# A build run by hand on another branch is a TEST build: the APK + AAB are only a GitHub download
+# (Actions -> the run -> Artifacts); the students' download link and the releases are not touched.
 # Signing: secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
 # Every update must be signed with the same key, otherwise phones refuse to update the installed app.
 on:
@@ -31,7 +33,7 @@ jobs:
     - name: Set up Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: 20
+        node-version: 22
 
     - name: Auto-Inject Core Script into All HTML Files
       run: |
@@ -45,18 +47,18 @@ jobs:
         if [ ! -f package.json ]; then
           npm init -y
         fi
-        npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/push-notifications@6 @capacitor/app@6
+        npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 @capacitor/push-notifications@8 @capacitor/app@8
 
-    - name: Set up JDK 17
+    - name: Set up JDK 21
       uses: actions/setup-java@v4
       with:
         distribution: 'temurin'
-        java-version: '17'
+        java-version: '21'
 
     - name: Setup Android SDK
       uses: android-actions/setup-android@v3
       with:
-        packages: 'cmdline-tools;latest build-tools;34.0.0 platforms;android-34'
+        packages: 'cmdline-tools;latest build-tools;36.0.0 platforms;android-36'
 
     - name: Initialize & Sync Capacitor Android
       run: |
@@ -231,6 +233,7 @@ jobs:
             @Override
             public void onCreate(Bundle savedInstanceState) {
                 super.onCreate(savedInstanceState);
+                getOnBackPressedDispatcher().addCallback(this, backCb);
                 createAlertChannels();
 
                 if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -413,8 +416,13 @@ jobs:
                 if (bridge != null && bridge.getWebView() != null) bridge.getWebView().loadUrl(back);
             }
 
-            @Override
-            public void onBackPressed() {
+            // Back button. Apps built for Android 16 get Back only through this callback (onBackPressed is no
+            // longer called), so the exam keeps Back switched off on new phones too. Added after Capacitor's own.
+            private final androidx.activity.OnBackPressedCallback backCb = new androidx.activity.OnBackPressedCallback(true) {
+                @Override public void handleOnBackPressed() { handleBack(); }
+            };
+
+            private void handleBack() {
                 if (isTerminated || "submitted".equals(overlayMode)) return;
                 if (isExamActive) { Toast.makeText(this, "Back is off during the exam.", Toast.LENGTH_SHORT).show(); return; }   // never leave the exam page
                 if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -425,7 +433,7 @@ jobs:
                         return;
                     }
                 }
-                if (!isExamActive) super.onBackPressed();
+                if (!isExamActive) { backCb.setEnabled(false); getOnBackPressedDispatcher().onBackPressed(); backCb.setEnabled(true); }
             }
 
             @Override
@@ -1394,14 +1402,19 @@ jobs:
       run: |
         cd android
         chmod +x gradlew
-        BT="$ANDROID_SDK_ROOT/build-tools/34.0.0"
+        BT="$ANDROID_SDK_ROOT/build-tools/36.0.0"
         if [ -n "$KS_B64" ]; then
           ./gradlew assembleRelease --no-daemon
           echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           "$BT/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-pass env:KS_PASS --ks-key-alias "$KEY_ALIAS" --key-pass env:KEY_PASS --out ../minerva-app.apk "$RUNNER_TEMP/aligned.apk"
-          rm -f "$RUNNER_TEMP/release.jks"
           "$BT/apksigner" verify ../minerva-app.apk
+          # Play Store upload file (.aab), signed with the same key (Play Console: the upload key)
+          ./gradlew bundleRelease --no-daemon
+          cp app/build/outputs/bundle/release/app-release.aab ../minerva-app.aab
+          jarsigner -keystore "$RUNNER_TEMP/release.jks" -storepass:env KS_PASS -keypass:env KEY_PASS ../minerva-app.aab "$KEY_ALIAS"
+          jarsigner -verify ../minerva-app.aab | tail -1
+          rm -f "$RUNNER_TEMP/release.jks"
           echo "SIGNED=yes" >> "$GITHUB_ENV"
         else
           echo "::warning::Signing secrets are not set: built a DEBUG app. Phones cannot update it over an earlier install. Add the ANDROID_* secrets."
@@ -1415,22 +1428,24 @@ jobs:
       continue-on-error: true
       uses: actions/upload-artifact@v4
       with:
-        name: minerva-app-${{ env.APP_VERSION }}
-        path: minerva-app.apk
-        retention-days: 3
+        name: minerva-app-${{ env.APP_VERSION }}${{ github.ref == 'refs/heads/main' && '' || '-test' }}
+        path: |
+          minerva-app.apk
+          minerva-app.aab
+        retention-days: 7
 
     - name: Authenticate to Google Cloud (app download upload)
-      if: env.SIGNED == 'yes'
+      if: env.SIGNED == 'yes' && github.ref == 'refs/heads/main'
       uses: google-github-actions/auth@v2
       with:
         credentials_json: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_SHOP_PORTAL_BBBBB }}'
 
     - name: Set up gcloud
-      if: env.SIGNED == 'yes'
+      if: env.SIGNED == 'yes' && github.ref == 'refs/heads/main'
       uses: google-github-actions/setup-gcloud@v2
 
     - name: Upload the app download (public link)
-      if: env.SIGNED == 'yes'
+      if: env.SIGNED == 'yes' && github.ref == 'refs/heads/main'
       run: |
         gcloud storage cp minerva-app.apk "gs://shop-portal-bbbbb.firebasestorage.app/app/minerva-app.apk" \
           --content-type="application/vnd.android.package-archive" \
@@ -1440,7 +1455,7 @@ jobs:
         echo "Download link: https://firebasestorage.googleapis.com/v0/b/shop-portal-bbbbb.firebasestorage.app/o/app%2Fminerva-app.apk?alt=media"
 
     - name: Publish release (build history)
-      if: env.SIGNED == 'yes'
+      if: env.SIGNED == 'yes' && github.ref == 'refs/heads/main'
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
