@@ -240,7 +240,9 @@
             const types = window.MinervaPaperType ? await MinervaPaperType.load().catch(() => ({})) : {};
             for (const x of docs) {
                 // written (subjective) papers have no answer key and no OMR: not missing
-                const g = x.paperGroupId ? await paperGroup(x.paperGroupId) : null;
+                // a teacher's own upload (Manage Uploads) has no paperGroupId: its paper group is found by the date's
+                // groups (paper code, else its section + subject), so a Subjective Test paper never asks for a key
+                const g = x.paperGroupId ? await paperGroup(x.paperGroupId) : await groupOfUpload(x);
                 if (g && (window.MinervaPaperType ? MinervaPaperType.written(g, types) : g.paperType === 'SUBJECTIVE')) continue;
                 const gk = btoa(encodeURIComponent((x.storagePath || 'NO_QP') + '|||' + (x.omrStoragePath || 'NO_OMR'))).replace(/=/g, '');
                 let k = OC.keys[gk];
@@ -1624,6 +1626,14 @@
     async function paperGroup(id) {
         if (OC.groups[id] === undefined) { try { const d = await db.collection('admin_paper_groups').doc(id).get(); OC.groups[id] = d.exists ? { id, ...d.data() } : null; } catch (e) { OC.groups[id] = null; } }
         return OC.groups[id];
+    }
+    // the paper group of an uploaded paper that does not name it: same paper code, else its section and subject
+    async function groupOfUpload(x) {
+        const U = (v) => String(v || '').trim().toUpperCase(), all = await dateGroups();
+        if (x.sharedGroupCode) { const c = all.find(g => U(g.combinedCode) === U(x.sharedGroupCode)); if (c) return c; }
+        const sec = U(`${x.center || ''}|${x.className}|${x.section}`), secNoBr = U(`|${x.className}|${x.section}`), sub = U(x.subject);
+        const hit = all.filter(g => !g.isExtra && !g.optionalSubject && !g.isOptionalPaper && (g.sectionKeys || []).some(k => U(k) === sec || (!x.center && U(k).endsWith(secNoBr))));
+        return hit.find(g => (g.subjects || []).map(U).includes(sub)) || (sub === 'FULL PAPER' || !sub ? hit[0] : null) || null;
     }
     // every paper group of the date (one read per date): tells whether an optional-subject paper replaces the main paper
     async function dateGroups() {
