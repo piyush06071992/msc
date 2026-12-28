@@ -659,8 +659,10 @@ async function buildGroup(admin, date, groupKey) {
     // answer key for the evaluator (the exam office's bonus / drop / corrections kept: keepAdmin)
     const key = joinedKey(rows, loaded, pattern);
     const keyRef = fs.collection("exam_answer_keys").doc(pgId), old = await keyRef.get();
-    // the admin's bonus / drop / choice questions and answer corrections stay on every new join
-    const mk = keepAdmin(key, styled(old.exists ? old.data() : null, key.style), timesOf(rows, (r) => parts[r.subject]));
+    // the admin's bonus / drop / choice questions and answer corrections stay on every new join; a NEW paper group made
+    // from an old one (subject added / removed: admin_paper_groups.replaces) takes them from the old paper's key
+    const fromOld = async (suf) => { if (!pg.replaces) return null; try { const d = await fs.collection("exam_answer_keys").doc(pg.replaces + suf).get(); return d.exists ? d.data() : null; } catch (e) { return null; } };
+    const mk = keepAdmin(key, styled(old.exists ? old.data() : await fromOld(""), key.style), timesOf(rows, (r) => parts[r.subject]));
     const omrA = omrOfKey(key, total);
     const keyState = mk.kept ? `saved · ${mk.kept}` : "saved";
     await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, omr: omrA, answers: mk.answers, answerOverrides: mk.answerOverrides, answerOverridesAt: mk.answerOverridesAt, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
@@ -704,7 +706,7 @@ async function buildGroup(admin, date, groupKey) {
         const keyL = joinedKey(rows, loadedL, pattern);
         if (flatKey(keyL.answers) === flatKey(key.answers)) seriesWarnings.push(`Series ${L} has exactly the same answers as Series A — check the uploads`);
         const mRef = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), mOld = await mRef.get();
-        const mkL = keepAdmin(keyL, styled(mOld.exists ? mOld.data() : null, keyL.style), timesOf(rows, (r) => sp[r.subject] || parts[r.subject]));
+        const mkL = keepAdmin(keyL, styled(mOld.exists ? mOld.data() : await fromOld(`__S${L}`), keyL.style), timesOf(rows, (r) => sp[r.subject] || parts[r.subject]));
         const omrL = omrOfKey(keyL, total);
         const stL = mkL.kept ? `saved · ${mkL.kept}` : "saved";
         await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, omr: omrL, answers: mkL.answers, answerOverrides: mkL.answerOverrides, answerOverridesAt: mkL.answerOverridesAt, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
