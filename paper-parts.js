@@ -646,7 +646,10 @@
             const box = Object.keys(a).find(s => a[s] && a[s][pq] !== undefined) || Object.keys(a).find(s => norm(s) === norm(x.subject)) || norm(x.subject);
             (a[box] = a[box] || {})[pq] = answers[q];
         });
-        await kref.set({ answers: a, ...(d.answerOverrides ? { answerOverrides: over } : {}), updatedAt: Date.now(), updatedBy: by + ' · ' + norm(x.subject) + ' part key' }, { merge: true });
+        // update (not set with merge): a merge KEPT the removed corrections inside the map, so the server put the office's
+        // old answer back a minute later and the teacher's correction was lost (Dec 2026)
+        const at = { ...(d.answerOverridesAt || {}) }; Object.keys(at).forEach(q => { if (over[q] === undefined) delete at[q]; });
+        await kref.update({ answers: a, ...(d.answerOverrides ? { answerOverrides: over, answerOverridesAt: at } : {}), updatedAt: Date.now(), updatedBy: by + ' · ' + norm(x.subject) + ' part key' });
         return d.source !== 'parts';
     }
     // admin: correct answers of an uploaded part from the 🔑 Key window. edits = { ownQ: 'A' | '12' } (the part's own numbers).
