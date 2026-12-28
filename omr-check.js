@@ -1118,7 +1118,7 @@
                 for (const g of own) {
                     try { const d = await db.collection('omr_submissions').doc(`${g.id}_${ROLL(st.rollNo)}`).get(); if (d.exists) { saved = d.data(); break; } } catch (e) { }
                 }
-                if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')) }); continue; }
+                if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')), ...(await savedMarks(saved)) }); continue; }
                 // every paper of the student today is written (e.g. ticked for a Subjective Test optional paper): no sheet expected
                 if (own.length && own.every(writtenG)) { out.set(st.id, { kind: own.some(g => g.optionalSubject || g.isOptionalPaper) ? 'optwritten' : 'written' }); continue; }
                 // on the optional paper this date (Students Manager tick, w.e.f.): no normal OMR expected, even if one was printed
@@ -1136,6 +1136,22 @@
             if (out.size && curRoom() && curRoom().id === room.id) renderRoom();
         })().catch(e => console.warn('no-sheet check skipped', e));
         return new Map();
+    }
+    // marks of a result saved earlier, for the room list. An OMR result is marked again with the CURRENT key of
+    // its series (the same live marking as the Evaluator), so a key corrected after saving shows here too;
+    // Excel / manual entry: the saved marks as they are.
+    async function savedMarks(ex) {
+        try {
+            if (ex.responses && ex.answerKeyId) {
+                const key = await getKey(ex.answerKeyId);
+                if (key && key.structure) { const sc = MinervaOMRReader.score(key, ex.responses, null, ex.marksOverride || null); return { marks: +sc.obt.toFixed(2), max: sc.max }; }
+            }
+            if (ex.omrStats && ex.omrStats.total) return { marks: ex.omrStats.total.marks, max: ex.omrStats.total.max };
+            if (ex.totalScore != null && !isNaN(+ex.totalScore)) return { marks: +ex.totalScore };
+            const v = Object.values(ex.directScores || {}).map(Number).filter(x => !isNaN(x));
+            if (v.length) return { marks: +v.reduce((a, b) => a + b, 0).toFixed(2) };
+        } catch (e) { }
+        return {};
     }
     const WHY = {
         saved: (r) => [`<span class="oc-pill bg-emerald-600 text-white">💾 Result saved</span>`, `already saved (${esc(r.src)}) · nothing missing`, 'emerald'],
@@ -1189,6 +1205,18 @@
             const oldQ = R.sheets.filter(s => s.oldQr), oldBad = oldQ.filter(s => (s.layoutMiss || []).length);
             if (oldQ.length) issues.push([oldBad.length ? 'rose' : 'slate', `${oldQ.length} sheet(s) printed before the answer key was corrected (old QR): ${oldQ.length - oldBad.length} match the corrected key${oldBad.length ? `, ${oldBad.length} differ — check them in Review` : ' — nothing to check'}`,
                 oldQ.map(s => `${s.label}: ${(s.layoutMiss || []).length ? 'differs at Q' + s.layoutMiss.slice(0, 10).join(', Q') : 'matches'}`)]);
+            // SERIES CROSS-CHECK (Dec 2026): marks always use the series the student FILLED on the sheet. The seating plan's
+            // series (what the room's papers and answer-key chits were printed with) is shown beside it: only the students
+            // listed here need their question paper looked at, not every sheet.
+            const seatMap = OC.seatSeries && OC.seatSeries._key === OC.date + '|' + activeCenter ? OC.seatSeries : null;
+            if (!seatMap && !OC._seatLoading) { OC._seatLoading = true; seatSeriesOf('_').finally(() => { OC._seatLoading = false; if (curRoom()) renderRoom(); }); }
+            if (seatMap) {
+                const serDiff = R.sheets.filter(x => x.stuId && x.series && seatMap[x.stuId] && SER(seatMap[x.stuId]) !== SER(x.series));
+                const stuOf = (id) => room.students.find(y => y.id === id) || {};
+                if (serDiff.length) issues.push(['rose', `${serDiff.length} sheet(s): series filled on the sheet is NOT the series the seating plan gave (marks use the filled series) · look at only these students' question papers`,
+                    serDiff.map(x => { const y = stuOf(x.stuId); return `${y.rollNo || ''} ${y.name || x.label}${room.direct ? ' · ' + (y._roomName || '') : ''}: filled ${SER(x.series)} · seating plan ${SER(seatMap[x.stuId])}`; })]);
+                else if (R.sheets.some(x => x.stuId && x.series && seatMap[x.stuId])) R._serOk = true;
+            }
             if (doubtSheets.length) issues.push(['amber', `${nDoubts} doubtful answer(s) on ${doubtSheets.length} sheet(s) to review`, doubtSheets.map(s => `${s.label}: ${s.doubts.length} doubt(s)`)]);
             const pIn = room.students.filter(s => inScope(s) && attOf(s) === 'P').length;
             const roomNames = [...new Set(room.students.filter(s => inScope(s)).map(s => s._roomName))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
@@ -1199,6 +1227,7 @@
                 if (ks.length) issues.push(['slate', `${c.P - pIn} present student(s) in ${ks.length} other room(s): sheets not uploaded yet`, ks.map(k => `${k}: ${other[k]} present`)]);
             }
         }
+        if (R._serOk) { issues.push(['emerald', 'Series check: every sheet\'s filled series matches the seating plan', []]); R._serOk = false; }
         if (R.failed.length) issues.unshift(['rose', `${R.failed.length} page(s) could not be read — press Retry`, R.failed.map(f => `${f.label}: ${f.why || ''}`)]);
         const issueHtml = issues.map(([col, t, list]) => `<details class="mb-2 bg-${col}-50 border border-${col}-200 rounded-xl"><summary class="cursor-pointer p-2.5 text-xs font-black text-${col}-800">${esc(t)}</summary>${list.length ? `<div class="px-3 pb-2 text-[11px] font-bold text-slate-700">${list.map(esc).join('<br>')}</div>` : ''}</details>`).join('');
         const secs = {};
@@ -1219,6 +1248,7 @@
             if (!sh && otherPaper.has(s.id)) {
                 const r = otherPaper.get(s.id), w = WHY[r.kind](r);
                 sheetCell = `${w[0]}<div class="text-[10px] text-slate-400 font-bold">${w[1]}</div>`;
+                if (r.kind === 'saved' && r.marks != null) mark = `<b>${r.marks}</b>${r.max ? `<span class="text-slate-400"> / ${r.max}</span>` : ''}`;
             } else if (sh && sh.earlier) {
                 sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
             } else if (sh) {
