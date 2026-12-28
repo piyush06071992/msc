@@ -208,6 +208,8 @@
                 sections: sections.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
                 subjectSet: new Set(subjects), subjectDetails,
                 examType: fpType[fp] || examTypeBySection[secKeys[0]] || 'EXAM', status,
+                // every section staged with the same exam type (only then the saved paper follows a type change)
+                oneType: fpType[fp] ? true : secKeys.every(k => (examTypeBySection[k] || '') === (examTypeBySection[secKeys[0]] || '')),
                 // online only when every section is online: a paper printed for any section needs its PDF
                 mode: fpMode[fp] || (secKeys.every(k => examModeBySection[k] === 'Online') ? 'Online' : 'Offline'),
                 mixedMode: fpMode[fp] ? false : new Set(secKeys.map(k => examModeBySection[k] || 'Offline')).size > 1,
@@ -256,6 +258,11 @@
             }
             if (!same([...(d.subjects || [])].sort(), Array.from(g.subjectSet).sort())) upd.subjects = Array.from(g.subjectSet);
             if (d.autoCreated && (d.mode || 'Offline') !== g.mode) upd.mode = g.mode;
+            // the exam type changed in the staging (e.g. NT → UT): the main paper follows it too (its pattern, subject
+            // order, marks and code prefix come from the type), when all its sections have the same new type
+            if (!g.isOptPaper && g.oneType && d.examType && g.examType && g.examType !== 'EXAM' && d.examType !== g.examType) {
+                upd.examType = g.examType; if (d.combinedCode) upd.combinedCode = String(d.combinedCode).replace(/^[^/]*\//, typeCodeOf(g.examType) + '/');
+            }
             if (g.isOptPaper) {                              // optional paper: its own type / mode follow the staging
                 if ((d.mode || 'Offline') !== g.mode) upd.mode = g.mode;
                 if (d.examType && d.examType !== g.examType) { upd.examType = g.examType; if (d.combinedCode) upd.combinedCode = String(d.combinedCode).replace(/^[^/]*\//, typeCodeOf(g.examType) + '/'); }
@@ -267,7 +274,12 @@
             if (Object.keys(upd).length) writes.push({ id: d.id, data: upd });
             Object.assign(d, upd);
         });
-        pgDocs.forEach(d => { if (!used.has(d.id) && !d.superseded && !d.fromUpload) writes.push({ id: d.id, data: { superseded: true, supersededAt: Date.now() } }); });
+        const goneNow = [];
+        pgDocs.forEach(d => { if (!used.has(d.id) && !d.superseded && !d.fromUpload) { writes.push({ id: d.id, data: { superseded: true, supersededAt: Date.now() } }); goneNow.push(d); } });
+        // a paper that became a NEW paper group (a subject added / removed, sections re-clubbed): the new record names
+        // the old one (replaces), so the server takes the exam office's answer-key corrections, bonus and dropped
+        // questions from it (the teachers' parts already follow by section). They used to stay on the old record.
+        const replacedFor = (g) => { const mine = new Set((g.sectionKeys || []).map(U)); const o = goneNow.find(d => (d.sectionKeys || []).some(k => mine.has(U(k))) && !!d.optionalSubject === !!g.optionalSubject && !!d.isOptionalPaper === !!g.isOptPaper); return o ? o.id : ''; };
 
         // a paper gets its record and combined code by itself as soon as one subject is mapped (the code needs only
         // the sections, exam type and date), so each teacher uploads his part without waiting for the other subjects;
@@ -288,6 +300,7 @@
                 ...(g.optionalSubject ? { optionalSubject: g.optionalSubject, paperType: 'OBJECTIVE', maxMarks: 0 } : {}),
                 timestamp: Date.now(), superseded: false, autoCreated: true
             };
+            const rep = replacedFor(g); if (rep) doc.replaces = rep;
             writes.push({ id, data: doc });
             g.saved = { id, ...doc }; g.savedDocId = id;
         });
