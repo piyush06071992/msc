@@ -1118,7 +1118,7 @@
                 for (const g of own) {
                     try { const d = await db.collection('omr_submissions').doc(`${g.id}_${ROLL(st.rollNo)}`).get(); if (d.exists) { saved = d.data(); break; } } catch (e) { }
                 }
-                if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')) }); continue; }
+                if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')), ...(await savedMarks(saved)) }); continue; }
                 // every paper of the student today is written (e.g. ticked for a Subjective Test optional paper): no sheet expected
                 if (own.length && own.every(writtenG)) { out.set(st.id, { kind: own.some(g => g.optionalSubject || g.isOptionalPaper) ? 'optwritten' : 'written' }); continue; }
                 // on the optional paper this date (Students Manager tick, w.e.f.): no normal OMR expected, even if one was printed
@@ -1136,6 +1136,22 @@
             if (out.size && curRoom() && curRoom().id === room.id) renderRoom();
         })().catch(e => console.warn('no-sheet check skipped', e));
         return new Map();
+    }
+    // marks of a result saved earlier, for the room list. An OMR result is marked again with the CURRENT key of
+    // its series (the same live marking as the Evaluator), so a key corrected after saving shows here too;
+    // Excel / manual entry: the saved marks as they are.
+    async function savedMarks(ex) {
+        try {
+            if (ex.responses && ex.answerKeyId) {
+                const key = await getKey(ex.answerKeyId);
+                if (key && key.structure) { const sc = MinervaOMRReader.score(key, ex.responses, null, ex.marksOverride || null); return { marks: +sc.obt.toFixed(2), max: sc.max }; }
+            }
+            if (ex.omrStats && ex.omrStats.total) return { marks: ex.omrStats.total.marks, max: ex.omrStats.total.max };
+            if (ex.totalScore != null && !isNaN(+ex.totalScore)) return { marks: +ex.totalScore };
+            const v = Object.values(ex.directScores || {}).map(Number).filter(x => !isNaN(x));
+            if (v.length) return { marks: +v.reduce((a, b) => a + b, 0).toFixed(2) };
+        } catch (e) { }
+        return {};
     }
     const WHY = {
         saved: (r) => [`<span class="oc-pill bg-emerald-600 text-white">💾 Result saved</span>`, `already saved (${esc(r.src)}) · nothing missing`, 'emerald'],
@@ -1232,6 +1248,7 @@
             if (!sh && otherPaper.has(s.id)) {
                 const r = otherPaper.get(s.id), w = WHY[r.kind](r);
                 sheetCell = `${w[0]}<div class="text-[10px] text-slate-400 font-bold">${w[1]}</div>`;
+                if (r.kind === 'saved' && r.marks != null) mark = `<b>${r.marks}</b>${r.max ? `<span class="text-slate-400"> / ${r.max}</span>` : ''}`;
             } else if (sh && sh.earlier) {
                 sheetCell = '<span class="oc-pill bg-emerald-600 text-white">💾 saved</span><div class="text-[10px] text-slate-400 font-bold">in an earlier upload · 📂 Saved results shows it</div>';
             } else if (sh) {
