@@ -438,6 +438,25 @@
             }));
         } catch (e) { }
     }
+    // a key corrected in another tab (Manage Uploads / Evaluator) while this page is open: when the page is looked at
+    // again, every key already read is read again (the new value replaces the old one only once it is read, so a sheet
+    // on screen never loses its key)
+    async function refreshKeys() {
+        if (!window.PaperPublish || OC._refreshing) return;
+        OC._refreshing = true;
+        try {
+            PaperPublish.clearCache(); OC.pgSeries = {}; OC._keyMiss = {};
+            for (const id of Object.keys(OC.keys)) {
+                const k = OC.keys[id];
+                if (k === null) { delete OC.keys[id]; continue; }
+                const cm = String(id).match(/^(.+)#S([A-D])$/);
+                if (cm) { await seriesKey(id, cm[1], cm[2], true); continue; }
+                if (!k.__m) continue;
+                try { const d = await getCollection('answer_keys').doc(id).get(); if (d.exists) OC.keys[id] = { ...(await PaperPublish.withMaster(db, d.data())), __m: true, __id: id }; } catch (e) { }
+            }
+        } finally { OC._refreshing = false; }
+    }
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && OC.keys && Object.keys(OC.keys).length) refreshKeys(); });
     // one key per paper group: the paper group's saved key (exam_answer_keys) is laid over the upload's copy
     async function withMaster(id) {
         let k = OC.keys[id];
@@ -452,11 +471,15 @@
     const SER = (x) => window.ExamScore ? ExamScore.seriesOf(x) : (/^[B-D]$/.test(String(x || '').toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '')) ? String(x).toUpperCase().replace(/SERIES|SET|[^A-Z]/g, '') : 'A');
     const masterOf = (pgId, s) => SER(s) === 'A' ? pgId : `${pgId}__S${SER(s)}`;
     const baseKeyId = (id) => String(id || '').replace(/#S[A-D]$/, '');
-    async function seriesKey(id, base, S) {
-        if (OC.keys[id] === undefined) {
+    async function seriesKey(id, base, S, force) {
+        // a series key not saved (or not read) is looked up again after a minute: a key saved meanwhile in Manage
+        // Uploads is used without reloading the page
+        const missAt = (OC._keyMiss = OC._keyMiss || {})[id];
+        if (OC.keys[id] === null && missAt && Date.now() - missAt > 60e3) delete OC.keys[id];
+        if (OC.keys[id] === undefined || force) {
             const b = await getKey(base), pg = b && (b.paperGroupIds || [])[0];
             let m = null; if (pg) try { const d = await db.collection('exam_answer_keys').doc(masterOf(pg, S)).get(); m = d.exists ? d.data() : null; } catch (e) { }
-            if (!m || !m.answers) OC.keys[id] = null;
+            if (!m || !m.answers) { OC.keys[id] = null; OC._keyMiss[id] = Date.now(); }
             else {
                 const out = { ...b, series: S, __m: true };
                 ['answers', 'structure', 'bonusConfig', 'choiceRules', 'marking', 'subjectRanges'].forEach(f => { if (m[f] != null) out[f] = m[f]; });
@@ -468,13 +491,20 @@
         return OC.keys[id];
     }
     // the series of a paper group that have a saved key: ['A', 'B', …]
+    // the series of a paper: read again after a minute (a B/C/D key saved after the page was opened counts at once),
+    // and never remembered after a failed read (a failed read used to make the paper "Series A only" for good, so a
+    // blank series box was saved as Series A without asking)
     async function seriesOfPaper(pgId) {
         OC.pgSeries = OC.pgSeries || {};
         if (!pgId) return ['A'];
-        if (OC.pgSeries[pgId]) return OC.pgSeries[pgId];
-        const out = ['A'];
-        await Promise.all(['B', 'C', 'D'].map(async s => { try { const d = await db.collection('exam_answer_keys').doc(masterOf(pgId, s)).get(); if (d.exists && d.data().answers) out.push(s); } catch (e) { } }));
-        return (OC.pgSeries[pgId] = out.sort());
+        const c = OC.pgSeries[pgId];
+        if (c && Date.now() - c.at < 60e3) return c.list;
+        const out = ['A']; let failed = false;
+        await Promise.all(['B', 'C', 'D'].map(async s => { try { const d = await db.collection('exam_answer_keys').doc(masterOf(pgId, s)).get(); if (d.exists && d.data().answers) out.push(s); } catch (e) { failed = true; } }));
+        out.sort();
+        if (failed && c) return c.list;                  // keep what was read before
+        if (!failed) OC.pgSeries[pgId] = { at: Date.now(), list: out };
+        return out;
     }
     async function seatSeriesOf(stuId) {
         if (!stuId) return '';
@@ -522,7 +552,7 @@
     }
     window.ocSetSeries = async function (id, v) {
         const room = curRoom(), R = OC.byRoom[room.id], sh = R.sheets.find(s => s.id === id); if (!sh) return;
-        sh.seriesSet = v || ''; if (sh.manual) { sh.series = SER(v); sh.keyId = baseKeyId(sh.keyId) + (v ? '#S' + SER(v) : ''); } else await applySeries(sh);
+        sh.seriesSet = v || ''; if (sh.manual) { sh.series = v ? SER(v) : ''; const k0 = await getKey(baseKeyId(sh.keyId)); sh.seriesMissing = !v && (await seriesOfPaper(k0 && (k0.paperGroupIds || [])[0])).length > 1; sh.keyId = baseKeyId(sh.keyId) + (v ? '#S' + SER(v) : ''); } else await applySeries(sh);
         await getKey(sh.keyId);
         sh.edited = true; sh.savedAt = null;
         document.getElementById('oc-review') && document.getElementById('oc-review').remove();
@@ -1334,8 +1364,11 @@
         const key = OC.keys[sh.keyId] !== undefined ? OC.keys[sh.keyId] : await getKey(sh.keyId);
         const k0 = sh.keyId ? await getKey(baseKeyId(sh.keyId)) : null;
         const serHave = await seriesOfPaper(k0 && (k0.paperGroupIds || [])[0]);
+        // a paper with more than one series and no series on this sheet yet: nothing is shown as chosen (A was shown
+        // selected, so choosing A did nothing)
+        const noSerYet = sh.seriesMissing || (serHave.length > 1 && !sh.series && !sh.seriesSet);
         const serRow = serHave.length > 1 || sh.series ? `<div class="mb-2 flex items-center gap-2 text-xs font-bold bg-indigo-50 border border-indigo-200 rounded p-2"><span class="text-indigo-800 font-black uppercase text-[10px]">Series</span>
-            <select ${!canEdit() ? 'disabled' : ''} onchange="ocSetSeries('${sh.id}', this.value)" class="border rounded px-2 py-1 font-black ${sh.seriesMissing ? 'border-rose-500 bg-rose-50' : ''}">${sh.seriesMissing ? '<option value="" selected>— choose —</option>' : ''}${['A', 'B', 'C', 'D'].map(x => `<option value="${x}" ${!sh.seriesMissing && SER(sh.series) === x ? 'selected' : ''}>${x}${serHave.includes(x) ? '' : ' (no key)'}</option>`).join('')}</select>
+            <select ${!canEdit() ? 'disabled' : ''} onchange="ocSetSeries('${sh.id}', this.value)" class="border rounded px-2 py-1 font-black ${sh.seriesMissing ? 'border-rose-500 bg-rose-50' : ''}">${noSerYet ? '<option value="" selected>— choose —</option>' : ''}${['A', 'B', 'C', 'D'].map(x => `<option value="${x}" ${!noSerYet && SER(sh.series) === x ? 'selected' : ''}>${x}${serHave.includes(x) ? '' : ' (no key)'}</option>`).join('')}</select>
             <span class="text-[10px] text-slate-500">${sh.seriesSet ? 'chosen by hand' : sh.seriesStatus === 'ok' ? 'read from the series box' : '<b class="text-rose-700">series not filled — choose it from the student\'s question paper</b>'} · marks use this series' answer key</span></div>` : '';
         const labels = key && key.omr && key.omr.mcqLabels === '1234' ? ['1', '2', '3', '4'] : ['A', 'B', 'C', 'D'];
         const numSet = new Set(((key && key.omr && key.omr.numericQuestions) || []).map(Number));
@@ -1481,9 +1514,12 @@
         if (!sh.keyId && sel && sh.file && OC.mode !== 'viewer') {      // unread sheet + student chosen: read it again first, then show it
             const st = room.students.find(x => x.id === sel); if (!st) return;
             const btn = document.querySelector('#oc-review button[onclick^="ocReviewSave"]'); if (btn) { btn.disabled = true; btn.textContent = 'Reading the sheet again…'; }
-            rereadFor(sh, st).then(ok => {
+            rereadFor(sh, st).then(async ok => {
                 if (btn) { btn.disabled = false; btn.textContent = 'Apply'; }
                 if (!ok) return;
+                // the series of this sheet, like every other sheet (series box / blank = choose it): a sheet read again for
+                // a student chosen by hand was saved as Series A with the QR paper's key
+                sh.manual = false; sh.seriesSet = ''; try { await applySeries(sh); } catch (e) { }
                 const other = R.sheets.find(s => s.id !== sh.id && s.stuId === sel);
                 if (other && !confirm('This student already has a sheet. Give this sheet to them as well? (Remove the wrong one afterwards.)')) return;
                 sh.stuId = sel; sh.manual = true; sh.other = null; sh.notes = []; sh.savedAt = null;
@@ -1733,7 +1769,7 @@
                     }
                     const ids = await linked[up];
                     if (ids.length) {
-                        [it.sh.keyId, up, up + '#SB', up + '#SC', up + '#SD'].forEach(k => { delete OC.keys[k]; });
+                        [it.sh.keyId, up, up + '#SA', up + '#SB', up + '#SC', up + '#SD'].forEach(k => { delete OC.keys[k]; });
                         ids.forEach(id => { delete OC.groups[id]; }); OC._dg = null;
                         key = await getKey(String(it.sh.keyId).length <= 8 ? up : it.sh.keyId);      // a short QR id: read by the full id
                     }

@@ -22,7 +22,7 @@
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
     <script src="omr-sheet.js?v=22"></script>
     <script src="omr-reader.js?v=23"></script>
-    <script src="exam-score.js?v=4"></script>
+    <script src="exam-score.js?v=5"></script>
     <script src="omr-qreport.js?v=7"></script>
     <!-- Chart.js for Beautiful Analytics -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -2734,9 +2734,19 @@ function switchViewMode(mode) {
             renderLiveOMR();
         }
 
-        async function openConfigurator(docId) {
+        // SERIES (Dec 2026): a paper with Series B/C/D has a key per series (the same questions in another order, so a
+        // question has another number in each series). The key, bonus and dropped questions are set per series here:
+        // a drop set only on Series A used to leave Series B/C/D students marked on that question.
+        let cfgSeries = 'A';
+        async function openConfigurator(docId, ser) {
             currentGroupData = activeGroups.find(g => g.id === docId);
-            document.getElementById('config-subtitle').innerText = `${currentGroupData.combinedCode || 'UNASSIGNED'} • Class ${currentGroupData.className}`;
+            cfgSeries = /^[B-D]$/.test(ser || '') ? ser : 'A';
+            let have = ['A'];
+            try { have = have.concat((await Promise.all(['B', 'C', 'D'].map(L => db.collection("exam_answer_keys").doc(`${docId}__S${L}`).get().then(d => d.exists && d.data().answers ? L : '').catch(() => ''))) ).filter(Boolean)); } catch (e) { }
+            const sub = document.getElementById('config-subtitle');
+            sub.innerText = `${currentGroupData.combinedCode || 'UNASSIGNED'} • Class ${currentGroupData.className}` + (have.length > 1 ? ` • SERIES ${cfgSeries}` : '');
+            if (have.length > 1) sub.insertAdjacentHTML('beforeend', ` <select onchange="openConfigurator('${docId}', this.value)" class="ml-2 text-slate-900 rounded px-1 py-0.5 text-[10px] font-black">${have.map(L => `<option value="${L}" ${L === cfgSeries ? 'selected' : ''}>Series ${L}</option>`).join('')}</select> <span class="normal-case text-amber-200">Set bonus / dropped questions in EVERY series (each series numbers its questions differently)</span>`);
+            if (cfgSeries !== 'A') docId = `${docId}__S${cfgSeries}`;
             
             examStructure = [];
             answerKey = {};
@@ -3108,7 +3118,8 @@ function switchViewMode(mode) {
                     updatedAt: Date.now()
                 };
 
-                await db.collection("exam_answer_keys").doc(currentGroupData.id).set(payload, { merge: true });
+                if (cfgSeries !== 'A') Object.assign(payload, { series: cfgSeries, paperGroupId: currentGroupData.id });
+                await db.collection("exam_answer_keys").doc(cfgSeries === 'A' ? currentGroupData.id : `${currentGroupData.id}__S${cfgSeries}`).set(payload, { merge: true });
 
                 const subKey = (currentGroupData.subjects || []).slice().sort().join('_').toUpperCase();
                 if (subKey && isAdmin) {
@@ -5524,7 +5535,9 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                     Promise.all(chunks.map(c => db.collection("omr_submissions").where("groupId", "in", c).get()))
                 ]);
                 const kd0 = { answers: {}, structure: [], bonusConfig: {}, directMaxMarks: {} };
-                kDocs.forEach(kDoc => {
+                // the paper's own key (first id) is read LAST, so it always wins over an older key saved under a section
+                // schedule (that older key used to win for Series A students)
+                kDocs.slice().reverse().forEach(kDoc => {
                     if (!kDoc.exists) return;
                     const kd = kDoc.data();
                     if (kd.answers && Object.keys(kd.answers).length > 0) kd0.answers = kd.answers;
@@ -7884,6 +7897,6 @@ alert(`✅ Action successful. Student exam ${decision}.`);
     <script src="paper-publish.js?v=7"></script>
     <script src="paper-type.js?v=4"></script>
     <script src="optional-paper-rule.js?v=4"></script>
-    <script src="omr-check.js?v=54"></script>
+    <script src="omr-check.js?v=55"></script>
 </body>
 </html>
