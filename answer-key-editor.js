@@ -615,13 +615,19 @@ function akAfterParse(answers, saved) {
     document.getElementById('ak-legacy-1234').checked = o ? o.mcqLabels === '1234' : (!hasLetters && vals.length > 0 && vals.filter(v => /^[1-4]$/.test(v)).length >= vals.length / 2);
     document.getElementById('ak-num-ranges').value = o && o.numericQuestions && o.mcqLabels === '1234' ? akCompactRanges(o.numericQuestions) : '';
     document.getElementById('ak-legacy-wrap').classList.toggle('hidden', !document.getElementById('ak-legacy-1234').checked);
-    const m = (saved && saved.marking) || null;
+    // marks: saved ones, else those of the key's own question layout (a key joined from parts)
+    const st = (saved && Array.isArray(saved.structure)) ? saved.structure : [], sM = st.find(x => x.type === 'MCQ'), sN = st.find(x => x.type !== 'MCQ');
+    const m = (saved && saved.marking) || (st.length ? { mcq: sM ? { c: sM.correctMarks, w: sM.wrongMarks, u: sM.unattemptedMarks || 0 } : undefined, num: sN ? { c: sN.correctMarks, w: sN.wrongMarks, u: sN.unattemptedMarks || 0 } : undefined } : null);
     const setv = (id, v, d) => { document.getElementById(id).value = (v !== undefined && v !== null) ? v : d; };
     setv('ak-mcq-c', m && m.mcq && m.mcq.c, 4); setv('ak-mcq-w', m && m.mcq && m.mcq.w, -1); setv('ak-mcq-u', m && m.mcq && m.mcq.u, 0);
     setv('ak-num-c', m && m.num && m.num.c, 4); setv('ak-num-w', m && m.num && m.num.w, -1); setv('ak-num-u', m && m.num && m.num.u, 0);
     akRuleRows = m && Array.isArray(m.rules) ? m.rules.map(r => ({ ...r })) : [];
     const subs = akSubjectsOfGroup();
+    // a key joined from parts has no subject ranges of its own: they come from its question layout (structure)
+    const fromStructure = saved && Array.isArray(saved.structure) && saved.structure.length && !(saved.subjectRanges || []).length
+        ? saved.structure.reduce((out, x) => { const l = out[out.length - 1]; if (l && l.subject === x.subject && l.to === x.start - 1) l.to = x.end; else out.push({ subject: x.subject, from: x.start, to: x.end }); return out; }, []) : null;
     if (saved && Array.isArray(saved.subjectRanges) && saved.subjectRanges.length) akSubjRows = saved.subjectRanges.map(r => ({ ...r }));
+    else if (fromStructure && fromStructure.length) akSubjRows = fromStructure;
     else if (subs.length <= 1) akSubjRows = [{ subject: subs[0] || 'GENERAL', from: 1, to: total }];
     else {
         // a first guess the admin checks: equal parts, Biology counts double next to Physics + Chemistry (NEET: 45 / 45 / 90)
@@ -1067,7 +1073,6 @@ async function saveAnswerKey() {
 
     try {
         const group = window._currentAkGroup;
-        const keyColls = akBranches(group).map(b => akColl("answer_keys", b));
 
         const who = typeof activeStaff !== 'undefined' && activeStaff ? (activeStaff.name || activeStaff.email) : "Admin";
         const examDate = akDate();
@@ -1077,6 +1082,27 @@ async function saveAnswerKey() {
         // OMR checking, every upload of this paper). Series A = exam_answer_keys/{pgId}, B/C/D = {pgId}__SB …
         const ser = akSeriesOf(group.series);
         for (const pg of pgs) { pg._masterId = akMasterId(pg.id, ser); const k = await db.collection("exam_answer_keys").doc(pg._masterId).get(); pg._keyExists = k.exists; pg._key = k.exists ? k.data() : null; }
+        // a paper joined from parts for sections of two branches has the same copy in each branch: all are written
+        const parts = pgs.some(pg => pg._key && pg._key.source === 'parts');
+        const brs = new Set(akBranches(group));
+        if (parts) pgs.forEach(pg => (pg.sectionKeys || []).forEach(k => { const b = String(k).split('|')[0].toUpperCase(); if (b) brs.add(b); }));
+        const keyColls = [...brs].map(b => akColl("answer_keys", b));
+        // a key joined from parts keeps its own question layout and marks (subjects, +/− per question type): only the
+        // answers change here. (Saving used to replace them with a first guess: equal subject parts, +4 / −1.)
+        const keep = pgs.map(pg => pg._key).find(k => k && k.source === 'parts' && Array.isArray(k.structure) && k.structure.length && Number((k.omr || {}).total) === Number(omr.total));
+        if (keep) omr.structure = keep.structure;
+        // what changes, subject by subject, before anything is saved (an Excel of another subject / series replaces the
+        // whole key otherwise without a word)
+        const old = (pgs.map(pg => pg._key).find(k => k && k.answers)) || null;
+        if (old) {
+            const was = akFlat(old.answers), oldTotal = Number((old.omr || {}).total) || Math.max(0, ...Object.keys(was).map(Number));
+            const subjOf = (q) => { const r = (old.structure || omr.structure || []).find(x => q >= x.start && q <= x.end); return r ? r.subject : 'Q'; };
+            const diff = {}; let n = 0;
+            Object.keys(omr.answers).forEach(q => { const v = String(omr.answers[q]).toUpperCase(); if (was[q] !== undefined && v !== String(was[q]).toUpperCase()) { n++; const su = subjOf(+q); diff[su] = (diff[su] || 0) + 1; } });
+            const lines = Object.keys(diff).map(su => `• ${su}: ${diff[su]} answer(s)`);
+            const totalTxt = oldTotal && oldTotal !== Number(omr.total) ? `\n\n⚠️ The number of questions changes: ${oldTotal} → ${omr.total}.` : '';
+            if ((n || totalTxt) && !confirm(`Series ${ser}: ${n} answer(s) of the saved key change:\n${lines.join('\n') || '–'}${totalTxt}\n\nThe results of this paper are worked out again with the new key.\nSave?`)) { btn.innerText = orig; btn.disabled = false; return; }
+        }
         const mirror = true;
         // the series are the same questions shuffled: the same answers as another series is usually a wrong file
         const same = await akSameAsOtherSeries(pgs, ser, omr.answers);
@@ -1109,8 +1135,11 @@ async function saveAnswerKey() {
                 // office's correction (answerOverrides), and bonus / drop / choice rules stay when the server joins it again
                 if (pg._key && pg._key.source === 'parts') {
                     const was = akFlat(pg._key.answers), over = { ...(pg._key.answerOverrides || {}) };
-                    Object.keys(omr.answers).forEach(q => { const v = String(omr.answers[q]).toUpperCase(); if (was[q] !== undefined && v !== was[q]) over[q] = v; });
-                    Object.assign(payload, { source: 'parts', answerKeyId: pg._key.answerKeyId || pg._masterId, answerOverrides: over, updatedBy: who + ' (exam office)' });
+                    // when each correction was made: a teacher's newer upload / key edit of that question wins over it
+                    const legacyAt = Number(pg._key.overridesAt || pg._key.updatedAt) || 0, at = {};
+                    Object.keys(over).forEach(q => { at[q] = Number((pg._key.answerOverridesAt || {})[q]) || legacyAt; });
+                    Object.keys(omr.answers).forEach(q => { const v = String(omr.answers[q]).toUpperCase(); if (was[q] !== undefined && v !== was[q]) { over[q] = v; at[q] = Date.now(); } });
+                    Object.assign(payload, { source: 'parts', answerKeyId: pg._key.answerKeyId || pg._masterId, answerOverrides: over, answerOverridesAt: at, updatedBy: who + ' (exam office)' });
                 }
                 if (pg._keyExists) await ref.update(payload); else await ref.set(payload);
             }

@@ -367,7 +367,13 @@ const omrOfKey = (key, total) => {
 // the joined key + what the exam office set on the paper's key: bonus / drop / choice questions are kept as they are;
 // an answer the office corrected (answerOverrides) wins over the teacher's file. A key saved by hand before
 // overrides existed: every answer that differs from the parts is taken as a correction (nothing it says is lost).
-function keepAdmin(key, old) {
+// LATEST SAVE WINS (Dec 2026): a correction is kept only while it is newer than the teacher's part of that question.
+// A teacher who uploads the part again (or corrects its key) after the office's correction replaces it: the results
+// follow at once (the evaluator always works the marks out from the current key). timeOf(q) = when the part holding
+// question q was last uploaded / key-edited.
+const partTime = (info) => Math.max(Number(info && info.uploadedAt) || 0, Number(info && info.keyEditedAt) || 0);
+const timesOf = (rows, infoOf) => (q) => { const r = rows.find((x) => q >= x.start && q <= x.end); return r ? partTime(infoOf(r)) : 0; };
+function keepAdmin(key, old, timeOf) {
     const flat = (a) => { const out = {}; a = a || {}; const f = Object.keys(a)[0];
         if (f !== undefined && isNaN(parseInt(f, 10))) Object.values(a).forEach((m) => Object.keys(m || {}).forEach((q) => { out[parseInt(q, 10)] = up(m[q]); }));
         else Object.keys(a).forEach((q) => { out[parseInt(q, 10)] = up(a[q]); }); return out; };
@@ -375,10 +381,18 @@ function keepAdmin(key, old) {
     if (old && old.answerOverrides) over = { ...old.answerOverrides };
     else if (old && old.source !== "parts" && old.answers) { const o = flat(old.answers); Object.keys(o).forEach((q) => { if (key.answers[q] !== undefined && o[q] && o[q] !== key.answers[q]) over[q] = o[q]; }); }
     Object.keys(over).forEach((q) => { if (key.answers[q] === undefined || over[q] === key.answers[q]) delete over[q]; });     // gone from the paper / now the same
+    // when each correction was made (older keys: the time the key was last saved)
+    const atOld = (old && old.answerOverridesAt) || {}, legacy = Number(old && (old.overridesAt || old.updatedAt)) || 0, at = {};
+    let replaced = 0;
+    Object.keys(over).forEach((q) => {
+        const t = Number(atOld[q]) || legacy;
+        if (timeOf && timeOf(parseInt(q, 10)) > t) { delete over[q]; replaced++; return; }      // the teacher's newer key wins
+        at[q] = t;
+    });
     const answers = { ...key.answers, ...over };
     const bonusConfig = (old && old.bonusConfig) || {}, choiceRules = (old && old.choiceRules) || [];
     const n = Object.keys(over).length, b = Object.keys(bonusConfig).length;
-    return { answers, answerOverrides: over, bonusConfig, choiceRules, kept: [n ? `${n} answer correction(s)` : "", b ? `${b} bonus / dropped question(s)` : "", choiceRules.length ? "choice rules" : ""].filter(Boolean).join(", ") + (n || b || choiceRules.length ? " kept" : "") };
+    return { answers, answerOverrides: over, answerOverridesAt: at, replaced, bonusConfig, choiceRules, kept: [n ? `${n} answer correction(s)` : "", b ? `${b} bonus / dropped question(s)` : "", choiceRules.length ? "choice rules" : ""].filter(Boolean).join(", ") + (n || b || choiceRules.length ? " kept" : "") };
 }
 
 const partIdOf = (date, groupKey, subject) => ("pp_" + date + "_" + groupKey + "_" + up(subject)).replace(/[^a-zA-Z0-9_]/g, "_").substring(0, 140);
@@ -583,9 +597,9 @@ async function buildGroup(admin, date, groupKey) {
         const fileKeyId = (path) => Buffer.from(encodeURIComponent((path || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
         const writeKey = async (L, k, printPath) => {
             const id = L === "A" ? pgId : `${pgId}__S${L}`, ref = fs.collection("exam_answer_keys").doc(id), old = await ref.get();
-            const mk = keepAdmin(k, styled(old.exists ? old.data() : null, k.style));
+            const mk = keepAdmin(k, styled(old.exists ? old.data() : null, k.style), timesOf(rows, (r) => (L === "A" ? parts[r.subject] : ((serParts[L] || {})[r.subject] || parts[r.subject]))));
             const omr = omrOfKey(k, total);
-            await ref.set({ groupKey, combinedCode: pg.combinedCode, date, ...(L === "A" ? {} : { series: L, paperGroupId: pgId }), structure: k.structure, omr, answers: mk.answers, answerOverrides: mk.answerOverrides, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: id, updatedAt: stamp, updatedBy: "Parts (answer key edited)" });
+            await ref.set({ groupKey, combinedCode: pg.combinedCode, date, ...(L === "A" ? {} : { series: L, paperGroupId: pgId }), structure: k.structure, omr, answers: mk.answers, answerOverrides: mk.answerOverrides, answerOverridesAt: mk.answerOverridesAt, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: id, updatedAt: stamp, updatedBy: "Parts (answer key edited)" });
             for (const b of branches) {
                 await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(printPath)).set({ groupKey: fileKeyId(printPath), date, answers: mk.answers, structure: k.structure, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, ...(L === "A" ? {} : { series: L }),
                     omr, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (answer key edited)" });
@@ -646,10 +660,10 @@ async function buildGroup(admin, date, groupKey) {
     const key = joinedKey(rows, loaded, pattern);
     const keyRef = fs.collection("exam_answer_keys").doc(pgId), old = await keyRef.get();
     // the admin's bonus / drop / choice questions and answer corrections stay on every new join
-    const mk = keepAdmin(key, styled(old.exists ? old.data() : null, key.style));
+    const mk = keepAdmin(key, styled(old.exists ? old.data() : null, key.style), timesOf(rows, (r) => parts[r.subject]));
     const omrA = omrOfKey(key, total);
     const keyState = mk.kept ? `saved · ${mk.kept}` : "saved";
-    await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, omr: omrA, answers: mk.answers, answerOverrides: mk.answerOverrides, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+    await keyRef.set({ groupKey, combinedCode: pg.combinedCode, date, structure: key.structure, omr: omrA, answers: mk.answers, answerOverrides: mk.answerOverrides, answerOverridesAt: mk.answerOverridesAt, bonusConfig: mk.bonusConfig, choiceRules: mk.choiceRules, omrVersion: 2, source: "parts", answerKeyId: pgId, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
 
     // the same key on the uploaded paper (answer_keys of each branch, id from the paper file like every upload):
     // coordinator status and Manage Uploads show "answer key ✓" and can open it
@@ -690,10 +704,10 @@ async function buildGroup(admin, date, groupKey) {
         const keyL = joinedKey(rows, loadedL, pattern);
         if (flatKey(keyL.answers) === flatKey(key.answers)) seriesWarnings.push(`Series ${L} has exactly the same answers as Series A — check the uploads`);
         const mRef = fs.collection("exam_answer_keys").doc(`${pgId}__S${L}`), mOld = await mRef.get();
-        const mkL = keepAdmin(keyL, styled(mOld.exists ? mOld.data() : null, keyL.style));
+        const mkL = keepAdmin(keyL, styled(mOld.exists ? mOld.data() : null, keyL.style), timesOf(rows, (r) => sp[r.subject] || parts[r.subject]));
         const omrL = omrOfKey(keyL, total);
         const stL = mkL.kept ? `saved · ${mkL.kept}` : "saved";
-        await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, omr: omrL, answers: mkL.answers, answerOverrides: mkL.answerOverrides, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
+        await mRef.set({ groupKey, combinedCode: pg.combinedCode, date, series: L, paperGroupId: pgId, structure: keyL.structure, omr: omrL, answers: mkL.answers, answerOverrides: mkL.answerOverrides, answerOverridesAt: mkL.answerOverridesAt, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, omrVersion: 2, source: "parts", answerKeyId: `${pgId}__S${L}`, updatedAt: stamp, updatedBy: "Parts (auto-joined)" });
         for (const b of branches) {
             const copy = { groupKey: fileKeyId(printL.path), date, answers: mkL.answers, structure: keyL.structure, bonusConfig: mkL.bonusConfig, choiceRules: mkL.choiceRules, series: L,
                 omr: omrL, paperGroupIds: [pgId], source: "parts", updatedAt: stamp, updatedBy: "Parts (auto-joined)" };
@@ -720,7 +734,9 @@ async function buildGroup(admin, date, groupKey) {
         const old = all.filter((o) => (Number(o.x.uploadedAt) || 0) < newest);
         for (let i = 0; i < old.length; i += 200) {
             const bt = fs.batch();
-            old.slice(i, i + 200).forEach((o) => { bt.delete(o.ref); bt.delete(fs.collection(prefixOf(o.b) + "answer_keys").doc(fileKeyId(o.x.storagePath))); });
+            // the old paper's key copy STAYS: OMR sheets and chits already printed point to it (its answers always come from
+            // the paper group's key, laid over it); only the old upload record goes
+            old.slice(i, i + 200).forEach((o) => { bt.delete(o.ref); });
             await bt.commit();
         }
         if (newest > stamp) {
@@ -732,7 +748,7 @@ async function buildGroup(admin, date, groupKey) {
 
     // old built files are not needed any more
     if (prev.exists) for (const o of (prev.data().series || [])) {
-        for (const b of branches) await fs.collection(prefixOf(b) + "answer_keys").doc(fileKeyId(o.printPath)).delete().catch(() => {});
+        // (the old series papers' key copies stay: printed sheets point to them)
         for (const p of [o.joinedPath, o.printPath]) if (p) await bucket.file(p).delete().catch(() => {});
     }
     if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath, ...(prev.data().order || []).map((o) => o.partPath)]) if (p) await bucket.file(p).delete().catch(() => {});
