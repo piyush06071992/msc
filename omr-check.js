@@ -41,6 +41,12 @@
     function me() {
         let st = null; try { st = JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null'); } catch (e) { }
         const isAdmin = sessionStorage.getItem('minervaAdminAuth') === 'true' && !(st && st.uid && window.examAccessLevel);
+        // the admin signed in in THIS tab is the person saving (Dec 2026): a teacher login left in this browser
+        // (localStorage, shared by every tab and kept after switching users) put that teacher's name on the admin's saves.
+        // A room checker (teacher portal) is always the teacher.
+        const an = sessionStorage.getItem('minervaAdminName');
+        if (OC.mode !== 'checker' && sessionStorage.getItem('minervaAdminAuth') === 'true' && an)
+            return { email: String(sessionStorage.getItem('minervaAdminEmail') || 'admin').trim().toLowerCase(), name: an, isRealAdmin: true, isAdmin: true };
         return {
             email: st && st.email ? String(st.email).trim().toLowerCase() : 'admin',
             name: st ? (st.name || st.email) : (sessionStorage.getItem('minervaAdminName') || 'Admin'),
