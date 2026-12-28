@@ -22,7 +22,7 @@
     <script src="paper-publish.js?v=7"></script>
     <script src="paper-parts.js?v=34"></script>
     <script src="paper-type.js?v=4"></script>
-    <script src="paper-group-engine.js?v=9"></script>
+    <script src="paper-group-engine.js?v=10"></script>
     <script src="syllabus-view.js?v=3"></script>
     <!-- SHEETJS (XLSX) FOR EXCEL PARSING -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
@@ -3047,13 +3047,15 @@
                 }
                 // the saved doc of this paper keeps its id (uploads, parts and results point to it)
                 const docId = g.savedDocId || ('pg_'+date+'_'+gk).replace(/[^a-zA-Z0-9_]/g,'_').substring(0,80);
+                // the screen shows ONE branch: the other branch's sections of a shared paper are not on it, so the
+                // paper's sections, code and subjects stay as saved (only its settings change). Saving them from a
+                // one-branch view used to drop the other branch's sections from the paper.
+                const oneBranch = (document.getElementById('map-view-branch') || {}).value && document.getElementById('map-view-branch').value !== 'ALL';
+                const shape = (oneBranch && g.savedDocId) ? {} : { className: g.className, branches: Array.from(g.branchSet), sectionKeys: g.sectionKeys, subjects: Array.from(g.subjectSet), fingerprint: g.fingerprint, combinedCode };
              await db.collection('admin_paper_groups').doc(docId).set({
-                    date, groupKey:gk, className:g.className,
-                    branches:Array.from(g.branchSet),
-                    sectionKeys:g.sectionKeys,
-                    subjects:Array.from(g.subjectSet),
-                    fingerprint:g.fingerprint,
-                    combinedCode, examType,
+                    date, groupKey:gk,
+                    ...shape,
+                    examType,
                     mode: mode,
                     subExams: subExamsData,
                     ...(person ? { coordinatorBranch:branch, coordinatorDept:dept, coordinatorPerson:person } : {}), timestamp:Date.now(),
@@ -3061,7 +3063,7 @@
                     ...optFields
                 }, {merge:true});
                 closeCoordinatorPanel();
-                showAdminCopyToast('✅ Paper settings saved · code '+combinedCode);
+                showAdminCopyToast('✅ Paper settings saved' + (shape.combinedCode ? ' · code ' + combinedCode : ''));
                 await loadExamMappingData();
             } catch(e) { alert('Save failed: '+e.message); }
         }
@@ -3805,58 +3807,90 @@ async function rescheduleExamDate(oldDate) {
                 return alert("Invalid date format. Please use YYYY-MM-DD.");
             }
 
-            if (!confirm(`⚠️ This will move all exams, seating plans, and timetable overrides from ${oldDate} to ${newDate} and clear ${oldDate}.\n\nProceed?`)) return;
+            if (!confirm(`⚠️ This will move ALL exams of ${oldDate} to ${newDate}, in EVERY branch: staging, paper groups, uploaded papers and parts, answer keys, seating plans, HOD mappings and timetable overrides. ${oldDate} is cleared.\n\nProceed?`)) return;
 
             try {
-                const batch = db.batch();
+                // RESCHEDULE MOVES EVERYTHING OF THE DATE, IN EVERY BRANCH (Dec 2026 audit): staging, paper groups, teachers'
+                // parts (each series keeps its own record: Series B/C/D were all written over the Series A one and only D
+                // was left), the exam office's answer keys (A–D), the uploaded papers and their key copies, seating rooms,
+                // HOD mappings. Before, a paper shared with another branch moved for one branch only, and the keys and
+                // papers stayed on the old date.
+                const ops = [];
+                const batch = { set: (r, d) => ops.push(b => b.set(r, d)), delete: (r) => ops.push(b => b.delete(r)) };
                 let count = 0;
+                const branchList = axBranchCodes();
+                const pfx = (c) => axPrefix(c);
+                const pgNew = (gk) => (window.MinervaParts && MinervaParts.pgIdOf) ? MinervaParts.pgIdOf(newDate, gk) : ('pg_' + newDate + '_' + gk).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
 
                 // Calculate the correct weekday name for the new date (e.g., Tuesday)
                 const [y, m, d] = newDate.split('-').map(Number);
                 const newDayName = new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'long' });
 
-                // 1. Move exam_schedules
-                const schedSnap = await getCollection("exam_schedules").where("date", "==", oldDate).get();
-                const movedSecs = {};     // class|section -> subjects (phone alert after the move)
-                schedSnap.forEach(doc => {
-                    const x = doc.data() || {};
-                    const pairs = (x.targets && x.targets.length) ? x.targets.flatMap(t => (t.sections || []).map(sc => [t.className, typeof sc === 'object' ? sc.section : sc])) : [[x.className, x.section]];
-                    pairs.forEach(([c, sc]) => { if (!c) return; const k = c + '|' + (sc || ''); movedSecs[k] = [...new Set([...(movedSecs[k] || []), ...(x.subjects || [])])]; });
-                    const newRef = getCollection("exam_schedules").doc();
-                    batch.set(newRef, { ...doc.data(), date: newDate });
-                    batch.delete(doc.ref);
-                    count++;
-                });
+                // 1. Move exam_schedules (every branch)
+                const movedSecs = {};     // class|section -> subjects (phone alert after the move; this branch)
+                for (const c of branchList) {
+                    const sc = c === String(activeCenter).toUpperCase() ? getCollection("exam_schedules") : db.collection(pfx(c) + "exam_schedules");
+                    const schedSnap = await sc.where("date", "==", oldDate).get();
+                    schedSnap.forEach(doc => {
+                        const x = doc.data() || {};
+                        if (c === String(activeCenter).toUpperCase()) {
+                            const pairs = (x.targets && x.targets.length) ? x.targets.flatMap(t => (t.sections || []).map(sc => [t.className, typeof sc === 'object' ? sc.section : sc])) : [[x.className, x.section]];
+                            pairs.forEach(([cl, se]) => { if (!cl) return; const k = cl + '|' + (se || ''); movedSecs[k] = [...new Set([...(movedSecs[k] || []), ...(x.subjects || [])])]; });
+                        }
+                        batch.set(sc.doc(), { ...x, date: newDate });
+                        batch.delete(doc.ref);
+                        count++;
+                    });
+                }
 
-                // 2. Move admin_paper_groups
+                // 2. Move admin_paper_groups + the exam office's answer keys of each (Series A, B, C, D)
+                const pgMap = {};          // old paper group id -> new id
                 const groupSnap = await db.collection("admin_paper_groups").where("date", "==", oldDate).get();
-                groupSnap.forEach(doc => {
+                for (const doc of groupSnap.docs) {
                     const data = doc.data();
-                    const newDocId = ('pg_' + newDate + '_' + data.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
-                    const newRef = db.collection("admin_paper_groups").doc(newDocId);
-                    batch.set(newRef, { ...data, date: newDate });
+                    const newDocId = data.groupKey ? pgNew(data.groupKey) : doc.id.replace(oldDate.replace(/-/g, '_'), newDate.replace(/-/g, '_'));
+                    pgMap[doc.id] = newDocId;
+                    batch.set(db.collection("admin_paper_groups").doc(newDocId), { ...data, date: newDate });
                     batch.delete(doc.ref);
                     count++;
-                });
+                    for (const suf of ['', '__SB', '__SC', '__SD']) {
+                        const k = await db.collection("exam_answer_keys").doc(doc.id + suf).get().catch(() => null);
+                        if (!k || !k.exists) continue;
+                        const kd = k.data();
+                        batch.set(db.collection("exam_answer_keys").doc(newDocId + suf), { ...kd, date: newDate, ...(suf ? { paperGroupId: newDocId } : {}) });
+                        batch.delete(k.ref);
+                        count++;
+                    }
+                }
+                const mapPg = (ids) => (ids || []).map(id => pgMap[id] || id);
 
-                // 2b. Move the teachers' uploaded parts with their paper groups (parts workflow)
+                // 2b. Move the teachers' uploaded parts (each series keeps its own record)
                 const partSnap = await db.collection("paper_parts").where("date", "==", oldDate).get().catch(() => ({ forEach: () => {} }));
                 partSnap.forEach(doc => {
                     const data = doc.data();
-                    const newId = ('pp_' + newDate + '_' + data.groupKey + '_' + data.subject).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140);
-                    batch.set(db.collection("paper_parts").doc(newId), { ...data, date: newDate, paperGroupId: ('pg_' + newDate + '_' + data.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80) });
+                    const newId = (window.MinervaParts && MinervaParts.partId) ? MinervaParts.partId(newDate, data.groupKey, data.subject, data.series)
+                        : (('pp_' + newDate + '_' + data.groupKey + '_' + data.subject).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140) + (/^(SERIES\s*)?[B-D]$/i.test(String(data.series || '').trim()) ? '__S' + String(data.series).trim().slice(-1).toUpperCase() : ''));
+                    batch.set(db.collection("paper_parts").doc(newId), { ...data, date: newDate, paperGroupId: pgNew(data.groupKey) });
                     batch.delete(doc.ref);
                     count++;
                 });
 
-                // 3. Move exam_seating_rooms
-                const roomSnap = await db.collection("exam_seating_rooms").where("date", "==", oldDate).where("center", "==", activeCenter).get();
+                // 2c. Move the uploaded papers and their answer key copies (every branch)
+                for (const c of branchList) {
+                    const qps = await db.collection(pfx(c) + "question_papers").where("date", "==", oldDate).get().catch(() => ({ docs: [] }));
+                    qps.docs.forEach(doc => { const x = doc.data(); batch.set(doc.ref, { ...x, date: newDate, ...(x.paperGroupId ? { paperGroupId: pgMap[x.paperGroupId] || x.paperGroupId } : {}) }); count++; });
+                    const aks = await db.collection(pfx(c) + "answer_keys").where("date", "==", oldDate).get().catch(() => ({ docs: [] }));
+                    aks.docs.forEach(doc => { const x = doc.data(); batch.set(doc.ref, { ...x, date: newDate, ...(x.paperGroupIds ? { paperGroupIds: mapPg(x.paperGroupIds) } : {}) }); count++; });
+                }
+
+                // 3. Move exam_seating_rooms (every branch)
+                const roomSnap = await db.collection("exam_seating_rooms").where("date", "==", oldDate).get();
                 roomSnap.forEach(doc => {
                     const data = doc.data();
+                    const cen = String(data.center || activeCenter).toUpperCase();
                     const safeRoomName = (data.roomName || "").replace(/[^a-zA-Z0-9]/g, '_');
-                    const newDocId = `${activeCenter}_${newDate}_${safeRoomName}`;
-                    const newRef = db.collection("exam_seating_rooms").doc(newDocId);
-                    batch.set(newRef, { ...data, date: newDate });
+                    const newDocId = `${cen}_${newDate}_${safeRoomName}`;
+                    batch.set(db.collection("exam_seating_rooms").doc(newDocId), { ...data, date: newDate });
                     batch.delete(doc.ref);
                     count++;
                 });
@@ -3888,7 +3922,7 @@ async function rescheduleExamDate(oldDate) {
                     });
                 }
 
-                await batch.commit();
+                for (let i = 0; i < ops.length; i += 400) { const b = db.batch(); ops.slice(i, i + 400).forEach(f => f(b)); await b.commit(); }
                 ExamIndex.sync([oldDate, newDate]);
                 axPushSchedule(newDate, Object.entries(movedSecs).map(([k, subs]) => ({ cls: k.split('|')[0], sec: k.split('|')[1], subjects: subs, moved: oldDate })));
                 alert(`✅ Successfully moved exams from ${oldDate} to ${newDate}! (${count} records updated).`);
@@ -4011,16 +4045,24 @@ async function rescheduleExamDate(oldDate) {
                 batch.set(getCollection('exam_schedules').doc(), { ...x, date: newDate }); batch.delete(doc.ref); count++;
             });
             const gKeys = new Set();
-            groups.forEach(g => {
+            for (const g of groups) {
                 const id = ('pg_' + newDate + '_' + g.data.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
                 batch.set(db.collection('admin_paper_groups').doc(id), { ...g.data, date: newDate });
                 batch.delete(db.collection('admin_paper_groups').doc(g.id)); gKeys.add(g.data.groupKey); count++;
-            });
+                // the exam office's answer keys (Series A–D) move with their paper (they stayed on the old date)
+                for (const suf of ['', '__SB', '__SC', '__SD']) {
+                    const k = await db.collection('exam_answer_keys').doc(g.id + suf).get().catch(() => null);
+                    if (!k || !k.exists) continue;
+                    batch.set(db.collection('exam_answer_keys').doc(id + suf), { ...k.data(), date: newDate, ...(suf ? { paperGroupId: id } : {}) });
+                    batch.delete(k.ref); count++;
+                }
+            }
             const parts = await db.collection('paper_parts').where('date', '==', oldDate).get();
             parts.forEach(doc => {
                 const d = doc.data() || {};
                 if (!gKeys.has(d.groupKey)) return;
-                const id = ('pp_' + newDate + '_' + d.groupKey + '_' + d.subject).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 140);
+                // each series keeps its own record (Series B/C/D were written over the Series A one)
+                const id = MinervaParts.partId(newDate, d.groupKey, d.subject, d.series);
                 batch.set(db.collection('paper_parts').doc(id), { ...d, date: newDate, paperGroupId: ('pg_' + newDate + '_' + d.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80) });
                 batch.delete(doc.ref); count++;
             });
