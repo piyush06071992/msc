@@ -137,7 +137,8 @@
     // reads the series keys the results need that are not in the cache yet
     async function loadSeriesKeys(db, subs, cache) {
         const ids = [...new Set((subs || []).filter(x => x && x.groupId && seriesOf(x.series) !== 'A').map(x => seriesKeyId(x.groupId, x.series)))].filter(id => cache[id] === undefined);
-        await Promise.all(ids.map(async id => { try { const d = await db.collection('exam_answer_keys').doc(id).get(); if (d.exists) cache[id] = d.data(); } catch (e) { } }));
+        // a failed read is tried again (a B/C/D student was marked with the Series A key when the read failed)
+        await Promise.all(ids.map(async id => { for (let i = 0; i < 3; i++) { try { const d = await db.collection('exam_answer_keys').doc(id).get(); if (d.exists) cache[id] = d.data(); return; } catch (e) { await new Promise(r => setTimeout(r, 400 * (i + 1))); } } }));
         return cache;
     }
 
