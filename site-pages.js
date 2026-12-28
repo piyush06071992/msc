@@ -8,34 +8,81 @@
     const KEY = 'key=AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ';
     const NAME = 'Minerva Study Circle';
     const DEFAULTS = {
-        privacy: { title: 'Privacy Policy', order: 1, body: `This Privacy Policy explains how ${NAME} ("we", "us", "the institute") collects, uses and protects information when students, parents, staff and job applicants use this website and the Minerva app.
+        privacy: { title: 'Privacy Policy', order: 1, body: `Last updated: 28 December 2026
+
+This Privacy Policy explains how ${NAME} ("we", "us", "the institute") collects, uses and protects information when students, parents, staff and job applicants use this website (minervaacademy.web.app) and the Minerva Academy Android app. The app opens this same website, so this policy covers both.
+
+## Who we are
+${NAME} is a coaching institute. Our branches, addresses and phone numbers are listed on the Contact page. For privacy questions you can also write to info@minerva.academy.
 
 ## Information we collect
-- Student details given at admission: name, roll number, class, section, branch and the contact numbers of the student and parents.
-- Academic records: attendance, timetables, exam answers, marks, results and reports.
-- Staff and job applicant details given in the staff registration form, including documents uploaded with the application.
-- Basic technical information needed to run the service, such as login records and app notification settings.
+- Student details given at admission: name, roll number, class, section, branch, date of birth, photo, and the contact numbers of the student and parents.
+- Academic records: attendance, leave, timetables, study material use, exam answers (online answers and scanned OMR answer sheets), marks, results and report cards.
+- Staff details: name, contact details, subjects, duties, attendance and leave.
+- Job applicant details given in the staff registration form, including the documents uploaded with the application.
+- Login details: your login ID and the phone number used for a one-time code (OTP) where that is used.
+- App and device information: a notification token so we can send you notices, and, only while an online exam is running, the exam lock status of the device (for example "exam started", "app pinned", "submitted"). We do not read your contacts, photos, files, location, camera or microphone.
 
 ## How we use it
 - To run classes, exams, attendance and results, and to share them with the student and parents.
-- To send notices and exam alerts through the website and the app.
+- To keep online exams fair: during an exam the app keeps the exam screen in front and reports its lock status to the invigilator.
+- To send notices, reminders and exam alerts through the website and the app.
 - To process job applications and manage staff work.
 - To keep the service secure and to fix problems.
 
-## Sharing
-We do not sell personal information. It is shared only with the institute's own staff who need it for their work, with service providers who host the website for us, or when the law requires it.
+## Services we use
+- Google Firebase (Google LLC) hosts the website and stores the data, and provides login, file storage and app notifications.
+- Supabase is used to store and sync attendance records.
+- Google reCAPTCHA protects the phone login from misuse.
+- When you choose to share something on WhatsApp, it opens the WhatsApp app; what you send there follows WhatsApp's own policy.
+These providers process the data only to run the service for us. We do not use advertising, and we do not sell, rent or trade personal information.
+
+## Who can see your information
+Each person sees only what their role allows. Students and parents see the student's own records. Teachers and office staff see the records they need for their work. Results may be shown to the class only if the institute publishes a merit list. We share information outside the institute only when the law requires it.
+
+## Children
+Most of our students are under 18. Their information is given to us by the student and parents at admission, for the purpose of the student's studies. Parents can ask to see, correct or delete their child's information (see "Delete your account").
+
+## How long we keep information
+- Student and staff records are kept while the person is with the institute and for up to 3 years after they leave, so that results, certificates and records can be confirmed.
+- Job applications that are not accepted are deleted within 1 year.
+- A notification token stops working when the app is uninstalled; exam lock status is kept only with that exam's records.
 
 ## Security
-Logins are required for student, staff and admin areas, and each person sees only what their role allows. No method of storage is completely secure, but we take reasonable steps to protect the information.
+Logins are required for student, staff and admin areas, data is sent over encrypted (HTTPS) connections, and access is limited by role. No method of storage is completely secure, but we take reasonable steps to protect the information.
 
-## Your choices
-Students, parents and staff can ask their branch office to see or correct their information. Notifications can be turned off in the device settings.
+## Your choices and rights
+- You can ask your branch office, or write to info@minerva.academy, to see or correct your information.
+- You can ask for your account and data to be deleted. See the page "Delete your account".
+- You can turn off app notifications in your phone settings.
 
 ## Changes
-We may update this policy. The date of the last update is shown on this page.
+We may update this policy. The date of the last update is shown at the top of this page.
 
 ## Contact
-For any question about this policy, please contact your branch office (see Contact).` },
+${NAME}: see the Contact page for branch addresses and phone numbers, or write to info@minerva.academy.` },
+        'delete-account': { title: 'Delete your account', order: 4, body: `This page explains how to ask ${NAME} to delete your Minerva Academy account (website and Android app) and your data.
+
+## How to ask
+- Write to info@minerva.academy from your registered email, or give a written request at your branch office.
+- Write your name, your login ID or roll number, your branch, and "Please delete my account". A parent can ask for a student's account.
+- We may call the registered phone number to confirm that the request is really from you.
+
+## What we delete
+- Your login (you can no longer sign in to the website or the app).
+- Your profile details, photo, contact numbers, app notification tokens and uploaded documents.
+- For job applicants: the application and all documents uploaded with it.
+
+## What we keep, and for how long
+- Marks, results and attendance needed for the institute's official academic records and for certificates are kept for up to 3 years after you leave, and then deleted.
+- Fee and payment records are kept as long as the law requires.
+- Anything we keep is kept only for these purposes and is not used for anything else.
+
+## How long it takes
+We complete the request within 30 days and tell you when it is done.
+
+## Delete only some data
+You can also ask us to delete only some data (for example your photo or an uploaded document) without deleting the account. Use the same steps above.` },
         terms: { title: 'Terms & Conditions', order: 2, body: `By using this website and the Minerva app you agree to these terms.
 
 ## Accounts
@@ -46,6 +93,7 @@ For any question about this policy, please contact your branch office (see Conta
 - Use the website only for study and institute work.
 - Do not try to get into areas or information you are not allowed to see, or disturb the service for others.
 - Online exams must be written honestly by the student alone. Breaking exam rules may lead to the result being cancelled.
+- During an online exam in the app, the exam screen stays locked in front until the exam ends or the invigilator unlocks it, and the lock status is shown to the invigilator.
 
 ## Content
 Study material, question papers and other content on this website belong to the institute and are for the personal study of its students only. They may not be copied, shared or sold.
