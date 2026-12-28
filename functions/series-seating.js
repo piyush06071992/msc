@@ -9,9 +9,13 @@
 //   (debounced: many writes in a row = one run, series_jobs/{CENTER_date}). Only one paper series uploaded = everyone A:
 //   nothing saved.
 //   Frozen at the lock: the same lock as teacher uploads (exam_settings/paper_parts lockWorkingDays, Sundays + staff-off
-//   holidays of school_holidays are not working days). After it nothing changes by itself; only the admin's
-//   "Open for changes" (exam_settings/seating_unlock_<CENTER>_<date>, until) lets it work them out again, and the
-//   change (how many students, which rooms) is kept in series_state_<CENTER>_<date> for the seating page warning.
+//   holidays of school_holidays are not working days). From the day after the last open day, every saved letter stays
+//   as it is: a seat change, an upload or a NEW PROGRAM RULE never changes it (28 Dec 2026: a rule change re-lettered
+//   a room after its PDF was made). A student newly seated in a room only gets a letter of their own (the others keep
+//   theirs). A change that would need other letters is not made: it is listed (series_state.lockedSkip) for the seating
+//   page. Only the admin's "Open for changes" (exam_settings/seating_unlock_<CENTER>_<date>, until) lets it work them
+//   out again, and the change (how many students, which rooms) is kept in series_state_<CENTER>_<date>.
+//   Seats themselves can still be moved after the lock (admin's choice, Dec 2026); a moved student keeps their letter.
 //   Dates already written (results may be saved) are never worked out again once locked.
 const norm = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 const iso = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
@@ -54,9 +58,8 @@ function createSeriesSeating({ admin, compile, now }) {
         const un = unDoc && unDoc.exists ? unDoc.data() : null;
         const openUntil = un && un.until > clock() ? un.until : 0;
         const pastLock = todayIst(clock()) > lastDay;
-        // NO LOCK (admin's choice, Dec 2026): series always follow the seats until the exam day; a change after lastDay is
-        // recorded (lastChange) so the seating page lists the rooms to print again
-        return { lastDay, pastLock, locked: false, openUntil };
+        // seats stay movable after lastDay (admin's choice, Dec 2026), but the SERIES are locked from then on, unless opened
+        return { lastDay, pastLock, locked: pastLock && !openUntil, openUntil };
     }
 
     // every room of the date with its seats (the same reading as the Manage Uploads counter)
@@ -82,10 +85,8 @@ function createSeriesSeating({ admin, compile, now }) {
         const [stDoc, oldSnap] = await Promise.all([stRef.get(), fs().collection("exam_series_seats").where("date", "==", date).get()]);
         const oldDocs = oldSnap.docs.filter((d) => norm(d.data().center) === norm(center));
         if (date < todayIst(clock())) return { skipped: "exam over", lock };     // old dates: what was given stays (results)
-        if (lock.locked) {
-            // locked: frozen. Only a coming exam that never got its series (nothing saved yet) gets them once.
-            if (stDoc.exists || oldDocs.length) return { skipped: "locked", lock };
-        }
+        // locked, and the date already has its series: keep every saved letter, only give newly seated students one
+        if (lock.locked && (stDoc.exists || oldDocs.length)) return keepLocked(center, date, lock, stRef, oldDocs, why);
         const prefix = center === "DHARAMSHALA" ? "dharamshala_" : "";
         const [qp, pg] = await Promise.all([
             fs().collection(`${prefix}question_papers`).where("date", "==", date).get(),
@@ -129,6 +130,47 @@ function createSeriesSeating({ admin, compile, now }) {
         return { ok: true, writes, changed, rooms: state.rooms, lock };
     }
 
+    // LOCKED date: the saved letters never change. The rooms are worked out with the saved letters kept (the room print
+    // reads them the same way); a student who has no letter yet (newly seated) gets the one worked out now. A room that
+    // has no saved letters (everyone Series A when it locked) stays so; if it would now need other letters, or a saved
+    // letter is no longer an uploaded series of the room, nothing is changed and the rooms are listed for the admin.
+    async function keepLocked(center, date, lock, stRef, oldDocs, why) {
+        const prefix = center === "DHARAMSHALA" ? "dharamshala_" : "";
+        const [qp, pg] = await Promise.all([
+            fs().collection(`${prefix}question_papers`).where("date", "==", date).get(),
+            fs().collection("admin_paper_groups").where("date", "==", date).get().catch(() => ({ docs: [] }))
+        ]);
+        const byRoom = await roomsOf(center, date);
+        const batch = fs().batch();
+        let writes = 0, added = 0;
+        const skipRooms = new Set(), addRooms = new Set();
+        for (const room of Object.keys(byRoom)) {
+            const id = roomDocId(date, center, room);
+            const old = oldDocs.find((d) => d.id === id);
+            const r = await compile(center, date, room, byRoom[room], "qp", undefined, { mode: "counts", seriesOnly: true, pre: { qp, pg } });
+            const now = (r && r.series) || {};
+            if (!old) {                                         // everyone Series A at the lock: stays so
+                if (Object.values(now).some((x) => x !== "A")) skipRooms.add(room);
+                continue;
+            }
+            const seats = { ...(old.data().seats || {}) }, add = {};
+            Object.keys(now).forEach((stuId) => {
+                if (seats[stuId]) { if (seats[stuId] !== now[stuId]) skipRooms.add(room); return; }   // kept; differs = not an uploaded series any more
+                add[stuId] = now[stuId];
+            });
+            if (Object.keys(add).length) {
+                batch.set(old.ref, { seats: add, updatedAt: clock(), addedAfterLock: clock() }, { merge: true });
+                writes++; added += Object.keys(add).length; addRooms.add(room);
+            }
+        }
+        const state = { date, center, computedAt: clock(), why: String(why || "") + " (locked: letters kept)", lastDay: lock.lastDay,
+            lockedSkip: skipRooms.size ? { at: clock(), rooms: [...skipRooms].sort() } : null };
+        if (added) state.lockedAdded = { at: clock(), students: added, rooms: [...addRooms].sort() };
+        batch.set(stRef, state, { merge: true });
+        await batch.commit();
+        return { ok: true, locked: true, writes, added, changed: 0, skippedRooms: [...skipRooms], lock };
+    }
+
     // many writes in a row (a seating save writes every room, a paper build every section) = one run
     async function debounced(center, date, why, waitMs) {
         const id = `${norm(center)}_${date}`.replace(/[^a-zA-Z0-9_\-]/g, "_");
@@ -148,7 +190,7 @@ function createSeriesSeating({ admin, compile, now }) {
         return [...set].filter((c) => onlyDharamshala === undefined || (c === "DHARAMSHALA") === onlyDharamshala);
     }
 
-    return { lockState, recompute, debounced, centresOf, roomDocId, stateId, todayIst };
+    return { lockState, recompute, keepLocked, debounced, centresOf, roomDocId, stateId, todayIst };
 }
 
 module.exports = { createSeriesSeating, lastOpenDay, todayIst };
