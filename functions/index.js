@@ -1296,6 +1296,18 @@ exports.paperBuildWatchdog = require("firebase-functions/v2/scheduler").onSchedu
             await requestBuild(b.date, b.groupKey, "joined again with the new joiner");
         }
     } catch (e) { console.error("rejoin check", e); }
+    // a new KEY RULE (latest save wins, Dec 2026): the papers of the last 10 days and later get their ANSWER KEYS worked
+    // out again, once. Key-only: the same files, nothing to print again; results follow the new keys at once.
+    try {
+        const from = new Date(now + 5.5 * 3600 * 1000 - 10 * 86400e3).toISOString().slice(0, 10);
+        const recent = await fs.collection("paper_builds").where("date", ">=", from).get();
+        for (const d of recent.docs) {
+            const b = d.data();
+            if (seen.has(d.id) || b.status !== "ready" || b.buildingAt || !b.groupKey || String(b.serKeySig || "").startsWith(partsBuild.KEY_RULE + "#")) continue;
+            seen.add(d.id);
+            await requestBuild(b.date, b.groupKey, "answer keys worked out again (new key rule)");
+        }
+    } catch (e) { console.error("key rule check", e); }
     for (const d of [...stale.docs, ...failed.docs]) {
         const b = d.data();
         if (seen.has(d.id) || !b.date || !b.groupKey || b.date < today) continue;

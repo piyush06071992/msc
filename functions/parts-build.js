@@ -127,6 +127,9 @@ async function renumber(src, labels, offset, ranges) {
 // ---------- the joined PDF ----------
 // the part has the website's title page: the reader found its boxes ("titled" was not saved with the part before)
 // changes whenever the way papers are joined changes: built papers of today and later are joined again once
+// KEY_RULE: how the answer keys are worked out from the parts. A new rule refreshes ONLY the keys of a paper (same
+// files, nothing to print again): k2 = latest save wins per question (a teacher's correction after the office's wins).
+const KEY_RULE = "k2";
 const BUILD_TAG = "t6";   // t6: overlapping joins leave one copy of each series; t5: key + OMR in the paper's option style (1 2 3 4 papers stay 1 2 3 4); t4: title page found from saved title boxes, duration kept, rough-work pages
 const hasTitle = (info) => !!info && (info.titled === true || !!(info.titleBoxes && (info.titleBoxes.name || info.titleBoxes.marks || info.titleBoxes.total)));
 async function joinParts(parts, header) {
@@ -372,7 +375,17 @@ const omrOfKey = (key, total) => {
 // follow at once (the evaluator always works the marks out from the current key). timeOf(q) = when the part holding
 // question q was last uploaded / key-edited.
 const partTime = (info) => Math.max(Number(info && info.uploadedAt) || 0, Number(info && info.keyEditedAt) || 0);
-const timesOf = (rows, infoOf) => (q) => { const r = rows.find((x) => q >= x.start && q <= x.end); return r ? partTime(infoOf(r)) : 0; };
+// when the teacher last corrected THIS question in the 🔑 key window (the part's history: "Q5: 2→3", its own numbers)
+const qEditTime = (info, r, q) => {
+    let t = 0; const own = q - (Number(r.start) - (Number(info && info.start) || Number(r.start)));
+    ((info && info.history) || []).forEach((h) => { if (h && h.keyEdited && new RegExp("(^|[ ,])Q" + own + ":").test(h.keyEdited)) t = Math.max(t, Number(h.at) || 0); });
+    return t;
+};
+const timesOf = (rows, infoOf) => {
+    const f = (q) => { const r = rows.find((x) => q >= x.start && q <= x.end); return r ? partTime(infoOf(r)) : 0; };
+    f.edit = (q) => { const r = rows.find((x) => q >= x.start && q <= x.end); return r ? qEditTime(infoOf(r), r, q) : 0; };
+    return f;
+};
 function keepAdmin(key, old, timeOf) {
     const flat = (a) => { const out = {}; a = a || {}; const f = Object.keys(a)[0];
         if (f !== undefined && isNaN(parseInt(f, 10))) Object.values(a).forEach((m) => Object.keys(m || {}).forEach((q) => { out[parseInt(q, 10)] = up(m[q]); }));
@@ -382,12 +395,18 @@ function keepAdmin(key, old, timeOf) {
     else if (old && old.source !== "parts" && old.answers) { const o = flat(old.answers); Object.keys(o).forEach((q) => { if (key.answers[q] !== undefined && o[q] && o[q] !== key.answers[q]) over[q] = o[q]; }); }
     Object.keys(over).forEach((q) => { if (key.answers[q] === undefined || over[q] === key.answers[q]) delete over[q]; });     // gone from the paper / now the same
     // when each correction was made (older keys: the time the key was last saved)
-    const atOld = (old && old.answerOverridesAt) || {}, legacy = Number(old && (old.overridesAt || old.updatedAt)) || 0, at = {};
+    // Older keys have no per-question times. If the exam office saved the key last, that save is the time. If a join or a
+    // teacher's key edit wrote it last, the office's time is unknown: then only a teacher's correction of THAT question
+    // (key window history) replaces it: the teacher tried to replace it then, the join used to put it back.
+    const atOld = (old && old.answerOverridesAt) || {}, at = {};
+    const officeLast = /exam office/i.test(String((old && old.updatedBy) || ""));
+    const legacy = Number(old && old.overridesAt) || (officeLast ? Number(old && old.updatedAt) || 0 : 0);
     let replaced = 0;
     Object.keys(over).forEach((q) => {
-        const t = Number(atOld[q]) || legacy;
-        if (timeOf && timeOf(parseInt(q, 10)) > t) { delete over[q]; replaced++; return; }      // the teacher's newer key wins
-        at[q] = t;
+        const n = parseInt(q, 10), t = Number(atOld[q]) || legacy;
+        const teacher = !timeOf ? 0 : t ? timeOf(n) : (timeOf.edit ? timeOf.edit(n) : 0);
+        if (teacher && teacher > t) { delete over[q]; replaced++; return; }       // the teacher's newer key wins
+        at[q] = t || Number(old && old.updatedAt) || Date.now();                   // from now on its time is known
     });
     const answers = { ...key.answers, ...over };
     const bonusConfig = (old && old.bonusConfig) || {}, choiceRules = (old && old.choiceRules) || [];
@@ -585,9 +604,10 @@ async function buildGroup(admin, date, groupKey) {
     }
     const prev = await buildRef.get();
     // answer-key edits of the series uploads (their files are in the sig, their key edits are not)
-    const serKeySig = Object.keys(serParts).sort().map((L) => `${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}@${serParts[L][k].keyEditedAt || 0}`).join(",")).join("|");
+    const serKeySig = KEY_RULE + "#" + Object.keys(serParts).sort().map((L) => `${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}@${serParts[L][k].keyEditedAt || 0}`).join(",")).join("|");
     const P = prev.exists ? prev.data() : null;
-    if (P && P.sig === sig && P.status === "ready" && (P.serKeySig === undefined || P.serKeySig === serKeySig)) return null;   // nothing changed
+    // nothing changed (a paper whose keys were worked out by an older key rule gets its keys again: key-only path below)
+    if (P && P.sig === sig && P.status === "ready" && String(P.serKeySig || "").startsWith(KEY_RULE + "#") && P.serKeySig === serKeySig) return null;
     // ONLY AN ANSWER KEY WAS EDITED (Dec 2026): the papers stay exactly as they are — same files, same ids, so OMR
     // sheets and answer-key chits already printed keep pointing at them. Only the keys are written again, in place.
     // (Making new files gave the paper a new id and deleted the old key: printed OMR sheets found no answer key.)
@@ -759,4 +779,4 @@ async function buildGroup(admin, date, groupKey) {
         series: seriesOut, seriesWarnings });
 }
 
-module.exports = { BUILD_TAG, keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { KEY_RULE, BUILD_TAG, keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
