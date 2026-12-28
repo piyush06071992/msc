@@ -1285,9 +1285,10 @@ exports.paperBuildWatchdog = require("firebase-functions/v2/scheduler").onSchedu
         fs.collection("paper_builds").where("status", "==", "error").get()
     ]);
     const seen = new Set();
-    // papers joined by an older version of the joiner: joined again once (today's and later exams only)
+    // papers joined by an older version of the joiner: joined again once (LATER exams only: never on the exam day,
+    // when the papers are already printed; 24 Dec 2026 a deploy re-joined every paper of the day)
     try {
-        const upcoming = await fs.collection("paper_builds").where("date", ">=", today).get();
+        const upcoming = await fs.collection("paper_builds").where("date", ">", today).get();
         for (const d of upcoming.docs) {
             const b = d.data();
             if (b.status !== "ready" || b.buildingAt || !b.groupKey || String(b.sig || "").includes("#" + partsBuild.BUILD_TAG)) continue;

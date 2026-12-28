@@ -65,7 +65,9 @@
                 const optDoc = x.isOptionalPaper || optIds.has(x.paperGroupId) || (x.sharedGroupCode && optCodes.has(N(x.sharedGroupCode)));
                 if (optDoc && !own) return;                             // an optional paper is its own paper
                 if (optUpload && !own) return;                          // an optional upload replaces only its own paper
-                if (x.source !== 'parts' && N(x.series || 'DEFAULT') !== series) return;  // Series A and Series B live side by side
+                // Series A and Series B live side by side: an upload replaces only its own series (a joined paper too: a
+                // Series B upload by hand used to delete the joined A, B, C and D papers)
+                if (seriesOf(x.series) !== seriesOf(o.series)) return;
                 const sub = U(x.subject);
                 const hit = optUpload ? true : o.wholeSection ? (x.source !== 'parts' || cov)
                     : x.source === 'parts' || sub === 'FULL PAPER' ? cov
@@ -133,7 +135,8 @@
         let src = null;
         for (const id of pgIds) { try { const d = await db.collection('exam_answer_keys').doc(masterId(id, o.series)).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
         if (!src) for (const k of (o.fromKeys || [])) {
-            for (const b of o.branches) { try { const d = await db.collection(prefixOf(b) + 'answer_keys').doc(k).get(); if (d.exists && d.data().answers) { src = d.data(); break; } } catch (e) { } }
+            // only a key of the same series (never the Series A key given to a Series B upload)
+            for (const b of o.branches) { try { const d = await db.collection(prefixOf(b) + 'answer_keys').doc(k).get(); if (d.exists && d.data().answers && seriesOf(d.data().series) === seriesOf(o.series)) { src = d.data(); break; } } catch (e) { } }
             if (src) break;
         }
         if (!src) return false;
