@@ -185,11 +185,6 @@ jobs:
                         if (!lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
                         checkSubmitted();
                         if (System.currentTimeMillis() - lastPingAt > 20000) sendPing();
-                        // internet lock: only this app has internet during the exam (ExamVpn)
-                        // also after the submit: the internet stays locked until the end time
-                        if (!isTerminated && !isConfiguringWifi && lockPrefs().getBoolean("vpn", false) && !ExamVpn.up
-                                && System.currentTimeMillis() - vpnStartedAt > 6000)
-                            triggerViolation("ERR_05", "The internet lock (VPN) was turned off.");
                     }
                     if (!isTerminated && !isConfiguringWifi) {
                         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
@@ -838,7 +833,7 @@ jobs:
                     o.put("key", p.getString("key", ""));
                     o.put("device", "android");
                     o.put("mode", "pinned");
-                    o.put("net", ExamVpn.up ? "locked" : "open");
+                    o.put("net", "open");
                     o.put("state", state);
                     if (forceNote != null) o.put("note", forceNote);
                     else if (isTerminated) o.put("note", p.getString("violation", ""));
@@ -928,25 +923,11 @@ jobs:
                 } catch (Exception ignored) {}
             }
 
-            // ---- Internet lock (VPN): during the exam every other app has no internet, on Wi-Fi and mobile data ----
-            private boolean vpnAllowed() {
-                try { return android.net.VpnService.prepare(this) == null; } catch (Exception e) { return false; }
-            }
-            private void startVpn() {
-                if (!vpnAllowed()) { lockPrefs().edit().putBoolean("vpn", false).commit(); return; }
-                try {
-                    vpnStartedAt = System.currentTimeMillis();
-                    // the internet lock has its own end time (exam end), so it can outlast an Unlock after the submit
-                    getSharedPreferences("MinervaExamNet", MODE_PRIVATE).edit()
-                        .putLong("until", lockPrefs().getLong("endMs", 0) - lockPrefs().getLong("offset", 0)).commit();
-                    startService(new Intent(this, ExamVpn.class));
-                    lockPrefs().edit().putBoolean("vpn", true).commit();
-                } catch (Exception e) { lockPrefs().edit().putBoolean("vpn", false).commit(); }
-            }
-            private void stopVpn() {
-                getSharedPreferences("MinervaExamNet", MODE_PRIVATE).edit().clear().commit();
-                try { startService(new Intent(this, ExamVpn.class).setAction("stop")); } catch (Exception ignored) {}
-            }
+            // The internet lock (VPN) is removed: Google Play allows a VPN only for a few kinds of app. The exam
+            // lock (screen pinned + PIN) stays. These stay as empty calls so older pages keep working.
+            private boolean vpnAllowed() { return true; }
+            private void startVpn() { }
+            private void stopVpn() { }
 
             private void startLockNow() {
                 isExamActive = true;
@@ -1004,16 +985,7 @@ jobs:
                 public boolean vpnReady() { return vpnAllowed(); }
 
                 @JavascriptInterface
-                public void askVpn() {
-                    runOnUiThread(() -> {
-                        try {
-                            Intent i = android.net.VpnService.prepare(MainActivity.this);
-                            if (i != null) startActivityForResult(i, 7311);
-                        } catch (Exception e) {
-                            Toast.makeText(MainActivity.this, "Turn off any other VPN app (Settings > VPN), then try again.", Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }
+                public void askVpn() { }
 
                 // our own exam screen after a submit: ask the server now (it decides, the page cannot unlock anything)
                 @JavascriptInterface
@@ -1263,85 +1235,6 @@ jobs:
                 <meta-data android:name="android.app.device_admin" android:resource="@xml/kiosk_admin" />
                 <intent-filter><action android:name="android.app.action.DEVICE_ADMIN_ENABLED" /></intent-filter>
             </receiver>
-        </application>''', 1)
-            open(m, 'w').write(s)
-        PY
-
-    - name: Internet lock (VPN service)
-      run: |
-        MAIN_ACTIVITY=$(find android/app/src/main/java -name "MainActivity.java")
-        DIR=$(dirname "$MAIN_ACTIVITY")
-        grep "^package " "$MAIN_ACTIVITY" > "$DIR/ExamVpn.java"
-        cat >> "$DIR/ExamVpn.java" <<'JAVA'
-
-        import android.content.Intent;
-        import android.content.SharedPreferences;
-        import android.net.VpnService;
-        import android.os.Build;
-        import android.os.Handler;
-        import android.os.Looper;
-        import android.os.ParcelFileDescriptor;
-
-        // Exam internet lock: a VPN that goes nowhere. Every app except ours sends its traffic here, so Chrome,
-        // Google, YouTube, WhatsApp... have no internet during the exam (Wi-Fi and mobile data). Our app is left out
-        // of the VPN, so the exam, autosave and the live screen keep working. Ends with the exam lock, and by itself
-        // a minute after the exam end time even if the app is never opened again.
-        public class ExamVpn extends VpnService {
-            public static volatile boolean up = false;
-            private ParcelFileDescriptor tun;
-            private final Handler h = new Handler(Looper.getMainLooper());
-            private final Runnable check = new Runnable() {
-                @Override public void run() {
-                    if (!lockOn()) { close(); stopSelf(); return; }
-                    h.postDelayed(this, 30000);
-                }
-            };
-
-            // on until the exam end time (+1 minute), also after an Unlock following the submit
-            private boolean lockOn() {
-                SharedPreferences p = getSharedPreferences("MinervaExamNet", MODE_PRIVATE);
-                return System.currentTimeMillis() < p.getLong("until", 0) + 60000;
-            }
-
-            @Override
-            public int onStartCommand(Intent intent, int flags, int startId) {
-                if ((intent != null && "stop".equals(intent.getAction())) || !lockOn()) { close(); stopSelf(); return START_NOT_STICKY; }
-                if (tun == null) {
-                    try {
-                        Builder b = new Builder();
-                        b.setSession("Minerva exam: internet locked");
-                        b.addAddress("10.111.222.1", 32);
-                        b.addRoute("0.0.0.0", 0);
-                        try { b.addAddress("fd00:111:222::1", 128); b.addRoute("::", 0); } catch (Exception ignored) {}
-                        b.addDisallowedApplication(getPackageName());   // never lock our own app (throws if it cannot)
-                        if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);
-                        tun = b.establish();
-                    } catch (Exception e) { tun = null; }
-                    up = tun != null;
-                }
-                h.removeCallbacks(check);
-                h.postDelayed(check, 30000);
-                return START_STICKY;
-            }
-
-            private void close() {
-                up = false;
-                h.removeCallbacks(check);
-                try { if (tun != null) tun.close(); } catch (Exception ignored) {}
-                tun = null;
-            }
-
-            @Override public void onRevoke() { close(); stopSelf(); }
-            @Override public void onDestroy() { close(); super.onDestroy(); }
-        }
-        JAVA
-        python3 - <<'PY'
-        m = 'android/app/src/main/AndroidManifest.xml'
-        s = open(m).read()
-        if 'ExamVpn' not in s:
-            s = s.replace('</application>', '''    <service android:name=".ExamVpn" android:permission="android.permission.BIND_VPN_SERVICE" android:exported="false">
-                <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
-            </service>
         </application>''', 1)
             open(m, 'w').write(s)
         PY
