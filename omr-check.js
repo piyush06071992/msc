@@ -1103,8 +1103,10 @@
             }
             const keys = (await Promise.all([...ids].map(id => getKey(id).catch(() => null)))).filter(Boolean);
             const upGroups = new Set(keys.flatMap(k => k.paperGroupIds || []));
-            const [log, groups] = await Promise.all([printLog(), dateGroups()]);
+            const [log, groups, ptypes] = await Promise.all([printLog(), dateGroups(), window.MinervaPaperType ? MinervaPaperType.load().catch(() => ({})) : {}]);
             const printed = (log && log.students) || {}, onl = (log && log.online) || {};
+            // a written (subjective) paper has no OMR sheet: its marks are typed in the Evaluator
+            const writtenG = (g) => window.MinervaPaperType ? MinervaPaperType.written(g, ptypes || {}) : String(g.paperType || '').toUpperCase() === 'SUBJECTIVE';
             // was this student's room printed at all? (prints from before this record existed: no judgement)
             const roomPrinted = (st) => room.students.some(x => x._roomId === st._roomId && (printed[x.id] || onl[x.id]));
             const out = new Map();
@@ -1117,6 +1119,8 @@
                     try { const d = await db.collection('omr_submissions').doc(`${g.id}_${ROLL(st.rollNo)}`).get(); if (d.exists) { saved = d.data(); break; } } catch (e) { }
                 }
                 if (saved) { out.set(st.id, { kind: 'saved', src: saved.source === 'omr-check' ? 'OMR' : (saved.source || (saved.directScores ? 'Excel' : 'manual entry')) }); continue; }
+                // every paper of the student today is written (e.g. ticked for a Subjective Test optional paper): no sheet expected
+                if (own.length && own.every(writtenG)) { out.set(st.id, { kind: own.some(g => g.optionalSubject || g.isOptionalPaper) ? 'optwritten' : 'written' }); continue; }
                 // on the optional paper this date (Students Manager tick, w.e.f.): no normal OMR expected, even if one was printed
                 if (upGroups.size && !own.some(g => upGroups.has(g.id)) && own.some(g => g.optionalSubject || g.isOptionalPaper) && await tickOf(st)) { out.set(st.id, { kind: 'optional' }); continue; }
                 if (printed[st.id]) continue;                                                   // OMR printed for them: sheet expected
@@ -1136,6 +1140,8 @@
     const WHY = {
         saved: (r) => [`<span class="oc-pill bg-emerald-600 text-white">💾 Result saved</span>`, `already saved (${esc(r.src)}) · nothing missing`, 'emerald'],
         online: () => ['<span class="oc-pill bg-sky-100 text-sky-700">💻 Online exam</span>', 'online paper · no OMR was printed', 'sky'],
+        optwritten: () => ['<span class="oc-pill bg-indigo-100 text-indigo-700">📝 Optional paper · ✍️ written</span>', 'writes the optional paper (subjective) · no OMR · marks are typed in the Evaluator', 'indigo'],
+        written: () => ['<span class="oc-pill bg-slate-100 text-slate-700">✍️ Written paper</span>', 'subjective paper · no OMR · marks are typed in the Evaluator', 'slate'],
         optional: () => ['<span class="oc-pill bg-indigo-100 text-indigo-700">📝 Optional paper</span>', 'ticked for the optional paper · sheet goes with that paper', 'indigo'],
         other: () => ['<span class="oc-pill bg-slate-100 text-slate-700">📄 Another paper</span>', "writes a paper whose sheets are not in this upload", 'slate'],
         nopaper: () => ['<span class="oc-pill bg-amber-100 text-amber-800">⚠️ No paper mapped</span>', 'no paper of this date for this section · check Exam Mapping', 'amber'],
