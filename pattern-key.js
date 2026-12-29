@@ -40,7 +40,7 @@
             ${fromPattern ? 'This key was typed in the pattern form: open it there to see or change it.' : special ? 'This paper has one-or-more-correct / decimal / matrix questions or its own series layout: type its key in the pattern form (the Excel upload below cannot hold them).' : 'You can type this key in the pattern form (sections and marks come from the pattern), or upload Excel below as usual.'}</div>
             <button type="button" id="ak-pattern-go" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase">📐 ${opts && opts.readOnly ? 'View' : 'Open'} pattern key form</button></div>`;
         box.classList.remove('hidden');
-        box.querySelector('#ak-pattern-go').onclick = () => open(group, saved, p, pgs, opts || {});
+        box.querySelector('#ak-pattern-go').onclick = () => open(group, saved, p, pgs, { ...(opts || {}), special });
         // a key typed in the pattern form is changed only there (the Excel window would drop its question types)
         if (fromPattern || special) { const sb = document.getElementById('btn-save-ak'); if (sb) sb.dataset.patternLock = '1'; }
     }
@@ -55,7 +55,9 @@
         const bc = (sameLayout && saved.bonusConfig) || {};
         S = { group, pattern: p, pgs, plan, series: ser, answers, ro: !!opts.readOnly || !!window._akReadOnly, opts, subjects,
             bonus: { ALL: Object.keys(bc).filter(q => bc[q] === 'ALL').join(','), ATTEMPTED: Object.keys(bc).filter(q => bc[q] === 'ATTEMPTED').join(','), DROP: Object.keys(bc).filter(q => bc[q] === 'DROP').join(',') },
-            others: null, savedOtherLayout: saved && saved.answers && !sameLayout };
+            others: null, savedOtherLayout: !!(saved && saved.answers && Object.keys(saved.answers).length && !sameLayout), special: !!opts.special };
+        // a real key from the Excel window / teacher uploads exists: this empty form must never overwrite it by mistake
+        S.blocked = S.savedOtherLayout && !S.special;
         draw();
         loadOthers().then(() => { if (S && document.getElementById('pk-modal')) check(); });
     }
@@ -112,7 +114,8 @@
               <div class="flex-1"><div class="text-[10px] font-black uppercase tracking-widest text-indigo-600">📐 Pattern answer key${S.ro ? ' · view only' : ''}</div>
                 <h3 class="text-lg font-black text-slate-900">${esc(p.name)}${cnt > 1 ? ` · <span class="text-indigo-700">Series ${S.series}</span>` : ''}</h3>
                 <div class="text-[11px] font-bold text-slate-500">${esc(code)} · ${S.plan.total} questions on the OMR${cnt > 1 ? ` · ${own ? 'own section order (Exam Patterns → Series layouts)' : 'same section order as Series A'}` : ''}${S.subjects ? ' · ' + esc(S.subjects.join(', ')) : ''}</div>
-                ${S.savedOtherLayout ? '<div class="mt-1 text-[11px] font-black text-amber-700">⚠ A key saved earlier for this paper has another layout (Excel window or an older pattern): it is not shown here. Saving replaces it.</div>' : ''}</div>
+                ${S.blocked ? '<div class="mt-2 p-2.5 rounded-xl border-2 border-rose-300 bg-rose-50 text-[11px] font-black text-rose-800">🔒 This paper already has its answer key in the Excel window (teacher uploads / Excel). Change it there: close this form and use ✏️ Edit answers and 💾 Save in the Excel window. This form cannot save, so the real key is never replaced by mistake.<button type="button" id="pk-back" class="mt-2 block w-full py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white uppercase tracking-widest">↩ Back to the Excel window</button></div>'
+                  : S.savedOtherLayout ? '<div class="mt-1 text-[11px] font-black text-amber-700">⚠ A key saved earlier for this paper has another layout (Excel window or an older pattern): it is not shown here. Saving replaces it — you will be asked to confirm.</div>' : ''}</div>
               <button type="button" id="pk-x" class="w-9 h-9 shrink-0 rounded-xl bg-slate-100 font-black">✕</button></div>
             <div id="pk-body" class="p-4 overflow-y-auto flex-1 space-y-3">
               ${S.plan.sections.map(sec => `<div class="border-2 border-slate-200 rounded-2xl p-3">${secHead(sec)}
@@ -131,13 +134,14 @@
                 <span class="flex-1"></span>
                 <button type="button" id="pk-prev"class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR sheet (Series ${S.series})</button>
                 <button type="button" id="pk-prevk" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-black uppercase">👁 OMR filled with this key</button>
-                ${S.ro ? '' : `<button type="button" id="pk-save" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase">💾 Save ${cnt > 1 ? 'Series ' + S.series + ' ' : ''}key</button>`}
+                ${S.ro || S.blocked ? '' : `<button type="button" id="pk-save" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase">💾 Save ${cnt > 1 ? 'Series ' + S.series + ' ' : ''}key</button>`}
               </div></div></div>`;
         document.body.appendChild(m);
         m.querySelector('#pk-x').onclick = () => { if (S.ro || !S.dirty || confirm('Close without saving?')) { m.remove(); } };
         m.querySelector('#pk-prev').onclick = () => preview(false);
         m.querySelector('#pk-prevk').onclick = () => preview(true);
         const sv = m.querySelector('#pk-save'); if (sv) sv.onclick = save;
+        const bk = m.querySelector('#pk-back'); if (bk) bk.onclick = () => m.remove();
         const xl = m.querySelector('#pk-xl'); if (xl) xl.onclick = () => template().catch(e => alert('Could not make the Excel file: ' + e.message));
         const xi = m.querySelector('#pk-xlin'); if (xi) xi.onchange = () => { const f = xi.files[0]; xi.value = ''; if (f) readFilled(f).catch(e => alert('Could not read the Excel file: ' + e.message)); };
         bind(m); check();
@@ -464,6 +468,8 @@
     // ---------- save (same places as the usual key window) ----------
     async function save() {
         if (S.ro) return;
+        if (S.blocked) return alert('🔒 This paper already has its answer key in the Excel window. Change it there.');
+        if (S.savedOtherLayout && prompt('This REPLACES the answer key saved earlier for this paper (it is not shown in this form).\nType REPLACE to continue:') !== 'REPLACE') return;
         const c = check();
         if (c.errors.length) return alert('Please fix these first:\n• ' + c.errors.slice(0, 12).join('\n• '));
         if (c.warnings.length && !confirm('Please check:\n• ' + c.warnings.slice(0, 10).join('\n• ') + '\n\nOK = save anyway · Cancel = go back')) return;
