@@ -5518,6 +5518,74 @@ function renderMasterUploadGroups() {
     container.innerHTML = html;
 }
 // Manage Uploads table: every paper of this branch on the date (paper groups), its question paper and answer key
+// 🔑 Answer key chits of one paper (answer-key-chits.js): every series of the paper on each chit, only the paper code on top.
+// Copies = the students of this paper's sections in the current branch (an optional paper: only its students); the screen lists the copies per section to cut.
+// The download is recorded in omr_print_log/{date}.akChits[pgId] so a key changed afterwards is shown.
+async function mdAkChits(pgId) {
+    const x = (window._mdPgAll || []).find(r => r.g.id === pgId);
+    if (!x) return alert('Paper not found. Reload the date and try again.');
+    const old = document.getElementById('md-ak-modal'); if (old) old.remove();
+    const m = document.createElement('div'); m.id = 'md-ak-modal';
+    m.className = 'fixed inset-0 z-[300] bg-slate-900/60 flex items-center justify-center p-4';
+    m.innerHTML = '<div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col"><div class="p-4 border-b flex items-center gap-2"><div class="flex-1 text-lg font-black text-slate-800">🔑 Answer key chits</div><button onclick="document.getElementById(\'md-ak-modal\').remove()" class="py-1.5 px-3 bg-slate-100 hover:bg-slate-200 rounded-xl font-black">✕</button></div><div id="md-ak-body" class="p-4 overflow-auto text-sm"><span class="text-slate-400 font-bold">⏳ Reading the answer keys and section strength…</span></div></div>';
+    document.body.appendChild(m);
+    const body = document.getElementById('md-ak-body'), g = x.g, date = g.date || ((document.getElementById('manage-uploads-date') || {}).value || '');
+    const tm = (ms) => ms ? new Date(ms).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—';
+    try {
+        // series used on this date (seating plan setting, all branches): 3 = A–C
+        let nSer = 4;
+        try { const su = await db.collection('exam_settings').doc('series_use').get(); nSer = +(((su.exists && su.data().dates) || {})[date]) || 4; } catch (e) { }
+        // the paper group's saved keys: the same keys OMR checking uses
+        const docs = await Promise.all('ABCD'.slice(0, nSer).split('').map(L => db.collection('exam_answer_keys').doc(L === 'A' ? pgId : `${pgId}__S${L}`).get().catch(() => null)));
+        const series = []; let keyAt = 0;
+        docs.forEach((d, i) => { const k = d && d.exists ? d.data() : null; if (k && k.answers && Object.keys(k.answers).length) { series.push({ L: 'ABCD'[i], answers: k.answers, omr: k.omr }); keyAt = Math.max(keyAt, Number(k.updatedAt) || 0); } });
+        if (!series.length) { body.innerHTML = '<div class="text-rose-600 font-black">No answer key is saved for this paper yet. Add it first (🔑 Add answer key).</div>'; return; }
+        if (series[0].L !== 'A') { body.innerHTML = '<div class="text-rose-600 font-black">Series A answer key is missing for this paper. Add it first.</div>'; return; }
+        // section strength in this branch (active students only; names are not read out)
+        const byCls = {}; x.secs.forEach(s => { (byCls[s.cls] = byCls[s.cls] || new Set()).add(mdU(s.sec)); });
+        const cnt = {}; x.secs.forEach(s => { cnt[s.cls + '|' + mdU(s.sec)] = 0; });
+        const only = g.isOptionalPaper && (g.onlyStudentIds || []).length ? new Set(g.onlyStudentIds) : null;
+        const snaps = await Promise.all(Object.keys(byCls).map(c => getCollection('students').where('className', '==', c).get()));
+        snaps.forEach((sn, i) => { const c = Object.keys(byCls)[i]; sn.forEach(d => { const s = d.data(), k = c + '|' + mdU(s.section);
+            if (!byCls[c].has(mdU(s.section)) || s.isActive === false || s.admissionStatus === 'PENDING') return;
+            if (only && !only.has(d.id)) return;                                                     // optional paper: its own students only
+            if (g.optionalSubject && mdU(s.optionalSubject) !== mdU(g.optionalSubject)) return;      // optional subject: students of that subject
+            cnt[k] = (cnt[k] || 0) + 1; }); });
+        const secs = Object.keys(cnt).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), total = secs.reduce((a, k) => a + cnt[k], 0);
+        let last = null; try { const lg = await getCollection('omr_print_log').doc(date).get(); last = lg.exists ? ((lg.data().akChits || {})[pgId] || null) : null; } catch (e) { }
+        const draw = (info) => {
+            const extra = Math.max(0, parseInt((document.getElementById('md-ak-extra') || {}).value) || 0), copies = total + extra;
+            body.innerHTML = `<div class="font-mono text-[12px] font-black text-indigo-700 break-all">${mdEsc(g.combinedCode)}</div>
+                <div class="text-[11px] font-bold text-slate-500 mt-1">${series.length > 1 ? 'Series ' + series.map(s => s.L).join(', ') + ' in one table on every chit' : 'Series A only'} · ${mdEsc(activeCenter)} · key last changed ${mdEsc(tm(keyAt))}</div>
+                ${last ? `<div class="mt-2 text-[11px] font-bold ${keyAt > (last.keyAt || 0) ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-50 text-slate-600 border-slate-200'} border rounded-lg p-2">${keyAt > (last.keyAt || 0) ? '⚠️ The answer key was changed AFTER the last download (' + mdEsc(tm(last.at)) + '). Download and print the chits again.' : '🖨️ Last downloaded ' + mdEsc(tm(last.at)) + ' · ' + (last.copies || 0) + ' chits'}</div>` : ''}
+                <table class="w-full mt-3 border border-slate-200 text-[12px]"><thead class="bg-slate-800 text-white text-[10px] uppercase"><tr><th class="p-2 text-left">Section</th><th class="p-2 text-right">Copies to cut</th></tr></thead>
+                <tbody>${secs.map((k, i) => `<tr class="${i % 2 ? '' : 'bg-slate-50'}"><td class="p-2 font-black">${mdEsc(k.replace('|', ' · '))}</td><td class="p-2 text-right font-black">${cnt[k]}</td></tr>`).join('')}
+                ${extra ? `<tr><td class="p-2 font-bold text-slate-500">Extra</td><td class="p-2 text-right font-black">${extra}</td></tr>` : ''}
+                <tr class="bg-indigo-50 border-t-2 border-indigo-200"><td class="p-2 font-black">Total</td><td class="p-2 text-right font-black">${copies}</td></tr></tbody></table>
+                <div class="flex items-center gap-2 mt-3 text-[12px] font-bold"><label for="md-ak-extra">Extra chits</label><input id="md-ak-extra" type="number" min="0" max="200" value="${extra}" class="w-20 p-1.5 border border-slate-300 rounded-lg font-black"></div>
+                ${info ? `<div class="mt-2 text-[11px] font-bold text-slate-500">${info}</div>` : ''}
+                <button id="md-ak-go" class="mt-3 w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl font-black uppercase text-[12px]">⬇️ Download PDF · ${copies} chits</button>`;
+            document.getElementById('md-ak-extra').onchange = () => draw('');
+            document.getElementById('md-ak-go').onclick = async () => {
+                const btn = document.getElementById('md-ak-go'); btn.disabled = true; btn.textContent = '⏳ Making the PDF…';
+                try {
+                    if (!copies) throw new Error('No students found in these sections.');
+                    const r = await MinervaAKChits.pdf(PDFLib, { code: g.combinedCode, series, copies });
+                    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([r.bytes], { type: 'application/pdf' }));
+                    a.download = String(g.combinedCode || 'paper').replace(/[^A-Za-z0-9_-]+/g, '_') + '_answer_key_chits.pdf'; document.body.appendChild(a); a.click(); a.remove();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+                    const who = axWho();
+                    getCollection('omr_print_log').doc(date).set({ date, center: activeCenter, akChits: { [pgId]: { at: Date.now(), by: who.email || who.name || '', copies, keyAt, series: series.map(s => s.L).join('') } } }, { merge: true }).catch(e => console.warn('chit download not recorded', e));
+                    last = { at: Date.now(), copies, keyAt };
+                    draw(`✅ Downloaded · ${r.size}, ${r.perSheet} per A4 sheet · ${r.sheets} sheet(s) · text ${r.fontPt} pt · print at 100% (actual size), one side, then cut along the dashed lines.`);
+                    if (window.MinervaPrintGuide) MinervaPrintGuide.show('ak');
+                } catch (e) { btn.disabled = false; btn.textContent = '⬇️ Download PDF'; alert('Could not make the chits: ' + e.message); }
+            };
+        };
+        draw('');
+    } catch (e) { body.innerHTML = '<div class="text-rose-600 font-black">Could not read: ' + mdEsc(e.message) + '</div>'; }
+}
+
 function mdUploadsTable(o) {
     const N = (x) => String(x || '').toUpperCase().trim(), U = mdU;
     const P = (window._mdPgAll || []).slice();
@@ -5591,7 +5659,7 @@ function mdUploadsTable(o) {
         const who = (ups) => ups.map(g => (g.uploadedBy || '—') + (g.uploadedAt ? ' · ' + t(g.uploadedAt) : '')).join(' | ');
         const data = [];
         rows.forEach(r => data.push({ cls: r.cls, secs: r.x.secs.map(sx => sx.cls + '-' + sx.sec).join(', '), kind: KIND(r.x), type: r.x.g.examType || '', mode: r.x.g.mode || '',
-            subjects: (r.x.g.subjects || []).slice().sort().join(' + '), code: r.x.g.combinedCode || '', st: STT[r.st], stk: r.st,
+            subjects: (r.x.g.subjects || []).slice().sort().join(' + '), code: r.x.g.combinedCode || '', pgId: r.x.g.id || '', st: STT[r.st], stk: r.st,
             sA: serTxt(r.ups, 'A', r.st), sB: serTxt(r.ups, 'B'), sC: serTxt(r.ups, 'C'), sD: serTxt(r.ups, 'D'), key: keyTxt(r.x, r.ups), by: who(r.ups),
             hA: serCell(r.x, r.ups, 'A'), hB: serCell(r.x, r.ups, 'B'), hC: serCell(r.x, r.ups, 'C'), hD: serCell(r.x, r.ups, 'D') }));
         other.forEach(g => { const key = (window._loadedAnswerKeys || {})[g.groupKey], sj = axWritten(g.optional) || axWritten(g.optSub), L0 = serOf(g);
@@ -5610,7 +5678,7 @@ function mdUploadsTable(o) {
             cols: [{ k: 'n', t: '#', w: 40, num: true }, { k: 'cls', t: 'Class', w: 60 }, { k: 'secs', t: 'Sections', w: 150 },
                 { k: 'kind', t: 'Paper kind', w: 110 }, { k: 'type', t: 'Exam type', w: 90 }, { k: 'mode', t: 'Mode', w: 70 },
                 { k: 'subjects', t: 'Subjects', w: 170, html: r => '<b style="color:#4338ca">' + mdEsc(r.subjects) + '</b>' },
-                { k: 'code', t: 'Combined code', w: 160, html: r => '<span style="font-family:monospace;font-size:10px">' + mdEsc(r.code) + '</span>' },
+                { k: 'code', t: 'Combined code', w: 170, html: r => '<span style="font-family:monospace;font-size:10px">' + mdEsc(r.code) + '</span>' + (r.pgId && r.key !== 'Subjective' ? `<div style="margin-top:4px"><button onclick="mdAkChits('${r.pgId}')" class="bg-amber-500 hover:bg-amber-600 text-white px-2 py-0.5 rounded-lg text-[9px] font-black uppercase" title="Answer key chits of this paper: all series on each chit, copies = section strength">🔑 Answer key chits</button></div>` : '') },
                 { k: 'st', t: 'Status', w: 110, tone: stTone },
                 { k: 'key', t: 'Answer key', w: 90, tone: r => r.key === 'Missing' ? 'warn' : r.key === 'Saved' || r.key === 'Subjective' ? 'ok' : 'muted' },
                 serCol('A'), serCol('B'), serCol('C'), serCol('D'), { k: 'by', t: 'Uploaded by · when', w: 170 }] });
@@ -5637,7 +5705,7 @@ function mdUploadsTable(o) {
                 <td class="p-2.5 font-black text-slate-500 text-center" style="border-left:6px solid ${COL[r.st]}">${n}</td>
                 <td class="p-2.5"><div class="flex flex-wrap gap-1 items-center">${kind(r.x)}<span class="bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded text-[9px] font-black uppercase">${mdEsc(r.x.g.examType || 'EXAM')}</span>${r.x.g.mode ? `<span class="bg-slate-100 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded text-[9px] font-black uppercase">${mdEsc(r.x.g.mode)}</span>` : ''}${subj(r.x) ? '<span class="bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded text-[9px] font-black uppercase">✍️ Subjective</span>' : ''}</div>
                     <div class="font-black text-slate-800 uppercase mt-1">${mdEsc((r.x.g.subjects || []).slice().sort().join(' + '))}</div>
-                    <div class="font-mono text-[9px] text-slate-500 break-all">${mdEsc(r.x.g.combinedCode)}</div></td>
+                    <div class="font-mono text-[9px] text-slate-500 break-all">${mdEsc(r.x.g.combinedCode)}</div>${r.x.g.id && !subj(r.x) ? `<button onclick="mdAkChits('${r.x.g.id}')" class="mt-1 bg-amber-500 hover:bg-amber-600 text-white px-2 py-0.5 rounded-lg text-[9px] font-black uppercase">🔑 Answer key chits</button>` : ''}</td>
                 <td class="p-2.5"><div class="flex flex-wrap gap-1">${r.x.secs.map(sx => `<span class="bg-white border border-slate-200 rounded px-1.5 py-0.5 text-[10px] font-black whitespace-nowrap">${mdEsc(sx.cls)} · ${mdEsc(sx.sec)}</span>`).join('')}</div></td>
                 ${SER.map(L => `<td class="p-2.5 border-l border-slate-100" style="min-width:${L === 'A' ? 280 : 200}px">${serCell(r.x, r.ups, L)}</td>`).join('')}</tr>`; });
     });
@@ -5759,6 +5827,7 @@ function mdUploadsTable(o) {
         </div>
     </div>
     <script src="answer-key-editor.js?v=22"></script>
+    <script src="answer-key-chits.js?v=1"></script>
     <script src="paper-extra.js?v=3"></script>
     <script src="optional-paper-rule.js?v=4"></script>
     <script src="exam-names.js?v=1"></script>
