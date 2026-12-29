@@ -30,7 +30,7 @@
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
     <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
-    <script src="print-guide.js?v=5"></script>
+    <script src="print-guide.js?v=4"></script>
     <script src="shift-combine.js?v=2"></script>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800;900&display=swap');
@@ -2439,7 +2439,7 @@ seatsHtml += `
             ['openSeatEditModal', 'openRowAssignmentModal', 'openRowSwapModal', 'clearActiveRoomAllocations', 'openAutoGenerateModal',
              'openClonePlanModal', 'handleExcelUpload', 'saveExcelAllocations', 'downloadSeatingTemplate', 'openPrintReportsModal',
              'openRoomCountsModal',
-             'executeRoomOMRPrint', 'printRoomAnswerKeys', 'printRoomOMRsSeatWise'].forEach(name => {
+             'executeRoomOMRPrint', 'printRoomOMRsSeatWise'].forEach(name => {
                 const fn = window[name];
                 if (typeof fn !== 'function') return;
                 window[name] = function (...args) {
@@ -4330,7 +4330,7 @@ async function printRoomOMRsSeatWise() {
 //                        (optional papers come after the main papers, in the same file)
 //                        every copy: CLASS · SEC · COPY n/N and the room (no name, roll no or seat), class by class
 //   📑 to photocopy      one clean copy of each different paper of the room, after a page with the exact copy count
-//   🔑 answer key chits  A4 portrait, one side (they are cut)
+//   (answer key chits: Exam Manager → Manage Uploads → 🔑 Answer key chits, per paper)
 // The settings are saved inside each PDF (Adobe Acrobat Reader fills them in) and shown on screen.
 // =====================================================================================
 // ---- 🔗 combined shifts in room prints (read only: the seats of every shift of the combined view) ----
@@ -4390,7 +4390,6 @@ function openPrintRoomModal() {
           ${item('att', '📋 Attendance sheet', 'The attendance sheet of this room')}
           ${item('omr', '📝 OMR sheets', 'OMR sheets of the whole room')}
           <input type="checkbox" id="pr-omr-named" style="display:none" ${window.__prOmrNamed ? 'checked' : ''}>
-          ${item('ak', '🔑 Answer key chits', 'One chit per student: name, roll no and the key of their own series (no subject). Same-size chits are printed together so the pages stay full. A4, one side (cut apart)')}
           ${item('qpnamesrows', '🪪 Question papers with names, row by row', 'One print per row (Row 1, Row 2 …) in seat order. Each copy shows Row · Seat · Roll no and the name. Half-sheet papers come first as one file for the whole room (no names, cut in two); then each row is one file with the A3 booklet and A4 pages of every student together. A check list comes first')}
           <div class="text-[10px] font-bold text-slate-500 ml-1">Print each row as its own job: if paper gets stuck or the power goes, only that row is printed again.</div>
         </div>
@@ -5021,15 +5020,6 @@ async function runPrintRoom(kind, checked) {
             }
         }
 
-        if (kind === 'ak') {
-            if (comboShifts) throw new Error('Answer key chits are made one shift at a time: pick a single shift in the 🕒 Shift box, then print them for each shift.');
-            say('Making answer key chits…', 30);
-            const doc = await printRoomAnswerKeys(true);
-            if (!doc) throw new Error(seats.every(({ stu }) => omrPapersForStudent(stu).papers.every(p => p && p.subjective)) ? 'All papers in this room are written papers: no answer key is needed.' : 'No uploaded answer key for the subjects in this room.');
-            say('Saving the PDF…', 85);
-            bytes = await doc.save({ objectsPerTick: Infinity });
-        }
-
         say('Ready', 100);
         if (!files.length) files.push({ label: NAMES[kind], bytes, st: MinervaPrintGuide.steps(guideKind, { paperSizes: sizes || {} }) });
         prSaveRoomPrint(date, room.name + (comboShifts ? ' combined' : ''), backupOmr ? 'omr-backup' : kind, seats.length, files.length);
@@ -5625,242 +5615,6 @@ function prBundleRestartPanel(host) {
         if (!next) return alert('That is the last paper: everything is printed.');
         make(next.from, b);
     });
-}
-
-// 🔑 Answer key chits: one chit per student, with the name, roll no and the key of the student's OWN series
-// (from the seating plan). 10 pt text, the whole key on one chit, grouped by size (same-size chits together, so no
-// row mixes a tall and a short chit), packed on A4 (one orientation per room), cut apart. No subject is printed.
-// returnDoc: give the pdf-lib document back (for 🖨️ Print Room) instead of opening it
-async function printRoomAnswerKeys(returnDoc) {
-    const date = document.getElementById('seating-exam-date').value;
-    const room = roomsDatabase.find(r => r.id === activeRoomId);
-    if (!date || !room) return alert("Select an exam date and active room first.");
-    const fail = (msg) => { if (returnDoc) throw new Error(msg); alert(msg); return null; };
-
-    // every student of the room, seat order, and each answer-key paper they write (common + optional subject)
-    // ONE SERIES SOURCE (Dec 2026): the chit uses the series saved in the seating plan — the same one the question
-    // paper print uses. A student of a paper with more than one series whose series is not saved is never guessed
-    // as "A" any more (that printed Series A keys for Series B/C papers): the series are worked out once, then the
-    // print stops with the list if any is still missing.
-    const collect = () => {
-        const out = [];
-        prRoomSeats(room).forEach(({ seatId, stu }) => {
-            if (!stu || !stu.className) return;
-            const ser = savedSeriesOf(stu, date);
-            omrPapersForStudent(stu).papers.forEach(p => { if (p && p.groupKey && !p.subjective && p.mode !== 'Online') out.push({ seatId, stu, paper: p, ser }); });   // online papers: no chit
-        });
-        return out;
-    };
-    // fresh from the database at every print (the question papers are made on the server from the saved series at
-    // print time; a page opened before "A, B, C only" was chosen still held the old A–D series: Dec 2026 chits bug)
-    await loadSeries(date);
-    let items = collect();
-    if (!items.length) return fail(prRoomSeats(room).some(({ stu }) => seatIsOnline(stu)) ? "Answer keys: the students of this room write online, so no answer key chits are printed." : "Answer keys: no valid subjects mapped for students in this room.");
-
-    try {
-        Object.keys(omrKeyCache).forEach(k => delete omrKeyCache[k]);      // a key changed after this page was opened is used at once
-        const base = {}, keyOf = {}, missing = new Set(), multi = {};
-        for (const it of items) if (base[it.paper.groupKey] === undefined) base[it.paper.groupKey] = await omrGetKey(it.paper.groupKey);
-        if (window.PaperPublish && PaperPublish.clearCache) PaperPublish.clearCache();
-        for (const gk of Object.keys(base)) { try { multi[gk] = base[gk] && window.PaperPublish && PaperPublish.multiSeries ? !!(await PaperPublish.multiSeries(db, base[gk])) : false; } catch (e) { multi[gk] = true; } }
-        const noSeries = () => items.filter(it => multi[it.paper.groupKey] && !it.ser);
-        if (noSeries().length) { await seriesRefresh(date, true); items = collect(); }
-        const still = noSeries();
-        if (still.length) {
-            const list = [...new Set(still.map(it => `Seat ${it.seatId.replace(/^.*-(R\d+-S\d+)$/, '$1')} · Roll ${it.stu.rollNo || '-'} · ${it.stu.className} ${it.stu.section} (${it.paper.subject})`))];
-            return fail(`🚨 CANNOT PRINT ANSWER KEY CHITS\n\nThese students write a paper with more than one series, but their series is not saved in the seating plan:\n\n- ${list.slice(0, 20).join('\n- ')}${list.length > 20 ? `\n…and ${list.length - 20} more` : ''}\n\nTheir series is never guessed. Check the seating of this room (seat lock / series), then print again.`);
-        }
-        items.forEach(it => { if (!it.ser) it.ser = 'A'; it.multi = !!multi[it.paper.groupKey]; });
-        for (const it of items) {
-            const b = base[it.paper.groupKey], label = `Class ${it.stu.className} Sec ${it.stu.section} (${it.paper.subject})`;
-            if (!b) { missing.add(label); continue; }
-            const id = it.paper.groupKey + '#' + it.ser;
-            if (keyOf[id] === undefined) {
-                keyOf[id] = b;
-                if (it.ser !== 'A' || it.multi) {         // each series' own key BY ITS LETTER: A = exam_answer_keys/<paper group>, B/C/D = <paper group>__S<letter>
-                    const pg = (b.paperGroupIds || [])[0]; let m = null;   // (never the file's own series: the same rule as the OMR checker)
-                    if (pg) try { const d = await db.collection('exam_answer_keys').doc(it.ser === 'A' ? pg : `${pg}__S${it.ser}`).get(); m = d.exists ? d.data() : null; } catch (e) { }
-                    keyOf[id] = m && m.answers ? { ...b, ...m, omr: (m.omr && m.omr.total) ? m.omr : b.omr } : (it.ser === 'A' && !(b.series && b.series !== 'A') ? b : null);
-                }
-            }
-            if (!keyOf[id]) missing.add(`${label}: Series ${it.ser} key`);
-            it.key = keyOf[id];
-        }
-        if (missing.size) {
-            const list = [...missing].join('\n- ');
-            return fail(`🚨 CANNOT PRINT ANSWER KEYS\n\nThe answer keys for these are missing:\n\n- ${list}\n\nPlease save them in the Exam Manager to proceed.`);
-        }
-
-        const { PDFDocument, rgb, StandardFonts } = window.PDFLib;
-        const pdfDoc = await PDFDocument.create();
-        const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
-        const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-        const safe = (s) => String(s == null ? '' : s).replace(/[−–—]/g, '-').replace(/[^\x20-\x7E\xA0-\xFF]/g, '');
-        const fit = (s, font, size, w) => { s = safe(s); while (s.length > 1 && font.widthOfTextAtSize(s, size) > w) s = s.slice(0, -2) + '…'; return s; };
-        const anySeries = items.some(it => it.ser !== 'A') || Object.keys(seriesById).length > 0;
-
-        // A6 GRID CHITS (Dec 2026): A4 landscape cut into 4 (A6) chits, one per student in seat order. Each chit: one line
-        // (paper code · class · section · series; no name or roll) and the key as a grid like the OMR:
-        //   A B C D boxes, the right one(s) filled (more than one for multi-correct); numeric / matrix: "= value".
-        // Students of different series share a sheet. A key too long for A6 is printed A5 (2 per A4 portrait).
-        // ALL-SERIES TABLE (Dec 2026): a paper with more than one series (JEE Main 75 · A-D, NEET 180 · A-B) gets one
-        // table with every series of the date side by side (Q · S-A · S-B …, the answer written), so every chit of that
-        // paper and section is the same and any student can take any chit. A one-series paper keeps the grid.
-        const MM = 72 / 25.4;
-        // a header line: the font shrinks to fit the chit (down to 6 pt); only then is the end cut
-        const shrink = (t, font, size, w) => { t = safe(t); while (size > 6 && font.widthOfTextAtSize(t, size) > w) size -= 0.25; return { t: fit(t, font, size, w), size }; };
-        const codes = {};
-        try { (await db.collection('admin_paper_groups').where('date', '==', date).get()).forEach(d => { codes[d.id] = d.data().combinedCode || ''; }); } catch (e) { }
-        const qList = (answers) => {
-            const m = new Map(), first = Object.keys(answers || {})[0];
-            if (!first) return [];
-            if (isNaN(parseInt(first))) Object.keys(answers).forEach(sub => Object.keys(answers[sub] || {}).forEach(q => { const n = parseInt(q); if (!isNaN(n)) m.set(n, answers[sub][q]); }));
-            else Object.keys(answers).forEach(q => { const n = parseInt(q); if (!isNaN(n)) m.set(n, answers[q]); });
-            return m;
-        };
-        // every series key of a paper (the same lookup as above: A = <paper group>, B/C/D = <paper group>__S<letter>)
-        const nSer = Math.max(1, Math.min(4, +seriesUse[date] || 4));
-        const allSer = {};
-        const seriesKeys = async (it) => {
-            const gk = it.paper.groupKey;
-            if (allSer[gk]) return allSer[gk];
-            const b = base[gk], pg = b && (b.paperGroupIds || [])[0], out = [];
-            for (const L of 'ABCD'.slice(0, nSer).split('')) {
-                const id = gk + '#' + L;
-                if (keyOf[id] === undefined) {
-                    let m = null;
-                    if (pg) try { const d = await db.collection('exam_answer_keys').doc(L === 'A' ? pg : `${pg}__S${L}`).get(); m = d.exists ? d.data() : null; } catch (e) { }
-                    keyOf[id] = m && m.answers ? { ...b, ...m, omr: (m.omr && m.omr.total) ? m.omr : b.omr } : null;
-                }
-                if (keyOf[id] && keyOf[id].answers) out.push({ L, map: qList(keyOf[id].answers) });
-            }
-            return (allSer[gk] = out);
-        };
-        const chits = [];
-        for (const it of items) {
-            const answers = it.key.answers || {};
-            const uniqueMap = new Map();
-            const firstKey = Object.keys(answers)[0];
-            if (!firstKey) continue;
-            if (isNaN(parseInt(firstKey))) Object.keys(answers).forEach(sub => Object.keys(answers[sub] || {}).forEach(q => { const n = parseInt(q); if (!isNaN(n)) uniqueMap.set(n, { qNum: n, ans: answers[sub][q] }); }));
-            else Object.keys(answers).forEach(q => { const n = parseInt(q); if (!isNaN(n)) uniqueMap.set(n, { qNum: n, ans: answers[q] }); });
-            const qs = [...uniqueMap.values()].sort((a, b) => a.qNum - b.qNum);
-            if (!qs.length) continue;
-            const o = it.key.omr || {}, num = new Set((o.numericQuestions || []).map(Number)), types = o.types || {};
-            qs.forEach(q => {
-                const t = types[q.qNum] && types[q.qNum].t, a = safe(q.ans).trim().toUpperCase();
-                const textOnly = num.has(q.qNum) || t === 'INT' || t === 'DEC' || t === 'MATRIX';
-                // boxes only for letters A-D (one or more: "AC", "A,C", "A C"); anything else is written out
-                q.boxes = !textOnly && /^[A-D](\s*[,&/ ]?\s*[A-D])*$/.test(a) ? new Set(a.replace(/[^A-D]/g, '').split('')) : null;
-                q.text = q.boxes ? '' : safe(q.ans).trim();
-            });
-            const code = ((it.key.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.combinedCode || it.paper.subject || '';
-            if (it.multi) {
-                const sers = await seriesKeys(it);
-                if (sers.length > 1) {
-                    const nums = [...new Set(sers.flatMap(x => [...x.map.keys()]))].sort((a, b) => a - b);
-                    const ansOf = (v) => { const a = safe(v).trim(); return /^[A-D](\s*[,&/ ]?\s*[A-D])+$/i.test(a) ? a.toUpperCase().replace(/[^A-D]/g, '') : a; };
-                    chits.push({ it, table: true, sers: sers.map(x => x.L), rows: nums.map(q => ({ q, a: sers.map(x => x.map.has(q) ? ansOf(x.map.get(q)) : '—') })),
-                        head: `${code}  ·  CLASS ${it.stu.className}  ·  SEC ${it.stu.section}  ·  ALL SERIES` });
-                    continue;
-                }
-            }
-            chits.push({ it, qs, head: `${code}  ·  CLASS ${it.stu.className}  ·  SEC ${it.stu.section}${it.multi || anySeries ? '  ·  SERIES ' + it.ser : ''}` });
-        }
-        // the biggest boxes that fit a cell: rows from 4.2 mm down to 2.8 mm, 4 to 9 columns
-        const PAD = 4 * MM, HEAD = 9 * MM;
-        const planTable = (cw, ch, c) => {
-            const qW = fontReg.widthOfTextAtSize(String(c.rows[c.rows.length - 1].q), 7) + 1.6 * MM;
-            const wide = Math.max(0, ...c.rows.flatMap(r => r.a.map(a => fontBold.widthOfTextAtSize(a, 6))));
-            let best = null;
-            for (let cols = 2; cols <= 9; cols++) {
-                const perCol = Math.ceil(c.rows.length / cols), colW = (cw - 2 * PAD) / cols, cellW = (colW - qW - 1.5 * MM) / c.sers.length;
-                const row = Math.min(4.2 * MM, (ch - 2 * PAD - HEAD - 4 * MM) / perCol);
-                if (row < 3.0 * MM || cellW < Math.max(4.4 * MM, wide + 1)) continue;
-                if (!best || row > best.row + 0.01) best = { cols, perCol, colW, row, qW, cellW };
-            }
-            return best;
-        };
-        const plan = (cw, ch, c) => {
-            if (c.table) return planTable(cw, ch, c);
-            const need = (n) => { const numW = fontReg.widthOfTextAtSize(String(n), 6) + 1.2 * MM; return numW; };
-            const numW = need(c.qs[c.qs.length - 1].qNum);
-            let best = null;
-            for (let cols = 4; cols <= 9; cols++) {
-                const perCol = Math.ceil(c.qs.length / cols), colW = (cw - 2 * PAD) / cols;
-                const row = Math.min(4.2 * MM, (ch - 2 * PAD - HEAD - 1 * MM) / perCol);
-                if (row < 2.8 * MM) continue;
-                const box = row * 0.86, gapB = Math.max(0.45 * MM, row * 0.15);
-                if (numW + 4 * box + 3 * gapB + 1 * MM > colW) continue;
-                if (!best || row > best.row + 0.01) best = { cols, perCol, colW, row, box, gapB, numW };
-            }
-            return best;
-        };
-        const SHEETS = [{ W: 841.89, H: 595.28, nx: 2, ny: 2 }, { W: 595.28, H: 841.89, nx: 1, ny: 2 }];   // A6 ×4 (landscape), A5 ×2 (portrait)
-        let sheet = null;
-        for (const sh of SHEETS) { const cw = sh.W / sh.nx, ch = sh.H / sh.ny; if (chits.every(c => (c.plan = plan(cw, ch, c)))) { sheet = sh; break; } }
-        if (!sheet) { if (chits.length) return fail('Answer key chits: a key is too long to fit on half an A4 page.'); sheet = SHEETS[0]; }
-        const per = sheet.nx * sheet.ny, cw = sheet.W / sheet.nx, ch = sheet.H / sheet.ny;
-        const pages = [];
-        let made = 0;
-        chits.forEach((c, i) => {
-            if (i % per === 0) {
-                const pg = pdfDoc.addPage([sheet.W, sheet.H]); pages.push(pg);
-                for (let k = 1; k < sheet.nx; k++) pg.drawLine({ start: { x: k * cw, y: 0 }, end: { x: k * cw, y: sheet.H }, thickness: 0.5, color: rgb(0.6, 0.6, 0.6), dashArray: [4, 3] });
-                for (let k = 1; k < sheet.ny; k++) pg.drawLine({ start: { x: 0, y: k * ch }, end: { x: sheet.W, y: k * ch }, thickness: 0.5, color: rgb(0.6, 0.6, 0.6), dashArray: [4, 3] });
-            }
-            const page = pages[pages.length - 1], n = i % per, ox = (n % sheet.nx) * cw + PAD, oy = sheet.H - Math.floor(n / sheet.nx) * ch - PAD;
-            const P = c.plan;
-            const h = shrink(c.head, fontBold, 9, cw - 2 * PAD);
-            page.drawText(h.t, { x: ox, y: oy - 4 * MM, font: fontBold, size: h.size, color: rgb(0.05, 0.05, 0.2) });
-            page.drawLine({ start: { x: ox, y: oy - 5.6 * MM }, end: { x: ox + cw - 2 * PAD, y: oy - 5.6 * MM }, thickness: 0.5, color: rgb(0.75, 0.75, 0.75) });
-            if (c.table) {
-                const fs = Math.min(8, P.row / MM * 2.1);
-                for (let col = 0; col < P.cols; col++) {
-                    const x0 = ox + col * P.colW, yh = oy - HEAD - 3 * MM;
-                    page.drawText('Q', { x: x0 + 1, y: yh + 0.8 * MM, font: fontBold, size: 6.5 });
-                    c.sers.forEach((L, j) => { const t = 'S-' + L; page.drawText(t, { x: x0 + P.qW + j * P.cellW + (P.cellW - fontBold.widthOfTextAtSize(t, 5.5)) / 2, y: yh + 0.8 * MM, font: fontBold, size: 5.5, color: rgb(0.1, 0.2, 0.6) }); });
-                    for (let r = 0; r < P.perCol; r++) {
-                        const row = c.rows[col * P.perCol + r]; if (!row) break;
-                        const y = yh - (r + 1) * P.row;
-                        if (r % 2 === 0) page.drawRectangle({ x: x0, y, width: P.qW + c.sers.length * P.cellW, height: P.row, color: rgb(0.93, 0.93, 0.93) });
-                        page.drawText(String(row.q), { x: x0 + 1, y: y + (P.row - fs * 0.7) / 2, font: fontReg, size: fs * 0.9, color: rgb(0.25, 0.25, 0.25) });
-                        row.a.forEach((t, j) => { let sz = fs; while (sz > 4.5 && fontBold.widthOfTextAtSize(t, sz) > P.cellW - 1) sz -= 0.25;   // shrink a long answer, never cut it
-                            page.drawText(t, { x: x0 + P.qW + j * P.cellW + (P.cellW - fontBold.widthOfTextAtSize(t, sz)) / 2, y: y + (P.row - sz * 0.7) / 2, font: fontBold, size: sz }); });
-                    }
-                }
-                made++;
-                return;
-            }
-            const fsNum = Math.min(7, P.row / MM * 1.9), fsL = Math.min(6.5, P.row / MM * 1.75);
-            c.qs.forEach((q, idx) => {
-                const col = Math.floor(idx / P.perCol), r = idx % P.perCol;
-                const x = ox + col * P.colW, y = oy - HEAD - (r + 1) * P.row, bx = x + P.numW;
-                if (r === 0) 'ABCD'.split('').forEach((L, j) => page.drawText(L, { x: bx + j * (P.box + P.gapB) + (P.box - fontBold.widthOfTextAtSize(L, fsL)) / 2, y: y + P.row + 0.3 * MM, font: fontBold, size: fsL }));
-                page.drawText(String(q.qNum), { x, y: y + (P.row - fsNum * 0.7) / 2, font: fontReg, size: fsNum, color: rgb(0.2, 0.2, 0.2) });
-                if (!q.boxes) {
-                    const room = P.colW - P.numW - 1 * MM; let sz = Math.min(7.5, fsNum + 0.5), t = '= ' + q.text;
-                    while (sz > 4.5 && fontBold.widthOfTextAtSize(t, sz) > room) sz -= 0.25;      // shrink a long answer, never cut it
-                    page.drawText(t, { x: bx, y: y + (P.row - sz * 0.7) / 2, font: fontBold, size: sz, color: rgb(0, 0, 0) });
-                    return;
-                }
-                'ABCD'.split('').forEach((L, j) => page.drawRectangle({ x: bx + j * (P.box + P.gapB), y: y + (P.row - P.box) / 2, width: P.box, height: P.box,
-                    borderColor: rgb(0, 0, 0), borderWidth: 0.45, ...(q.boxes.has(L) ? { color: rgb(0, 0, 0) } : {}) }));
-            });
-            made++;
-        });
-
-        if (!made) { if (returnDoc) return null; alert("No uploaded answer keys found for the subjects allocated in this room."); return; }
-        if (returnDoc) return pdfDoc;
-        if (window.MinervaPrintGuide) MinervaPrintGuide.setPrefs(pdfDoc, { duplex: false });
-        const pdfBytes = await pdfDoc.save();
-        if (window.MinervaPrintGuide) MinervaPrintGuide.show('ak');
-        window.open(URL.createObjectURL(new Blob([pdfBytes], { type: "application/pdf" })), '_blank');
-    } catch (e) {
-        console.error("Error generating answer keys:", e);
-        if (returnDoc) throw e;
-        alert("Failed to generate answer keys: " + e.message);
-    }
 }
 
 async function executeRoomOMRPrint(skipOnline) {
