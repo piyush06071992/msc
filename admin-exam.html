@@ -451,7 +451,7 @@
             <div id="map-summary-bar" class="flex flex-wrap gap-2 items-center"></div>
             <div id="px-strip" class="w-full"></div>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+        <div class="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 items-end">
             <div>
                 <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Select Date</label>
                 <select id="map-view-date" onchange="loadExamMappingData()" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold outline-none shadow-sm cursor-pointer uppercase"><option value="">Loading exam dates…</option></select>
@@ -465,8 +465,16 @@
                 </select>
             </div>
             <div>
+                <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Filter Class</label>
+                <select id="map-view-class" onchange="window._mapLastFilter='class';document.getElementById('map-view-section').value='ALL';renderExamMappingViews()" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold outline-none shadow-sm cursor-pointer uppercase"><option value="ALL">All classes</option></select>
+            </div>
+            <div>
+                <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Filter Section</label>
+                <select id="map-view-section" onchange="window._mapLastFilter='section';renderExamMappingViews()" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold outline-none shadow-sm cursor-pointer uppercase"><option value="ALL">All sections</option></select>
+            </div>
+            <div>
                 <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Filter Subject</label>
-                <select id="map-view-subject" onchange="renderExamMappingViews()" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold outline-none shadow-sm cursor-pointer uppercase">
+                <select id="map-view-subject" onchange="window._mapLastFilter='subject';renderExamMappingViews()" class="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold outline-none shadow-sm cursor-pointer uppercase">
                     <option value="ALL">All Subjects</option>
                 </select>
             </div>
@@ -3696,13 +3704,47 @@ window._examMapView = 'class'; // Default view mode
             const groups = window.adminPaperGroups || [];
             const container = document.getElementById('exam-mapping-table-container');
             const q = (document.getElementById('map-search-input')?.value || '').trim().toUpperCase();
-            const selectedSubject = document.getElementById('map-view-subject')?.value || 'ALL';
+            let selectedSubject = document.getElementById('map-view-subject')?.value || 'ALL';
 
+            // class / section filters: choices from this date's papers (the section list follows the class)
+            const clsOf = (g) => { const out = new Set([String(g.className || '')]); Object.values(g.branchClassSections || {}).forEach(o => Object.keys(o || {}).forEach(c => out.add(String(c)))); out.delete(''); return out; };
+            const secOf = (g, cls) => { const out = new Set(); Object.values(g.branchClassSections || {}).forEach(o => Object.entries(o || {}).forEach(([c, ss]) => { if (cls === 'ALL' || String(c) === cls) Array.from(ss || []).forEach(x => out.add(String(x))); }));
+                if (!out.size && (cls === 'ALL' || String(g.className) === cls)) (g.sections || []).forEach(x => out.add(String(x))); return out; };
+            const nsort = (a, b) => a.localeCompare(b, undefined, { numeric: true });
+            // linked: every list shows only the choices that still have a paper with the other choices; a choice that
+            // no longer exists goes back to All
+            const val = (id) => (document.getElementById(id) || {}).value || 'ALL';
+            let selectedClass = val('map-view-class'), selectedSection = val('map-view-section'), selSub = selectedSubject;
+            const hasSub = (g) => selSub === 'ALL' || Array.from(g.subjectSet || []).includes(selSub);
+            const hasCls = (g) => selectedClass === 'ALL' || clsOf(g).has(selectedClass);
+            const hasSec = (g) => selectedSection === 'ALL' || secOf(g, selectedClass).has(selectedSection);
+            let clsOpts, secOpts, subOpts;
+            for (let pass = 0; pass < 3; pass++) {
+                clsOpts = [...new Set(groups.filter(g => hasSub(g) && (selectedSection === 'ALL' || secOf(g, 'ALL').has(selectedSection))).flatMap(g => [...clsOf(g)]))].sort(nsort);
+                secOpts = [...new Set(groups.filter(g => hasSub(g) && hasCls(g)).flatMap(g => [...secOf(g, selectedClass)]))].sort(nsort);
+                subOpts = [...new Set(groups.filter(g => hasCls(g) && hasSec(g)).flatMap(g => Array.from(g.subjectSet || [])))].sort(nsort);
+                const before = selectedClass + '|' + selectedSection + '|' + selSub;
+                // the dropdown just changed keeps its choice; the others make room (pass 0); later passes check all
+                const last = window._mapLastFilter, keep = (k) => pass === 0 && last === k;
+                if (selectedClass !== 'ALL' && !clsOpts.includes(selectedClass) && !keep('class')) selectedClass = 'ALL';
+                if (selectedSection !== 'ALL' && !secOpts.includes(selectedSection) && !keep('section')) selectedSection = 'ALL';
+                if (selSub !== 'ALL' && !subOpts.includes(selSub) && !keep('subject')) selSub = 'ALL';
+                if (before === selectedClass + '|' + selectedSection + '|' + selSub) break;
+            }
+            const put = (id, opts, cur, first) => { const el = document.getElementById(id); if (!el) return;
+                el.innerHTML = '<option value="ALL">' + first + '</option>' + opts.map(v => '<option value="' + String(v).replace(/"/g, '&quot;') + '">' + String(v).replace(/</g, '&lt;') + '</option>').join('');
+                el.value = cur; };
+            put('map-view-class', clsOpts, selectedClass, 'All classes');
+            put('map-view-section', secOpts, selectedSection, 'All sections');
+            put('map-view-subject', subOpts, selSub, 'All Subjects');
+            selectedSubject = selSub;
             const filtered = groups.filter(g => {
                 const subArray = Array.from(g.subjectSet);
-                if (selectedSubject !== 'ALL' && !subArray.includes(selectedSubject)) {
+                if (selSub !== 'ALL' && !subArray.includes(selSub)) {
                     return false;
                 }
+                if (selectedClass !== 'ALL' && !clsOf(g).has(selectedClass)) return false;
+                if (selectedSection !== 'ALL' && !secOf(g, selectedClass).has(selectedSection)) return false;
                 if (!q) return true;
                 const branchStr = Array.from(g.branchSet).join(' ').toUpperCase();
                 const classStr = String(g.className || '').toUpperCase();
