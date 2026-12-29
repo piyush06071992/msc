@@ -5670,11 +5670,39 @@ async function printRoomAnswerKeys(returnDoc) {
         // (paper code · class · section · series; no name or roll) and the key as a grid like the OMR:
         //   A B C D boxes, the right one(s) filled (more than one for multi-correct); numeric / matrix: "= value".
         // Students of different series share a sheet. A key too long for A6 is printed A5 (2 per A4 portrait).
+        // ALL-SERIES TABLE (Dec 2026): a paper with more than one series and up to 100 questions (JEE Main 75) gets one
+        // table with every series of the date side by side (Q · S-A · S-B …, the answer written), so every chit of that
+        // paper and section is the same and any student can take any chit. Longer papers (NEET 180) keep the grid.
         const MM = 72 / 25.4;
         // a header line: the font shrinks to fit the chit (down to 6 pt); only then is the end cut
         const shrink = (t, font, size, w) => { t = safe(t); while (size > 6 && font.widthOfTextAtSize(t, size) > w) size -= 0.25; return { t: fit(t, font, size, w), size }; };
         const codes = {};
         try { (await db.collection('admin_paper_groups').where('date', '==', date).get()).forEach(d => { codes[d.id] = d.data().combinedCode || ''; }); } catch (e) { }
+        const qList = (answers) => {
+            const m = new Map(), first = Object.keys(answers || {})[0];
+            if (!first) return [];
+            if (isNaN(parseInt(first))) Object.keys(answers).forEach(sub => Object.keys(answers[sub] || {}).forEach(q => { const n = parseInt(q); if (!isNaN(n)) m.set(n, answers[sub][q]); }));
+            else Object.keys(answers).forEach(q => { const n = parseInt(q); if (!isNaN(n)) m.set(n, answers[q]); });
+            return m;
+        };
+        // every series key of a paper (the same lookup as above: A = <paper group>, B/C/D = <paper group>__S<letter>)
+        const nSer = Math.max(1, Math.min(4, +seriesUse[date] || 4));
+        const allSer = {};
+        const seriesKeys = async (it) => {
+            const gk = it.paper.groupKey;
+            if (allSer[gk]) return allSer[gk];
+            const b = base[gk], pg = b && (b.paperGroupIds || [])[0], out = [];
+            for (const L of 'ABCD'.slice(0, nSer).split('')) {
+                const id = gk + '#' + L;
+                if (keyOf[id] === undefined) {
+                    let m = null;
+                    if (pg) try { const d = await db.collection('exam_answer_keys').doc(L === 'A' ? pg : `${pg}__S${L}`).get(); m = d.exists ? d.data() : null; } catch (e) { }
+                    keyOf[id] = m && m.answers ? { ...b, ...m, omr: (m.omr && m.omr.total) ? m.omr : b.omr } : null;
+                }
+                if (keyOf[id] && keyOf[id].answers) out.push({ L, map: qList(keyOf[id].answers) });
+            }
+            return (allSer[gk] = out);
+        };
         const chits = [];
         for (const it of items) {
             const answers = it.key.answers || {};
@@ -5694,11 +5722,34 @@ async function printRoomAnswerKeys(returnDoc) {
                 q.text = q.boxes ? '' : safe(q.ans).trim();
             });
             const code = ((it.key.paperGroupIds || []).map(id => codes[id]).find(Boolean)) || it.paper.combinedCode || it.paper.subject || '';
+            if (it.multi && qs.length <= 100) {
+                const sers = await seriesKeys(it);
+                if (sers.length > 1) {
+                    const nums = [...new Set(sers.flatMap(x => [...x.map.keys()]))].sort((a, b) => a - b);
+                    const ansOf = (v) => { const a = safe(v).trim(); return /^[A-D](\s*[,&/ ]?\s*[A-D])+$/i.test(a) ? a.toUpperCase().replace(/[^A-D]/g, '') : a; };
+                    chits.push({ it, table: true, sers: sers.map(x => x.L), rows: nums.map(q => ({ q, a: sers.map(x => x.map.has(q) ? ansOf(x.map.get(q)) : '—') })),
+                        head: `${code}  ·  CLASS ${it.stu.className}  ·  SEC ${it.stu.section}  ·  ALL SERIES` });
+                    continue;
+                }
+            }
             chits.push({ it, qs, head: `${code}  ·  CLASS ${it.stu.className}  ·  SEC ${it.stu.section}${it.multi || anySeries ? '  ·  SERIES ' + it.ser : ''}` });
         }
         // the biggest boxes that fit a cell: rows from 4.2 mm down to 2.8 mm, 4 to 9 columns
         const PAD = 4 * MM, HEAD = 9 * MM;
+        const planTable = (cw, ch, c) => {
+            const qW = fontReg.widthOfTextAtSize(String(c.rows[c.rows.length - 1].q), 7) + 1.6 * MM;
+            const wide = Math.max(0, ...c.rows.flatMap(r => r.a.map(a => fontBold.widthOfTextAtSize(a, 6))));
+            let best = null;
+            for (let cols = 2; cols <= 9; cols++) {
+                const perCol = Math.ceil(c.rows.length / cols), colW = (cw - 2 * PAD) / cols, cellW = (colW - qW - 1.5 * MM) / c.sers.length;
+                const row = Math.min(4.2 * MM, (ch - 2 * PAD - HEAD - 4 * MM) / perCol);
+                if (row < 3.0 * MM || cellW < Math.max(4.4 * MM, wide + 1)) continue;
+                if (!best || row > best.row + 0.01) best = { cols, perCol, colW, row, qW, cellW };
+            }
+            return best;
+        };
         const plan = (cw, ch, c) => {
+            if (c.table) return planTable(cw, ch, c);
             const need = (n) => { const numW = fontReg.widthOfTextAtSize(String(n), 6) + 1.2 * MM; return numW; };
             const numW = need(c.qs[c.qs.length - 1].qNum);
             let best = null;
@@ -5730,6 +5781,24 @@ async function printRoomAnswerKeys(returnDoc) {
             const h = shrink(c.head, fontBold, 9, cw - 2 * PAD);
             page.drawText(h.t, { x: ox, y: oy - 4 * MM, font: fontBold, size: h.size, color: rgb(0.05, 0.05, 0.2) });
             page.drawLine({ start: { x: ox, y: oy - 5.6 * MM }, end: { x: ox + cw - 2 * PAD, y: oy - 5.6 * MM }, thickness: 0.5, color: rgb(0.75, 0.75, 0.75) });
+            if (c.table) {
+                const fs = Math.min(8, P.row / MM * 2.1);
+                for (let col = 0; col < P.cols; col++) {
+                    const x0 = ox + col * P.colW, yh = oy - HEAD - 3 * MM;
+                    page.drawText('Q', { x: x0 + 1, y: yh + 0.8 * MM, font: fontBold, size: 6.5 });
+                    c.sers.forEach((L, j) => { const t = 'S-' + L; page.drawText(t, { x: x0 + P.qW + j * P.cellW + (P.cellW - fontBold.widthOfTextAtSize(t, 5.5)) / 2, y: yh + 0.8 * MM, font: fontBold, size: 5.5, color: rgb(0.1, 0.2, 0.6) }); });
+                    for (let r = 0; r < P.perCol; r++) {
+                        const row = c.rows[col * P.perCol + r]; if (!row) break;
+                        const y = yh - (r + 1) * P.row;
+                        if (r % 2 === 0) page.drawRectangle({ x: x0, y, width: P.qW + c.sers.length * P.cellW, height: P.row, color: rgb(0.93, 0.93, 0.93) });
+                        page.drawText(String(row.q), { x: x0 + 1, y: y + (P.row - fs * 0.7) / 2, font: fontReg, size: fs * 0.9, color: rgb(0.25, 0.25, 0.25) });
+                        row.a.forEach((t, j) => { let sz = fs; while (sz > 4.5 && fontBold.widthOfTextAtSize(t, sz) > P.cellW - 1) sz -= 0.25;   // shrink a long answer, never cut it
+                            page.drawText(t, { x: x0 + P.qW + j * P.cellW + (P.cellW - fontBold.widthOfTextAtSize(t, sz)) / 2, y: y + (P.row - sz * 0.7) / 2, font: fontBold, size: sz }); });
+                    }
+                }
+                made++;
+                return;
+            }
             const fsNum = Math.min(7, P.row / MM * 1.9), fsL = Math.min(6.5, P.row / MM * 1.75);
             c.qs.forEach((q, idx) => {
                 const col = Math.floor(idx / P.perCol), r = idx % P.perCol;
