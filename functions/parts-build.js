@@ -606,8 +606,19 @@ async function buildGroup(admin, date, groupKey) {
     // answer-key edits of the series uploads (their files are in the sig, their key edits are not)
     const serKeySig = KEY_RULE + "#" + Object.keys(serParts).sort().map((L) => `${L}:` + Object.keys(serParts[L]).sort().map((k) => `${k}@${serParts[L][k].keyEditedAt || 0}`).join(",")).join("|");
     const P = prev.exists ? prev.data() : null;
+    // which teacher files (and key edits) this paper was joined from: the print screen compares this with the uploads
+    // as they are now, so a part changed after the join is caught before printing (Dec 2026: paper_builds.outdated
+    // was shown but never written)
+    const used = {};
+    const fp = (x) => `${x.storagePath || ""}@${x.keyEditedAt || 0}`;
+    Object.values(parts).forEach((x) => { if (x && x.id && x.storagePath) used[x.id] = fp(x); });
+    Object.values(serParts).forEach((m) => Object.values(m || {}).forEach((x) => { if (x && x.id && x.storagePath) used[x.id] = fp(x); }));
     // nothing changed (a paper whose keys were worked out by an older key rule gets its keys again: key-only path below)
-    if (P && P.sig === sig && P.status === "ready" && String(P.serKeySig || "").startsWith(KEY_RULE + "#") && P.serKeySig === serKeySig) return null;
+    if (P && P.sig === sig && P.status === "ready" && String(P.serKeySig || "").startsWith(KEY_RULE + "#") && P.serKeySig === serKeySig) {
+        const srt = (o) => JSON.stringify(Object.keys(o || {}).sort().map((k) => [k, o[k]]));
+        if (!P.used || srt(P.used) !== srt(used)) await buildRef.set({ used }, { merge: true });   // joined before this record was kept
+        return null;
+    }
     // ONLY AN ANSWER KEY WAS EDITED (Dec 2026): the papers stay exactly as they are — same files, same ids, so OMR
     // sheets and answer-key chits already printed keep pointing at them. Only the keys are written again, in place.
     // (Making new files gave the paper a new id and deleted the old key: printed OMR sheets found no answer key.)
@@ -633,7 +644,7 @@ async function buildGroup(admin, date, groupKey) {
             const st = o.printPath ? await writeKey(o.series, joinedKey(rows, rows.map((r) => ({ info: sp[r.subject] || parts[r.subject] })), pattern), o.printPath) : o.keyState;
             series.push({ ...o, keyState: st });
         }
-        await buildRef.set({ sig, serKeySig, keyState, series, keyUpdatedAt: stamp, updatedAt: stamp }, { merge: true });
+        await buildRef.set({ sig, serKeySig, keyState, series, used, keyUpdatedAt: stamp, updatedAt: stamp }, { merge: true });
         return null;
     }
 
@@ -775,7 +786,7 @@ async function buildGroup(admin, date, groupKey) {
     }
     if (prev.exists) for (const p of [prev.data().joinedPath, prev.data().printPath, ...(prev.data().order || []).map((o) => o.partPath)]) if (p) await bucket.file(p).delete().catch(() => {});
     base.order = base.order.map((o, i) => (partSaved[i] ? { ...o, partUrl: partSaved[i].url, partPath: partSaved[i].path } : o));
-    return status({ ...base, status: "ready", sig, serKeySig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, builtAt: stamp,
+    return status({ ...base, status: "ready", sig, serKeySig, pages: joined.pages, layout, joinedUrl: plain.url, joinedPath: plain.path, printUrl: print.url, printPath: print.path, totalQuestions: count, keyState, used, builtAt: stamp,
         series: seriesOut, seriesWarnings });
 }
 

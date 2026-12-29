@@ -386,7 +386,8 @@
     // MSC3|G|<short key>|<roll>|<digits>  (v3 sheets)   ·   MSC1|<branch>|<key id>|<roll>|<student id>|<digits>  (v2)
     function parseQR(text) {
         const p = String(text || '').split('|');
-        if (p[0] === 'MSC3' && p.length >= 5) return { version: 3, branch: ({ G: 'GHUMARWIN', D: 'DHARAMSHALA' })[p[1]] || p[1], keyId: p[2], short: true, roll: p[3], studentId: '', rollDigits: parseInt(p[4], 10) || 10 };
+        if (p[0] === 'MSC3' && p.length >= 5) return { version: 3, branch: ({ G: 'GHUMARWIN', D: 'DHARAMSHALA' })[p[1]] || p[1], keyId: p[2], short: true, roll: p[3], studentId: '', rollDigits: parseInt(p[4], 10) || 10,
+            series: /^[A-D]$/.test(p[5] || '') ? p[5] : '' };     // the series the sheet was printed for ('' on older sheets)
         if (p[0] === 'MSC1' && p.length >= 6) return { version: 2, branch: p[1], keyId: p[2], roll: p[3], studentId: p[4], rollDigits: parseInt(p[5], 10) || 10 };
         return null;
     }
