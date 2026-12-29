@@ -25,7 +25,7 @@
    <!-- JsBarcode for OMR Barcodes -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-    <script src="omr-sheet.js?v=22"></script>
+    <script src="omr-sheet.js?v=23"></script>
     <script src="exam-score.js?v=5"></script>
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
@@ -4162,7 +4162,7 @@ async function omrBuildSheets(seatIds, date, named, forcePaper, opt) {      // n
                 seriesFill: lay && lay.series ? (backup ? 'A' : savedSeriesOf(it.stu, date)) : '',     // the seat's series, pre-filled (backup: always A)
                 seriesCount: +seriesUse[date] || 4,       // series used on the date: only those bubbles are printed
                 branchName: (window.ExamCtx && ExamCtx.branch && ExamCtx.branch.name) || activeCenter,
-                qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll: omrNum(it.stu.rollNo), rollDigits: rd }) } });
+                qrText: MinervaOMR.qrText({ center: activeCenter, keyId: gk, roll: omrNum(it.stu.rollNo), rollDigits: rd, series: backup ? 'A' : savedSeriesOf(it.stu, date) }) } });
         });
         list.sort((a, b) => omrSeatOrder(a.seatId, b.seatId));
         return { sheets: list, summary: [], problems: [...new Set(problems)], warnings, useOld: false, skippedOnline: plan.length - offline.length, record: backup ? null : omrRecordOf(plan, offline, keys, forced) };
@@ -4206,6 +4206,18 @@ async function omrSavePrintRecord(date, rec, how) {
         const gone = ids.filter(id => rec.printed[id].switched);
         if (gone.length) await ref.update(Object.fromEntries(gone.map(id => [new firebase.firestore.FieldPath('online', id), firebase.firestore.FieldValue.delete()])));
     } catch (e) { console.warn('OMR print record not saved', e); }
+}
+// every room print is recorded (Dec 2026: only OMR prints were): who made which print of which room, when, for how many
+// seats. Kept in the same per-date record as the OMR prints (students never read it):
+//   omr_print_log/{date}.roomPrints[<room>][<kind>] = { at, by, seats, files, times }
+// kind: att · omr · omr-backup · ak · qp · qpcopy · qprows · qpnames · qpnamesrows · bundle · zip
+function prSaveRoomPrint(date, roomName, kind, seats, files) {
+    try {
+        const by = (firebase.auth().currentUser && firebase.auth().currentUser.email) || '';
+        getCollection('omr_print_log').doc(date).set({ date, center: activeCenter, roomPrints: { [String(roomName)]: { [kind]: {
+            at: Date.now(), by, seats: seats || 0, files: files || 1, times: firebase.firestore.FieldValue.increment(1) } } } }, { merge: true })
+            .catch(e => console.warn('room print record not saved', e));
+    } catch (e) { console.warn('room print record not saved', e); }
 }
 // The room's sheets as ONE small PDF (made here, no browser print): opens in a new tab to print or save.
 async function omrPrintSheets(sheets, title) {
@@ -4388,10 +4400,10 @@ function openPrintRoomModal() {
     // papers joined from the teachers' parts, seated in this room: warn when one is not ready (still waiting for a part, or failed).
     // Papers that use no parts (subjective, IT, PE, a paper uploaded whole) need no joining and are not listed.
     prPartsBuilds(date, prRoomSeats(room)).then(list => {
-        const bad = list.filter(({ b }) => b.status === 'waiting' || b.status === 'error');
+        const bad = list.filter(({ b }) => b.status === 'waiting' || b.status === 'error' || (b.outdated || []).length);
         const el = document.getElementById('pr-parts-warn'); if (!el || !bad.length) return;
-        el.innerHTML = `<div class="mt-3 bg-amber-50 border-2 border-amber-300 rounded-2xl p-3"><div class="text-[11px] font-black uppercase tracking-widest text-amber-800">⚠️ Not ready: these papers made from teacher parts are not joined yet</div>
-            ${bad.map(({ b, g, id }) => `<div class="text-[11px] font-bold text-amber-900 mt-1"><span class="font-mono">${prEsc(g.combinedCode || b.combinedCode || id)}</span> · ${prEsc(b.status === 'error' ? 'joining failed' : ((b.missing || []).length ? 'missing ' + b.missing.join(', ') : (b.outdated || []).length ? 'upload again: ' + b.outdated.join(', ') : (b.reason || 'waiting')))}</div>`).join('')}
+        el.innerHTML = `<div class="mt-3 bg-amber-50 border-2 border-amber-300 rounded-2xl p-3"><div class="text-[11px] font-black uppercase tracking-widest text-amber-800">⚠️ Not ready: these papers made from teacher parts are not joined yet, or are out of date</div>
+            ${bad.map(({ b, g, id }) => `<div class="text-[11px] font-bold text-amber-900 mt-1"><span class="font-mono">${prEsc(g.combinedCode || b.combinedCode || id)}</span> · ${prEsc(b.status === 'error' ? 'joining failed' : ((b.missing || []).length ? 'missing ' + b.missing.join(', ') : (b.outdated || []).length ? 'out of date: ' + b.outdated.join(', ') : (b.reason || 'waiting')))}</div>`).join('')}
             <div class="text-[10px] font-bold text-amber-700 mt-1">Students of these papers get no question paper in the print. Check Exam Mapping → 📦 parts.</div></div>`;
     }).catch(() => {});
 }
@@ -4667,14 +4679,33 @@ async function prPartsBuilds(date, seats) {
     const [bs, gs, ps] = await Promise.all([db.collection('paper_builds').where('date', '==', date).get(), db.collection('admin_paper_groups').where('date', '==', date).get(),
         db.collection('paper_parts').where('date', '==', date).get()]);
     const groups = {}; gs.forEach(d => { groups[d.id] = d.data(); });
-    const withParts = new Set(); ps.forEach(d => { const x = d.data(); if (x.storagePath && !x.deletedAt) withParts.add(x.paperGroupId || ('pg_' + date + '_' + x.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80)); });
+    const pgOf = (x) => x.paperGroupId || ('pg_' + date + '_' + x.groupKey).replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 80);
+    const withParts = new Set(); ps.forEach(d => { const x = d.data(); if (x.storagePath && !x.deletedAt) withParts.add(pgOf(x)); });
+    // a teacher file changed after the paper was joined (re-upload, deleted, key edited, or the shared paper it was
+    // copied from changed): the joined paper is out of date. b.used = the files the server joined (Dec 2026)
+    const allParts = {}; ps.forEach(d => { allParts[d.id] = d.data(); });
+    const fp = (x) => `${x.storagePath || ''}@${x.keyEditedAt || 0}`;
+    const live = (x) => x && x.storagePath && !x.deletedAt;
+    const partName = (x) => String(x.subject || '') + (x.series && x.series !== 'A' ? ' (Series ' + x.series + ')' : '');
+    const outdatedOf = (pgId, b) => {
+        if (b.status !== 'ready' || !b.used || b.buildingAt) return [];
+        const out = new Set();
+        Object.entries(allParts).forEach(([id, x]) => {
+            if (pgOf(x) !== pgId || !live(x)) return;
+            if (b.used[id] === undefined) out.add(partName(x) + ' added after joining');
+            else if (b.used[id] !== fp(x)) out.add(partName(x) + ' changed after joining');
+            else if (x.copiedFrom && live(allParts[x.copiedFrom]) && fp(allParts[x.copiedFrom]) !== fp(x)) out.add(partName(x) + ' (shared paper) changed after joining');
+        });
+        Object.keys(b.used).forEach(id => { if (!live(allParts[id])) out.add(partName(allParts[id] || { subject: id }) + ' removed after joining'); });
+        return [...out];
+    };
     const out = [];
     bs.forEach(d => {
         const b = d.data(), g = groups[d.id];
         if (!g || g.superseded || g.isExtra || g.optionalSubject || g.isOptionalPaper || String(g.mode || '').toUpperCase() === 'ONLINE' || (window.MinervaPaperType ? MinervaPaperType.written(g, window.__paperTypes || {}) : String(g.paperType || '').toUpperCase() === 'SUBJECTIVE')) return;
         if (b.status === 'manual' || !withParts.has(d.id)) return;          // uploaded whole by hand / no parts: nothing to join
         if (!(g.sectionKeys || []).some(k => want.has(String(k).split('|').map(norm).join('|')))) return;
-        out.push({ id: d.id, b, g });
+        out.push({ id: d.id, b: { ...b, outdated: outdatedOf(d.id, b) }, g });
     });
     return out;
 }
@@ -4683,7 +4714,8 @@ async function prPartsBuilds(date, seats) {
 async function prPartsNotReady(date, seats) {
     try {
         return (await prPartsBuilds(date, seats)).map(({ id, b, g }) => {
-            const why = b.buildingAt ? 'being joined right now' : b.status === 'error' ? 'joining failed' + (b.reason ? ' (' + b.reason + ')' : '') : '';
+            const why = b.buildingAt ? 'being joined right now' : b.status === 'error' ? 'joining failed' + (b.reason ? ' (' + b.reason + ')' : '')
+                : (b.outdated || []).length ? 'out of date: ' + b.outdated.join(', ') + '. Rebuild it in Exam Mapping → 📦 parts' : '';
             return why ? `${g.combinedCode || id} — ${why}` : '';
         }).filter(Boolean);
     } catch (e) { console.warn('paper join state not read', e); return []; }
@@ -5000,6 +5032,7 @@ async function runPrintRoom(kind, checked) {
 
         say('Ready', 100);
         if (!files.length) files.push({ label: NAMES[kind], bytes, st: MinervaPrintGuide.steps(guideKind, { paperSizes: sizes || {} }) });
+        prSaveRoomPrint(date, room.name + (comboShifts ? ' combined' : ''), backupOmr ? 'omr-backup' : kind, seats.length, files.length);
         const multi = files.length > 1;
         const btn = 'py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 font-black text-[11px] uppercase tracking-widest text-slate-700';
         const settingsBox = () => '';     // print settings come from the machine's saved favourites

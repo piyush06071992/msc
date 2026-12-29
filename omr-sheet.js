@@ -473,10 +473,13 @@
         for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
         return h.toString(36).toUpperCase().padStart(7, '0').slice(-6);
     }
-    // QR of a v3 sheet: MSC3|<branch letter>|<short key>|<roll>|<roll digits>   (read only by OMR Checking)
+    // QR of a v3 sheet: MSC3|<branch letter>|<short key>|<roll>|<roll digits>[|<series printed>]   (read only by OMR Checking)
+    // The series (A-D) is added from Dec 2026, so a sheet printed for another series is caught; older readers ignore it.
     function qrText(o) {
         const b = String(o.center || '').toUpperCase().charAt(0) || 'G';
-        return ['MSC3', b, shortKey(o.keyId), String(o.roll || ''), o.rollDigits || ''].join('|');
+        const p = ['MSC3', b, shortKey(o.keyId), String(o.roll || ''), o.rollDigits || ''];
+        if (/^[A-D]$/.test(String(o.series || ''))) p.push(String(o.series));
+        return p.join('|');
     }
 
     // questions of a saved key's OMR settings (omr.types: pattern question types, only on keys made from an Exam Pattern)
