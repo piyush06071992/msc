@@ -3,7 +3,9 @@
 // the first columns frozen while scrolling, every header sorts (▲ ▼ off), a filter box under every header, ⬇️ Excel of
 // the rows on screen. Display only: cells may hold the page's own buttons / dropdowns (col.html), sorting and
 // filtering use the plain value (row[col.k]).
-//   MinervaSheet.render(el, { id, cols: [{ k, t, w, num, html(row), tone(row), noSort }], rows, frozen, excel, toolbar, maxH, empty })
+//   MinervaSheet.render(el, { id, cols: [{ k, t, w, num, html(row), tone(row), noSort }], rows, frozen, excel, toolbar, empty, collapse: [ids], after() })
+// The sheet is as tall as the screen allows (down to the bottom of the window). collapse: the page's upper parts
+// (title, filters) that ▴ Hide top folds away for more room (remembered on this computer).
 //   tone: 'bad' (red) · 'warn' (amber) · 'ok' (green) · 'muted' (grey) · '' (normal)
 (function (g) {
     'use strict';
@@ -59,6 +61,22 @@
         const n = document.getElementById('ms-n-' + id); if (n) n.textContent = vis.length + ' of ' + c.rows.length + ' row(s)';
         if (c.after) { try { c.after(); } catch (e) { console.warn('sheet after', e); } }
     }
+    const topHidden = (id) => { try { return localStorage.getItem('msTop_' + id) === '1'; } catch (e) { return false; } };
+    function applyTop(id) {
+        const c = CFG[id]; if (!c || !c.collapse) return;
+        const hide = topHidden(id);
+        c.collapse.forEach(x => { const e = document.getElementById(x); if (e) e.style.display = hide ? 'none' : ''; });
+        const b = document.getElementById('ms-top-' + id); if (b) b.textContent = hide ? '▾ Show top' : '▴ Hide top';
+    }
+    function toggleTop(id) { try { localStorage.setItem('msTop_' + id, topHidden(id) ? '0' : '1'); } catch (e) { } applyTop(id); fitAll(); }
+    // the sheet reaches down to the bottom of the window (its own scroll bars; the frozen header stays in view)
+    function fit(id) {
+        const tb = document.getElementById('ms-b-' + id); if (!tb) return;
+        const w = tb.closest('.ms-wrap'); if (!w || !w.offsetParent) return;
+        w.style.maxHeight = Math.max(280, Math.floor(window.innerHeight - w.getBoundingClientRect().top - 14)) + 'px';
+    }
+    function fitAll() { Object.keys(CFG).forEach(fit); }
+    window.addEventListener('resize', fitAll);
     function render(el, cfg) {
         if (!el) return; addCss();
         const id = cfg.id;
@@ -73,12 +91,15 @@
         el.innerHTML = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px">' + (cfg.toolbar || '')
             + (cfg.excel ? '<button type="button" onclick="MinervaSheet.excel(\'' + id + '\')" style="font-size:10px;font-weight:900;text-transform:uppercase;background:#059669;color:#fff;border-radius:8px;padding:4px 10px">⬇️ Excel</button>' : '')
             + '<button type="button" onclick="MinervaSheet.clear(\'' + id + '\')" style="font-size:10px;font-weight:900;text-transform:uppercase;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:4px 10px">✕ Clear filters</button>'
+            + (cfg.collapse ? '<button type="button" id="ms-top-' + id + '" onclick="MinervaSheet.toggleTop(\'' + id + '\')" style="font-size:10px;font-weight:900;text-transform:uppercase;background:#eef2ff;color:#3730a3;border:1px solid #c7d2fe;border-radius:8px;padding:4px 10px" title="Fold away the title and filters above, for more room">▴ Hide top</button>' : '')
             + '<span id="ms-n-' + id + '" style="font-size:10px;font-weight:900;color:#64748b"></span></div>'
-            + '<div class="ms-wrap custom-scroll" style="max-height:' + (cfg.maxH || '75vh') + '"><table class="ms-t"><thead><tr class="ms-h">' + hdr + '</tr><tr class="ms-f">' + flt + '</tr></thead><tbody id="ms-b-' + id + '"></tbody></table></div>';
+            + '<div class="ms-wrap custom-scroll" style="max-height:75vh"><table class="ms-t"><thead><tr class="ms-h">' + hdr + '</tr><tr class="ms-f">' + flt + '</tr></thead><tbody id="ms-b-' + id + '"></tbody></table></div>';
         el.querySelectorAll('input[data-msf]').forEach(inp => inp.oninput = () => { S.f[inp.dataset.msf] = inp.value; body(id); });
         body(id);
         // the filter row sits right under the header row, whatever its height
         const h = el.querySelector('tr.ms-h'); if (h) { const top = h.getBoundingClientRect().height; el.querySelectorAll('tr.ms-f th').forEach(th => { th.style.top = top + 'px'; th.style.zIndex = th.classList.contains('ms-fz') ? 5 : 3; }); }
+        applyTop(id); fit(id);
+        setTimeout(() => fit(id), 60);           // after a window opening finishes its layout
     }
     function sort(id, k) {
         const S = state(id);
@@ -116,5 +137,7 @@
         return m;
     }
     function closePopup() { const m = document.getElementById('ms-pop'); if (m && m._close) m._close(); }
-    g.MinervaSheet = { render, sort, clear, excel, popup, closePopup, visible, esc };
+        // an old (non-sheet) view: its page top is always shown (it has no Hide top button)
+    function showTop(ids) { (ids || []).forEach(x => { const e = document.getElementById(x); if (e) e.style.display = ''; }); }
+    g.MinervaSheet = { render, sort, clear, excel, popup, closePopup, visible, esc, toggleTop, fitAll, showTop };
 })(window);
