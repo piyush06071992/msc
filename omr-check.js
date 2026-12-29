@@ -527,7 +527,7 @@
         if (!sh || !sh.keyId || sh.manual) return;
         const base = baseKeyId(sh.keyId);
         const k0 = await getKey(base), pgId = k0 && (k0.paperGroupIds || [])[0];
-        sh.notes = (sh.notes || []).filter(n => !/^(Series |More than one series|Sheet printed with)/.test(n));
+        sh.notes = (sh.notes || []).filter(n => !/^(Series |More than one series|Sheet printed with|Sheet printed for)/.test(n));
         const have = await seriesOfPaper(pgId);
         // Dec 2026: the series is ONLY what the student bubbled (or what the checker chooses by hand from the student's
         // question paper). The seating plan is never used: students checked their paper and filled the series themselves.
@@ -546,6 +546,10 @@
         }
         S = SER(S);
         sh.series = S; sh.keyId = base + '#S' + S;
+        // the QR says which series the sheet was printed for (sheets from Dec 2026). Marks still follow what the student
+        // filled; a different series means the wrong sheet or paper may have been handed out: the checker looks at it.
+        const printedFor = sh.qr && sh.qr.series;
+        if (printedFor && printedFor !== S) sh.notes.push(`Sheet printed for Series ${printedFor}, student filled Series ${S} — check the student's question paper`);
         // printed for another series' design: questions whose kind differs (e.g. MCQ printed, numeric asked) are doubts
         const kS = await getKey(sh.keyId);
         const diff = (sh.designDiff || {})[S] || [];

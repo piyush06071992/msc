@@ -319,20 +319,26 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
     const subjectNameOf = {};                       // normalised subject key -> the subject as written (for the stamps)
     let layoutBySection = {};
 
+    // two uploads for the same paper + series: the NEWEST is printed (Dec 2026: before, whichever doc was read last
+    // won, while the seating page showed the newest; the screen and the print could disagree)
+    const newer = (prev, qp) => !prev || (Number(qp.uploadedAt) || 0) >= (prev.at || 0);
     qpSnap.forEach(doc => {
         const qp = doc.data();
         if (!qp.className || !qp.section) return;
+        if (!qp.url && !qp.omrUrl) return;        // a deleted / file-less upload is never printed
         const og = qp.sharedGroupCode && optByCode[norm(qp.sharedGroupCode)];
         if (og) {                                   // an optional paper's own upload
             const series = seriesKeyOf(qp.series);
-            og._papers[series] = { qp: qp.url };
+            if (!newer(og._papers[series], qp)) return;
+            og._papers[series] = { qp: qp.url, at: Number(qp.uploadedAt) || 0 };
             if (qp.layout) og._layout = qp.layout;
             return;
         }
         const os = osById[qp.paperGroupId] || (qp.sharedGroupCode && osByCode[norm(qp.sharedGroupCode)]);
         if (os) {                                   // an optional subject's own upload: never replaces the common paper
             const series = seriesKeyOf(qp.series);
-            os._papers[series] = { qp: qp.url };
+            if (!newer(os._papers[series], qp)) return;
+            os._papers[series] = { qp: qp.url, at: Number(qp.uploadedAt) || 0 };
             if (qp.layout) os._layout = qp.layout;
             return;
         }
@@ -344,15 +350,16 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         if (!papersBySection[secKey]) papersBySection[secKey] = {};
         if (!papersBySection[secKey][subKey]) papersBySection[secKey][subKey] = {};
         
+        const series = seriesKeyOf(qp.series);
+        if (!newer(papersBySection[secKey][subKey][series], qp)) return;   // an older upload of the same paper
         if (qp.layout) {
             if (!layoutBySection[secKey]) layoutBySection[secKey] = {};
             layoutBySection[secKey][subKey] = qp.layout;
         }
-
-        const series = seriesKeyOf(qp.series);
         papersBySection[secKey][subKey][series] = {
             qp: qp.url,
-            omr: permanentOmrs[secKey] || qp.omrUrl
+            omr: permanentOmrs[secKey] || qp.omrUrl,
+            at: Number(qp.uploadedAt) || 0
         };
     });
 
