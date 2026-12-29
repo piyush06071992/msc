@@ -18,7 +18,7 @@
         const sz = (info && info.paperSizes) || {};
         if (kind === 'omr') return { title: 'OMR sheets', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'One side only'], ['Size', 'Actual size / 100% (never "Fit")']], note: 'The bubbles must keep their exact size, or the scanner cannot read them.' };
         if (kind === 'att') return { title: 'Attendance sheet', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'Both sides, flip on long edge'], ['Size', 'Actual size / 100%']] };
-        if (kind === 'ak') return { title: 'Answer key chits', rows: [['Paper', 'A4'], ['Orientation', 'Portrait'], ['Sides', 'One side only (they are cut)'], ['Size', 'Actual size / 100%']] };
+        if (kind === 'ak') return { title: 'Answer key chits', rows: [['Paper', 'A4'], ['Orientation', 'As in the file (landscape: 4 chits per sheet)'], ['Sides', 'One side only (they are cut along the dashed lines)'], ['Size', 'Actual size / 100%']] };
         if (kind === 'room') return {
             title: 'Room print: everything in one file', mixed: sz.a3 > 0 && sz.a4 > 0,
             rows: [['Paper', sz.a3 > 0 && sz.a4 > 0 ? 'Choose paper source by PDF page size (A4 tray + A3 tray, tray = Auto)' : (sz.a3 > 0 ? 'A3' : 'A4')], ['Orientation', 'Auto portrait / landscape'], ['Sides', 'Both sides, flip on long edge'], ['Size', 'Actual size / 100%']],
