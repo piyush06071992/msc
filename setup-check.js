@@ -4,7 +4,7 @@
 //   MinervaSetup.button(el, opts)     turns el into the "📱 Setup" button (red dot while this phone is not ready)
 //   MinervaSetup.nudge(opts)          on portal open: saves this phone's state and shows a small card when not ready
 //
-// Android app : notifications · battery · autostart (Xiaomi, Vivo, Oppo ...) · Do Not Disturb · test alert
+// Android app : notifications · Do Not Disturb · test alert (battery and autostart (Xiaomi, Vivo, Oppo ...) are only recommended)
 // iPhone/iPad : Home Screen icon · iOS 16.4+ · notifications · Focus · test alert
 // Android Chrome: "use the Minerva app" (recommended) · notifications · test alert
 // The state is saved on the person's record as appSetup.<this phone> = { ok, miss, plat, brand, at } — only when it
@@ -66,8 +66,8 @@
         if (isNative()) {
             const k = K();
             out.push({ id: "notif", ok: notifOk, need: true, hi: "सूचनाएँ चालू", en: "Notifications allowed" });
-            if (k && typeof k.batteryFree === "function") { let b = true; try { b = k.batteryFree(); } catch (e) { } out.push({ id: "battery", ok: !!b, need: true, hi: "बैटरी सेवर से छूट", en: "Battery saver: Unrestricted" }); }
-            if (AUTOSTART.test(brand())) out.push({ id: "autostart", ok: !!(ls.get("minervaAutostartOk") || ls.get("minervaAutostartShown")), need: true, hi: "Autostart चालू", en: "Autostart switched on" });
+            if (k && typeof k.batteryFree === "function") { let b = true; try { b = k.batteryFree(); } catch (e) { } out.push({ id: "battery", ok: !!b, need: false, hi: "बैटरी सेवर से छूट", en: "Battery saver: Unrestricted" }); }
+            if (AUTOSTART.test(brand())) out.push({ id: "autostart", ok: !!(ls.get("minervaAutostartOk") || ls.get("minervaAutostartShown")), need: false, hi: "Autostart चालू", en: "Autostart switched on" });
             if (k && typeof k.dndOn === "function") { let d = false; try { d = k.dndOn(); } catch (e) { } out.push({ id: "dnd", ok: !d, need: true, hi: "Do Not Disturb बंद", en: "Do Not Disturb off" }); }
         } else if (isIOS) {
             out.push({ id: "home", ok: standalone(), need: true, hi: "Home Screen आइकन से खोला", en: "Opened from the Home Screen icon" });

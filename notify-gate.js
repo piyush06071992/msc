@@ -160,7 +160,7 @@
         if (await appOnThisPhone()) { await dropBrowserAlerts(); await appNote(); return { ok: false, viaApp: true }; }
         const r = await ask(soft);
         if (r.skipped && isComputer()) { try { localStorage.setItem(SKIP_KEY, String(Date.now())); } catch (e) { } }
-        if (r.ok && kind() === "app") await battery(soft);
+        if (r.ok && kind() === "app") await battery();
         return r;
     }
     async function ask(soft) {
@@ -224,52 +224,38 @@
         }
     }
 
-    // ---------- Android app: battery saver must not hold back alerts ----------
-    // App 2.1+ has AndroidKiosk.batteryFree() / askBatteryFree(). Older apps skip this (their update screen brings 2.1).
-    const AUTOSTART = /xiaomi|redmi|poco|oppo|realme|oneplus|vivo|iqoo|huawei|honor|tecno|infinix|itel|asus|lenovo|letv/i;
-    function battery(soft) {
+    // ---------- Android app: battery saver (asked once, never sends people around Settings) ----------
+    // Alerts are high-priority messages that Android delivers even with battery saver on, so this is only a
+    // helpful extra: one screen, one tap on Android's own "Allow" popup, always a Skip, asked once per phone.
+    // Phones that open a Settings page instead of the popup (Xiaomi / Poco / Redmi ...) just come back and go on.
+    // The "Autostart" switch of Xiaomi, Oppo, Vivo ... is no longer part of the first setup: it stays in Setup check.
+    const BAT_KEY = "minervaBatteryAsked";
+    function battery() {
         const K = window.AndroidKiosk;
-        if (!K || typeof K.batteryFree !== "function") return Promise.resolve();
-        if (K.batteryFree()) return autostart(K);
+        if (!K || typeof K.batteryFree !== "function" || typeof K.askBatteryFree !== "function") return Promise.resolve();
+        try { if (K.batteryFree()) return Promise.resolve(); } catch (e) { return Promise.resolve(); }
+        try { if (localStorage.getItem(BAT_KEY)) return Promise.resolve(); } catch (e) { }
         return new Promise((resolve) => {
-            const el = open("prompt", soft);
-            const bx = el.querySelector(".bx");
-            bx.innerHTML = `<div class="ic">🔋</div><h2>Allow Minerva in the background</h2>
-                <p>Battery saver can delay or block your alerts. Tap the button, then tap <b>Allow</b>.</p>
+            const el = open("prompt", true);
+            el.querySelector(".bx").innerHTML = `<div class="ic">🔋</div><h2>Keep alerts on time</h2>
+                <p>Tap <b>Allow</b>, then tap <b>Allow</b> again in the small box that opens.</p>
                 <button class="btn go" data-a="bat">🔋 Allow</button>
-                <ol style="display:none" id="mn-bat-steps"><li>Open phone <b>Settings</b> → <b>Apps</b> → <b>Minerva</b> → <b>Battery</b>.</li><li>Choose <b>Unrestricted</b> / <b>No restrictions</b> / <b>Don't optimise</b>.</li><li>Come back and tap <b>Check again</b>.</li></ol>
-                <button class="btn alt" data-a="set" style="display:none">⚙️ Open app settings</button>
-                <button class="btn go" data-a="chk" style="display:none">🔄 Check again</button>
-                ${soft ? `<button class="btn skip" data-a="skip">Skip for now</button>` : ""}`;
-            let tries = 0;
-            const finish = () => { cleanup(); close(); autostart(K).then(resolve); };
-            const recheck = () => { try { if (K.batteryFree()) finish(); } catch (e) { } };
-            const onVis = () => { if (!document.hidden) setTimeout(recheck, 400); };
-            const cleanup = () => { document.removeEventListener("visibilitychange", onVis); window.removeEventListener("focus", onVis); };
+                <button class="btn skip" data-a="skip">Skip</button>`;
+            let left = false;
+            const finish = () => {
+                document.removeEventListener("visibilitychange", onVis); window.removeEventListener("focus", onVis);
+                try { localStorage.setItem(BAT_KEY, String(Date.now())); } catch (e) { }
+                close(); resolve();
+            };
+            // back from Android's popup or from a phone's Settings page: done either way, no second screen
+            const onVis = () => { if (left && !document.hidden) setTimeout(finish, 400); };
             document.addEventListener("visibilitychange", onVis); window.addEventListener("focus", onVis);
-            const steps = () => { ["#mn-bat-steps", "[data-a=set]", "[data-a=chk]"].forEach((q) => { const x = bx.querySelector(q); if (x) x.style.display = "block"; }); };
-            bx.querySelector("[data-a=bat]").onclick = () => { tries++; try { K.askBatteryFree(); } catch (e) { } if (tries > 1) steps(); };
-            bx.querySelector("[data-a=set]").onclick = () => { try { K.openAppSettings(); } catch (e) { } };
-            bx.querySelector("[data-a=chk]").onclick = () => { if (K.batteryFree()) finish(); else steps(); };
-            const sk = bx.querySelector("[data-a=skip]"); if (sk) sk.onclick = () => { cleanup(); close(); resolve(); };
-        });
-    }
-    // Xiaomi, Oppo, Vivo, Realme ... have one more switch ("Autostart" / "Background activity") that apps cannot check:
-    // shown once, with a button that opens that screen when the phone has it.
-    function autostart(K) {
-        let brand = ""; try { brand = K.brand ? K.brand() : ""; } catch (e) { }
-        if (!AUTOSTART.test(brand)) return Promise.resolve();
-        try { if (localStorage.getItem("minervaAutostartShown")) return Promise.resolve(); } catch (e) { }
-        return new Promise((resolve) => {
-            const el = open("prompt", false);
-            const b = brand.charAt(0).toUpperCase() + brand.slice(1).toLowerCase();
-            el.querySelector(".bx").innerHTML = `<div class="ic">📱</div><h2>One more switch for ${b} phones</h2>
-                <p>${b} phones can stop apps in the background. Switch <b>Minerva</b> on in the next screen.</p>
-                <ol><li>Tap <b>Open the setting</b>.</li><li>Find <b>Minerva</b> and switch it <b>On</b> (Autostart / Background activity / Allow background).</li><li>Come back and tap <b>Done</b>.</li></ol>
-                <button class="btn go" data-a="auto">⚙️ Open the setting</button>
-                <button class="btn alt" data-a="done">✅ Done</button>`;
-            el.querySelector("[data-a=auto]").onclick = () => { try { K.openAutostart(); } catch (e) { } };
-            el.querySelector("[data-a=done]").onclick = () => { try { localStorage.setItem("minervaAutostartShown", "1"); } catch (e) { } close(); resolve(); };
+            el.querySelector("[data-a=bat]").onclick = () => {
+                left = true;
+                try { K.askBatteryFree(); } catch (e) { return finish(); }
+                setTimeout(() => { if (!document.hidden && K.batteryFree()) finish(); }, 1500);
+            };
+            el.querySelector("[data-a=skip]").onclick = finish;
         });
     }
 
