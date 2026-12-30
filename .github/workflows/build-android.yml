@@ -91,8 +91,7 @@ jobs:
 
     - name: Inject Android Kiosk Mode (Java Hook)
       run: |
-        sed -i '/<application/i \    <uses-permission android:name="android.permission.REORDER_TASKS" />' android/app/src/main/AndroidManifest.xml
-        sed -i '/<application/i \    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />' android/app/src/main/AndroidManifest.xml
+        # (REORDER_TASKS / DISABLE_KEYGUARD removed in app 2.11: nothing used them)
 
         MAIN_ACTIVITY=$(find android/app/src/main/java -name "MainActivity.java")
         PACKAGE_LINE=$(grep "^package " $MAIN_ACTIVITY)
@@ -438,7 +437,7 @@ jobs:
             @Override
             public void onResume() {
                 super.onResume();
-                if (!lockRunning()) retireKiosk();
+                if (!lockRunning()) { retireKiosk(); homeOffIfIdle(); }
                 if (!isExamActive && mpArmed()) mpStartHook();
                 if (!isExamActive) return;
                 if (lockActive && !lockRunning()) { endExamLock("Exam time is over. The device is free."); return; }
@@ -798,6 +797,7 @@ jobs:
                     isArmed = false;
                     securityHandler.removeCallbacks(securityRunnable);
                     try { stopLockTask(); } catch (Exception ignored) {}
+                    setHomeAlias(false);
                     overlayMode = "";
                     if (overlayLayout != null) overlayLayout.setVisibility(View.GONE);
                     if (nativeWifiBtn != null) nativeWifiBtn.setVisibility(View.GONE);
@@ -838,6 +838,10 @@ jobs:
                     o.put("device", "android");
                     o.put("mode", "pinned");
                     o.put("net", "open");
+                    // app 2.11: is the screen really pinned, is Minerva the Home app (room screen shows both)
+                    ActivityManager amP = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                    o.put("pinned", amP != null && amP.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE ? "yes" : "no");
+                    o.put("home", isHomeApp() ? "yes" : "no");
                     o.put("state", state);
                     if (forceNote != null) o.put("note", forceNote);
                     else if (isTerminated) o.put("note", p.getString("violation", ""));
@@ -909,6 +913,58 @@ jobs:
                     for (byte b : t) sb.append(String.format("%02x", b & 0xff));
                     return sb.toString();
                 } catch (Exception e) { return ""; }
+            }
+
+            // ---- Exam Home (app 2.11): during the exam Minerva is the phone's Home app ----
+            // The Home entry (activity-alias ExamHome) is switched on only for the exam. When the lock ends it is
+            // switched off again, so the phone's normal Home screen comes back by itself.
+            private ComponentName homeAlias() { return new ComponentName(this, MainActivity.class.getPackage().getName() + ".ExamHome"); }
+            private void setHomeAlias(boolean on) {
+                try {
+                    getPackageManager().setComponentEnabledSetting(homeAlias(),
+                        on ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED : android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        android.content.pm.PackageManager.DONT_KILL_APP);
+                } catch (Exception ignored) {}
+            }
+            private boolean isHomeApp() {
+                try {
+                    Intent h = new Intent(Intent.ACTION_MAIN);
+                    h.addCategory(Intent.CATEGORY_HOME);
+                    android.content.pm.ResolveInfo r = getPackageManager().resolveActivity(h, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+                    return r != null && r.activityInfo != null && getPackageName().equals(r.activityInfo.packageName);
+                } catch (Exception e) { return false; }
+            }
+            private void openHomeSettings() {
+                try { startActivity(new Intent(Settings.ACTION_HOME_SETTINGS)); return; } catch (Exception ignored) {}
+                try { startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)); } catch (Exception ignored) {}
+            }
+            private void askHome() {
+                lockPrefs().edit().putLong("homeAskAt", System.currentTimeMillis()).commit();
+                setHomeAlias(true);
+                if (isHomeApp()) return;
+                try {
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        android.app.role.RoleManager rm = getSystemService(android.app.role.RoleManager.class);
+                        if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
+                            startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME), 7311);
+                            return;
+                        }
+                    }
+                } catch (Exception ignored) {}
+                openHomeSettings();
+            }
+            // not in an exam (and not just asked): the Home entry is off
+            private void homeOffIfIdle() {
+                if (lockRunning()) return;
+                if (System.currentTimeMillis() - lockPrefs().getLong("homeAskAt", 0) < 15L * 60 * 1000) return;
+                setHomeAlias(false);
+            }
+
+            @Override
+            protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                super.onActivityResult(requestCode, resultCode, data);
+                // the one-tap question was refused or is blocked on this phone: open the Home app setting instead
+                if (requestCode == 7311 && !isHomeApp()) openHomeSettings();
             }
 
             // ---- Full kiosk (app 2.9.0, device owner by USB) is no longer used ----
@@ -983,6 +1039,13 @@ jobs:
 
                 @JavascriptInterface
                 public boolean examLockOn() { return lockRunning(); }
+
+                // app 2.11: the exam starts only when Minerva is the phone's Home app
+                @JavascriptInterface
+                public boolean homeReady() { return isHomeApp(); }
+
+                @JavascriptInterface
+                public void askHome() { runOnUiThread(() -> MainActivity.this.askHome()); }
 
                 // internet lock: has Android allowed our VPN on this phone? (asked once: "Allow Minerva to set up a VPN?")
                 @JavascriptInterface
@@ -1258,6 +1321,16 @@ jobs:
                 <data android:scheme="minervaapp" />
             </intent-filter>
         </activity>''', 1)
+        # app 2.11 exam Home: off by default, switched on only for the exam (MainActivity.setHomeAlias)
+        if 'ExamHome' not in s:
+            s = s.replace('</application>', '''    <activity-alias android:name=".ExamHome" android:targetActivity=".MainActivity" android:enabled="false" android:exported="true">
+                <intent-filter>
+                    <action android:name="android.intent.action.MAIN" />
+                    <category android:name="android.intent.category.HOME" />
+                    <category android:name="android.intent.category.DEFAULT" />
+                </intent-filter>
+            </activity-alias>
+        </application>''', 1)
         # see and remove the first app (old name) — one OK from the user
         # exam lock: no split screen / pop-up window / minimise from the window's 3-dot handle
         if 'resizeableActivity' not in s:
