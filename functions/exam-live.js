@@ -273,6 +273,9 @@ function createExamLive({ admin, now = () => Date.now(), sendPush = null }) {
         const upd = { updatedAt: t, [`devices.${device}.lastAt`]: t };
         // Android app 2.10+: internet lock (VPN) on / off; only a change is written
         if (device === "android" && (body.net === "locked" || body.net === "open") && dev.net !== body.net) upd[`devices.${device}.net`] = body.net;
+        // Android app 2.11: screen really pinned / Minerva is the Home app ("yes" / "no"); only a change is written
+        for (const k of ["pinned", "home"])
+            if (device === "android" && (body[k] === "yes" || body[k] === "no") && dev[k] !== body[k]) upd[`devices.${device}.${k}`] = body[k];
         // a new note on the same state is news too: "left" (left the app) -> "left" + "pin" (closed with the PIN)
         const note = String(body.note || "").slice(0, 80);
         const lastEv = (d.events || []).filter(e => e.device === device).pop();
