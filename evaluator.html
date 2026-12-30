@@ -1618,7 +1618,11 @@ let globalSubjectsSet = new Set();
                             if (!rcSecOk(data.section)) return;
                             evAddExamAtt(rcExamAtt, data);
                             if (data.records) {
+                                // the same register as the Results Hub: from 21 Sep 2026 only the Class Incharge register
+                                // (the exam register still decides below); before, any register
+                                const regSub = String(data.subject || '').trim().toUpperCase();
                                 Object.keys(data.records).forEach(d => {
+                                    if (d >= "2026-09-21" && regSub !== getInchargeSubject(data.className, data.section)) return;
                                     if (!attRecordsMap[d]) attRecordsMap[d] = {};
                                     Object.entries(data.records[d]).forEach(([stuId, status]) => {
                                         if (status === 'P') {
@@ -1857,12 +1861,14 @@ if (examTotalMax > 0) {
 });
 
                 // Pre-calculate true ranks before any UI sorting is applied (Dense Ranking for ties)
-                reportCardData.sort((a, b) => b.totalObt - a.totalObt);
+                // a student who wrote no paper (absent in all) is not ranked and stays below everyone, even below negative totals
+                reportCardData.sort((a, b) => ((b.examsAttended > 0) - (a.examsAttended > 0)) || b.totalObt - a.totalObt);
                 
                 let currentRank = 1;
                 let previousScore = null;
                 
                 reportCardData.forEach((s, idx) => {
+                    if (!(s.examsAttended > 0)) { s.rank = null; s.isTop3 = false; return; }
                     if (previousScore !== null && s.totalObt < previousScore) {
                         currentRank++; // Next distinct score gets the next sequential rank (e.g., 1, 1, 2, 3)
                     }
@@ -1939,9 +1945,11 @@ reportCardSubjects = Array.from(globalSubjectsSet).sort((a,b) => {
             
             const sortBy = sortSelect.value;
             
+            const rcNum = (sd) => (sd && !sd.isAbsent && !sd.isUnassignedOpt && !sd.isInactiveForExam && !sd.isExempt && isFinite(Number(sd.obt))) ? Number(sd.obt) : -1e9;   // Absent / — : always last
             reportCardData.sort((a, b) => {
-                if (sortBy === 'total_desc') return b.totalObt - a.totalObt || a.name.localeCompare(b.name);
-                if (sortBy === 'pct_desc') return parseFloat(b.percentage) - parseFloat(a.percentage) || a.name.localeCompare(b.name);
+                const wrote = (!!b.rank - !!a.rank);                       // students who wrote no paper: always at the bottom
+                if (sortBy === 'total_desc') return wrote || b.totalObt - a.totalObt || a.name.localeCompare(b.name);
+                if (sortBy === 'pct_desc') return wrote || parseFloat(b.percentage) - parseFloat(a.percentage) || a.name.localeCompare(b.name);
                 
             if (sortBy.startsWith('day_')) {
                     const d = sortBy.substring(4, sortBy.length - 5);
@@ -1950,9 +1958,7 @@ reportCardSubjects = Array.from(globalSubjectsSet).sort((a,b) => {
                 }
             if (sortBy.startsWith('sub_')) {
                     const compositeKey = sortBy.substring(4, sortBy.length - 5);
-                    const scoreA = a.subjects[compositeKey] ? a.subjects[compositeKey].obt : -999;
-                    const scoreB = b.subjects[compositeKey] ? b.subjects[compositeKey].obt : -999;
-                    return scoreB - scoreA || a.name.localeCompare(b.name);
+                    return rcNum(b.subjects[compositeKey]) - rcNum(a.subjects[compositeKey]) || a.name.localeCompare(b.name);
                 }
                 
                 return a.name.localeCompare(b.name); // name_asc
@@ -2082,7 +2088,7 @@ const uniqueDates = [...new Set(reportCardSubjects.map(k => k.split('|')[1]))];
                     rowHtml += `
                             ${grandTotalHtml}
                             <td class="p-3 text-center font-black text-rose-600 bg-rose-50/30 border-l border-rose-100 border-b border-slate-100 whitespace-nowrap" colspan="2">CANCELLED BY ADMIN</td>
-                            <td class="p-3 text-center border-l border-amber-100 border-b border-slate-100 bg-amber-50/20"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${rankColor}">#${s.rank} ${starMark}</span></td>
+                            <td class="p-3 text-center border-l border-amber-100 border-b border-slate-100 bg-amber-50/20"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${rankColor}">${s.rank ? '#' + s.rank : '—'} ${starMark}</span></td>
                         </tr>
                     `;
                 } else {
@@ -2090,7 +2096,7 @@ const uniqueDates = [...new Set(reportCardSubjects.map(k => k.split('|')[1]))];
                             ${grandTotalHtml}
                             <td class="p-3 text-center font-mono font-black text-indigo-700 bg-indigo-50/30 border-l border-indigo-100 border-b border-slate-100 whitespace-nowrap">${s.averageScore}</td>
                             <td class="p-3 text-center font-mono font-black text-emerald-700 bg-emerald-50/30 border-l border-emerald-100 border-b border-slate-100">${s.percentage}%</td>
-                            <td class="p-3 text-center border-l border-amber-100 border-b border-slate-100 bg-amber-50/20"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${rankColor}">#${s.rank} ${starMark}</span></td>
+                            <td class="p-3 text-center border-l border-amber-100 border-b border-slate-100 bg-amber-50/20"><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${rankColor}">${s.rank ? '#' + s.rank : '—'} ${starMark}</span></td>
                         </tr>
                     `;
                 }
@@ -2177,8 +2183,9 @@ const uniqueDates = [...new Set(reportCardSubjects.map(k => k.split('|')[1]))];
                     row.push(v);
                     if (dayAfter) { const t = !s.isCancelled && rcDayTot(s, dayAfter); row.push(t ? `${+t.obt.toFixed(2)} / ${t.max}` : '—'); }
                 });
-                if (s.isCancelled) row.push('CANCELLED', '', '', `#${s.rank}${star}`);
-                else row.push(`${s.totalObt} / ${s.totalMax}`, Number(s.averageScore), Number(s.percentage), `#${s.rank}${star}`);
+                const rk = s.rank ? `#${s.rank}${star}` : '—';
+                if (s.isCancelled) row.push('CANCELLED', '', '', rk);
+                else row.push(`${s.totalObt} / ${s.totalMax}`, Number(s.averageScore), Number(s.percentage), rk);
                 return row;
             });
             await XLPretty.download({
@@ -2198,7 +2205,7 @@ const uniqueDates = [...new Set(reportCardSubjects.map(k => k.split('|')[1]))];
 
             const starMark = stu.isTop3 ? ' ⭐' : '';
             document.getElementById('ind-name').innerText = stu.name + starMark;
-            document.getElementById('ind-meta').innerText = `#${stu.rollNo} | Class ${stu.className} | Sec ${stu.section} | Rank #${stu.rank}`;
+            document.getElementById('ind-meta').innerText = `#${stu.rollNo} | Class ${stu.className} | Sec ${stu.section} | Rank ${stu.rank ? '#' + stu.rank : '—'}`;
             
             document.getElementById('ind-exams').innerText = stu.examsAttended;
           document.getElementById('ind-max').innerText = stu.totalMax;
@@ -5848,7 +5855,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                     };
                 });
 
-                currentExamResults.sort((a,b) => b.totalScore - a.totalScore || a.name.localeCompare(b.name));
+                currentExamResults.sort((a,b) => evResDone(b) - evResDone(a) || b.totalScore - a.totalScore || a.name.localeCompare(b.name));
 
                 document.getElementById('stat-total-students').innerText = currentExamResults.length;
               document.getElementById('stat-top-score').innerText = currentExamResults.length > 0 ? currentExamResults[0].averageScore : 0;
@@ -5878,12 +5885,11 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
 
             filtered.sort((a, b) => {
                 if (sortBy === 'total') {
-                    return b.totalScore - a.totalScore || a.name.localeCompare(b.name);
+                    return evResDone(b) - evResDone(a) || b.totalScore - a.totalScore || a.name.localeCompare(b.name);
                 } else if (sortBy.startsWith('sub_')) {
                     const subName = sortBy.replace('sub_', '');
-                    const scoreA = a.subjectScores[subName] !== undefined ? a.subjectScores[subName] : -999;
-                    const scoreB = b.subjectScores[subName] !== undefined ? b.subjectScores[subName] : -999;
-                    return scoreB - scoreA || b.totalScore - a.totalScore || a.name.localeCompare(b.name);
+                    const num = (r) => { const v = evResDone(r) ? Number(r.subjectScores[subName]) : NaN; return isFinite(v) ? v : -1e9; };   // absent / pending: last
+                    return num(b) - num(a) || evResDone(b) - evResDone(a) || b.totalScore - a.totalScore || a.name.localeCompare(b.name);
                 }
                 return 0;
             });
@@ -5892,6 +5898,10 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
         }
 
         const evMultiBranch = (records) => new Set((records || []).map(r => r.center)).size > 1;
+        // a result to rank (not cancelled); absent / pending students go below every result, even negative ones
+        function evResDone(r) { return r && r.hasSubmission && !r.isCancelled ? 1 : 0; }
+        // no result and marked Absent / Leave in the attendance: shown as Absent (not "Pending" or "—")
+        function evResAbsent(r) { return r && !r.hasSubmission && !r.isCancelled && (r.attendanceStatus === 'A' || r.attendanceStatus === 'L'); }
         function renderResultsTable(records, structure) {
             const container = document.getElementById('results-table-container');
 
@@ -5954,6 +5964,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                                 return `<td class="p-3.5 text-center font-black text-rose-600 bg-rose-50 ${tdClass}">CANCELLED</td>`;
                             }
                             
+                            if (evResAbsent(stu)) return `<td class="p-3.5 text-center ${tdClass}"><span class="bg-rose-100 text-rose-700 px-2 py-0.5 rounded text-[9px] font-black uppercase">Absent</span></td>`;
                             if (!stu.hasSubmission && stu.attendanceStatus === 'SD') {
                                 return `<td class="p-3.5 text-center ${tdClass}"><span class="bg-purple-100 text-purple-700 px-2 py-0.5 rounded text-[9px] font-black uppercase" title="School duty: no marks">School duty</span></td>`;
                             }
@@ -5977,7 +5988,7 @@ async function loadResultsForGroupAndSection(groupId, targetSectionKey, isFullEx
                             return `<td class="p-3.5 text-center font-mono font-black ${tdClass}">${score}</td>`;
                         }).join('')}
                         <td class="p-3.5 text-center font-mono font-bold text-amber-600">${stu.isCancelled ? '—' : (stu.hasSubmission ? `+${stu.bonusAwarded}` : '—')}</td>
-                        <td class="p-3.5 text-center font-mono font-black text-blue-600 text-sm ${sortBy === 'total' ? 'bg-indigo-50/80 font-black' : ''}">${stu.isCancelled ? '<span class="text-[10px] text-rose-600">CANCELLED</span>' : (stu.hasSubmission ? `${stu.averageScore}${Number(stu.maxMarks) > 0 ? `<span class="text-[10px] font-bold text-slate-400"> / ${+Number(stu.maxMarks).toFixed(2)}</span>` : ''}` : '—')}${(stu.hasSubmission && !stu.isCancelled && isDetailedViewActive && stu.totalBreakdown) ? `<div class="text-[9px] font-bold uppercase bg-slate-50 p-1.5 rounded-lg border border-slate-200 mt-1 space-y-0.5 text-left"><div class="flex justify-between gap-2"><span class="text-slate-500">Attempted:</span><span class="text-blue-700">${stu.totalBreakdown.attempted}</span></div><div class="flex justify-between gap-2"><span class="text-slate-500">Correct:</span><span class="text-emerald-700">${stu.totalBreakdown.correct}</span></div><div class="flex justify-between gap-2"><span class="text-slate-500">Incorrect:</span><span class="text-rose-700">${stu.totalBreakdown.incorrect}</span></div></div>` : ''}</td>
+                        <td class="p-3.5 text-center font-mono font-black text-blue-600 text-sm ${sortBy === 'total' ? 'bg-indigo-50/80 font-black' : ''}">${stu.isCancelled ? '<span class="text-[10px] text-rose-600">CANCELLED</span>' : evResAbsent(stu) ? '<span class="text-[10px] text-rose-600">ABSENT</span>' : (stu.hasSubmission ? `${stu.averageScore}${Number(stu.maxMarks) > 0 ? `<span class="text-[10px] font-bold text-slate-400"> / ${+Number(stu.maxMarks).toFixed(2)}</span>` : ''}` : '—')}${(stu.hasSubmission && !stu.isCancelled && isDetailedViewActive && stu.totalBreakdown) ? `<div class="text-[9px] font-bold uppercase bg-slate-50 p-1.5 rounded-lg border border-slate-200 mt-1 space-y-0.5 text-left"><div class="flex justify-between gap-2"><span class="text-slate-500">Attempted:</span><span class="text-blue-700">${stu.totalBreakdown.attempted}</span></div><div class="flex justify-between gap-2"><span class="text-slate-500">Correct:</span><span class="text-emerald-700">${stu.totalBreakdown.correct}</span></div><div class="flex justify-between gap-2"><span class="text-slate-500">Incorrect:</span><span class="text-rose-700">${stu.totalBreakdown.incorrect}</span></div></div>` : ''}</td>
                         <td class="p-3.5 text-center font-mono font-black">${stu.isCancelled ? '—' : (stu.hasSubmission ? `${stu.percentage}%` : '—')}</td>
                       <td class="p-3.5 text-center flex flex-col sm:flex-row gap-1 justify-center items-center">
                             <button onclick="openStudentAnalytics('${stu.rollNo}', '${stu.name.replace(/'/g, "\\'")}')" class="w-full bg-blue-600 hover:bg-blue-500 text-white px-2 py-1.5 rounded text-[9px] font-black uppercase tracking-wider shadow-sm transition-transform active:scale-95 text-center" title="View Performance Trend">📈 Trend</button>
@@ -6571,14 +6582,14 @@ const promises = subSnap.docs.map(async (doc) => {
                 row.push(r.attendanceStatus || '');
                 subjects.forEach(su => {
                     const b = (r.subjectBreakdown || {})[su], sc = (r.subjectScores || {})[su];
-                    const marks = r.isCancelled ? 'CANCELLED' : (!r.hasSubmission || sc === undefined ? '' : sc);
+                    const marks = r.isCancelled ? 'CANCELLED' : evResAbsent(r) ? 'Absent' : (!r.hasSubmission || sc === undefined ? '' : sc);
                     if (!withAcw) return row.push(marks);
                     if (r.isCancelled || !r.hasSubmission || !b) row.push('', '', '', marks);
                     else row.push(cnt(b.attempted), cnt(b.correct), cnt(b.incorrect), marks);
                 });
                 const t = (r.hasSubmission && !r.isCancelled && r.totalBreakdown) || {};
                 if (withAcw) row.push(cnt(t.attempted), cnt(t.correct), cnt(t.incorrect));
-                if (!r.hasSubmission || r.isCancelled) row.push(r.isCancelled ? 'CANCELLED' : 'Pending', '', '');
+                if (!r.hasSubmission || r.isCancelled) row.push(r.isCancelled ? 'CANCELLED' : evResAbsent(r) ? 'Absent' : 'Pending', '', '');
                 else row.push(r.totalScore, r.maxMarks, Number(r.percentage));
                 return row;
             });
