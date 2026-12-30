@@ -37,7 +37,7 @@
 param([switch]$Install, [switch]$Run, [switch]$Remove, [switch]$System, [string]$PresetCmd)
 
 # raise by 1 with every change: installed PCs update themselves to a higher number (also in minerva-study-lock.version)
-$ScriptVersion = 11
+$ScriptVersion = 12
 $TaskLayout = 2                 # raise when the scheduled tasks change: the SYSTEM task registers them again
 $SiteUrl = 'https://minervaacademy.web.app'
 
@@ -580,6 +580,8 @@ if ($Run) {
     $selfStamp = $null; try { $selfStamp = (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc } catch { }
     $first = $true
     $noClient = 0               # checks in a row with SEB's manager running but its browser part gone (it crashed)
+    $sebSince = $null           # when this SEB run was first seen (its first minute: never called a crash)
+    $clientSeen = $false        # this SEB run's browser part has been fully open (a window shown) at least once
     $sendAlert = ''             # a problem to tell the website at the next check (crash / too many windows)
     $sebUp = { [bool](Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }) }
     $opening = "SAFE EXAM BROWSER IS OPENING`nPlease wait."
@@ -649,9 +651,13 @@ if ($Run) {
                 elseif ($sebVer -lt 0 -and $state) { $sebVer = & $verOf }
                 if ($seb) {
                     $wins = Get-SebWindows
+                    if (-not $sebSince) { $sebSince = Get-Date }
+                    if ($wins -gt 0) { $clientSeen = $true }
                     # SEB's manager is running but its browser crashed (e.g. too many windows): the normal desktop
-                    # would stay open. After 2 checks in a row: closed here, then reopened like a closed SEB below
-                    if ($wins -lt 0) { $noClient++ } else { $noClient = 0 }
+                    # would stay open. Only when the browser HAD fully opened in this run, never in the first minute
+                    # (while SEB starts, the manager loads the settings before the browser opens: that is no crash).
+                    # After 2 checks in a row: closed here, then reopened like a closed SEB below
+                    if ($wins -lt 0 -and $clientSeen -and ((Get-Date) - $sebSince).TotalSeconds -ge 60) { $noClient++ } else { $noClient = 0 }
                     if ($noClient -ge 2) {
                         $noClient = 0; & $stopSeb; $seb = $null; $sendAlert = 'sebcrash'
                     } else {
@@ -664,6 +670,7 @@ if ($Run) {
                     }
                 }
             }
+            if (-not $seb) { $sebSince = $null; $clientSeen = $false; $noClient = 0 }      # the next SEB run starts fresh
             if (-not $seb -and -not $sebExe) {
                 # Safe Exam Browser is missing on this PC: block the screen until the quit password (staff)
                 if (Show-Cover 60 (Format-Ist $until) $state.quitHash "SAFE EXAM BROWSER IS MISSING ON THIS PC`nThis PC stays blocked in study hours.`nTell the lab attendant.") { $pausedUntil = $until; $pausedMode = $mode }
