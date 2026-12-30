@@ -883,7 +883,7 @@
         <div class="bg-white rounded-[2rem] w-full max-w-md shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
             <div class="p-5 bg-rose-600 text-white">
                 <h3 class="font-black text-xl uppercase tracking-widest">❌ Attendance NOT saved</h3>
-                <p id="ns-why" class="text-xs font-bold text-rose-100 mt-1"></p>
+                <p id="ns-why" class="text-xs font-bold text-rose-100 mt-1 whitespace-pre-line"></p>
             </div>
             <div class="p-4 bg-rose-50 border-b border-rose-200">
                 <p class="text-sm font-black text-rose-800 leading-snug">📸 Take a SCREENSHOT of this screen now.</p>
@@ -895,7 +895,8 @@
             </div>
             <div class="p-4 border-t border-slate-200 flex gap-2">
                 <button onclick="closeNotSaved()" class="flex-1 bg-slate-100 text-slate-600 py-3.5 rounded-xl font-black text-xs uppercase tracking-widest">Close</button>
-                <button onclick="closeNotSaved(); saveDailyAttendance();" class="flex-1 bg-rose-600 text-white py-3.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg">🔄 Try again</button>
+                <button id="ns-retry" onclick="closeNotSaved(); saveDailyAttendance();" class="flex-1 bg-rose-600 text-white py-3.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg">🔄 Try again</button>
+                <button id="ns-login" onclick="loginAgainKeepMarks()" class="hidden flex-1 bg-rose-600 text-white py-3.5 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg">🔑 Log in again</button>
             </div>
         </div>
     </div>
@@ -1408,25 +1409,80 @@
         // ============================================================================
         const SAVE_WAIT_MS = 20000;
         const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('TIMEOUT')), ms))]);
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        // what the server's answer means: no internet / login ended on this device / something else (code kept)
+        const NET_CODES = ['unavailable', 'deadline-exceeded', 'cancelled', 'aborted'];
+        const errCode = (e) => String((e && (e.code || e.message)) || e || '').replace(/^firestore\//, '');
+        function kindOf(e) {
+            const c = errCode(e);
+            if (c === 'TIMEOUT' || NET_CODES.includes(c) || /offline|network/i.test(c)) return 'NO_NET';
+            if (c === 'permission-denied' || c === 'unauthenticated') return 'LOGIN';
+            return 'ERROR';
+        }
+        // is this device still signed in to the database as staff / admin? (a fresh pass is asked once)
+        async function signInState() {
+            const u = firebase.auth().currentUser;
+            if (!u) return 'none';
+            try { const t = await withTimeout(u.getIdTokenResult(true), 8000); const c = t.claims || {}; return (c.staff || (c.firebase || {}).sign_in_provider === 'password') ? 'ok' : 'wrong'; }
+            catch (e) { const c = errCode(e); return /user-token-expired|user-disabled|user-not-found|invalid-user-token/.test(c) ? 'ended' : 'unknown'; }
+        }
         async function commitAndVerify(batch, checks) {          // checks: [{ ref, dateStr, recs }]
+            const st0 = await signInState();
+            if (st0 === 'none' || st0 === 'ended' || st0 === 'wrong') return noteSaveFail({ ok: false, why: 'LOGIN', step: 'before', detail: 'sign-in: ' + st0 });
             try { await withTimeout(batch.commit(), SAVE_WAIT_MS); }
-            catch (e) { return { ok: false, why: e && e.message === 'TIMEOUT' ? 'NO_NET' : 'ERROR', detail: String((e && (e.code || e.message)) || e) }; }
-            try {
-                for (const c of checks) {
-                    const snap = await withTimeout(c.ref.get({ source: 'server' }), SAVE_WAIT_MS);
-                    const got = (snap.exists && (snap.data().records || {})[c.dateStr]) || {};
-                    if (!Object.entries(c.recs).every(([k, v]) => got[k] === v)) return { ok: false, why: 'MISMATCH' };
+            catch (e) {
+                let why = kindOf(e);
+                if (why === 'LOGIN' && (await signInState()) === 'ok') why = 'ERROR';   // signed in fine: a real refusal, keep its code
+                return noteSaveFail({ ok: false, why, step: 'save', detail: errCode(e) });
+            }
+            // the save went through: read it back from the server (a short internet drop here is tried again, not called "refused")
+            for (const c of checks) {
+                let snap = null, last = null;
+                for (let i = 0; i < 4 && !snap; i++) {
+                    try { snap = await withTimeout(c.ref.get({ source: 'server' }), SAVE_WAIT_MS); }
+                    catch (e) { last = e; if (kindOf(e) !== 'NO_NET') break; await sleep(1500 * (i + 1)); }
                 }
-            } catch (e) { return { ok: false, why: e && e.message === 'TIMEOUT' ? 'NO_NET' : 'ERROR', detail: String((e && (e.code || e.message)) || e) }; }
+                if (!snap) return noteSaveFail({ ok: false, why: kindOf(last) === 'NO_NET' ? 'UNCONFIRMED' : kindOf(last), step: 'check', detail: errCode(last) });
+                const got = (snap.exists && (snap.data().records || {})[c.dateStr]) || {};
+                if (!Object.entries(c.recs).every(([k, v]) => got[k] === v)) return noteSaveFail({ ok: false, why: 'MISMATCH', step: 'check', detail: 'copy differs' });
+            }
+            flushSaveFails();
             return { ok: true };
         }
+        // every failed save is noted on this device (no student data: reason, code, step, time, device type)
+        // and sent to attendance_save_errors at the next save that works, so the office can see the real reasons
+        const SAVE_FAIL_KEY = 'minervaSaveFails_v1';
+        function noteSaveFail(res) {
+            try {
+                const list = JSON.parse(localStorage.getItem(SAVE_FAIL_KEY) || '[]');
+                list.push({ at: Date.now(), why: res.why, step: res.step || '', code: String(res.detail || '').slice(0, 120),
+                            page: 'attendance', ua: (navigator.userAgent || '').slice(0, 160), online: navigator.onLine !== false });
+                localStorage.setItem(SAVE_FAIL_KEY, JSON.stringify(list.slice(-20)));
+            } catch (e) { }
+            return res;
+        }
+        function flushSaveFails() {
+            let list = []; try { list = JSON.parse(localStorage.getItem(SAVE_FAIL_KEY) || '[]'); } catch (e) { }
+            if (!list.length) return;
+            const u = firebase.auth().currentUser; let who = ''; try { who = (JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null') || {}).uid || ''; } catch (e) { }
+            const b = db.batch();
+            list.forEach(x => b.set(db.collection('attendance_save_errors').doc(), { ...x, staffId: who, uid: u ? u.uid : '', sentAt: firebase.firestore.FieldValue.serverTimestamp() }));
+            b.commit().then(() => { try { localStorage.removeItem(SAVE_FAIL_KEY); } catch (e) { } }).catch(() => { });
+        }
+
         // open WhatsApp with a text; if the browser blocks the window (opened after waiting for the server), ask once
         function openWhatsAppText(msg) {
             const url = `https://wa.me/?text=${encodeURIComponent(msg)}`;
             const w = window.open(url, '_blank');
             if (!w && confirm("Open WhatsApp now to send the report?")) window.location.href = url;
         }
-        const NS_WHY = { NO_NET: 'No reply from the server (no or weak internet).', ERROR: 'The server refused the save.', MISMATCH: 'The server copy does not match what you marked.' };
+        const NS_WHY = {
+            NO_NET: 'No reply from the server (no or weak internet).',
+            UNCONFIRMED: 'The internet dropped while checking the save. It may be saved: tap Try again to be sure.',
+            LOGIN: 'Your login on this device has ended (for example, the account was opened on another device). Log in again: your marks are kept on this device.',
+            ERROR: 'The server refused the save.',
+            MISMATCH: 'The server copy does not match what you marked.'
+        };
 
         // unsaved marks kept on this phone (per register + date), to restore later
         const UNSAVED_KEY = 'minervaUnsavedAttendance_v1';
@@ -1442,7 +1498,10 @@
 
         function showNotSaved(res, info, recs) {     // info: { title, date }, recs: { stuId: 'P'|'L' }
             const names = {}; (studentsData || []).forEach(st => names[st.id] = st);
-            document.getElementById('ns-why').innerText = (NS_WHY[res.why] || 'Not confirmed by the server.') + ' · ' + new Date().toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+            document.getElementById('ns-why').innerText = (NS_WHY[res.why] || 'Not confirmed by the server.') + ' · ' + new Date().toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+                + (res.detail ? `\nReason code: ${res.detail}${res.step ? ' (' + res.step + ')' : ''}` : '');
+            const lg = document.getElementById('ns-login'); if (lg) lg.classList.toggle('hidden', res.why !== 'LOGIN');
+            const tr = document.getElementById('ns-retry'); if (tr) tr.classList.toggle('hidden', res.why === 'LOGIN');
             const ids = Object.keys(recs);
             const p = ids.filter(i => recs[i] === 'P').length, l = ids.length - p;
             document.getElementById('ns-head').innerHTML = `${info.title}<br><span class="text-rose-700">Date ${info.date}</span> · ${p} P · ${l} L · Teacher: ${(typeof getActiveTeacherName === 'function' && getActiveTeacherName()) || ''}`;
@@ -1452,6 +1511,13 @@
                     <span class="font-bold text-slate-700 truncate pr-2">#${r.st.rollNo || '-'} ${r.st.name || r.id}</span>
                     <span class="font-black px-2 py-0.5 rounded ${r.v === 'P' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">${r.v === 'P' ? 'P' : 'L'}</span></div>`).join('');
             const m = document.getElementById('notsaved-modal'); m.classList.remove('hidden'); m.classList.add('flex');
+        }
+        // the marks are already kept on this device (Restore my unsaved marks after logging in)
+        function loginAgainKeepMarks() {
+            let admin = false; try { admin = sessionStorage.getItem('minervaAdminAuth') === 'true' && !sessionStorage.getItem('minervaDelegatedAdmin'); } catch (e) { }
+            if (!admin) { try { localStorage.removeItem('minervaActiveStaff'); } catch (e) { } }
+            try { firebase.auth().signOut(); } catch (e) { }
+            window.location.href = admin ? 'admin-login.html' : 'staff-login.html';
         }
         function closeNotSaved() { const m = document.getElementById('notsaved-modal'); m.classList.add('hidden'); m.classList.remove('flex'); }
         function restoreUnsaved(id) {
