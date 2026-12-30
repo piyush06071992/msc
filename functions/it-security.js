@@ -220,8 +220,10 @@ function buildSeb(cfg, quitPassword, adminPassword) {
     xml = setKey(xml, "URLFilterEnableContentFilter", "<false/>");
     xml = setKey(xml, "URLFilterRules", rulesXml(allowList(cfg)));
     xml = setKey(xml, "allowQuit", "<true/>");
-    // links may open new windows (the start page opens each website in its own window), also to other websites
-    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>2</integer>");
+    // one window per website: links stay in their window (also "open in new tab" links of a website); only the
+    // start page opens a website's window (by script, one named window per website). The PC lock counts the windows.
+    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>1</integer>");
+    xml = setKey(xml, "newBrowserWindowByScriptPolicy", "<integer>2</integer>");
     xml = setKey(xml, "newBrowserWindowByLinkBlockForeign", "<false/>");
     if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
     // settings password: needed to open / change these settings in the SEB Configuration Tool (starting SEB never asks it)
@@ -300,6 +302,9 @@ function buildExamSeb(cfg, quitPassword, adminPassword, startUrl) {
     xml = setKey(xml, "browserWindowAllowAddressBar", "<false/>");
     xml = setKey(xml, "newBrowserWindowAllowAddressBar", "<false/>");
     xml = setKey(xml, "allowBrowsingBackForward", "<false/>");     // no Back button (it led to the login page)
+    // one window only: links and pages that try to open a new window stay in the same window (no window flood)
+    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>1</integer>");
+    xml = setKey(xml, "newBrowserWindowByScriptPolicy", "<integer>1</integer>");
     return xml;
 }
 
@@ -619,9 +624,11 @@ function createItSecurity({ admin, now = () => Date.now() }) {
         const good = !!(cfg && cfg.pcKey && cfg.pcKey.length === key.length && crypto.timingSafeEqual(Buffer.from(cfg.pcKey), Buffer.from(key)));
         if (!good) return { status: 403, json: { ok: false, message: "Wrong PC key." } };
         // a PC reports a problem (the agent sends this at most every 30 minutes): shown on the admin page
-        if (q.alert === "noseb") {
+        const PROBLEMS = { noseb: "Safe Exam Browser missing", sebcrash: "Safe Exam Browser crashed (reopened by the lock)",
+            windows: "Too many windows opened (browser restarted)" };
+        if (PROBLEMS[q.alert]) {
             const pc = clean(q.pc, 40).replace(/[^A-Za-z0-9_-]/g, "_") || "PC";
-            try { await cfgRef(branch).set({ alerts: { [pc]: { pc, problem: "Safe Exam Browser missing", at: now() } } }, { merge: true }); } catch (e) { }
+            try { await cfgRef(branch).set({ alerts: { [pc]: { pc, problem: PROBLEMS[q.alert], at: now() } } }, { merge: true }); } catch (e) { }
         }
         const t0 = now(), today = istDate(t0), pc = pcName(q.pc);
         if (q.seb) {
@@ -655,6 +662,8 @@ function createItSecurity({ admin, now = () => Date.now() }) {
                 exam: { active: ex.active, until: ex.until, next: ex.next, room: ex.room, version: (cfg.version || 0) * 1000 + (cfg.examVersion || 0) },
                 // the PC's red screen checks the quit password against this (the .seb file carries the same hash)
                 quitHash: pw ? sha(pw) : "",
+                // one window per allowed website + the start page + SEB's own bar; the exam: its one window + the bar
+                maxWindows: sitesOf(cfg).length + 2, examMaxWindows: 2,
                 // for a PC that loses the internet: it keeps following the weekly timings it saw last
                 windows: cfg.windows || [], extra: cfg.extra || [], skip: cfg.skip || []
             }

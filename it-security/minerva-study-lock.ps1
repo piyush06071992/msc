@@ -37,7 +37,7 @@
 param([switch]$Install, [switch]$Run, [switch]$Remove, [switch]$System, [string]$PresetCmd)
 
 # raise by 1 with every change: installed PCs update themselves to a higher number (also in minerva-study-lock.version)
-$ScriptVersion = 10
+$ScriptVersion = 11
 $TaskLayout = 2                 # raise when the scheduled tasks change: the SYSTEM task registers them again
 $SiteUrl = 'https://minervaacademy.web.app'
 
@@ -67,6 +67,38 @@ function Set-SebServiceAccess([bool]$allow) {
 # SEB shows itself on its OWN Windows desktop and switches back to the normal one only when it quits
 # normally. Closed by force, the screen stays on SEB's empty desktop and the PC looks frozen. So after
 # closing SEB this switches the screen back to the normal desktop ("Default") itself.
+# SEB's browser part (SafeExamBrowser.Client) and how many of its windows are open
+function Get-SebWindows {
+    try {
+        if (-not ('MinervaWin' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class MinervaWin {
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    public static int Count(int[] pids) {
+        int n = 0;
+        EnumWindows((h, l) => {
+            if (IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero && GetWindowTextLength(h) > 0) {
+                uint p; GetWindowThreadProcessId(h, out p); if (Array.IndexOf(pids, (int)p) >= 0) n++;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return n;
+    }
+}
+'@
+        }
+        $ids = @(Get-Process -Name 'SafeExamBrowser.Client' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        if (-not $ids.Count) { return -1 }                    # the browser part is not running
+        return [MinervaWin]::Count([int[]]$ids)
+    } catch { return 0 }                                      # cannot count: never restart because of this
+}
+
 function Restore-Desktop {
     try {
         if (-not ('MinervaDesk' -as [type])) {
@@ -547,6 +579,8 @@ if ($Run) {
     $armedEnd = 0               # switch-off: end of today's study hours, seen while still ahead (this PC was on before it)
     $selfStamp = $null; try { $selfStamp = (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc } catch { }
     $first = $true
+    $noClient = 0               # checks in a row with SEB's manager running but its browser part gone (it crashed)
+    $sendAlert = ''             # a problem to tell the website at the next check (crash / too many windows)
     $sebUp = { [bool](Get-Process -Name $SebNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }) }
     $opening = "SAFE EXAM BROWSER IS OPENING`nPlease wait."
     while (Test-Path $Cfg) {
@@ -558,6 +592,7 @@ if ($Run) {
             $extra = ''
             # SEB missing (deleted / uninstalled): tell the website (at most every 30 minutes) -> admin page
             if (-not $sebExe -and (Get-Date) -ge $alertAt) { $extra = '&alert=noseb'; $alertAt = (Get-Date).AddMinutes(30) }
+            elseif ($sendAlert) { $extra = '&alert=' + $sendAlert; $sendAlert = '' }
             $r = Get-State $c $extra
             if ($r) {
                 $state = $r; $baseMs = [int64]$r.serverTime; $baseTick = Get-Tick; $online = $true; $fails = 0
@@ -612,6 +647,22 @@ if ($Run) {
                     & $stopSeb; $seb = $null; $openedByUs = $false
                 }
                 elseif ($sebVer -lt 0 -and $state) { $sebVer = & $verOf }
+                if ($seb) {
+                    $wins = Get-SebWindows
+                    # SEB's manager is running but its browser crashed (e.g. too many windows): the normal desktop
+                    # would stay open. After 2 checks in a row: closed here, then reopened like a closed SEB below
+                    if ($wins -lt 0) { $noClient++ } else { $noClient = 0 }
+                    if ($noClient -ge 2) {
+                        $noClient = 0; & $stopSeb; $seb = $null; $sendAlert = 'sebcrash'
+                    } else {
+                        # one window per allowed website (+ the start page and SEB's own bar): more -> a clean restart
+                        $maxWin = $(if ($mode -eq 'exam') { [int]$state.examMaxWindows } else { [int]$state.maxWindows })
+                        if ($maxWin -gt 0 -and $wins -gt $maxWin) {
+                            Show-Notice "Too many windows are open.`nOnly one window per website is allowed.`nThe browser restarts now." 6
+                            & $stopSeb; $seb = $null; $openedByUs = $false; $sendAlert = 'windows'
+                        }
+                    }
+                }
             }
             if (-not $seb -and -not $sebExe) {
                 # Safe Exam Browser is missing on this PC: block the screen until the quit password (staff)
@@ -636,7 +687,7 @@ if ($Run) {
                     if (Show-Cover 8 (Format-Ist $until) $state.quitHash) { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false }
                     else { & $startSeb; if (Show-Cover 90 (Format-Ist $until) $state.quitHash $opening $sebUp) { $pausedUntil = $until; $pausedMode = $mode; $openedByUs = $false; & $stopSeb }; Start-Sleep -Seconds 2 }
                 }
-            } else { Start-Sleep -Seconds 3 }
+            } else { Start-Sleep -Seconds 2 }
         } else {
             # our settings still open after study hours (e.g. this checker restarted meanwhile): closed like ours
             if ($seb -and -not $openedByUs -and -not $examOn -and $now -ge $pausedUntil -and (Test-OurSeb)) { $openedByUs = $true }

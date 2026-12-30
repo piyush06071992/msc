@@ -57,7 +57,8 @@ function buildStudentSeb(startUrl, quitPassword) {
     xml = setKey(xml, "browserWindowAllowAddressBar", "<false/>");
     xml = setKey(xml, "newBrowserWindowAllowAddressBar", "<false/>");
     xml = setKey(xml, "allowDownUploads", "<false/>");
-    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>0</integer>");      // links open in the same window
+    xml = setKey(xml, "newBrowserWindowByLinkPolicy", "<integer>1</integer>");      // links open in the same window
+    xml = setKey(xml, "newBrowserWindowByScriptPolicy", "<integer>1</integer>");    // pages cannot open new windows either
     xml = setKey(xml, "allowBrowsingBackForward", "<false/>");                     // no Back button (it led to the login page)
     xml = setKey(xml, "allowQuit", "<true/>");
     if (quitPassword) xml = setKey(xml, "hashedQuitPassword", `<string>${sha(quitPassword)}</string>`);
