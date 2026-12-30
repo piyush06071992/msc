@@ -24,6 +24,7 @@
     <script src="omr-reader.js?v=24"></script>
     <script src="exam-score.js?v=5"></script>
     <script src="omr-qreport.js?v=7"></script>
+    <script src="teacher-match.js?v=2"></script>
     <!-- Chart.js for Beautiful Analytics -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
@@ -1564,7 +1565,7 @@ let globalSubjectsSet = new Set();
                 // 📋 who saved each subject's marks: the save record (exam_answer_keys marksEntry); saves made before the
                 // record existed: the students with marks, the latest save time (~) and the timetable teacher (or OMR checking)
                 try {
-                    await evEnsureTimetable();
+                    await evEnsureTimetable(true);
                     const tMs = (v) => !v ? 0 : typeof v === 'number' ? v : (v.toMillis ? v.toMillis() : (v.seconds ? v.seconds * 1000 : 0));
                     validGroupIds.forEach(gid => {
                         const g = groupMetaMap[gid]; if (!g) return;
@@ -2483,23 +2484,34 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
         // timetable (who teaches which section): only Manual Entry needs it — read once, when it opens
         // + the saved daily / exam-day overrides (Timetable Editor → Daily override): on an exam date a teacher counts
         // for a section when they are in the weekly timetable OR in that date's override
-        let __evTT = null, evTTOverride = {};
-        function evEnsureTimetable() {
-            if (!__evTT) __evTT = Promise.all(evBranchCodes().map(c => Promise.all([
-                db.collection(evPrefix(c) + "timetable").get().catch(() => ({ docs: [] })),
+        // A teacher's Manual Entry reads only their OWN timetable rows (by email; the name only when no row has their
+        // email): a fresh query every visit, no copy kept. Admin screens and the marks-entry status read every row.
+        // A row of the teacher's own is given the login's name, so the name checks below match it.
+        let __evTT = null, __evTTFull = false, evTTOverride = {};
+        function evEnsureTimetable(full) {
+            const mineOnly = !full && !isAdmin && activeStaff && window.MinervaTeacher;
+            if (__evTT && (__evTTFull || mineOnly)) return __evTT;
+            __evTTFull = !mineOnly;
+            const who = mineOnly ? MinervaTeacher.me(activeStaff) : null;
+            const nm = activeStaff ? (activeStaff.name || activeStaff.email || '') : '';
+            const own = (r) => ({ ...r, teacherName: nm, teacher: nm });
+            __evTT = Promise.all(evBranchCodes().map(c => Promise.all([
+                (mineOnly ? MinervaTeacher.mySlots(db.collection(evPrefix(c) + "timetable"), who, activeStaff.name || '').then(docs => ({ docs }))
+                          : db.collection(evPrefix(c) + "timetable").get()).catch(() => ({ docs: [] })),
                 db.collection(evPrefix(c) + "timetable_history").where("type", "in", ["DAILY_OVERRIDE", "EXAM_OVERRIDE"]).get().catch(() => ({ docs: [] }))
             ]))).then(all => {
-                globalTimetable = all.flatMap(([m]) => m.docs.map(d => d.data()));
+                globalTimetable = all.flatMap(([m]) => m.docs.map(d => mineOnly ? own(d.data()) : d.data()));
                 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
                 evTTOverride = {};
                 all.forEach(([, o]) => o.docs.forEach(d => {
                     const x = d.data() || {}, date = x.date || d.id;
                     if (x.status === 'CANCELLED' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
                     const day = DAYS[new Date(date + 'T00:00:00').getDay()];
-                    const rows = (x.schedule || []).filter(r => r && (!r.day || r.day === day));
+                    let rows = (x.schedule || []).filter(r => r && (!r.day || r.day === day));
+                    if (mineOnly) rows = rows.filter(r => MinervaTeacher.isMine(r, who)).map(own);
                     evTTOverride[date] = (evTTOverride[date] || []).concat(rows);
                 }));
-            });
+            }).catch(e => { __evTT = null; throw e; });
             return __evTT;
         }
         // the timetable that counts for an exam date: weekly timetable + the exam date's saved override + TODAY's
@@ -4088,7 +4100,9 @@ function getGroupForStudent(stu, dateStr) {
             try {
                 if (!isAdmin) await evEnsureTimetable();
                 const prefix = evPrefix(activeCenter);
-                const snap = await db.collection(prefix + "exam_schedules").get();
+                // a teacher: exam dates of the last 120 days (+ future), read fresh; the admin: every date as before
+                const since = new Date(Date.now() + 5.5 * 3600000 - 120 * 86400000).toISOString().slice(0, 10);
+                const snap = await (isAdmin ? db.collection(prefix + "exam_schedules") : db.collection(prefix + "exam_schedules").where("date", ">=", since)).get();
                 let dates = new Set();
                 // OT days with a paper set to ✍️ Written (its own setting, or OT's default in admin-exam → OMR or written)
                 const ptBy = window.MinervaPaperType ? await MinervaPaperType.load(true).catch(() => ({})) : {};
@@ -4381,7 +4395,7 @@ async function evMarksStatusOpen(dateArg) {
         const [schSnap, pgSnap] = await Promise.all([
             db.collection(evPrefix(activeCenter) + 'exam_schedules').where('date', '==', date).get(),
             db.collection('admin_paper_groups').where('date', '==', date).get().catch(() => ({ docs: [] })),
-            evEnsureTimetable(), window.MinervaPaperType ? MinervaPaperType.load(true).catch(() => ({})) : null
+            evEnsureTimetable(true), window.MinervaPaperType ? MinervaPaperType.load(true).catch(() => ({})) : null
         ]);
         const pgAll = pgSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.superseded);
         const secOf = (g) => (g.sectionKeys || []).map(k => String(k).split('|')).filter(x => n(x[0]) === n(activeCenter));
