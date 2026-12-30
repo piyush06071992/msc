@@ -2474,11 +2474,33 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
         }
 
         // timetable (who teaches which section): only Manual Entry needs it — read once, when it opens
-        let __evTT = null;
+        // + the saved daily / exam-day overrides (Timetable Editor → Daily override): on an exam date a teacher counts
+        // for a section when they are in the weekly timetable OR in that date's override
+        let __evTT = null, evTTOverride = {};
         function evEnsureTimetable() {
-            if (!__evTT) __evTT = Promise.all(evBranchCodes().map(c => db.collection(evPrefix(c) + "timetable").get().catch(() => ({ docs: [] }))))
-                .then(sn => { globalTimetable = sn.flatMap(x => x.docs.map(d => d.data())); });
+            if (!__evTT) __evTT = Promise.all(evBranchCodes().map(c => Promise.all([
+                db.collection(evPrefix(c) + "timetable").get().catch(() => ({ docs: [] })),
+                db.collection(evPrefix(c) + "timetable_history").where("type", "in", ["DAILY_OVERRIDE", "EXAM_OVERRIDE"]).get().catch(() => ({ docs: [] }))
+            ]))).then(all => {
+                globalTimetable = all.flatMap(([m]) => m.docs.map(d => d.data()));
+                const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+                evTTOverride = {};
+                all.forEach(([, o]) => o.docs.forEach(d => {
+                    const x = d.data() || {}, date = x.date || d.id;
+                    if (x.status === 'CANCELLED' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+                    const day = DAYS[new Date(date + 'T00:00:00').getDay()];
+                    const rows = (x.schedule || []).filter(r => r && (!r.day || r.day === day));
+                    evTTOverride[date] = (evTTOverride[date] || []).concat(rows);
+                }));
+            });
             return __evTT;
+        }
+        // the timetable that counts for an exam date: weekly timetable + the exam date's saved override + TODAY's
+        // override (marks are typed days later, after checking: the teacher's classes of today count too)
+        function evTT(date) {
+            const today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);       // IST
+            const extra = [...new Set([date, today].filter(Boolean))].flatMap(d => evTTOverride[d] || []);
+            return (globalTimetable || []).concat(extra);
         }
 
         async function fetchAllStudentsCrossBranch() {
@@ -4091,7 +4113,7 @@ function getGroupForStudent(stu, dateStr) {
                         const sNorm = smartMatch(data.section);
                         teachesHere = (data.subjects || []).some(sub => {
                             const subNorm = smartMatch(sub);
-                            return globalTimetable.some(t => 
+                            return evTT(data.date).some(t => 
                                 smartMatch(t.className) === cNorm && 
                                 smartMatch(t.section || t.sectionName) === sNorm && 
                                 smartMatch(t.subject || t.title) === subNorm &&
@@ -4161,7 +4183,7 @@ function getGroupForStudent(stu, dateStr) {
                     const sNorm = smartMatch(data.section);
                     return (data.subjects || []).some(sub => {
                         const subNorm = smartMatch(sub);
-                        return globalTimetable.some(t => 
+                        return evTT(data.date).some(t => 
                             smartMatch(t.className) === cNorm && 
                             smartMatch(t.section || t.sectionName) === sNorm && 
                             smartMatch(t.subject || t.title) === subNorm &&
@@ -4229,7 +4251,7 @@ function getGroupForStudent(stu, dateStr) {
                     const sNorm = smartMatch(manualActiveSection);
                     const subNorm = smartMatch(sub);
 
-                    const match = globalTimetable.find(t => 
+                    const match = evTT(manualActiveGroup.date).find(t => 
                         smartMatch(t.className) === cNorm && 
                         smartMatch(t.section || t.sectionName) === sNorm && 
                         smartMatch(t.subject || t.title) === subNorm &&
@@ -4427,7 +4449,7 @@ function evMayGradeOptional(p, cls, sec) {
     const full = p.__full || (window.OptPaperRule && window.OptPaperRule.isFull(p));
     if (!full && (p.subjects || []).length <= 1 && sm(p.coordinatorPerson) && sm(p.coordinatorPerson) === myName) return true;
     const subs = new Set((p.subjects || []).map(sm));      // a full optional paper has several subjects: a teacher of any of them
-    return (globalTimetable || []).some(t => sm(t.className) === sm(cls) && sm(t.section || t.sectionName) === sm(sec) && subs.has(sm(t.subject || t.title)) && (sm(t.teacherName) === myName || sm(t.teacher) === myName));
+    return evTT(p.date).some(t => sm(t.className) === sm(cls) && sm(t.section || t.sectionName) === sm(sec) && subs.has(sm(t.subject || t.title)) && (sm(t.teacherName) === myName || sm(t.teacher) === myName));
 }
 // phone alert (push-send.js) on the FINAL save of a subject's marks (not drafts): students of that section.
 // Told once per exam + subject on this device (a later correction of marks does not alert again).
