@@ -490,17 +490,25 @@ async function buildGroup(admin, date, groupKey) {
     const parts = {}, serParts = {};    // serParts: { B: { SUBJECT: part } } (Series B / C / D uploads)
     partsSnap.forEach((d) => { const x = d.data(); if (!x.storagePath) return;    // an "unlock only" / deleted record has no file
         const L = seriesOf(x.series); if (L === "A") parts[up(x.subject)] = { id: d.id, ...x }; else (serParts[L] = serParts[L] || {})[up(x.subject)] = { id: d.id, ...x }; });
-    const unpublish = async () => {
+    // OVERLAPPING JOINS (31 Dec 2026: uploads seconds apart left only Series D of a paper): a run removes only papers
+    // published BEFORE `before` (its own start, or its own publish time), never the papers of a run that published
+    // after it; the newest-run check at the end then keeps exactly one set.
+    const runAt = Date.now();
+    const unpublish = async (before) => {
         if (!pg) return;
+        const cut = Number(before) || runAt;
         for (const b of new Set((pg.sectionKeys || []).map((k) => String(k).split("|")[0]))) {
             const old = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
             const batch = fs.batch();
+            let n = 0;
             old.forEach((d) => {
+                if ((Number(d.data().uploadedAt) || 0) >= cut) return;      // a newer run's paper: stays
+                n++;
                 batch.delete(d.ref);
                 const kid = Buffer.from(encodeURIComponent((d.data().storagePath || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
                 batch.delete(fs.collection(prefixOf(b) + "answer_keys").doc(kid));   // its key copy goes with it
             });
-            if (!old.empty) await batch.commit();
+            if (n) await batch.commit();
         }
     };
     // a paper that uses no parts (subjective, practical, IT, PE, a paper uploaded whole) needs no joining: no build status for it
@@ -614,8 +622,21 @@ async function buildGroup(admin, date, groupKey) {
     const fp = (x) => `${x.storagePath || ""}@${x.keyEditedAt || 0}`;
     Object.values(parts).forEach((x) => { if (x && x.id && x.storagePath) used[x.id] = fp(x); });
     Object.values(serParts).forEach((m) => Object.values(m || {}).forEach((x) => { if (x && x.id && x.storagePath) used[x.id] = fp(x); }));
+    // SELF-HEAL (31 Dec 2026): a joined paper whose published records went missing (overlapping joins removed them) is
+    // joined again in full, even when no part changed: every section needs its Series A and each joined series.
+    let broken = false;
+    if (P && P.status === "ready") {
+        const have = {};
+        for (const b of branches) {
+            const sn = await fs.collection(prefixOf(b) + "question_papers").where("paperGroupId", "==", pgId).where("source", "==", "parts").get();
+            sn.forEach((d) => { const x = d.data(); if (x.storagePath) { const L = seriesOf(x.series); have[L] = (have[L] || 0) + 1; } });
+        }
+        const need = (pg.sectionKeys || []).length;
+        broken = ["A", ...(P.series || []).map((o) => o.series)].some((L) => (have[L] || 0) < need);
+        if (broken) console.warn(`[parts] ${pgId}: published papers missing (${JSON.stringify(have)}, ${need} sections): joining again`);
+    }
     // nothing changed (a paper whose keys were worked out by an older key rule gets its keys again: key-only path below)
-    if (P && P.sig === sig && P.status === "ready" && String(P.serKeySig || "").startsWith(KEY_RULE + "#") && P.serKeySig === serKeySig) {
+    if (!broken && P && P.sig === sig && P.status === "ready" && String(P.serKeySig || "").startsWith(KEY_RULE + "#") && P.serKeySig === serKeySig) {
         const srt = (o) => JSON.stringify(Object.keys(o || {}).sort().map((k) => [k, o[k]]));
         if (!P.used || srt(P.used) !== srt(used)) await buildRef.set({ used }, { merge: true });   // joined before this record was kept
         return null;
@@ -624,7 +645,7 @@ async function buildGroup(admin, date, groupKey) {
     // sheets and answer-key chits already printed keep pointing at them. Only the keys are written again, in place.
     // (Making new files gave the paper a new id and deleted the old key: printed OMR sheets found no answer key.)
     const noK = (x) => String(x || "").replace(/@k\d+/g, "");
-    if (P && P.status === "ready" && P.printPath && noK(P.sig) === noK(sig)) {
+    if (!broken && P && P.status === "ready" && P.printPath && noK(P.sig) === noK(sig)) {
         const stamp = Date.now(), total = Math.max(...rows.map((r) => r.end));
         const fileKeyId = (path) => Buffer.from(encodeURIComponent((path || "NO_QP") + "|||NO_OMR")).toString("base64").replace(/=/g, "");
         const writeKey = async (L, k, printPath) => {
@@ -675,7 +696,7 @@ async function buildGroup(admin, date, groupKey) {
     for (let i = 0; i < rows.length; i++) partSaved.push(joined.partFiles && joined.partFiles[i] ? await save("part_" + keyPart(rows[i].subject), joined.partFiles[i]) : null);
 
     // publish: one question paper record per section (room printing reads these)
-    await unpublish();
+    await unpublish(stamp);
     const batch = fs.batch();
     (pg.sectionKeys || []).forEach((k) => {
         const [branch, className, section] = String(k).split("|");
