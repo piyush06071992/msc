@@ -420,11 +420,14 @@
         };
         const sheets = wb.SheetNames.filter(n => !/^_|^LISTS$/i.test(n)).map(n => ({ n, a: readSheet(n) })).filter(x => Object.keys(x.a).length);
         if (!sheets.length) return alert('No answers found. Put the question number in column A and its answer in column B (one sheet per series), or use 📥 Excel template.');
-        let pick = sheets.length === 1 ? sheets[0] : sheets.find(x => keyOf(x.n) === idx);
+        // several sheets: always asked which one is this series (the sheet whose name ends in the series' letter /
+        // number is filled in already, e.g. "Set - 2" for Series B)
+        let pick = sheets.length === 1 ? sheets[0] : null;
         if (!pick) {
-            const ch = prompt(`This file has ${sheets.length} sheets. Which one is Series ${S.series}?\n\n` + sheets.map((x, i) => `${i + 1}. ${x.n}`).join('\n') + '\n\nType its number:');
+            const guess = sheets.findIndex(x => keyOf(x.n) === idx);
+            const ch = prompt(`This file has ${sheets.length} sheets. Which one is the key of SERIES ${S.series}?\n\n` + sheets.map((x, i) => `${i + 1}. ${x.n}  (${Object.keys(x.a).length} answers)`).join('\n') + '\n\nType its number:', guess >= 0 ? String(guess + 1) : '');
             pick = ch && sheets[(+ch || 0) - 1]; if (!pick) return;
-        } else if (sheets.length > 1 && !confirm(`Series ${S.series}: read the sheet "${pick.n}"?\n\n(Other sheets: ${sheets.filter(x => x !== pick).map(x => x.n).join(', ')})`)) return;
+        }
         if (S.plan.sections.some(x => x.type === 'MATRIX')) return alert('This pattern has matrix-match questions: use 📥 Excel template for it.');
         const qs = Object.keys(pick.a).map(Number), extra = qs.filter(q => q > S.plan.total);
         S.answers = {}; qs.filter(q => q <= S.plan.total).forEach(q => { S.answers[q] = letterAns(q, pick.a[q]); });
