@@ -158,6 +158,8 @@
         if (me.version !== "old") removeOld();
         if (!cfg || !cfg.latest || !cfg.apkUrl) return;
         if (me.version === "old") return moveToNewApp(cfg);
+        // the "Update the Minerva app" screen is switched off: the Play Store brings updates
+        if (!cfg.showUpdateScreen) return;
         if (cmp(me.version, cfg.latest) >= 0) return;
         // installed from Google Play: Play brings the updates. Never send it to the APK link (a different signature:
         // "App not installed", and uninstalling would take a tester out of the Play test)
