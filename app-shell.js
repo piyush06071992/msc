@@ -159,14 +159,22 @@
         if (!cfg || !cfg.latest || !cfg.apkUrl) return;
         if (me.version === "old") return moveToNewApp(cfg);
         if (cmp(me.version, cfg.latest) >= 0) return;
-        const must = cfg.minimum && cmp(me.version, cfg.minimum) < 0;
+        // installed from Google Play: Play brings the updates. Never send it to the APK link (a different signature:
+        // "App not installed", and uninstalling would take a tester out of the Play test)
+        const K = window.AndroidKiosk;
+        let src = null; try { src = K && typeof K.installer === "function" ? String(K.installer() || "") : null; } catch (e) { }
+        if (src === "com.android.vending") return;
+        const must = src !== null && cfg.minimum && cmp(me.version, cfg.minimum) < 0;   // never forced when the source is unknown
         if (!must && snoozed("minervaAppUpdateLater:" + cfg.latest)) return;
         const el = sheet(`<img src="/logo.png?v=2" alt=""><h2>Update the Minerva app</h2>
             <p><span class="tag">Your version: ${me.version === "old" ? "old" : me.version} → new: ${cfg.latest}</span></p>
             <p>${cfg.notes || "The new version keeps your login and gets alerts more reliably."}</p>
-            <button class="btn go" data-a="get">⬇️ Download update</button>
+            ${src === null ? `<p><b>Installed from the Google Play Store?</b> Then do NOT download here: update from Play (or wait, Play updates it by itself).</p>
+            <button class="btn go" data-a="play">▶️ Open in Play Store</button>` : ""}
+            <button class="btn ${src === null ? "later" : "go"}" data-a="get">⬇️ ${src === null ? "Not from Play: download update" : "Download update"}</button>
             ${must ? "" : `<button class="btn later" data-a="later">Later</button>`}
-            <p class="small">Open the downloaded file and tap <b>Update</b>. If it says <b>App not installed</b>, uninstall the old Minerva app once, then install the new one.</p>`);
+            <p class="small">Open the downloaded file and tap <b>Update</b>.${src === null ? "" : " If it says <b>App not installed</b>, uninstall the old Minerva app once, then install the new one."}</p>`);
+        const pb = el.querySelector("[data-a=play]"); if (pb) pb.onclick = () => { location.href = "market://details?id=" + PKG; };
         // links outside the website open in the phone's browser, which downloads the file
         el.querySelector("[data-a=get]").onclick = () => { location.href = cfg.apkUrl; };
         const l = el.querySelector("[data-a=later]"); if (l) l.onclick = () => { snooze("minervaAppUpdateLater:" + cfg.latest); close(); };
