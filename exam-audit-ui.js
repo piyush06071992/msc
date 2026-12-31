@@ -55,7 +55,7 @@
             : `<div class="p-3 rounded-xl bg-emerald-50 border-2 border-emerald-300 font-black text-emerald-700">✅ No problems found${W ? ` · ${W} warning(s) to look at` : ''}</div>`;
         const t = new Date(rep.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
         shell(`${head}
-            <div class="mt-2 text-[11px] font-bold text-slate-500">${esc(rep.date)} · checked ${esc(t)} in ${Math.round((rep.ms || 0) / 1000)} s · series used: ${esc(rep.seriesUsed || 'ABCD')} · MP's Set label read on ${rep.paperChecks.setRead} paper file(s)${rep.paperChecks.setNoText ? `, ${rep.paperChecks.setNoText} without a readable label (check those by hand)` : ''}</div>
+            <div class="mt-2 text-[11px] font-bold text-slate-500">${esc(rep.date)} · checked ${esc(t)} in ${Math.round((rep.ms || 0) / 1000)} s · series used: ${esc(rep.seriesUsed || 'ABCD')} · MP's Set label read on ${rep.paperChecks.setRead} paper file(s)${rep.paperChecks.setNoText ? `, ${rep.paperChecks.setNoText} without a readable label (check those by hand)` : ''}${rep.paperChecks.seriesCompared ? ` · ${rep.paperChecks.seriesCompared} series compared with Series A (same questions, other order)` : ''}</div>
             ${rep.centers.map((c) => `<div class="mt-4 border border-slate-200 rounded-2xl p-3">
                 <div class="font-black text-slate-800 uppercase tracking-wide">📍 ${esc(c.center)} <span class="text-[11px] text-slate-500 normal-case font-bold">· ${c.rooms} room(s) · ${c.seats} seat(s)</span></div>
                 ${c.problems.length ? `<div class="mt-2 text-[11px] font-black text-rose-700 uppercase">Problems: fix before the exam</div>${list(c.problems, 'bg-rose-50 text-rose-800 border border-rose-200', '🚨')}` : ''}

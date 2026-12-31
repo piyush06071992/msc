@@ -35,29 +35,39 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
 
     // the "Set / Series" printed on a paper (first two pages); null = no text / not clear
     let pdfjs = null;
-    async function printedSet(bytes) {
-        // every page: the letter in its "SET x" / "SERIES x" labels (letters only; "Series 2" in a question is not a
-        // label). Digits (JEE "SET 1") only when no page has a letter, read from the first page.
-        // returns null (no text) or { main, pages: { A: [1,2..], C: [16..] } }
+    // one read of a paper file: the Set label of every page, the words of the paper (to compare series: the same
+    // questions in another order give the same words) and the "Exam Name" on its title page. No text is kept or shown.
+    async function analyse(bytes) {
         try {
             if (!pdfjs) pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
             const doc = await pdfjs.getDocument({ data: new Uint8Array(bytes), isEvalSupported: false, disableFontFace: true, verbosity: 0 }).promise;
-            const pages = {}; let first = "";
+            const pages = {}; let first = "", all = "";
             for (let p = 1; p <= doc.numPages; p++) {
                 const c = await (await doc.getPage(p)).getTextContent(); const t = c.items.map((i) => i.str).join(" ").toUpperCase();
                 if (p === 1) first = t;
+                all += " " + t;
                 new Set([...t.matchAll(/\b(?:SET|SERIES)\s*[-:–.]?\s*(?:NO\.?\s*)?\(?\s*([A-D])\b/g)].map((m) => m[1])).forEach((L) => (pages[L] = pages[L] || []).push(p));
             }
             await doc.destroy().catch(() => {});
-            if (!Object.keys(pages).length) {
+            // words of 3+ letters, without the Set / Series labels
+            const list = all.replace(/\b(?:SET|SERIES)\s*[-:–.]?\s*(?:NO\.?\s*)?\(?\s*[A-D1-4]\b/g, " ").match(/[A-Z]{3,}/g) || [];
+            const bag = {}; list.forEach((w) => { bag[w] = (bag[w] || 0) + 1; });
+            let h = 0x811c9dc5; const js = list.join(" "); for (let k = 0; k < js.length; k++) { h ^= js.charCodeAt(k); h = Math.imul(h, 0x01000193) >>> 0; }
+            // our joined title page: "Exam Name: NT/G13N3/0401" (pieces may come with spaces); only a code like ours counts
+            const em0 = all.match(/EXAM\s*NAME\s*:?\s*([A-Z0-9/_\- ]{4,80})/), emc = em0 ? em0[1].replace(/\s+/g, "") : "";
+            const em = /^[A-Z]{2,6}\/[A-Z0-9]+\/[A-Z0-9/_\-]*?\d{4}/.test(emc) ? [0, emc.match(/^[A-Z]{2,6}\/[A-Z0-9/_\-]*?\d{4}/)[0]] : null;
+            let set = null;
+            if (Object.keys(pages).length) set = { main: Object.keys(pages).sort((a, b) => pages[b].length - pages[a].length)[0], pages };
+            else {
                 const d = new Set([...first.matchAll(/\bSET\s*[-:–.]?\s*(?:NO\.?\s*)?\(?\s*([1-4])\b/g)].map((m) => "ABCD"[+m[1] - 1]));
-                if (d.size === 1) { const L = [...d][0]; return { main: L, pages: { [L]: [1] } }; }
-                return null;
+                if (d.size === 1) { const L = [...d][0]; set = { main: L, pages: { [L]: [1] } }; }
             }
-            const main = Object.keys(pages).sort((a, b) => pages[b].length - pages[a].length)[0];
-            return { main, pages };
+            return { set, bag, words: list.length, order: h, exam: em ? em[1] : "" };
         } catch (e) { return null; }
     }
+    async function printedSet(bytes) { const a = await analyse(bytes); return a ? a.set : null; }
+    // share of the same words (0..1): the same questions shuffled ≈ 1, another paper of the same subjects ≈ 0.5
+    const sameWords = (a, b) => { let s = 0, ta = 0, tb = 0; for (const k in a) { ta += a[k]; s += Math.min(a[k], b[k] || 0); } for (const k in b) tb += b[k]; return s / Math.max(1, ta, tb); };
     const pageList = (ps) => { const out = []; ps.forEach((p) => { const r = out[out.length - 1]; if (r && p === r[1] + 1) r[1] = p; else out.push([p, p]); }); return out.map((r) => r[0] === r[1] ? r[0] : r[0] + "–" + r[1]).join(", "); };
 
     async function run(date, opts = {}) {
@@ -241,8 +251,13 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
                 for (const L of ser) {
                     const url = u.urls[L];
                     if (Date.now() - started > budget) break;
-                    if (!(url in setChecked)) { try { setChecked[url] = await printedSet(await loadPdfBytes(url)); } catch (e) { setChecked[url] = null; } }
-                    const got = setChecked[url];
+                    if (!(url in setChecked)) { try { setChecked[url] = await analyse(await loadPdfBytes(url)); } catch (e) { setChecked[url] = null; } }
+                    const an = setChecked[url], got = an && an.set;
+                    // the title page's Exam Name (joined papers print it) must be this paper's code
+                    const N2 = (x) => String(x || "").toUpperCase().replace(/\s+/g, "");
+                    // (the paper's code, or the HOD code of one of its subjects when a teacher's own title page comes first)
+                    const okNames = new Set([g.combinedCode, ...Object.values(g.subExams || {}).map((x) => x && x.shortCode)].filter(Boolean).map(N2));
+                    if (an && an.exam && okNames.size && !okNames.has(N2(an.exam))) W(`Series ${L} file's title page says Exam Name ${an.exam}, but this paper is ${g.combinedCode}: the wrong paper may be linked`, code);
                     if (got === null) report.paperChecks.setNoText++;
                     else {
                         report.paperChecks.setRead++;
@@ -250,6 +265,16 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
                         Object.keys(got.pages).filter((x) => x !== L && x !== got.main).forEach((x) =>
                             P(`Series ${L} paper: page(s) ${pageList(got.pages[x])} say Set ${x}: another series' questions are inside this paper. Upload that subject's Series ${L} file, then reprint.`, code));
                     }
+                }
+                // every series must have the SAME questions as Series A, only in another order
+                const anA = setChecked[u.urls.A];
+                if (anA && anA.words >= 300) for (const L of ser.filter((x) => x !== "A")) {
+                    const an = setChecked[u.urls[L]];
+                    if (!an || an.words < 300 || u.urls[L] === u.urls.A) continue;
+                    const sim = sameWords(anA.bag, an.bag);
+                    report.paperChecks.seriesCompared = (report.paperChecks.seriesCompared || 0) + 1;
+                    if (sim < 0.9) P(`Series ${L} has DIFFERENT questions from Series A (only ${Math.round(sim * 100)} % of the words are the same; the same questions in another order give about 100 %). Check that the right files were uploaded.`, code);
+                    else if (an.order === anA.order) W(`Series ${L} has the questions in the SAME order as Series A (not shuffled)`, code);
                 }
                 // answer key chits (Manage Uploads): downloaded after the last key change, enough copies
                 if (!writtenOf[pgId]) {
