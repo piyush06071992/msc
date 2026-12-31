@@ -76,12 +76,15 @@
                     it.boxes.push({ x: x + QLABEL + 0.25, y: y + 0.2, w: pitch - 0.5, h: pitch * 1.1, col: -1, sign: true });
                     it.bubbles.push({ cx: x + QLABEL + pitch / 2, cy: y + pitch * 1.25 + pitch / 2, r, col: -1, value: '-' });
                 }
+                const decAt = n - (Math.max(0, Math.min(n - 1, parseInt(qq.decimals, 10) || 0)));   // first column after the point
                 for (let d = 0; d < n; d++) {
                     const cx0 = x + QLABEL + (d + sg) * pitch;
-                    it.boxes.push({ x: cx0 + 0.25, y: y + 0.2, w: pitch - 0.5, h: pitch * 1.1, col: d });
+                    // the two boxes beside the decimal point leave a gap for a clear printed point: "4 2 . 2 5"
+                    const gl = decAt < n && d === decAt ? 0.7 : 0, gr = decAt < n && d === decAt - 1 ? 0.7 : 0;
+                    it.boxes.push({ x: cx0 + 0.25 + gl, y: y + 0.2, w: pitch - 0.5 - gl - gr, h: pitch * 1.1, col: d });
                     for (let v = 0; v <= 9; v++) it.bubbles.push({ cx: cx0 + pitch / 2, cy: y + pitch * 1.25 + pitch * v + pitch / 2, r, col: d, value: String(v) });
                 }
-                if (it.dec) it.point = { cx: x + QLABEL + (n - it.dec + sg) * pitch, cy: y + pitch * 1.2 };    // printed decimal point
+                if (it.dec) it.point = { cx: x + QLABEL + (n - it.dec + sg) * pitch, cy: y + 0.2 + pitch * 1.1 - 0.9 };    // printed decimal point, in the gap between the boxes
                 it.w = QLABEL + (n + sg) * pitch; it.h = pitch * 11.3;
             } else {
                 it.rows = mr; it.cols = mc;
@@ -351,7 +354,7 @@
             const ch = b.sign ? (neg ? '−' : '') : (cols ? cols[b.col] : '');
             if (ch && ch !== ' ') fixed.push({ t: 'text', x: b.x + b.w / 2, y: b.y + b.h * 0.78, s: ch, size: b.h * 0.8, bold: true, fill: '#000', anchor: 'middle' });
         });
-        if (it.point) fixed.push({ t: 'circle', cx: it.point.cx, cy: it.point.cy, r: 0.45, fill: '#000' });
+        if (it.point) fixed.push({ t: 'circle', cx: it.point.cx, cy: it.point.cy, r: 0.7, fill: '#000' });
         it.bubbles.forEach(b => bubble(b, b.value === '-' ? '−' : b.value, b.value === '-' ? neg : !!(cols && cols[b.col] === b.value)));
     }
     // "A:PQ,B:R" -> { A: 'PQ', B: 'R' }
