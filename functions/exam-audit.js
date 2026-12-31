@@ -76,16 +76,27 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
         // ---- per paper group: joins, keys, series files (checked once, reported under each branch that uses it)
         const paperIssues = {};          // pgId -> [{ level, text }]
         const say = (pgId, level, text) => { (paperIssues[pgId] = paperIssues[pgId] || []).push({ level, text }); };
-        const partsCache = {};
+        // the same rule as the seating plan's "out of date" warning (admin-seating-plan.html outdatedOf): parts of THIS
+        // paper group (paperGroupId, else the id made from the group key), a part is live while it has a file (a
+        // re-upload after a delete keeps the old delete time: Jan 2027 the check read those as removed)
+        let dayParts = null;
+        const pgOfPart = (x) => x.paperGroupId || ("pg_" + date + "_" + x.groupKey).replace(/[^a-zA-Z0-9_]/g, "_").substring(0, 80);
+        const fpOf = (x) => `${x.storagePath || ""}@${x.keyEditedAt || 0}`;
         for (const g of pgs) {
             const b = builds[g.id];
             if (!b) continue;
             if (b.status === "waiting") say(g.id, "problem", `Joined paper NOT READY: ${b.reason || "parts missing"}${(b.missing || []).length ? " (" + b.missing.join(", ") + ")" : ""}`);
-            if (b.status === "ready" && b.used) {
-                if (!partsCache[g.groupKey]) partsCache[g.groupKey] = await fs().collection("paper_parts").where("date", "==", date).where("groupKey", "==", g.groupKey).get();
-                const now = {}; partsCache[g.groupKey].forEach((d) => { const x = d.data(); if (x.storagePath && !x.deletedAt) now[d.id] = `${x.storagePath}@${x.keyEditedAt || 0}`; });
-                const changed = Object.keys(now).filter((id) => b.used[id] !== now[id]), gone = Object.keys(b.used).filter((id) => !now[id]);
-                if (changed.length || gone.length) say(g.id, "problem", `Joined paper is OLDER than the teachers' uploads (${changed.length + gone.length} part(s) changed after the join): press "Join again" in Manage Uploads, then reprint`);
+            if (b.status === "ready" && b.used && !b.buildingAt) {
+                if (!dayParts) { dayParts = {}; (await fs().collection("paper_parts").where("date", "==", date).get()).forEach((d) => { dayParts[d.id] = d.data(); }); }
+                const out = new Set(), name = (x) => String((x && x.subject) || "?") + (x && x.series && x.series !== "A" ? " (Series " + x.series + ")" : "");
+                Object.entries(dayParts).forEach(([id, x]) => {
+                    if (pgOfPart(x) !== g.id || !x.storagePath) return;
+                    if (b.used[id] === undefined) out.add(name(x) + " added");
+                    else if (b.used[id] !== fpOf(x)) out.add(name(x) + " changed");
+                    else if (x.copiedFrom && dayParts[x.copiedFrom] && dayParts[x.copiedFrom].storagePath && fpOf(dayParts[x.copiedFrom]) !== fpOf(x)) out.add(name(x) + " (shared paper) changed");
+                });
+                Object.keys(b.used).forEach((id) => { if (!(dayParts[id] && dayParts[id].storagePath)) out.add(name(dayParts[id] || { subject: id }) + " removed"); });
+                if (out.size) say(g.id, "problem", `Joined paper is OLDER than the teachers' uploads (${[...out].join(", ")} after the join): press "Join again" in Manage Uploads, then reprint`);
             }
         }
         const keyOf = (pgId, L) => keys[L === "A" ? pgId : `${pgId}__S${L}`] || null;
