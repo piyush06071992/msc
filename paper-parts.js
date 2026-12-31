@@ -502,7 +502,7 @@
             titleBoxes: info.titleBoxes || {}, footer: info.footer || null, ranges: info.ranges || [],
             answers: info.answers, url, storagePath: sref.fullPath, fileName: file.name, version,
             uploadedAt: at, uploadedBy: by + (opts.admin ? ' (admin)' : ''), uploadedByEmail: String((who && who.email) || '').toLowerCase(),
-            unlockedUntil: 0,
+            unlockedUntil: 0, deletedAt: 0,     // a re-upload after a delete is live again
             history: g.firebase.firestore.FieldValue.arrayUnion({ version, at, by: by + (opts.admin ? ' (admin)' : ''), storagePath: sref.fullPath, fileName: file.name })
         };
         await ref.set(doc, { merge: true });
