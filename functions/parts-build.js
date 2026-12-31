@@ -416,14 +416,14 @@ function keepAdmin(key, old, timeOf) {
 
 const partIdOf = (date, groupKey, subject) => ("pp_" + date + "_" + groupKey + "_" + up(subject)).replace(/[^a-zA-Z0-9_]/g, "_").substring(0, 140);
 // the newest part of this subject on this date whose old paper group (no longer live) shared a section with this one
-async function donorPart(fs, date, groupKey, subject, pg) {
-    const mine = new Set((pg.sectionKeys || []).map(up));
+async function donorPart(fs, date, groupKey, subject, pg, series) {
+    const mine = new Set((pg.sectionKeys || []).map(up)), L = seriesOf(series);
     if (!mine.size) return null;
     const snap = await fs.collection("paper_parts").where("date", "==", date).where("subject", "==", up(subject)).get();
     let best = null;
     for (const d of snap.docs) {
         const x = d.data();
-        if (!x.storagePath || x.groupKey === groupKey || seriesOf(x.series) !== "A") continue;
+        if (!x.storagePath || x.groupKey === groupKey || seriesOf(x.series) !== L) continue;    // the same series (A, or B / C / D)
         const og = await fs.collection("admin_paper_groups").doc(pgIdOf(date, x.groupKey)).get();
         if (!og.exists || !og.data().superseded) continue;              // a live paper keeps its own part
         if (!(og.data().sectionKeys || []).some((k) => mine.has(up(k)))) continue;
@@ -556,7 +556,8 @@ async function buildGroup(admin, date, groupKey) {
         for (const sub of order) {
             const own = (serParts[L] || {})[sub];
             if (own && !own.copiedFrom) continue;
-            const d = parts[sub] ? await sharedDonor(fs, date, groupKey, sub, pg, L) : null;
+            // re-clubbed by the HOD: Series B / C / D uploaded for the older clubbing follow too (like Series A)
+            const d = parts[sub] ? ((await sharedDonor(fs, date, groupKey, sub, pg, L)) || (await donorPart(fs, date, groupKey, sub, pg, L))) : null;
             const cid = partIdOf(date, groupKey, sub) + "__S" + L;
             if (!d) {
                 if (own) {                                          // its source was deleted: this series uses Series A again
