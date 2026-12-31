@@ -247,6 +247,24 @@
         return answers;
     }
     // → { pages, questionPages, keyPages, titled, examName, answers {q: 'A'|'12'}, firstQ, lastQ, count, paperQs }
+    // SERIES CHECK (Jan 2027): a Series B / C / D must have the same questions as Series A, only in another order.
+    // Compared by the words of both PDFs (3+ letters, without the SET / SERIES labels; nothing is kept or shown): the
+    // same questions shuffled give ~100 %, another paper of the same subjects ~50 %. null = too little text (scanned).
+    async function wordsOf(bytes) {
+        const lib = await loadPdfJs();
+        const pdf = await lib.getDocument({ data: new Uint8Array(bytes.slice(0)) }).promise;     // a copy: pdfBytes keeps its buffer for the viewer
+        let all = '';
+        for (let i = 1; i <= pdf.numPages; i++) { const c = await (await pdf.getPage(i)).getTextContent(); all += ' ' + c.items.map(x => x.str).join(' ').toUpperCase(); }
+        const list = all.replace(/\b(?:SET|SERIES)\s*[-:\u2013.]?\s*(?:NO\.?\s*)?\(?\s*[A-D1-4]\b/g, ' ').match(/[A-Z]{3,}/g) || [];
+        const bag = {}; list.forEach(w => { bag[w] = (bag[w] || 0) + 1; });
+        return { bag, n: list.length, seq: list.join(' ') };
+    }
+    async function sameQuestions(file, urlA) {
+        const [a, b] = await Promise.all([pdfBytes(urlA).then(wordsOf), file.arrayBuffer().then(wordsOf)]);
+        if (a.n < 300 || b.n < 300) return null;
+        let s = 0; for (const k in a.bag) s += Math.min(a.bag[k], b.bag[k] || 0);
+        return { pct: Math.round(100 * s / Math.max(a.n, b.n)), sameOrder: a.seq === b.seq };
+    }
     async function readPart(file) {
         const lib = await loadPdfJs();
         const pdf = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
@@ -752,5 +770,5 @@
         return true;
     }
 
-    g.MinervaParts = { examPatterns, examPatternOf, examRuleOf, examStartOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, notWholeAnswers, notWholeMsg, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
+    g.MinervaParts = { sameQuestions, examPatterns, examPatternOf, examRuleOf, examStartOf, examOrderOf, examMarksOf, checkRule, keyFixInfo, seriesOf, DEFAULT_MARKING, cleanMarking, patternKey, sectionPatternKey, sectionsOf, pickPattern, loadPattern, savePattern, withStarts, patternText, getSettings, saveSettings, holidays, lockDateSync, lockInfo, seatingLockInfo, unlockSeating, isWorkingDay, readPart, checkPart, notWholeAnswers, notWholeMsg, loadPdfJs, savePart, deletePart, unlockPart, editPartKey, viewQuestions, prefetchQuestions, partId, pgIdOf, ownRanges, startHint, buildStatus, flatAnswers, keyExcel };
 })(window);
