@@ -1808,6 +1808,23 @@ async function bumpAttendanceMetadata(monthKey) {
             ]);
             return inRange.concat(masters);
       }
+      // special leaves / school duties: the page opens with those from the 1st of last month (splCover.from); a screen
+      // that needs older dates calls this first and the missing ones are read once, from the server (never stale:
+      // what is loaded stays as read, new leaves are added by the save / the register's own check of today)
+      const splCover = { from: null, session: null };
+      async function ensureSpecialLeaves(fromIso) {
+            if (!splCover.from || !fromIso) return;                     // page not loaded with a range (offline): as it is
+            const want = splCover.session && fromIso < splCover.session ? splCover.session : fromIso;
+            if (want >= splCover.from) return;
+            try {
+                const snap = await getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", want).where("date", "<", splCover.from).get();
+                const have = new Set(specialLeavesData.map(x => x.id));
+                snap.docs.forEach(d => { if (!have.has(d.id)) specialLeavesData.push({ id: d.id, ...d.data() }); });
+                splCover.from = want;
+            } catch (e) { console.warn("Special leaves for older dates not loaded", e); }
+      }
+      const ensureAllSpecialLeaves = () => ensureSpecialLeaves("0000-00-00");
+
       async function ensureTimetableHistory(fromIso) {
             if (!fromIso || (ttHistCover.from && fromIso >= ttHistCover.from)) return;
             try {
@@ -1854,9 +1871,10 @@ async function bumpAttendanceMetadata(monthKey) {
                         : Promise.resolve({ docs: [] }),
                     ttHistoryFrom(histFromIso, null),
                     getCollection("remedial_classes").where("date", ">=", sessionStartIso).get(),
-                    // school duties + authorised leaves of the WHOLE session (Dec 2026: only 30 days were read, so older
-                    // ledgers, past-date registers and audits lost them)
-                    getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", sessionStartIso).get()
+                    // school duties + authorised leaves from the 1st of last month (Jan 2027: the whole session was read at
+                    // every open, ~740 documents). Older dates load theirs when they are opened: ensureSpecialLeaves()
+                    // (ledgers, audits, a student's history, past-date registers: Dec 2026 they had lost them)
+                    getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", histFromIso).get()
                 ]);
 
                 return {
@@ -1867,7 +1885,8 @@ async function bumpAttendanceMetadata(monthKey) {
                     historyFrom: histFromIso,
                     staff: staffSnap.docs.map(d => ({ id: d.id, ...d.data() })),
                     remedial: remSnap.docs.map(d => ({ id: d.id, ...d.data() })),
-                    specialLeaves: splSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+                    specialLeaves: splSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+                    leavesFrom: histFromIso, sessionStart: sessionStartIso
                 };
             } catch (e) {
                 console.error("Master config fetch error:", e);
@@ -2507,6 +2526,7 @@ function switchMainTab(tab) {
                 masterBundle.remedial.forEach(d => { remedialDataMap[d.id] = d; });
                 
                 specialLeavesData = masterBundle.specialLeaves;
+                splCover.from = masterBundle.leavesFrom || null; splCover.session = masterBundle.sessionStart || null;
                 if (isAdmin) loadStaffListForPerms();
 
                 // Populate Class dropdown from structures instead of downloading all students
@@ -3214,6 +3234,7 @@ function updateAuditSectionFilter() {
      window.globalLowAttData = [];
 
      async function loadLowAttendanceAudit() {
+            await ensureAllSpecialLeaves();
             const tbody = document.getElementById('audit-table-body');
             const summaryBar = document.getElementById('audit-summary-bar');
             const pctInput = document.getElementById('audit-pct-filter').value;
@@ -3805,6 +3826,7 @@ async function openExamRoomRegister(roomName, dateStr = null, timingStr = null) 
         }
 
  async function loadExamRoomAttendance(roomName, dateStr) {
+            await ensureSpecialLeaves(dateStr);
             stopTTS();
             const searchInput = document.getElementById('register-student-search');
             if (searchInput) searchInput.value = "";
@@ -4304,6 +4326,7 @@ function getScheduleSnapshotForDate(dateIso) {
         }
 
 async function loadStudentPersonalView() {
+    await ensureAllSpecialLeaves();
     const container = document.getElementById('student-personal-content');
     container.innerHTML = `
         <div class="text-center py-20 flex flex-col items-center justify-center">
@@ -4442,6 +4465,7 @@ async function loadDailyAttendance() {
         if (currentReg && currentReg.isExamRoom) {
             return loadExamRoomAttendance(currentReg.s, dateStr);
         }
+        if (dateStr) await ensureSpecialLeaves(dateStr);
         if (dateStr && !activeStudent) await ensureTimetableHistory(dateStr.slice(0, 8) + '01');   // an older date: that month's timetable first (nothing to load when it is there)
         // SUNDAYS ARE LOCKED (management, Dec 2026): no register can be marked on a Sunday. Exam rooms are not
         // registers and stay open (an exam held on a Sunday still needs its room attendance).
@@ -5044,6 +5068,7 @@ function getActiveTeacherName() {
     async function submitCorrection() {
             const stuId = document.getElementById('corr-student-select').value;
             const dateStr = document.getElementById('corr-date').value;
+            await ensureSpecialLeaves(dateStr);
             const newStatus = document.getElementById('corr-status').value;
             const reason = document.getElementById('corr-reason').value.trim();
 
@@ -5220,6 +5245,7 @@ function updateDailyStats() {
 
 async function shareWholeClassWhatsApp() {
             const dateStr = document.getElementById('daily-date-picker').value;
+            await ensureSpecialLeaves(dateStr);
             const prettyDate = new Date(dateStr).toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'});
             
            // Added sorting to ensure the WhatsApp list is perfectly ordered alphabetically
@@ -5590,6 +5616,7 @@ async function shareWholeClassWhatsApp() {
 
 async function backgroundSyncClassIncharge(dateStr, monthKey, className, sectionName) {
     if (isSundayIso(dateStr)) return;          // Sundays are locked: nothing is copied to the Class Incharge register
+    await ensureSpecialLeaves(dateStr);
     try {
         const snap = await getCollection("attendance_records")
             .where("monthKey", "==", monthKey)
@@ -5719,6 +5746,7 @@ async function tfAfterAttendance(c, sections, sub) {
 async function saveDailyAttendance() {
     if(!currentReg.canEdit || activeStudent || isAdmin) return;
     const dateStr = document.getElementById('daily-date-picker').value;
+    await ensureSpecialLeaves(dateStr);
     if (window._attBacklogBlock && dateStr === todayISO) return alert("🔒 Today's attendance is blocked: an earlier date of this register is not marked. Fill that date first (see the message above).");
     
     if (dateStr > todayISO) {
@@ -6654,6 +6682,7 @@ async function requestUnmarkAttendance() {
         }
 
 async function loadLedger() {
+            await ensureAllSpecialLeaves();
             window.ledgerHasMathErrors = false; // Reset global error flag on fresh load
             const container = document.getElementById('ledger-table-container');
             container.innerHTML = `<div class="text-center py-20"><span class="loader"></span></div>`;
@@ -8550,6 +8579,7 @@ async function loadDiscrepancies() {
             const container = document.getElementById('discrepancies-container');
             const dateStr = document.getElementById('disc-date-filter').value;
             if (!dateStr) return;
+            await ensureSpecialLeaves(dateStr);
             
             container.innerHTML = `<div class="text-center py-10"><span class="loader"></span></div>`;
             try {
@@ -9313,8 +9343,10 @@ async function printLedgerPDF() {
                 document.getElementById('spl-end-date').value = "";
                 document.getElementById('spl-reason').value = "";
                 
-             const splSnap = await getCollection("special_leaves").where("status", "==", "ACTIVE").get();
-                specialLeavesData = [];
+             // the leaves of the loaded range again, from the server (before: every leave ever saved, ~5,000 reads)
+                const reFrom = splCover.from || splCover.session || "0000-00-00";
+                const splSnap = await getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", reFrom).get();
+                specialLeavesData = specialLeavesData.filter(x => String(x.date || "") < reFrom);
                 splSnap.forEach(d => specialLeavesData.push({id: d.id, ...d.data()}));
 
                 loadSpecialLeavesView();
@@ -9327,6 +9359,7 @@ async function printLedgerPDF() {
         }
 
         async function loadSpecialLeavesView() {
+            await ensureAllSpecialLeaves();
             const tbody = document.getElementById('spl-table-body');
             const filterDate = document.getElementById('spl-filter-date').value;
             
