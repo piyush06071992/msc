@@ -7,6 +7,8 @@ const crypto = require("crypto");
 if (!admin.apps.length) {
     admin.initializeApp();
 }
+// temporary server read counter (until 10 Jan 2027): admin-read-audit.html shows the reads of every function
+try { require("./read-audit").install(admin); } catch (e) { console.warn("[read audit] off", e.message); }
 
 exports.sendInstantPushAlerts = onDocumentCreated({
     document: "instant_alerts/{docId}",
