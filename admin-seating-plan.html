@@ -26,6 +26,7 @@
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
     <script src="omr-sheet.js?v=24"></script>
+    <script src="exam-audit-ui.js?v=1"></script>
     <script src="exam-score.js?v=5"></script>
     <script src="exam-index.js?v=2"></script>
     <!-- PDF-LIB FOR NATIVE PDF DRAWING -->
@@ -109,6 +110,8 @@
                             <input type="file" id="seating-upload" accept=".xlsx, .xls" class="hidden" onchange="toggleSpTools();handleExcelUpload(event)"></label>
                         <div class="sp-menu-h">Print</div>
                         <button class="sp-menu-i" onclick="toggleSpTools();openPrintReportsModal()"><span>🖨️</span><b>Notice board Excel</b><i>Seat lists for every room</i></button>
+                        <div class="sp-menu-h">Check</div>
+                        <button class="sp-menu-i" onclick="toggleSpTools();MinervaExamAudit.open(document.getElementById('seating-exam-date').value)"><span>🤖</span><b>Check this date</b><i>Every branch, room and student: paper, series, key, prints</i></button>
                     </div>
                 </div>
             <button onclick="window.location.href = 'admin-exam.html'" class="p-2.5 bg-white/10 hover:bg-white/20 rounded-xl transition-colors shadow-sm shrink-0 border border-white/10" title="Back to Exam Manager">
@@ -867,6 +870,11 @@
 
             if (!hasSheets) return alert("No active sections found to export.");
             XLSX.writeFile(wb, `NoticeBoard_Seating_${date}.xlsx`);
+            // recorded with the seats it shows, so the "🤖 Check this date" bot can tell when seats moved after it
+            try {
+                const nbSig = prSeatSig(k => { const r = k.split('-R')[0]; return shiftTag ? r.endsWith(`[${shiftTag}]`) : !r.includes('['); });
+                getCollection('omr_print_log').doc(date).set({ date, center: activeCenter, noticeBoard: { [shiftTag || 'ALL']: { at: Date.now(), by: (firebase.auth().currentUser && firebase.auth().currentUser.email) || '', sig: nbSig } } }, { merge: true }).catch(e => console.warn('notice board record not saved', e));
+            } catch (e) { console.warn('notice board record not saved', e); }
         }
 
         // --- SECURITY GUARD ---
@@ -4211,11 +4219,22 @@ async function omrSavePrintRecord(date, rec, how) {
 // seats. Kept in the same per-date record as the OMR prints (students never read it):
 //   omr_print_log/{date}.roomPrints[<room>][<kind>] = { at, by, seats, files, times }
 // kind: att · omr · omr-backup · ak · qp · qpcopy · qprows · qpnames · qpnamesrows · bundle · zip
+// seatSig: who sat where when it was printed (same fingerprint as functions/exam-audit.js seatSig), so the
+// "🤖 Check this date" bot can tell a print made before a seat was moved
+function prSeatSig(keep) {
+    const lines = Object.keys(currentAllocations || {}).filter(k => currentAllocations[k] && currentAllocations[k].className && keep(k))
+        .map(k => `${k.toUpperCase()}=${currentAllocations[k].id || currentAllocations[k].rollNo || ''}`).sort();
+    let h = 0x811c9dc5; const t = lines.join('\n');
+    for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return lines.length + ':' + h.toString(16);
+}
 function prSaveRoomPrint(date, roomName, kind, seats, files) {
     try {
         const by = (firebase.auth().currentUser && firebase.auth().currentUser.email) || '';
-        getCollection('omr_print_log').doc(date).set({ date, center: activeCenter, roomPrints: { [String(roomName)]: { [kind]: {
-            at: Date.now(), by, seats: seats || 0, files: files || 1, times: firebase.firestore.FieldValue.increment(1) } } } }, { merge: true })
+        const room = String(roomName);
+        const sig = / combined$/.test(room) ? '' : prSeatSig(k => { const m = /^(.*)-R\d+-S\d+$/i.exec(k); return !!m && m[1] === room; });
+        getCollection('omr_print_log').doc(date).set({ date, center: activeCenter, roomPrints: { [room]: { [kind]: {
+            at: Date.now(), by, seats: seats || 0, files: files || 1, times: firebase.firestore.FieldValue.increment(1), ...(sig ? { seatSig: sig } : {}) } } } }, { merge: true })
             .catch(e => console.warn('room print record not saved', e));
     } catch (e) { console.warn('room print record not saved', e); }
 }

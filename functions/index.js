@@ -421,8 +421,8 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
 
     let seatSpecificTasks = [];
     let bulkSplitCounts = {};
-    let curSeat = null; const halfSeat = {};
-    const bulkAdd = (k, stu) => { const b = bulkSplitCounts[k]; b.count++; if (curSeat) halfSeat[curSeat] = b.matchedSubKey; const sk = `${stu.className}|${stu.section}`; b.bySec = b.bySec || {}; b.bySec[sk] = (b.bySec[sk] || 0) + 1; };
+    let curSeat = null; const halfSeat = {}, halfUrl = {};
+    const bulkAdd = (k, stu) => { const b = bulkSplitCounts[k]; b.count++; if (curSeat) { halfSeat[curSeat] = b.matchedSubKey; halfUrl[curSeat] = k; } const sk = `${stu.className}|${stu.section}`; b.bySec = b.bySec || {}; b.bySec[sk] = (b.bySec[sk] || 0) + 1; };
     let subjectCounters = {};
     // random first series of this room (from 2027): the same for every print of the room
     let startShift = 0;
@@ -633,7 +633,11 @@ async function compileSingleRoomPackage(center, date, roomName, allocations, doc
         const missing = seatsOut.filter(x => x.problems.length);
         if (opts.names && mode === 'copies' && missing.length) throw new Error(`Cannot print papers with names: ${missing.length} student(s) in this room have a paper missing (${missing.slice(0, 5).map(x => `${x.seatId.split('-').slice(-2).join(' ')} ${x.name}: ${x.problems.join(', ')}`).join('; ')}${missing.length > 5 ? ' …' : ''}). Upload the missing paper(s) first.`);
     }
-    if (mode === 'counts') return { bytes: null, plan, optionalSeats, missingOptional: Array.from(missingOptional), notes: notesOut(), seats: seatsOut };
+    // opts.audit (exam-audit.js, the "Check this date" bot): which file and series every seat gets, nothing printed
+    const auditOut = opts.audit ? { tasks: seatSpecificTasks.map(t => ({ seatId: t.seatId, studentId: (t.student && t.student.id) || '', series: t.assignedSeries || '', pdfUrl: t.pdfUrl,
+        label: t.matchedSubKey || '', kind: t.main ? 'main' : (/OPTIONAL PAPER$/.test(String(t.matchedSubKey || '')) ? 'optional' : 'optsub'), online: !!t.online, multi: !!t.multi }))
+        .concat(Object.keys(halfUrl).map(id => ({ seatId: id, studentId: '', series: '', pdfUrl: halfUrl[id], label: halfSeat[id] || '', kind: 'half', online: false, multi: false }))) } : undefined;
+    if (mode === 'counts') return { bytes: null, plan, optionalSeats, missingOptional: Array.from(missingOptional), notes: notesOut(), seats: seatsOut, audit: auditOut };
 
     if (docType === 'omr' && missingOmrSections.size > 0) {
         const missingList = Array.from(missingOmrSections).join(", ");
@@ -910,6 +914,19 @@ async function loadRoomAllocations(center, date, roomName) {
 const printAccess = require("./print-access");
 const { createSeriesSeating } = require("./series-seating");
 const seriesSeating = createSeriesSeating({ admin, compile: (...a) => compileSingleRoomPackage(...a) });
+// 🤖 "Check this date" (seating page): every branch, every room, every student, read only (exam-audit.js)
+const { createExamAudit } = require("./exam-audit");
+const examAuditBot = createExamAudit({ admin, compile: (...a) => compileSingleRoomPackage(...a), loadPdfBytes: (u) => loadPdfBytes(u), isWritten: require("./parts-build").isWritten });
+exports.examAudit = onRequest({ region: "asia-south1", memory: "4GiB", timeoutSeconds: 540, cors: true }, async (req, res) => {
+    const who = await printAccess.printCaller(admin, req);
+    if (!who) { res.status(401).send({ error: "Please log in again: the check is only for admin and exam staff logins." }); return; }
+    const date = String((req.body && req.body.date) || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { res.status(400).send({ error: "Choose an exam date first." }); return; }
+    try {
+        const report = await examAuditBot.run(date);
+        res.status(200).send({ success: true, report });
+    } catch (err) { console.error("[exam audit]", err); res.status(500).send({ error: err.message }); }
+});
 exports.compileSingleRoomOnDemand = onRequest({
     region: "asia-south1",
     memory: "4GiB", // ⬆️ Increased to handle massive rooms like LH 13 without crashing
