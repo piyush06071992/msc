@@ -812,4 +812,4 @@ async function buildGroup(admin, date, groupKey) {
         series: seriesOut, seriesWarnings });
 }
 
-module.exports = { KEY_RULE, BUILD_TAG, keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
+module.exports = { isWritten, KEY_RULE, BUILD_TAG, keepAdmin, seriesOf, buildGroup, siblingGroups, codeOf, joinParts, impose, joinedKey, withStarts, ownRanges, clashes, gapsOf, patternKey, pgIdOf, renumber, markingOf };
