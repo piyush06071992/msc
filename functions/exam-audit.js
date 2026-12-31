@@ -36,16 +36,29 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
     // the "Set / Series" printed on a paper (first two pages); null = no text / not clear
     let pdfjs = null;
     async function printedSet(bytes) {
+        // every page: the letter in its "SET x" / "SERIES x" labels (letters only; "Series 2" in a question is not a
+        // label). Digits (JEE "SET 1") only when no page has a letter, read from the first page.
+        // returns null (no text) or { main, pages: { A: [1,2..], C: [16..] } }
         try {
             if (!pdfjs) pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
             const doc = await pdfjs.getDocument({ data: new Uint8Array(bytes), isEvalSupported: false, disableFontFace: true, verbosity: 0 }).promise;
-            let txt = "";
-            for (let p = 1; p <= Math.min(2, doc.numPages); p++) { const c = await (await doc.getPage(p)).getTextContent(); txt += " " + c.items.map((i) => i.str).join(" "); }
+            const pages = {}; let first = "";
+            for (let p = 1; p <= doc.numPages; p++) {
+                const c = await (await doc.getPage(p)).getTextContent(); const t = c.items.map((i) => i.str).join(" ").toUpperCase();
+                if (p === 1) first = t;
+                new Set([...t.matchAll(/\b(?:SET|SERIES)\s*[-:–.]?\s*(?:NO\.?\s*)?\(?\s*([A-D])\b/g)].map((m) => m[1])).forEach((L) => (pages[L] = pages[L] || []).push(p));
+            }
             await doc.destroy().catch(() => {});
-            const found = new Set([...txt.toUpperCase().matchAll(/\b(?:SET|SERIES)\s*[-:–.]?\s*(?:NO\.?\s*)?\(?\s*([A-D1-4])\b/g)].map((m) => /\d/.test(m[1]) ? "ABCD"[+m[1] - 1] : m[1]));
-            return found.size === 1 ? [...found][0] : (found.size > 1 ? "?" : null);
+            if (!Object.keys(pages).length) {
+                const d = new Set([...first.matchAll(/\bSET\s*[-:–.]?\s*(?:NO\.?\s*)?\(?\s*([1-4])\b/g)].map((m) => "ABCD"[+m[1] - 1]));
+                if (d.size === 1) { const L = [...d][0]; return { main: L, pages: { [L]: [1] } }; }
+                return null;
+            }
+            const main = Object.keys(pages).sort((a, b) => pages[b].length - pages[a].length)[0];
+            return { main, pages };
         } catch (e) { return null; }
     }
+    const pageList = (ps) => { const out = []; ps.forEach((p) => { const r = out[out.length - 1]; if (r && p === r[1] + 1) r[1] = p; else out.push([p, p]); }); return out.map((r) => r[0] === r[1] ? r[0] : r[0] + "–" + r[1]).join(", "); };
 
     async function run(date, opts = {}) {
         const started = Date.now(), budget = opts.budgetMs || 480000;
@@ -98,6 +111,18 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
                 Object.keys(b.used).forEach((id) => { if (!(dayParts[id] && dayParts[id].storagePath)) out.add(name(dayParts[id] || { subject: id }) + " removed"); });
                 if (out.size) say(g.id, "problem", `Joined paper is OLDER than the teachers' uploads (${[...out].join(", ")} after the join): press "Join again" in Manage Uploads, then reprint`);
             }
+            // a series (B/C/D) joined with a subject that has no upload of that series: that subject is printed from its
+            // Series A file (same questions as the neighbours). parts-build allows it; here it is a problem.
+            const serL = ((b.status === "ready" && b.series) || []).map((o) => letterOf(o && o.series)).filter((L) => L !== "A");
+            if (serL.length) {
+                if (!dayParts) { dayParts = {}; (await fs().collection("paper_parts").where("date", "==", date).get()).forEach((d) => { dayParts[d.id] = d.data(); }); }
+                const subs = {};
+                Object.values(dayParts).forEach((x) => { if (pgOfPart(x) !== g.id || !x.storagePath) return; const L = letterOf(x.series); (subs[L] = subs[L] || new Set()).add(String(x.subject || "").toUpperCase()); });
+                [...new Set(serL)].forEach((L) => {
+                    const miss = [...(subs.A || [])].filter((sub) => !(subs[L] && subs[L].has(sub)));
+                    if (miss.length) say(g.id, "problem", `Series ${L} has no ${miss.join(", ")} upload: the Series A questions of ${miss.length > 1 ? "these subjects" : "this subject"} are printed in Series ${L}. Ask the teacher to upload ${miss.join(", ")} Series ${L} (or the mistake is meant: then ignore)`);
+                });
+            }
         }
         const keyOf = (pgId, L) => keys[L === "A" ? pgId : `${pgId}__S${L}`] || null;
         const keyCount = (k) => Object.values((k && k.answers) || {}).filter((v) => v !== "" && v !== null && v !== undefined).length;
@@ -113,7 +138,10 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
 
         const centers = [...new Set(roomSnap.docs.map((d) => String(d.data().center || "").toUpperCase()).filter(Boolean))].sort();
         const setChecked = {};           // url -> letter result (shared between branches)
+        // progress for the screen: each branch an equal share, its rooms 60 % of it, its papers 40 %
+        const tell = (ci, part, done, of, text) => { try { if (opts.onProgress) opts.onProgress(Math.min(99, Math.round(100 * (ci + (part === "rooms" ? 0.6 * done / Math.max(1, of) : 0.6 + 0.4 * done / Math.max(1, of))) / Math.max(1, centers.length))), text); } catch (e) { } };
         for (const center of centers) {
+            const ci = centers.indexOf(center);
             const C = { center, rooms: 0, seats: 0, problems: [], warnings: [], info: [], ok: [] };
             report.centers.push(C);
             const P = (text, where) => C.problems.push(where ? `${where}: ${text}` : text);
@@ -156,6 +184,7 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
             const roomUse = {};              // room -> { urls:Set, keys:Set }
             const seatTxt = (room, seatId, stu) => { const m = /-R(\d+)-S(\d+)$/i.exec(seatId) || []; return `${room} R${m[1] || "?"}-S${m[2] || "?"} (${stu.className} ${stu.section}, roll ${stu.rollNo || "?"})`; };
             for (const room of roomNames) {
+                tell(ci, "rooms", roomNames.indexOf(room), roomNames.length, `${center}: room ${room} (${roomNames.indexOf(room) + 1} of ${roomNames.length})`);
                 if (Date.now() - started > budget) { W(`Stopped early (time limit): rooms from ${room} on were not checked. Run the check again.`); break; }
                 let res;
                 try { res = await compile(center, date, room, rooms[room], "qp", undefined, { mode: "counts", seats: true, audit: true, pre: { qp: qpSnap, pg: pgSnap, sched: schedSnap } }); }
@@ -198,8 +227,10 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
             }
 
             // ---- papers used in this branch: join, keys, same file / same key, MP's printed set
-            for (const pgId of Object.keys(usedPg)) {
+            const pgIds = Object.keys(usedPg);
+            for (const pgId of pgIds) {
                 const g = pgById[pgId] || {}, code = g.combinedCode || pgId, u = usedPg[pgId];
+                tell(ci, "papers", pgIds.indexOf(pgId), pgIds.length, `${center}: paper ${code} (${pgIds.indexOf(pgId) + 1} of ${pgIds.length}): reading every page`);
                 (paperIssues[pgId] || []).forEach((x) => (x.level === "problem" ? P : W)(x.text, code));
                 const ser = [...u.series].sort();
                 for (let i = 0; i < ser.length; i++) for (let j = i + 1; j < ser.length; j++) {
@@ -213,8 +244,12 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
                     if (!(url in setChecked)) { try { setChecked[url] = await printedSet(await loadPdfBytes(url)); } catch (e) { setChecked[url] = null; } }
                     const got = setChecked[url];
                     if (got === null) report.paperChecks.setNoText++;
-                    else if (got === "?") W(`Series ${L}: the PDF shows more than one Set / Series label: check by hand`, code);
-                    else { report.paperChecks.setRead++; if (got !== L) P(`uploaded as Series ${L}, but the PDF says Set / Series ${got} (MP's print). Upload it to the right series.`, code); }
+                    else {
+                        report.paperChecks.setRead++;
+                        if (got.main !== L) P(`uploaded as Series ${L}, but the PDF says Set / Series ${got.main} (MP's print). Upload it to the right series.`, code);
+                        Object.keys(got.pages).filter((x) => x !== L && x !== got.main).forEach((x) =>
+                            P(`Series ${L} paper: page(s) ${pageList(got.pages[x])} say Set ${x}: another series' questions are inside this paper. Upload that subject's Series ${L} file, then reprint.`, code));
+                    }
                 }
                 // answer key chits (Manage Uploads): downloaded after the last key change, enough copies
                 if (!writtenOf[pgId]) {

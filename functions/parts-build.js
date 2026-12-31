@@ -741,6 +741,10 @@ async function buildGroup(admin, date, groupKey) {
         const bad = rows.filter((r) => sp[r.subject] && (Number(sp[r.subject].count) !== Number(parts[r.subject].count) || Number(sp[r.subject].start) !== Number(parts[r.subject].start)));
         if (bad.length) { seriesWarnings.push(`Series ${L} not made: ${bad.map((r) => r.subject).join(", ")} has other question numbers than Series A`); continue; }
         const loadedL = [];
+        // a subject with no upload of this series is printed from its Series A file (Jan 2027: a NEET paper's Series C/D
+        // had one subject's Series A questions; the marks were right but the neighbours had the same questions): say so
+        const fromA = rows.filter((r) => !sp[r.subject]).map((r) => r.subject);
+        if (fromA.length) seriesWarnings.push(`Series ${L} uses the Series A questions of ${fromA.join(", ")} (no Series ${L} upload for ${fromA.length > 1 ? "these subjects" : "this subject"})`);
         for (const r of rows) { const p = sp[r.subject] || parts[r.subject]; const [bytes] = await bucket.file(p.storagePath).download(); loadedL.push({ bytes, info: p, offset: 0 }); }
         const joinedL = await joinParts(loadedL, { ...header, code: `${pg.combinedCode}  SERIES ${L}` });
         const layoutL = joinedL.pages <= 2 ? "A4_STANDARD" : "A3_BOOKLET";

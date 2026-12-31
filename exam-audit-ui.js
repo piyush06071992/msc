@@ -24,13 +24,26 @@
         if (!date) return alert('Choose the exam date at the top first.');
         shell(`<div class="text-slate-700 font-bold">Checking <b>${esc(date)}</b>…</div>
             <div class="mt-2 text-[12px] text-slate-500">The server runs the room print for every room of every branch (no PDF is made, nothing is saved or changed) and checks each student's paper, series and answer key, the joined papers, the Set printed on each paper, the answer key chits and your prints. A big date takes a few minutes: keep this page open.</div>
-            <div class="mt-4 h-2 bg-slate-200 rounded-full overflow-hidden"><div class="h-full w-1/3 bg-indigo-600 rounded-full animate-pulse"></div></div>`);
+            <div class="mt-4 flex items-center gap-3"><div class="flex-1 h-3 bg-slate-200 rounded-full overflow-hidden"><div id="xa-bar" class="h-full bg-indigo-600 rounded-full transition-all duration-500" style="width:2%"></div></div><b id="xa-pct" class="text-indigo-700 font-black w-12 text-right">0 %</b></div>
+            <div id="xa-step" class="mt-2 text-[12px] font-bold text-slate-600">Starting…</div>`);
+        const t0 = Date.now(), tick = setInterval(() => { const el = document.getElementById('xa-step'); if (el) el.dataset.s = Math.round((Date.now() - t0) / 1000); }, 1000);
         try {
             const r = await fetch(URL_, { method: 'POST', headers: await roomPrintHeaders(), body: JSON.stringify({ date }) });
-            const j = await r.json().catch(() => ({}));
-            if (!r.ok || !j.report) throw new Error(j.error || `server answered ${r.status}`);
-            last = j.report; draw(j.report);
+            if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || `server answered ${r.status}`); }
+            // the server sends one line per step: {p, t} progress, the last {success, report} or {error}
+            const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '', end = null;
+            const take = (ln) => { if (!ln.trim()) return; let o; try { o = JSON.parse(ln); } catch (e) { return; }
+                if (o.report || o.error) { end = o; return; }
+                const bar = document.getElementById('xa-bar'), pc = document.getElementById('xa-pct'), st = document.getElementById('xa-step');
+                if (bar) bar.style.width = Math.max(2, o.p) + '%'; if (pc) pc.textContent = o.p + ' %';
+                if (st) st.textContent = `${o.t} · ${Math.round((Date.now() - t0) / 1000)} s`; };
+            for (;;) { const { value, done } = await rd.read(); if (value) { buf += dec.decode(value, { stream: true }); const ls = buf.split('\n'); buf = ls.pop(); ls.forEach(take); } if (done) break; }
+            take(buf);
+            if (!end) throw new Error('the check stopped before it finished (connection lost): run it again');
+            if (!end.report) throw new Error(end.error || 'no report');
+            clearInterval(tick); last = end.report; draw(end.report);
         } catch (e) {
+            clearInterval(tick);
             shell(`<div class="text-rose-700 font-black">The check could not run: ${esc(e.message)}</div><div class="mt-2 text-[12px] text-slate-500">Try again in a minute. If it keeps failing, send a screenshot of this message.</div>`);
         }
     }

@@ -924,10 +924,16 @@ exports.examAudit = onRequest({ region: "asia-south1", memory: "4GiB", timeoutSe
     if (!who) { res.status(401).send({ error: "Please log in again: the check is only for admin and exam staff logins." }); return; }
     const date = String((req.body && req.body.date) || "");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { res.status(400).send({ error: "Choose an exam date first." }); return; }
+    // streamed: one JSON line per progress step ({p, t}), the last line {success, report} or {error}
+    res.status(200).set({ "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+    const line = (o) => { try { res.write(JSON.stringify(o) + "\n"); } catch (e) { } };
+    let lastAt = 0;
+    line({ p: 0, t: "Starting…" });
     try {
-        const report = await examAuditBot.run(date);
-        res.status(200).send({ success: true, report });
-    } catch (err) { console.error("[exam audit]", err); res.status(500).send({ error: err.message }); }
+        const report = await examAuditBot.run(date, { onProgress: (p, t) => { if (Date.now() - lastAt > 700) { lastAt = Date.now(); line({ p, t }); } } });
+        line({ success: true, report });
+    } catch (err) { console.error("[exam audit]", err); line({ error: err.message }); }
+    res.end();
 });
 exports.compileSingleRoomOnDemand = onRequest({
     region: "asia-south1",
