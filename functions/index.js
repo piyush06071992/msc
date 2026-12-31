@@ -1238,7 +1238,10 @@ const BUILD_TRIES = 3, BUILD_STALE = 9 * 60 * 1000;
 // the teachers' own uploads of a paper (not the builder's copies): changes while a join runs are seen by comparing this
 const partsPrint = async (date, groupKey) => {
     const snap = await admin.firestore().collection("paper_parts").where("date", "==", date).where("groupKey", "==", groupKey).get();
-    return snap.docs.filter((d) => !d.data().copiedFrom).map((d) => { const x = d.data(); return `${d.id}:${x.version || 0}@${x.storagePath || ""}@${x.keyEditedAt || 0}@${x.deletedAt || 0}`; }).sort().join("|");
+    // copies (a shared teacher upload copied into this paper) count too: Jan 2027 an overlapping run copied a shared
+    // Biology / Chemistry Series B-C-D into a paper, but the older run published last without them, and this check
+    // skipped copies, so the paper was never joined again (Series C/D printed Series A questions for those subjects)
+    return snap.docs.map((d) => { const x = d.data(); return `${d.id}:${x.version || 0}@${x.storagePath || ""}@${x.keyEditedAt || 0}@${x.deletedAt || 0}`; }).sort().join("|");
 };
 const rebuildParts = async (date, groupKey, retry) => {
     if (!date || !groupKey) return;
@@ -1252,6 +1255,7 @@ const rebuildParts = async (date, groupKey, retry) => {
         // two teachers of one paper uploading in the same minute: a join that started before the second upload can
         // finish after the join made for it and publish the older paper. A part that changed during this run → join again.
         if (before !== null && (await partsPrint(date, groupKey)) !== before) await requestBuild(date, groupKey, "a part changed while joining");
+        else await rejoinIfOutdated(date, groupKey);
     }
     catch (e) {
         console.error("parts build", date, groupKey, e);
@@ -1262,8 +1266,27 @@ const rebuildParts = async (date, groupKey, retry) => {
         catch (e) { console.error("build mark", e); }
     }
 };
+// after a run: the published paper must be joined from the parts as they are now (the seating plan's "out of date"
+// rule). If not (another run published an older set), join again, once per state of the parts (no loop).
+async function rejoinIfOutdated(date, groupKey) {
+    try {
+        const fs = admin.firestore(), ref = fs.collection("paper_builds").doc(partsBuild.pgIdOf(date, groupKey));
+        const b = (await ref.get()).data() || {};
+        if (b.status !== "ready" || !b.used || b.buildingAt) return;
+        const live = {};
+        (await fs.collection("paper_parts").where("date", "==", date).where("groupKey", "==", groupKey).get())
+            .forEach((d) => { const x = d.data(); if (x.storagePath) live[d.id] = `${x.storagePath}@${x.keyEditedAt || 0}`; });
+        const off = Object.keys(live).filter((id) => b.used[id] !== live[id]).concat(Object.keys(b.used).filter((id) => !live[id]));
+        if (!off.length) return;
+        const state = Object.keys(live).sort().map((id) => id + "=" + live[id]).join("|");
+        // the last request remembers the parts' state it was made for (paper_builds is rewritten by every run)
+        const req = await fs.collection("paper_build_requests").doc(partsBuild.pgIdOf(date, groupKey)).get();
+        if (req.exists && req.data().rejoinState === state) { console.warn(`[parts] ${groupKey}: still out of date after a re-join (${off.join(", ")})`); return; }
+        await requestBuild(date, groupKey, "published paper older than the parts: " + off.length + " part(s)", false, { rejoinState: state });
+    } catch (e) { console.error("rejoin check", e); }
+}
 // a build asked for by the watchdog or by a shared upload: its own run
-const requestBuild = (date, groupKey, why, retry) => admin.firestore().collection("paper_build_requests").doc(partsBuild.pgIdOf(date, groupKey)).set({ date, groupKey, why, retry: !!retry, at: Date.now() });
+const requestBuild = (date, groupKey, why, retry, extra) => admin.firestore().collection("paper_build_requests").doc(partsBuild.pgIdOf(date, groupKey)).set({ date, groupKey, why, retry: !!retry, at: Date.now(), ...(extra || {}) });
 exports.paperBuildRequest = onDocumentWritten(partsOpts("paper_build_requests/{id}"), async (event) => {
     const x = event.data.after.exists ? event.data.after.data() : null;
     if (x) await rebuildParts(x.date, x.groupKey, x.retry);
