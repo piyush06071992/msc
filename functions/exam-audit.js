@@ -318,7 +318,7 @@ function createExamAudit({ admin, compile, loadPdfBytes, isWritten }) {
                     if (!last) continue;
                     const why = [];
                     if (last.seatSig) { if (last.seatSig !== sigNow) why.push("seats changed"); } else oldPrints++;
-                    if (c !== "att" && (serAt[room] || 0) > (last.at || 0)) why.push("series changed");
+                    if ((serAt[room] || 0) > (last.at || 0)) why.push("series changed");      // the attendance sheet shows the series too (Jan 2027)
                     if (c === "qp" && paperAt > (last.at || 0)) why.push("a paper was uploaded again");
                     if (c === "omr" && keyAt > (last.at || 0)) why.push("an answer key changed");
                     if (why.length) P(`${CONTENT_NAME[c]} printed ${new Date((last.at || 0) + 19800000).toISOString().slice(5, 16).replace("T", " ")} are OUT OF DATE (${why.join(", ")}): print them again`, `Room ${room}`);
