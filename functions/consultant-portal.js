@@ -11,12 +11,16 @@
 //   adminList                                   -> { consultants: [...with counts] }
 //   adminSave  { id?, name, owner, mobiles[], email, active } -> { id }
 //   adminMakeCode { id }                        -> { code }   (shown once; 48 hours; one use)
+//   adminCandidateCode { cvId }                 -> { code }   a candidate's new login code (any application not yet
+//                                                  staff; also works as a password reset). Shown once; 30 days.
 // Consultant:
 //   setup  { identifier, code, newPassword }     -> first password (or a new one) with the admin's code
 //   login  { identifier, password }              -> { token, me }
 //   me / list { token }                          -> own profile / own candidates (safe stage only)
 //   checkDuplicate { token, type, value }        -> { exists }   (no details of the other application)
 //   submit { token, consent, application{ email, mobile, details } } -> { cvId, loginCode }
+//   candidateCode { token, cvId }                -> { code }   a new login code for OWN candidate, only until the
+//                                                  candidate has set their own password (then: admin / Forgot password)
 //   changePassword { token, oldPassword, newPassword } ; logout { token }
 // Data: consultants/{id} (profile), consultant_secrets/{id}, consultant_sessions/{sha(token)},
 //       staff_applications (consultantId, consultancyName, submittedBy: "CONSULTANT", loginCode, notMe).
@@ -50,6 +54,8 @@ function nameOf(app) {
     const k = Object.keys(d).find(k => k.toLowerCase().includes("name") && !/father|mother|husband|guardian/i.test(k));
     return (k && d[k]) ? String(d[k]).trim() : (app.email || "Candidate");
 }
+// the consultant may make a new code only until the candidate has their own password
+const canCodeFor = (a) => !a.password && !a.notMe && String(a.status || "").toLowerCase() !== "approved";
 const aadhaarOf = (details) => String((details || {})["Aadhaar Number"] || "").replace(/\D/g, "");
 
 function createConsultantPortal({ db, FieldValue, auth, isAdmin, sendEmail, stageOf, now }) {
@@ -111,6 +117,17 @@ function createConsultantPortal({ db, FieldValue, auth, isAdmin, sendEmail, stag
         });
     }
 
+    // ---------- a candidate's one-time login code (the old code stops working) ----------
+    const cleanCv = (x) => { const m = /^CV-?(\d{6})$/i.exec(String(x || "").trim()); return m ? "CV-" + m[1] : ""; };
+    async function newCandidateCode(ref, actor, role, note) {
+        const code = makeCode(), at = clock();
+        await ref.update({
+            loginCode: { hash: sha(ref.id + ":" + normCode(code)), exp: at + CANDIDATE_CODE_DAYS * 86400000, tries: 0, by: actor, byRole: role, at },
+            history: FieldValue.arrayUnion({ at: new Date(at).toISOString(), actor, role, action: "New login code made for the candidate", remarks: note })
+        });
+        return code;
+    }
+
     // ---------- admin ----------
     const adminActions = {
         async adminList() {
@@ -166,6 +183,14 @@ function createConsultantPortal({ db, FieldValue, auth, isAdmin, sendEmail, stag
             const code = makeCode();
             await secrets().doc(id).set({ code: { hash: sha(id + ":" + normCode(code)), exp: clock() + CODE_HOURS * 3600000, tries: 0, by: who.email || who.uid, at: clock() } }, { merge: true });
             return ok({ code, hours: CODE_HOURS });
+        },
+        async adminCandidateCode(b, who) {
+            const id = cleanCv(b.cvId);
+            const ref = id && apps().doc(id), d = ref && await ref.get();
+            if (!d || !d.exists) return fail("NOT_FOUND", "This application was not found.");
+            if (String(d.data().status || "").toLowerCase() === "approved") return fail("STAFF", "This candidate has already joined as staff: they log in on the staff login page.");
+            const code = await newCandidateCode(ref, who.email || who.uid, "Admin", "Made by the Minerva office. The earlier code stops working.");
+            return ok({ code, codeDays: CANDIDATE_CODE_DAYS });
         }
     };
 
@@ -216,9 +241,23 @@ function createConsultantPortal({ db, FieldValue, auth, isAdmin, sendEmail, stag
             const rows = snap.docs.map(d => {
                 const a = d.data(), st = stageOf(a);
                 return { cvId: a.cvId || d.id, name: nameOf(a), post: [].concat((a.details || {})["Department"] || []).join(", "), branch: String((a.details || {})["Preferred Branch"] || ""), appliedOn: t(a),
-                    stage: { step: st.step, key: st.key, title: st.title }, notMe: !!a.notMe };
+                    stage: { step: st.step, key: st.key, title: st.title }, notMe: !!a.notMe, canCode: canCodeFor(a) };
             }).sort((x, y) => y.appliedOn - x.appliedOn);
             return ok({ me: profileOut(c.id, c.data), candidates: rows });
+        },
+        // a new login code for one of OWN candidates: only while the candidate has not set their own password
+        async candidateCode(b) {
+            const c = await sessionConsultant(b.token);
+            if (!c) return fail("SESSION", "Please log in again.", 401);
+            const id = cleanCv(b.cvId);
+            const ref = id && apps().doc(id), d = ref && await ref.get();
+            if (!d || !d.exists || d.data().consultantId !== c.id) return fail("NOT_FOUND", "This candidate was not found in your list.");
+            const a = d.data();
+            if (a.notMe) return fail("NOT_ME", "This candidate said they did not apply. Please contact the Minerva office.");
+            if (String(a.status || "").toLowerCase() === "approved") return fail("STAFF", "This candidate has already joined as staff.");
+            if (a.password) return fail("HAS_PASSWORD", "The candidate has already set their own password. They can use \"Forgot password\" on the status page, or ask the Minerva office.");
+            const code = await newCandidateCode(ref, c.data.owner || c.data.name || "Consultant", "Consultant", `Made by consultancy ${c.data.name || ""}. The earlier code stops working.`);
+            return ok({ code, codeDays: CANDIDATE_CODE_DAYS });
         },
         async checkDuplicate(b) {
             const c = await sessionConsultant(b.token);
