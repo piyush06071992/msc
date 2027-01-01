@@ -1614,3 +1614,24 @@ exports.seriesUseOnWrite = onDocumentWritten(seriesOpts("exam_settings/series_us
     const dates = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((d) => String(a[d] || "") !== String(b[d] || "") && /^\d{4}-\d{2}-\d{2}$/.test(d));
     for (const d of dates) for (const c of await seriesSeating.centresOf(d)) await seriesSeating.recompute(c, d, "series used changed");
 });
+
+// ---------- SCHOOL DUTIES / AUTHORISED LEAVES: ONE SUMMARY PER MONTH (special-leave-months.js) ----------
+// The attendance page read every leave of the session (~730 documents per visit). Each change is copied into
+// <prefix>special_leaves_months/<YYYY-MM>; the page reads those few documents once __status says ready.
+const splMonths = require("./special-leave-months");
+splMonths.PREFIXES.forEach((prefix) => {
+    exports["splMonths_" + (prefix.replace(/[^a-zA-Z0-9]/g, "") || "main")] = onDocumentWritten({
+        document: `${prefix}special_leaves/{id}`, region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: true
+    }, async (event) => {
+        const b = event.data && event.data.before && event.data.before.exists ? event.data.before.data() : null;
+        const a = event.data && event.data.after && event.data.after.exists ? event.data.after.data() : null;
+        await splMonths.onWrite(admin.firestore(), prefix, event.params.id, b && b.date, a && a.date);
+    });
+});
+// hourly: builds the summaries when there is no complete copy yet (first run after deploy), and again once a day
+exports.splMonthsEnsure = onSchedule({ schedule: "every 60 minutes", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "512MiB", timeoutSeconds: 300, retryCount: 0 }, async () => {
+    for (const p of splMonths.PREFIXES) {
+        try { const r = await splMonths.ensure(admin.firestore(), p, Date.now()); if (r) console.log("[splMonths] built", p || "(main)", JSON.stringify(r)); }
+        catch (e) { console.error("[splMonths] build failed", p || "(main)", e); }
+    }
+});

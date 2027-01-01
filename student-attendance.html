@@ -1825,6 +1825,32 @@ async function bumpAttendanceMetadata(monthKey) {
             return snap.docs.map(d => d.data());
       }
 
+      // School duties + authorised leaves of the whole session. Jan 2027: read from the monthly summaries
+      // (<prefix>special_leaves_months/<YYYY-MM>, kept up to date by the server within seconds of every change:
+      // functions/special-leave-months.js), ~6 documents instead of ~730. When the summaries are not complete yet
+      // (no __status ready, a month too big, an error) the leaves are read one by one exactly as before.
+      async function loadSessionSpecialLeaves(sessionStartIso) {
+            try {
+                const mc = getCollection("special_leaves_months");
+                const st = await mc.doc("__status").get();
+                if (st.exists && st.data().ready) {
+                    const idF = firebase.firestore.FieldPath.documentId();
+                    const snap = await mc.where(idF, ">=", sessionStartIso.slice(0, 7)).where(idF, "<=", "2999-12").get();
+                    if (!snap.docs.some(d => d.data().tooBig)) {
+                        const out = [];
+                        snap.docs.forEach(d => {
+                            if (!/^\d{4}-\d{2}$/.test(d.id)) return;
+                            const it = d.data().items || {};
+                            Object.keys(it).forEach(id => { const x = it[id]; if (x && x.status === 'ACTIVE' && String(x.date || '') >= sessionStartIso) out.push({ id, ...x }); });
+                        });
+                        return out;
+                    }
+                }
+            } catch (e) { console.warn('leave summaries not used:', e && (e.code || e.message)); }
+            const sn = await getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", sessionStartIso).get();
+            return sn.docs.map(d => ({ id: d.id, ...d.data() }));
+      }
+
       async function getCachedMasterConfig(prefix, teacherName, userIsAdmin, onStructures) {
             try {
                 console.log("🔄 Fetching targeted configs via Firebase Native Cache...");
@@ -1856,7 +1882,7 @@ async function bumpAttendanceMetadata(monthKey) {
                     getCollection("remedial_classes").where("date", ">=", sessionStartIso).get(),
                     // school duties + authorised leaves of the WHOLE session (Dec 2026: only 30 days were read, so older
                     // ledgers, past-date registers and audits lost them)
-                    getCollection("special_leaves").where("status", "==", "ACTIVE").where("date", ">=", sessionStartIso).get()
+                    loadSessionSpecialLeaves(sessionStartIso)
                 ]);
 
                 return {
@@ -1867,7 +1893,7 @@ async function bumpAttendanceMetadata(monthKey) {
                     historyFrom: histFromIso,
                     staff: staffSnap.docs.map(d => ({ id: d.id, ...d.data() })),
                     remedial: remSnap.docs.map(d => ({ id: d.id, ...d.data() })),
-                    specialLeaves: splSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+                    specialLeaves: splSnap
                 };
             } catch (e) {
                 console.error("Master config fetch error:", e);
@@ -9253,6 +9279,7 @@ async function printLedgerPDF() {
                 const offset = dCur.getTimezoneOffset() * 60000;
 
                 let addedCount = 0;
+                const created = [];
 
                 while (dCur <= dEnd) {
                     const currentDateStr = new Date(dCur.getTime() - offset).toISOString().split('T')[0];
@@ -9260,7 +9287,7 @@ async function printLedgerPDF() {
                     // Skip Sundays automatically
                     if (dCur.getDay() !== 0) {
                       const docRef = getCollection("special_leaves").doc();
-                        batch.set(docRef, {
+                        const rec = {
                             studentId: stu.id,
                             className: stu.className,
                             section: stu.section,
@@ -9275,7 +9302,9 @@ async function printLedgerPDF() {
                             authorizerEmail: activeStaff ? activeStaff.email : 'admin',
                             status: "ACTIVE",
                             timestamp: Date.now()
-                        });
+                        };
+                        batch.set(docRef, rec);
+                        created.push({ id: docRef.id, ...rec });
                         addedCount++;
                     }
                     dCur.setDate(dCur.getDate() + 1);
@@ -9313,9 +9342,8 @@ async function printLedgerPDF() {
                 document.getElementById('spl-end-date').value = "";
                 document.getElementById('spl-reason').value = "";
                 
-             const splSnap = await getCollection("special_leaves").where("status", "==", "ACTIVE").get();
-                specialLeavesData = [];
-                splSnap.forEach(d => specialLeavesData.push({id: d.id, ...d.data()}));
+                // the saved records are added to the list here (Jan 2027: every leave of all time was read again)
+                specialLeavesData = specialLeavesData.concat(created);
 
                 loadSpecialLeavesView();
             } catch(e) {
