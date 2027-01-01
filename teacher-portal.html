@@ -1101,6 +1101,7 @@ try {
 
                 let masterSlots = [];
                 let historySlots = null;
+                let subSlots = [];          // today's substitutions given to me (accepted by me or force assigned)
                 
                 const processAndRender = () => {
                     let activeSlots = [];
@@ -1123,6 +1124,10 @@ try {
                     const MEm = MinervaTeacher.me(activeStaff);
                     const mine = activeSlots.filter(s => MinervaTeacher.isMine(s, MEm))
                         .map(s => ({ ...s, _hol: MinervaDateRules.holidayForSlot(holidays, todayDateIso, s) }));
+                    // substitutions: added to the list (unless that day's saved timetable already has the same period for me)
+                    const key = (s) => [s.start24, String(s.className || '').toUpperCase().trim(), String(s.section || '').toUpperCase().trim()].join('|');
+                    const have = new Set(mine.map(key));
+                    subSlots.forEach(s => { if (!have.has(key(s))) { mine.push(s); have.add(key(s)); } });
                     mine.sort((a,b) => (a.start24 || "").localeCompare(b.start24 || ""));
                     todaysSchedule = mine.filter(s => !s._hol);         // class alerts: only periods that take place
                     window._tpTodayAll = mine;
@@ -1131,6 +1136,29 @@ try {
                     renderTodaysScheduleUI(mine, false, "");
                     if (typeof tpRenderToday === 'function') tpRenderToday();
                 };
+
+                // SUBSTITUTIONS for today (same shared leave listener as the alerts: no extra reads).
+                // Accepted by me or force assigned (force assigned is saved as accepted) -> shown in my schedule.
+                const myMail = String(activeStaff.email || '').trim().toLowerCase();
+                const hm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+                subscribeActiveLeaves(prefix, snap => {
+                    const list = [];
+                    snap.forEach(doc => {
+                        const l = doc.data() || {};
+                        if (l.status !== 'APPROVED' && l.status !== 'PENDING') return;
+                        (l.adjustments || []).forEach(adj => {
+                            if (adj.date !== todayDateIso || adj.substituteResponse !== 'ACCEPTED') return;
+                            if (!myMail || String(adj.adjustedEmail || '').trim().toLowerCase() !== myMail) return;
+                            if (typeof adj.start !== 'number' || typeof adj.end !== 'number') return;
+                            const parts = String(adj.sub || '').split('|');
+                            list.push({ start24: hm(adj.start), end24: hm(adj.end), subject: adj.title || 'Substitution Duty',
+                                className: (parts[0] || 'Cover Class').trim(), section: (parts[1] || '').trim(), room: adj.room || '',
+                                _sub: { forTeacher: l.teacherName || '', force: /force/i.test(adj.substituteMessage || '') || ['ADMIN', 'INCHARGE'].includes(adj.assignedBy) } });
+                        });
+                    });
+                    subSlots = list.map(s => ({ ...s, _hol: MinervaDateRules.holidayForSlot(holidays, todayDateIso, s) }));
+                    processAndRender();
+                });
 
                 // OPTIMIZED REAL-TIME LISTENERS: Filter directly by today's day/date index to avoid massive reads
                 liveHistoryUnsubscribe = db.collection(prefix + "timetable_history").doc(todayDateIso).onSnapshot(doc => {
@@ -1262,6 +1290,8 @@ try {
                     iconStr = "🧬";
                 }
 
+                if (slot._sub) { bgColors = "bg-orange-50 border-orange-300 hover:border-orange-400"; numColor = "bg-orange-200 text-orange-800"; titleColor = "text-orange-900"; subColor = "text-orange-600"; iconStr = "🔁"; }
+
                 // Inject pulse effects if the class is starting NOW
                 let blinkClasses = "";
                 if (isBlinking) {
@@ -1275,12 +1305,14 @@ try {
                         <span class="${numColor} rounded-full w-8 h-8 flex items-center justify-center text-[10px] font-black shrink-0 shadow-sm border border-white/50">${index + 1}</span>
                         <div class="flex flex-col">
                             <span class="font-black ${titleColor} text-[13px] sm:text-sm uppercase tracking-widest leading-tight flex items-center gap-1.5">${iconStr} ${slot.className} <span class="opacity-30">|</span> SEC ${slot.section}</span>
+                            ${slot._sub && slot._sub.forTeacher ? `<span class="text-[9px] sm:text-[10px] font-black text-orange-700 uppercase mt-1 tracking-widest">In place of ${String(slot._sub.forTeacher).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';')}</span>` : ''}
                             <span class="text-[9px] sm:text-[10px] font-bold ${subColor} uppercase mt-1 tracking-widest">${slot.subject} ${slot.room ? `<span class="opacity-40 mx-0.5">•</span> RM: ${slot.room}` : ''}</span>
                         </div>
                     </div>
                     <div class="flex flex-col items-end shrink-0 gap-1.5">
                         <span class="${isBlinking ? 'bg-amber-500 text-white border-amber-600' : 'bg-slate-800 text-white border-slate-900'} px-2 sm:px-3 py-1.5 rounded-lg text-[9px] sm:text-[10px] font-black tracking-widest whitespace-nowrap shadow-sm border">${timeStr}</span>
                         ${isExam ? `<span class="text-[8px] sm:text-[9px] font-black text-rose-600 bg-rose-100 px-2 py-0.5 rounded border border-rose-200 uppercase tracking-widest">Exam Duty</span>` : ''}
+                        ${slot._sub ? `<span class="text-[8px] sm:text-[9px] font-black text-orange-700 bg-orange-100 px-2 py-0.5 rounded border border-orange-300 uppercase tracking-widest">🔁 Substitution${slot._sub.force ? ' · Force assigned' : ''}</span>` : ''}
                         ${isBlinking && !isExam ? `<span class="text-[8px] font-black text-amber-700 uppercase tracking-widest bg-amber-100 px-1.5 rounded">Starting Now</span>` : ''}
                     </div>
                 </div>${isExam ? '' : tfChipsFor(slot)}`;
