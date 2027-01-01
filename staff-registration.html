@@ -188,6 +188,104 @@
         }
         if (CONS_MODE && CONS_TOKEN) setupConsultantMode();
 
+        // ---------- edit mode: the candidate (?mode=edit, from the status page) or the office (?mode=adminedit&cv=CV-…) ----------
+        // The saved answers are filled in; saving goes through the server (it keeps every change for HR to see).
+        // Email, mobile and (for the candidate) Aadhaar are not changed here.
+        const EDIT_MODE = (() => { const m = new URLSearchParams(location.search).get('mode'); return m === 'edit' ? 'self' : m === 'adminedit' ? 'admin' : ''; })();
+        const EDIT_CV = new URLSearchParams(location.search).get('cv') || '';
+        let EDIT_FORM = null;
+        async function editApi(body) {
+            try {
+                const headers = { "Content-Type": "application/json" };
+                if (EDIT_MODE === 'admin') {
+                    const u = firebase.auth().currentUser || await new Promise(res => { const off = firebase.auth().onAuthStateChanged(x => { off(); res(x); }); });
+                    if (!u) return { ok: false, code: "NOT_ADMIN", message: "Please log in on the Admin login page first, then open this again." };
+                    headers.Authorization = "Bearer " + await u.getIdToken();
+                } else {
+                    let t = null; try { t = sessionStorage.getItem('minervaApplicantToken'); } catch (e) { }
+                    if (!t) return { ok: false, code: "SESSION", message: "Please log in again on the Application Status page." };
+                    body = { ...body, token: t };
+                }
+                const r = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/applicantPortal", { method: "POST", headers, body: JSON.stringify(body) });
+                return await r.json();
+            } catch (e) { return { ok: false, message: "Could not connect. Please check your internet and try again." }; }
+        }
+        function editBanner(html, cls) {
+            let b = document.getElementById('edit-banner');
+            if (!b) { b = document.createElement('div'); b.id = 'edit-banner'; document.getElementById('main-form').prepend(b); }
+            b.className = 'p-4 rounded-2xl border-2 text-sm font-bold ' + (cls || 'border-amber-300 bg-amber-50 text-amber-900');
+            b.innerHTML = html;
+        }
+        const escH = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        async function setupEditMode() {
+            const pass = document.getElementById('sys-pass');
+            pass.required = false;
+            const passBox = pass.parentElement.parentElement; passBox.classList.add('hidden'); passBox.style.display = 'none';
+            const cl = document.getElementById('hdr-consultant'); if (cl) cl.remove();
+            document.querySelector('h1').textContent = EDIT_MODE === 'admin' ? 'Edit application (office)' : 'Edit my application';
+            const back = document.querySelector('a[href="application-status.html"]');
+            if (back && EDIT_MODE === 'admin') back.remove(); else if (back) back.textContent = '← Back to my status';
+            document.getElementById('submit-btn').textContent = 'Save changes';
+            const btn = document.getElementById('submit-btn'); btn.disabled = true;
+            editBanner('Loading your saved answers…', 'border-slate-200 bg-white text-slate-600');
+            const r = await editApi(EDIT_MODE === 'admin' ? { action: 'adminForm', cvId: EDIT_CV } : { action: 'myForm' });
+            if (!r.ok) { editBanner('✕ ' + escH(r.message || 'Could not open the application.'), 'border-rose-300 bg-rose-50 text-rose-800'); return; }
+            EDIT_FORM = r.form;
+            const em = document.getElementById('sys-email'), mo = document.getElementById('sys-mobile');
+            em.value = r.form.email; mo.value = r.form.mobile;
+            [em, mo].forEach(i => { i.readOnly = true; i.classList.add('bg-slate-100'); i.onblur = null; i.oninput = null; });
+            fillForm(r.form.details || {});
+            const sub = document.querySelector('h1').nextElementSibling;
+            if (sub) sub.textContent = `${r.form.cvId} · ${r.form.stage}`;
+            if (!r.form.editable) {
+                editBanner('🔒 ' + escH(r.form.why), 'border-rose-300 bg-rose-50 text-rose-800');
+                document.querySelectorAll('#main-form input, #main-form select, #main-form button').forEach(el => { el.disabled = true; });
+                btn.classList.add('hidden');
+                return;
+            }
+            editBanner(EDIT_MODE === 'admin'
+                ? `✏️ Editing <b>${escH(r.form.cvId)}</b> as the office. Every change is kept in the application's history (old → new).`
+                : `✏️ Change what you need and press <b>Save changes</b>. Email and mobile number${(r.form.locked || []).length ? ' and ' + escH(r.form.locked.join(', ')) : ''} cannot be changed here (please contact the Minerva office). Every change is kept in your application's history.`,
+                'border-indigo-300 bg-indigo-50 text-indigo-900');
+            btn.disabled = false;
+        }
+        // the saved answers into the form
+        function fillForm(d) {
+            const area = document.getElementById('dynamic-fields-area');
+            (STATIC_FORM_CONFIG.fields || []).forEach(f => {
+                const w = [...area.querySelectorAll('[data-field-label]')].find(x => x.dataset.fieldLabel === f.label); if (!w) return;
+                const v = d[f.label];
+                if (f.type === 'checkbox') {
+                    const vals = [].concat(v || []).map(String), boxes = [...w.querySelectorAll('input[type="checkbox"]')];
+                    boxes.forEach(c => { c.checked = vals.some(x => x.toLowerCase() === c.value.toLowerCase()); });
+                    // a saved tick that is no longer an option of the form: kept (shown ticked), so saving does not drop it
+                    vals.filter(x => !boxes.some(c => c.value.toLowerCase() === x.toLowerCase())).forEach(x => {
+                        const l = document.createElement('label'); l.className = 'tick-chip cursor-pointer block select-none';
+                        l.innerHTML = `<input type="checkbox" name="${escH(f.label)}" value="${escH(x)}" class="sr-only" checked><span class="tick-pill flex items-center gap-2 px-3 py-2.5 rounded-xl bg-white border-2 border-slate-200/90 text-xs font-extrabold text-slate-700"><span class="leading-snug">${escH(x)}</span></span>`;
+                        (boxes[0] ? boxes[0].closest('.grid') : w).appendChild(l);
+                    });
+                }
+                else if (f.type === 'rows') {
+                    const list = w.querySelector('.rows-list'); const vals = [].concat(v || []).filter(Boolean);
+                    if (vals.length) { list.innerHTML = ''; vals.forEach(x => { addRowInput(list, f.rowPlaceholder || 'Enter row item...', 0); list.lastElementChild.querySelector('.row-value').value = x; }); }
+                } else if (f.type === 'file') {
+                    const inp = w.querySelector('input[type="file"]');
+                    if (v && v.url) {
+                        inp.required = false; inp.dataset.wasRequired = 'false';
+                        const note = document.createElement('p'); note.className = 'mt-2 text-xs font-bold text-slate-600';
+                        note.innerHTML = `Saved file: <a href="${escH(v.url)}" target="_blank" rel="noopener" class="text-indigo-700 underline">${escH(v.fileName || 'open')}</a> · choose a new file only to replace it.`;
+                        inp.after(note);
+                    }
+                } else {
+                    const el = w.querySelector('[name]'); if (!el || v === undefined || v === null) return;
+                    if (el.tagName === 'SELECT' && v !== '' && ![...el.options].some(o => o.value === String(v))) el.add(new Option(String(v), String(v)));
+                    el.value = String(v);
+                    if (f.label === 'Aadhaar Number' && EDIT_MODE === 'self') { el.readOnly = true; el.classList.add('bg-slate-100'); el.oninput = null; }
+                }
+            });
+            area.dispatchEvent(new Event('change'));
+        }
+
         async function applicantApi(body) {
             const r = await fetch("https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/applicantPortal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
             return r.json();
@@ -214,6 +312,7 @@
         }
 
         async function checkSystemDuplicity(type, value, inputEl) {
+            if (EDIT_MODE) return;              // editing a saved application: the same person
             if (!value) return false;
             try {
                 const v = type === "email" ? String(value || "").trim().toLowerCase() : String(value).trim();
@@ -443,7 +542,7 @@
             }
 
             try {
-                const duplicateEmail = CONS_MODE ? false : await isEmailDuplicate(cleanEmail);     // consultant mode: the server checks
+                const duplicateEmail = (CONS_MODE || EDIT_MODE) ? false : await isEmailDuplicate(cleanEmail);     // consultant mode: the server checks
                 if (duplicateEmail) {
                     throw new Error("This Email ID is already registered with an active application.");
                 }
@@ -489,7 +588,20 @@
                     if (selectedFile) {
                         const cfgMatch = (STATIC_FORM_CONFIG.fields || []).find(item => item.label === fileEl.name) || {};
                         staffData.details[fileEl.name] = await autoCompressAndUploadFile(selectedFile, cfgMatch);
+                    } else if (EDIT_MODE && EDIT_FORM && EDIT_FORM.details[fileEl.name] && EDIT_FORM.details[fileEl.name].url) {
+                        staffData.details[fileEl.name] = EDIT_FORM.details[fileEl.name];      // the saved file stays
                     }
+                }
+
+                if (EDIT_MODE) {
+                    if (!EDIT_FORM || !EDIT_FORM.editable) throw new Error("This application cannot be changed here.");
+                    const r = await editApi({ action: EDIT_MODE === 'admin' ? 'adminSaveEdit' : 'saveEdit', cvId: EDIT_FORM.cvId, details: staffData.details,
+                        formKeys: (STATIC_FORM_CONFIG.fields || []).map(f => f.label) });
+                    if (!r.ok) throw new Error(r.message || "Could not save. Please try again.");
+                    alert(r.changed ? `✅ Saved. ${r.changed} answer(s) changed.` : 'Nothing was changed.');
+                    if (EDIT_MODE === 'admin') { if (window.opener) window.close(); else history.back(); }
+                    else location.href = 'application-status.html';
+                    return;
                 }
 
                 if (CONS_MODE) {
@@ -544,7 +656,7 @@
                 }
                 alert(err.message);
                 btn.disabled = false;
-                btn.innerText = "Submit Application";
+                btn.innerText = EDIT_MODE ? "Save changes" : "Submit Application";
             }
         };
 
@@ -593,6 +705,7 @@
 
         renderDynamicFields(STATIC_FORM_CONFIG.fields || []);
         applyConditionalFields(STATIC_FORM_CONFIG.fields || []);
+        if (EDIT_MODE) setupEditMode();
     </script>
 </body>
 </html>

@@ -16,6 +16,12 @@
 //   changePassword { token, oldPassword, newPassword }
 //   logout       { token }
 //   checkDuplicate { type: email|mobile|aadhaar, value } -> { exists, staff }   (registration form)
+//   myForm   { token }                               -> { form }  own answers to fill the form again + editable?
+//   saveEdit { token, details, formKeys }            -> { changed }  only before the interview stage starts
+//   adminForm / adminSaveEdit { cvId, ... }          -> the same for the owner / a sub admin (any stage; header
+//                                                      Authorization: Bearer <ID token>)
+// Every change is kept: staff_application_edits/{cvId}_{ms} { cvId, at, by, byRole, changes[{ field, old, new }] }
+// and a line in the application's history. Email, mobile and Aadhaar are not changed here.
 // Data: staff_applications (existing), applicant_sessions/{sha256(token)} (new).
 // Passwords stay in the existing `password` field so staff login keeps working
 // (moving every page to scrambled passwords is a separate step).
@@ -86,11 +92,56 @@ function viewOf(id, app) {
     return {
         id, cvId: app.cvId || id, name: nameOf(app), email: app.email || "", mobile: app.mobile || "",
         branch: branchOf(app), appliedOn: app.appliedOn && app.appliedOn.toDate ? app.appliedOn.toDate().toISOString() : (app.createdAtMs ? new Date(app.createdAtMs).toISOString() : ""),
-        stage: stageOf(app), interview, offer, details, consultancy: app.consultancyName || ""
+        stage: stageOf(app), interview, offer, details, consultancy: app.consultancyName || "", canEdit: editableByCandidate(app).ok
     };
 }
 
-function createPortal({ db, FieldValue, sendEmail, now }) {
+// ---------- editing an application (the job form filled again) ----------
+const STORAGE_URL = /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/shop-portal-bbbbb\./;
+const LOCKED_KEYS = ["Aadhaar Number"];            // who the person is: not changed in the form
+// form answers as the form makes them: text, lists of text, uploaded files (our storage only); no password fields
+function cleanDetails(src) {
+    const out = {};
+    const o = (src && typeof src === "object" && !Array.isArray(src)) ? src : {};
+    for (const k of Object.keys(o).slice(0, 150)) {
+        const key = clean(k, 150), v = o[k];
+        if (!key || /password/i.test(key)) continue;
+        if (typeof v === "string" || typeof v === "number") out[key] = clean(v, 3000);
+        else if (Array.isArray(v)) out[key] = v.slice(0, 50).map(x => clean(x, 500));
+        else if (v && typeof v === "object" && STORAGE_URL.test(String(v.url || ""))) {
+            out[key] = { url: clean(v.url, 1000), fileName: clean(v.fileName, 200), format: v.format === "pdf" ? "pdf" : "jpg", sizeKb: Number(v.sizeKb) || 0,
+                width: Number(v.width) || 0, height: Number(v.height) || 0, storagePath: /^staff_documents\/[^/]+$/.test(String(v.storagePath || "")) ? String(v.storagePath) : "" };
+        }
+    }
+    return out;
+}
+const isFile = (v) => !!(v && typeof v === "object" && !Array.isArray(v) && v.url);
+const showVal = (v) => v === undefined || v === null ? "" : isFile(v) ? { file: v.fileName || "file", url: v.url } : Array.isArray(v) ? v.join(", ") : String(v);
+const sameVal = (a, b) => isFile(a) || isFile(b) ? (isFile(a) && isFile(b) && a.url === b.url) : JSON.stringify(showVal(a)) === JSON.stringify(showVal(b));
+// the candidate may edit until the interview stage starts (then only the owner / a sub admin)
+function editableByCandidate(app) {
+    if (app.notMe) return { ok: false, why: "This application is on hold. Please contact the Minerva office." };
+    if (stageOf(app).key !== "APPLIED") return { ok: false, why: "Your application is already being reviewed, so it cannot be changed here. To change something, please contact the Minerva office." };
+    return { ok: true };
+}
+// the new answers: keys of the form that were not sent are removed (a question now hidden); answers to questions that
+// are no longer on the form stay; locked keys keep the saved value
+function mergeEdit(old, sent, formKeys, lockAll) {
+    const next = { ...(old || {}) };
+    const keys = new Set((Array.isArray(formKeys) ? formKeys : []).slice(0, 200).map(k => clean(k, 150)).filter(Boolean));
+    keys.forEach(k => { if (!(k in sent)) delete next[k]; });
+    Object.keys(sent).forEach(k => { next[k] = sent[k]; });
+    Object.keys(old || {}).forEach(k => { if (/password/i.test(k)) next[k] = old[k]; });
+    (lockAll ? LOCKED_KEYS : []).forEach(k => { if (old && k in old) next[k] = old[k]; else delete next[k]; });
+    const changes = [];
+    new Set([...Object.keys(old || {}), ...Object.keys(next)]).forEach(k => {
+        if (/password/i.test(k)) return;
+        if (!sameVal((old || {})[k], next[k])) changes.push({ field: k, old: showVal((old || {})[k]), new: showVal(next[k]) });
+    });
+    return { next, changes };
+}
+
+function createPortal({ db, FieldValue, sendEmail, now, auth, isAdmin }) {
     const clock = now || (() => Date.now());
     const apps = () => db.collection("staff_applications");
 
@@ -262,6 +313,20 @@ function createPortal({ db, FieldValue, sendEmail, now }) {
             return ok({ message: "If this email or mobile number is registered, the CV ID has been sent to the registered email." });
         },
 
+        // ---------- edit my application ----------
+        async myForm(b) {
+            const a = await sessionApp(b.token);
+            if (!a) return fail("SESSION", "Please log in again.", 401);
+            return ok({ form: formOf(a.id, a.data, editableByCandidate(a.data)) });
+        },
+        async saveEdit(b) {
+            const a = await sessionApp(b.token);
+            if (!a) return fail("SESSION", "Please log in again.", 401);
+            const e = editableByCandidate(a.data);
+            if (!e.ok) return fail("LOCKED", e.why, 403);
+            return saveChanges(a.id, a.data, b, { actor: nameOf(a.data), actorEmail: a.data.email || "", role: "Candidate", lockAll: true });
+        },
+
         async changePassword(b) {
             const a = await sessionApp(b.token);
             if (!a) return fail("SESSION", "Please log in again.", 401);
@@ -313,8 +378,59 @@ function createPortal({ db, FieldValue, sendEmail, now }) {
         }
     };
 
-    return async function handle(body) {
+    // ---------- owner / sub admin: edit any application, at any stage ----------
+    async function adminCaller(idToken) {
+        if (!idToken || !auth || !isAdmin) return null;
+        try {
+            const t = await auth.verifyIdToken(idToken);
+            if (t.staff || t.student || ((t.firebase || {}).sign_in_provider) !== "password") return null;
+            return (await isAdmin(t.uid)) ? t : null;
+        } catch (e) { return null; }
+    }
+    const cvOf = (x) => { const m = /^CV-?(\d{6})$/i.exec(String(x || "").trim()); return m ? "CV-" + m[1] : ""; };
+    const adminActions = {
+        async adminForm(b) {
+            const id = cvOf(b.cvId), d = id && await apps().doc(id).get();
+            if (!d || !d.exists) return fail("NOT_FOUND", "This application was not found.");
+            return ok({ form: formOf(d.id, d.data(), { ok: true }) });
+        },
+        async adminSaveEdit(b, who) {
+            const id = cvOf(b.cvId), d = id && await apps().doc(id).get();
+            if (!d || !d.exists) return fail("NOT_FOUND", "This application was not found.");
+            return saveChanges(d.id, d.data(), b, { actor: who.name || who.email || "Admin", actorEmail: who.email || "", role: "Admin", lockAll: false });
+        }
+    };
+    function formOf(id, app, e) {
+        const details = {};
+        Object.entries(app.details || {}).forEach(([k, v]) => { if (!/password/i.test(k)) details[k] = v; });
+        return { cvId: app.cvId || id, email: app.email || "", mobile: app.mobile || "", name: nameOf(app), details, editable: !!e.ok, why: e.why || "",
+            locked: LOCKED_KEYS, stage: stageOf(app).title, editCount: app.editCount || 0 };
+    }
+    async function saveChanges(id, app, b, who) {
+        const sent = cleanDetails(b.details);
+        if (JSON.stringify(sent).length > 200000) return fail("TOO_BIG", "The answers are too long.");
+        const { next, changes } = mergeEdit(app.details || {}, sent, b.formKeys, who.lockAll);
+        if (!changes.length) return ok({ changed: 0, message: "Nothing was changed." });
+        const at = clock(), iso = new Date(at).toISOString();
+        const fields = changes.map(c => c.field);
+        await db.collection("staff_application_edits").doc(`${id}_${at}`).set({ cvId: app.cvId || id, at, by: who.actor, byEmail: who.actorEmail, byRole: who.role, changes });
+        await apps().doc(id).update({
+            details: next, editCount: (app.editCount || 0) + 1, lastEdit: { at, by: who.actor, role: who.role, fields: fields.slice(0, 30) },
+            history: FieldValue.arrayUnion({ at: iso, actor: who.actor, actorEmail: who.actorEmail, role: who.role, action: `Application edited by ${who.role === "Admin" ? "the office" : "the candidate"}`,
+                remarks: `${changes.length} answer(s) changed: ${fields.slice(0, 12).join(", ")}${fields.length > 12 ? " …" : ""}` })
+        });
+        return ok({ changed: changes.length, fields, message: `Saved. ${changes.length} answer(s) changed.` });
+    }
+
+    return async function handle(body, idToken) {
         const b = body || {};
+        if (adminActions[b.action]) {
+            try {
+                const who = await adminCaller(idToken);
+                if (!who) return fail("NOT_ADMIN", "Only the owner or a sub admin can do this. Please log in again on the Admin login page.", 403);
+                return await adminActions[b.action](b, who);
+            } catch (e) { console.error("applicantPortal", b.action, e); return fail("ERROR", "Something went wrong. Please try again.", 500); }
+        }
         const fn = actions[b.action];
         if (!fn) return fail("BAD", "Unknown request.");
         try { return await fn(b); }
@@ -331,4 +447,4 @@ async function sendEmailViaBot(payload) {
     } catch (e) { console.error("Email bot error:", e.message); return { status: "error", message: e.message }; }
 }
 
-module.exports = { createPortal, sendEmailViaBot, viewOf, stageOf };
+module.exports = { createPortal, sendEmailViaBot, viewOf, stageOf, cleanDetails, mergeEdit };

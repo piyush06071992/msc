@@ -1154,8 +1154,10 @@ exports.applicantPortal = onRequest({
     cors: true
 }, async (req, res) => {
     if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
-    const portal = createPortal({ db: admin.firestore(), FieldValue: admin.firestore.FieldValue, sendEmail: sendEmailViaBot });
-    const r = await portal(req.body || {});
+    const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+    const portal = createPortal({ db: admin.firestore(), FieldValue: admin.firestore.FieldValue, sendEmail: sendEmailViaBot,
+        auth: admin.auth(), isAdmin: (uid) => require("./admin-access").isActiveAdmin(admin, uid) });
+    const r = await portal(req.body || {}, m ? m[1] : null);
     res.status(r.status).send(r.json);
 });
 

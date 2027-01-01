@@ -284,6 +284,9 @@
                     <button id="m-pdf-btn" type="button" onclick="downloadApplicantRecord()" class="hidden px-3.5 py-2 rounded-xl bg-white text-indigo-900 hover:bg-indigo-100 font-black text-[10px] uppercase tracking-widest transition-colors">
                         📄 Download full record (PDF)
                     </button>
+                    <button id="m-edit-btn" type="button" onclick="editApplicationForm()" class="hidden px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-500 text-slate-900 font-black text-[10px] uppercase tracking-widest transition-colors" title="Open this candidate's job form with the saved answers and change them (kept in the history)">
+                        ✏️ Edit form
+                    </button>
                     <button id="m-code-btn" type="button" onclick="makeCandidateCode()" class="hidden px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-600 text-white font-black text-[10px] uppercase tracking-widest transition-colors" title="A one-time code the candidate uses on the status page (I have a login code) to set their own password. The earlier code stops working.">
                         🔑 New login code
                     </button>
@@ -1622,6 +1625,7 @@
         function workflowRowBadges(app) {
             const out = [];
             const cb = consultancyBadge(app); if (cb) out.push(cb);
+            if (app.editCount > 0) out.push(`<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black bg-amber-100 text-amber-900 border border-amber-300" title="Last change: ${escapeHtml(app.lastEdit && app.lastEdit.at ? new Date(app.lastEdit.at).toLocaleString('en-IN') : '')} by ${escapeHtml((app.lastEdit && app.lastEdit.role) || '')}">✏️ Edited ${app.editCount > 1 ? app.editCount + '×' : ''}</span>`);
             if (app.assignedAdminName || app.assignedAdminEmail) {
                 const mine = isSentToMe(app);
                 out.push(`<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black ${mine ? 'bg-violet-600 text-white' : 'bg-violet-100 text-violet-800'}">📨 Sent to ${escapeHtml(app.assignedAdminName || app.assignedAdminEmail)}${mine ? ' (me)' : ''}</span>`);
@@ -1691,6 +1695,31 @@
         }
 
         // Permanent Single Delete with Confirmation
+        // owner / sub admin: open the job form with the saved answers (staff-registration.html?mode=adminedit); the list is
+        // read again when this tab is back in front, so the new answers show
+        function editApplicationForm() {
+            const app = pendingApplications.find(a => a.id === activeModalAppId);
+            const cvId = app ? (app.cvId || app.id) : activeModalAppId;
+            if (!cvId) return;
+            window.open('staff-registration.html?mode=adminedit&cv=' + encodeURIComponent(cvId), '_blank');
+            window.addEventListener('focus', function again() { window.removeEventListener('focus', again); closeCandidateModal(); loadApplicationsAndStaff(); }, { once: true });
+        }
+        // every saved change of the form answers (staff_application_edits, written only by the server), newest first
+        async function showApplicationEdits(cvId, btn) {
+            const box = document.getElementById('m-edits-list'); if (!box) return;
+            btn.disabled = true; box.innerHTML = '<p class="text-xs font-bold text-slate-500">Loading…</p>';
+            const val = (v) => v && typeof v === 'object' && v.url ? `<a href="${escapeHtml(v.url)}" target="_blank" rel="noopener" class="underline text-indigo-700">📎 ${escapeHtml(v.file || 'file')}</a>` : (v === '' || v == null ? '<i class="text-slate-400">(empty)</i>' : escapeHtml(v));
+            try {
+                const snap = await db.collection('staff_application_edits').where('cvId', '==', cvId).get();
+                const list = snap.docs.map(d => d.data()).sort((a, b) => (b.at || 0) - (a.at || 0));
+                box.innerHTML = list.length ? list.map(e => `<div class="p-3 rounded-xl bg-white border border-amber-200">
+                    <p class="text-[11px] font-black text-slate-700">${escapeHtml(new Date(e.at).toLocaleString('en-IN'))} · ${escapeHtml(e.by || '')} <span class="text-amber-700">(${escapeHtml(e.byRole || '')})</span></p>
+                    <table class="w-full mt-2 text-[11px]"><thead><tr class="text-[9px] uppercase tracking-widest text-slate-400"><th class="text-left p-1">Question</th><th class="text-left p-1">Old</th><th class="text-left p-1">New</th></tr></thead><tbody>
+                    ${(e.changes || []).map(c => `<tr class="border-t border-slate-100 align-top"><td class="p-1 font-black text-slate-700">${escapeHtml(c.field)}</td><td class="p-1 font-bold text-rose-700 break-all">${val(c.old)}</td><td class="p-1 font-bold text-emerald-700 break-all">${val(c.new)}</td></tr>`).join('')}
+                    </tbody></table></div>`).join('') : '<p class="text-xs font-bold text-slate-500">No saved changes found.</p>';
+            } catch (err) { box.innerHTML = `<p class="text-xs font-bold text-rose-600">Could not read the changes: ${escapeHtml(err.message)}</p>`; }
+            finally { btn.disabled = false; }
+        }
         // owner / sub admin: a new one-time login code for the candidate (the server keeps only a locked copy)
         async function makeCandidateCode() {
             const app = pendingApplications.find(a => a.id === activeModalAppId);
@@ -1812,6 +1841,7 @@
             document.getElementById('m-delete-btn').classList.toggle('hidden', !isAdminUser);
             // a new one-time login code (also a password reset): owner / sub admin, not for staff who already joined
             document.getElementById('m-code-btn').classList.toggle('hidden', !isAdminUser || String(status).toLowerCase() === 'approved');
+            document.getElementById('m-edit-btn').classList.toggle('hidden', !isAdminUser || String(status).toLowerCase() === 'approved');
             // full record (all scores, salary, offer): admin and Offer & Joining staff only
             document.getElementById('m-pdf-btn').classList.toggle('hidden', !canOffers);
 
@@ -1948,7 +1978,12 @@
                 : '');
 
             const hist = [...rawHistory].reverse();
-            document.getElementById('m-history-list').innerHTML = scoreTableSection + (hist.length === 0
+            // changes to the form answers (old → new), read when opened
+            const editsBox = (!isDelegationOnlyStaff && app.editCount > 0)
+                ? `<div class="mb-5 p-4 rounded-2xl border-2 border-amber-300 bg-amber-50"><div class="flex flex-wrap items-center justify-between gap-2"><p class="text-xs font-black text-amber-900 uppercase tracking-widest">✏️ Form changed ${app.editCount} time(s)</p>
+                    <button type="button" onclick="showApplicationEdits('${escapeHtml(app.cvId || app.id)}', this)" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest">🕘 Show changes (old → new)</button></div>
+                    <div id="m-edits-list" class="mt-3 space-y-2"></div></div>` : '';
+            document.getElementById('m-history-list').innerHTML = editsBox + scoreTableSection + (hist.length === 0
                 ? `<p class="text-center py-10 text-xs font-black uppercase tracking-widest text-slate-400">No history records to display.</p>`
                 : hist.map(h => `
                     <div class="p-4 rounded-2xl bg-slate-50 border-l-4 border-indigo-600">
