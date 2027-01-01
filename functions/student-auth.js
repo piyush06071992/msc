@@ -82,12 +82,18 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
         return null;
     }
 
+    // ---------- demo student (roll T001, Ghumarwin) ----------
+    // Shared by many phones for showing the student app. Its sign-in pass says demo (not student), so it cannot
+    // read the real database: the student pages show fixed demo data (demo-db.js). Its password cannot be changed
+    // from the login page (so one person cannot lock everyone else out).
+    const isDemo = (doc) => /^(ghumarwin_[a-z0-9_]*)?students$/.test(doc.ref.parent.id) && String(doc.data().rollNo || "").trim().toUpperCase() === "T001";
+
     // ---------- Firebase sign-in pass ----------
     async function passFor(doc) {
         const coll = doc.ref.parent.id, sid = doc.id;
         let uid = `stu_${coll}_${sid}`;
         if (uid.length > 120) uid = "stu_" + crypto.createHash("sha256").update(coll + "/" + sid).digest("hex");
-        try { return await admin.auth().createCustomToken(uid, { student: true, coll, sid }); }
+        try { return await admin.auth().createCustomToken(uid, isDemo(doc) ? { demo: true, coll, sid } : { student: true, coll, sid }); }
         catch (e) { console.warn("studentAuth: sign-in pass", e.message); return null; }
     }
     const okIn = async (doc, extra) => ok({ ...(extra || {}), customToken: await passFor(doc) });
@@ -145,6 +151,7 @@ function createStudentAuth({ admin, clock = () => Date.now() }) {
         if (!doc) return fail("NOT_FOUND", "Record not found. Please check your branch and roll number.", 404);
         const d = doc.data();
         const dis = disabledMsg(d); if (dis) return fail("DISABLED", dis, 403);
+        if (isDemo(doc) && (d.pwHash || d.password)) return fail("DEMO", "This is the demo account: its password cannot be changed here.", 403);
         if (!mobileMatches(d, b.mobile)) return fail("BAD_MOBILE", "Mobile number does not match the records for this roll number.", 401);
         if (newPassword.length < MIN_LEN) return fail("WEAK", "The password must have at least 6 characters.");
         await doc.ref.update({ pwHash: makeHash(newPassword), password: FV.delete(), pwFails: 0, pwLockUntil: 0, pwChangedAt: clock() });
