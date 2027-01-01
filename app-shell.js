@@ -85,35 +85,27 @@
     const snoozed = (k) => (+store.get(k) || 0) > Date.now();
     const snooze = (k) => store.set(k, String(Date.now() + LATER_MS));
 
-    // Opens the app when it is installed (APKs from Dec 2026 answer the minervaapp:// link); otherwise Chrome
-    // goes to the download link by itself.
-    function openOrInstall(apkUrl) {
-        const path = location.pathname + location.search;
-        location.href = "intent://open" + path + "#Intent;scheme=minervaapp;package=" + PKG + ";S.browser_fallback_url=" + encodeURIComponent(apkUrl) + ";end";
-    }
     async function installedHere() {
         try { if (navigator.getInstalledRelatedApps) return (await navigator.getInstalledRelatedApps()).some(a => a.id === PKG); } catch (e) { }
         return null;   // cannot tell
     }
 
-    // ---------- Android browser: get the app ----------
-    // resolves when the screen is closed with Later (or at once when it is not shown), so a login page can
-    // show the notification check only after it
+    // ---------- Android browser: the app is on this phone -> offer to open it ----------
+    // The website no longer offers the APK file (the app comes from Google Play). When Chrome can tell that the app
+    // is installed, one screen asks to open it; "Continue in Chrome" keeps this visit in Chrome (asked again on the
+    // next visit). No app, or Chrome cannot tell: nothing is shown. Resolves when the screen is closed (or at once
+    // when it is not shown), so a login page can show the notification check only after it.
     async function installBanner() {
         if (!isAndroid || isNative()) return false;
-        if (snoozed("minervaAppBannerLater")) return false;
-        const cfg = await config(); if (!cfg || !cfg.apkUrl) return false;
-        const have = await installedHere();
-        const later = `<button class="btn later" data-a="later">Later</button>`;
-        const el = have === true
-            ? sheet(`<img src="/logo.png?v=2" alt=""><h2>Open the Minerva app</h2><p>The app is already on this phone. Use it for alerts and faster loading.</p>
-                <button class="btn go" data-a="open">📱 Open the app</button>${later}`)
-            : sheet(`<img src="/logo.png?v=2" alt=""><h2>Get the Minerva app</h2>
-                <ul><li>🔔 Exam, timetable and notice alerts</li><li>🔑 Remembers your login</li><li>⚡ Opens straight into your portal</li></ul>
-                <button class="btn go" data-a="open">⬇️ ${have === false ? "Install the app" : "Open / Install the app"}</button>${later}
-                <p class="small">After the download, tap the file and then <b>Install</b>. If the phone asks, allow <b>Install unknown apps</b> for Chrome.<br><a href="/install.html#android" style="color:#2563eb;font-weight:800">Step-by-step help for your phone · इंस्टॉल गाइड</a></p>`);
-        el.querySelector("[data-a=open]").onclick = () => { have === false ? (location.href = cfg.apkUrl) : openOrInstall(cfg.apkUrl); };
-        return new Promise((res) => { el.querySelector("[data-a=later]").onclick = () => { snooze("minervaAppBannerLater"); close(); res(true); }; });
+        try { if (sessionStorage.getItem("minervaAppChrome") === "1") return false; } catch (e) { }
+        if ((await installedHere()) !== true) return false;
+        const el = sheet(`<img src="/logo.png?v=2" alt=""><h2>Open the Minerva app</h2><p>The Minerva app is on this phone. Use it for alerts and faster loading.</p>
+            <button class="btn go" data-a="open">📱 Open the app</button><button class="btn later" data-a="later">Continue in Chrome</button>`);
+        el.querySelector("[data-a=open]").onclick = () => {
+            const path = location.pathname + location.search;
+            location.href = "intent://open" + path + "#Intent;scheme=minervaapp;package=" + PKG + ";S.browser_fallback_url=" + encodeURIComponent(location.href) + ";end";
+        };
+        return new Promise((res) => { el.querySelector("[data-a=later]").onclick = () => { try { sessionStorage.setItem("minervaAppChrome", "1"); } catch (e) { } close(); res(true); }; });
     }
 
     // ---------- inside the app: update ----------
