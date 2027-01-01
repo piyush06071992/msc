@@ -87,6 +87,15 @@
                 </select>
             </div>
 
+            <div>
+                <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">🤝 Consultancy</label>
+                <select id="consultancy-filter" onchange="renderSerialTable()" class="w-full p-3 rounded-xl bg-slate-100 border border-slate-200 text-xs font-extrabold text-slate-800 outline-none">
+                    <option value="">All applications</option>
+                    <option value="__DIRECT">Direct (no consultancy)</option>
+                    <option value="__ANY">Any consultancy</option>
+                </select>
+            </div>
+
             <div id="quick-search-wrapper">
                 <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">Quick Search</label>
                 <input type="text" id="quick-search-input" oninput="renderSerialTable()" placeholder="Search CV ID, Name, or searchable fields..." class="w-full p-3 bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:bg-white focus:border-blue-500 transition-all">
@@ -1253,6 +1262,7 @@
                 return tb - ta;
             });
             pendingApplications = pending;
+            refreshConsultancyFilter();
             if (isAdminSession && activeStageTab !== 'ALL') stageTabCounts[activeStageTab] = pending.filter(a => !a._offTab && appSection(a) === activeStageTab).length;
             if (!isAdminSession) {
                 APP_SECTIONS.forEach(sct => { stageTabCounts[sct.key] = pending.filter(a => appSection(a) === sct.key && (staffAccessFlags.activeRole !== 'INTERVIEWER' || isAppRelatedToInterviewer(a, currentActor.email))).length; });
@@ -1437,6 +1447,10 @@
                 if (scope === 'UNASSIGNED' && app.assignedToEmail) return false;
                 if (scope === 'ON_HOLD' && statusLower !== 'on_hold' && statusLower !== 'on hold') return false;
                 if (scope === 'SENT_TO_ME' && !isSentToMe(app)) return false;
+                const cons = (document.getElementById('consultancy-filter') || {}).value || '';
+                if (cons === '__DIRECT' && app.consultantId) return false;
+                if (cons === '__ANY' && !app.consultantId) return false;
+                if (cons && cons[0] !== '_' && app.consultantId !== cons) return false;
 
                 for (const f of formSchemaFields.filter(item => item.filterable)) {
                     const picked = dynSelected(f.label);           // any ticked option matches
@@ -1454,6 +1468,7 @@
                         getApplicantDept(app),
                         app.email,
                         app.mobile,
+                        app.consultancyName,
                         ...searchableFields.map(lbl => {
                             const v = (app.details || {})[lbl];
                             return Array.isArray(v) ? v.join(' ') : String(v || '');
@@ -1578,9 +1593,32 @@
             }).join('');
         }
 
+        // consultancy filter: every consultancy (read once per visit) + any seen on the loaded applications
+        let consultancyNames = null;
+        async function refreshConsultancyFilter() {
+            const sel = document.getElementById('consultancy-filter'); if (!sel) return;
+            if (!consultancyNames) {
+                consultancyNames = {};
+                try { (await db.collection('consultants').get()).forEach(d => { consultancyNames[d.id] = (d.data() || {}).name || d.id; }); } catch (e) { console.warn('consultants', e.message); }
+            }
+            pendingApplications.forEach(a => { if (a.consultantId && !consultancyNames[a.consultantId]) consultancyNames[a.consultantId] = a.consultancyName || a.consultantId; });
+            const want = sel.value || new URLSearchParams(location.search).get('consultancy') || '';
+            [...sel.querySelectorAll('option[data-c]')].forEach(o => o.remove());
+            Object.entries(consultancyNames).sort((a, b) => a[1].localeCompare(b[1])).forEach(([id, n]) => {
+                const o = document.createElement('option'); o.value = id; o.textContent = '🤝 ' + n; o.dataset.c = '1'; sel.appendChild(o);
+            });
+            if (want && [...sel.options].some(o => o.value === want)) { const changed = sel.value !== want; sel.value = want; if (changed) renderSerialTable(); }
+        }
+        function consultancyBadge(app) {
+            if (!app.consultantId) return '';
+            return `<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black bg-cyan-100 text-cyan-900 border border-cyan-200">🤝 via ${escapeHtml(app.consultancyName || 'consultancy')}</span>`
+                + (app.notMe ? '<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black bg-rose-600 text-white" title="The candidate used the link in the email to say they did not agree to this application">⚠ Candidate says: not agreed</span>' : '');
+        }
+
         // "Sent to <admin>" and "Interviewed by <name> on <date>" under the applicant's name
         function workflowRowBadges(app) {
             const out = [];
+            const cb = consultancyBadge(app); if (cb) out.push(cb);
             if (app.assignedAdminName || app.assignedAdminEmail) {
                 const mine = isSentToMe(app);
                 out.push(`<span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-black ${mine ? 'bg-violet-600 text-white' : 'bg-violet-100 text-violet-800'}">📨 Sent to ${escapeHtml(app.assignedAdminName || app.assignedAdminEmail)}${mine ? ' (me)' : ''}</span>`);
@@ -1730,7 +1768,7 @@
 
             document.getElementById('m-cand-name').textContent = name;
             document.getElementById('m-cand-cvid').textContent = cvId;
-            document.getElementById('m-cand-sub').textContent = `Stage: ${stage} • Status: ${String(status).toUpperCase()}`;
+            document.getElementById('m-cand-sub').textContent = `Stage: ${stage} • Status: ${String(status).toUpperCase()}` + (app.consultantId ? ` • 🤝 via ${app.consultancyName || 'consultancy'}` : '') + (app.notMe ? ' • ⚠ Candidate says: not agreed' : '');
             document.getElementById('m-current-assignee').textContent = app.assignedToName
                 ? `Assigned: ${app.assignedToName} (${app.stage || 'Academic'})`
                 : 'Unassigned';

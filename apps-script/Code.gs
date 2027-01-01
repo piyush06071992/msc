@@ -486,6 +486,35 @@ function doPost(e) {
     }
 
     // =================================================================
+    // NEW: APPLICATION SENT BY A CONSULTANCY (to the candidate)
+    // data: email, applicantName, cvId, consultancyName, portalLink, notMeLink
+    // =================================================================
+    if (type === "CONSULTANT_APPLICATION") {
+      let to = String(data.email || "").trim();
+      if (!to.includes("@") || !data.cvId) return ok({ skipped: "missing email or CV ID" });
+      let portalLink = safeLink(data.portalLink), notMeLink = safeLink(data.notMeLink);
+      let htmlBody = `
+        <div style="font-family: Arial, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+          <div style="background-color: #1e1b4b; color: #ffffff; padding: 20px; text-align: center;">
+            <h2 style="margin: 0; text-transform: uppercase; letter-spacing: 1px;">Your Job Application</h2>
+          </div>
+          <div style="padding: 24px;">
+            <p>Dear <strong>${esc(data.applicantName || "Candidate")}</strong>,</p>
+            <p>A job application for you has been sent to Minerva Study Circle by the consultancy <strong>${esc(data.consultancyName || "")}</strong>.</p>
+            <p>Your Application / CV ID is:</p>
+            <p style="font-size:24px; font-weight:bold; color:#1d4ed8; text-align:center; margin:18px 0;">${esc(data.cvId)}</p>
+            <p>To see your application, open the status page and press <strong>"I have a login code"</strong> (the code is with your consultancy), or use <strong>Forgot password</strong> to get a code on this email.</p>
+            ${portalLink ? `<p style="text-align:center;"><a href="${portalLink}" target="_blank" style="background-color:#2563eb; color:#ffffff; text-decoration:none; padding:10px 20px; border-radius:8px; font-weight:bold;">Check Application Status</a></p>` : ""}
+            ${notMeLink ? `<p style="margin-top:22px; font-size:13px;">You did <strong>not</strong> agree to this application? <a href="${notMeLink}" target="_blank" style="color:#b91c1c; font-weight:bold;">Tell us it was not you</a>.</p>` : ""}
+          </div>
+        </div>
+      `;
+      sendBotEmailNoSentClutter(to, "Minerva Study Circle: Application " + data.cvId + " sent by " + String(data.consultancyName || "a consultancy"),
+        `A job application for you (CV ID ${data.cvId}) was sent to Minerva Study Circle by ${data.consultancyName || "a consultancy"}. Status page: ${portalLink}. Not you? ${notMeLink}`, { htmlBody: htmlBody });
+      return ok({ sent: true });
+    }
+
+    // =================================================================
     // TIMETABLE & DUTY CHART NOTIFICATIONS (PLAIN TEXT)
     // =================================================================
     if (data.teachersAffected) {

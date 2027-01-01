@@ -1188,6 +1188,25 @@ exports.staffAuth = onRequest({
 });
 
 // ============================================================================
+// CONSULTANT PORTAL (consultant.html, admin-consultants.html, job form in consultant mode):
+// consultancies send candidates and see only their own candidates' stage (see consultant-portal.js)
+// ============================================================================
+const { createConsultantPortal } = require("./consultant-portal");
+exports.consultantPortal = onRequest({
+    region: "asia-south1",
+    memory: "256MiB",
+    maxInstances: 5,
+    cors: true
+}, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+    const handle = createConsultantPortal({ db: admin.firestore(), FieldValue: admin.firestore.FieldValue, auth: admin.auth(),
+        isAdmin: (uid) => require("./admin-access").isActiveAdmin(admin, uid), sendEmail: sendEmailViaBot, stageOf: require("./applicant-portal").stageOf });
+    const r = await handle(req.body || {}, m ? m[1] : null);
+    res.status(r.status).send(r.json);
+});
+
+// ============================================================================
 // STUDENT LOGINS on the server (see student-auth.js): roll + password checked on the
 // server, password stored as a salted scrypt hash, mobile numbers verified on the server.
 // ============================================================================

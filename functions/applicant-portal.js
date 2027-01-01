@@ -86,7 +86,7 @@ function viewOf(id, app) {
     return {
         id, cvId: app.cvId || id, name: nameOf(app), email: app.email || "", mobile: app.mobile || "",
         branch: branchOf(app), appliedOn: app.appliedOn && app.appliedOn.toDate ? app.appliedOn.toDate().toISOString() : (app.createdAtMs ? new Date(app.createdAtMs).toISOString() : ""),
-        stage: stageOf(app), interview, offer, details
+        stage: stageOf(app), interview, offer, details, consultancy: app.consultancyName || ""
     };
 }
 
@@ -165,6 +165,8 @@ function createPortal({ db, FieldValue, sendEmail, now }) {
                     return ok({ token: await newSession(a.id), view: viewOf(a.id, d) });
                 }
             }
+            // sent by a consultancy and no password yet: the candidate sets one with the login code first
+            if (list.every(x => !x.data.password) && list.some(x => x.data.loginCode)) return fail("USE_CODE", "First time here? Press \"I have a login code\" and set your password with the code your consultancy gave you (or use Forgot password).", 401);
             const a = list[0];
             const fails = (a.data.portalLoginFails || 0) + 1;
             await apps().doc(a.id).update(fails >= MAX_LOGIN_FAILS ? { portalLoginFails: 0, portalLockUntil: clock() + 15 * 60000 } : { portalLoginFails: fails });
@@ -213,8 +215,38 @@ function createPortal({ db, FieldValue, sendEmail, now }) {
                 await apps().doc(a.id).update({ "resetOtp.tries": (otp.tries || 0) + 1 });
                 return fail("BAD_CODE", "Wrong code. Please check the email and try again.");
             }
-            await apps().doc(a.id).update({ password: newPass, resetOtp: FieldValue.delete(), portalLoginFails: 0, portalLockUntil: 0, passwordChangedAt: new Date(clock()).toISOString() });
+            await apps().doc(a.id).update({ password: newPass, resetOtp: FieldValue.delete(), loginCode: FieldValue.delete(), portalLoginFails: 0, portalLockUntil: 0, passwordChangedAt: new Date(clock()).toISOString() });
             return ok({ message: "Password changed. You can log in now." });
+        },
+
+        // a candidate sent by a consultancy: first password with the login code the consultant was shown once
+        async setupWithCode(b) {
+            const newPass = String(b.newPassword || "");
+            if (newPass.length < 6) return fail("WEAK", "The new password must have at least 6 characters.");
+            const code = String(b.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+            const a = (await findApplications(b.identifier)).find(x => x.data.loginCode && String(x.data.status) !== "approved");
+            const k = a && a.data.loginCode;
+            if (!k || !k.hash || k.exp < clock() || (k.tries || 0) >= MAX_OTP_TRIES) return fail("BAD_CODE", "Wrong or expired code. Please use Forgot password, or ask your consultancy / the Minerva office.");
+            if (!sameText(k.hash, sha(a.id + ":" + code))) {
+                await apps().doc(a.id).update({ "loginCode.tries": (k.tries || 0) + 1 });
+                return fail("BAD_CODE", "Wrong code. Please check it and try again.");
+            }
+            await apps().doc(a.id).update({ password: newPass, loginCode: FieldValue.delete(), portalLoginFails: 0, portalLockUntil: 0, passwordChangedAt: new Date(clock()).toISOString() });
+            return ok({ token: await newSession(a.id), view: viewOf(a.id, a.data) });
+        },
+
+        // "I did not apply" link in the email to a candidate sent by a consultancy: HR sees a red mark
+        async notMe(b) {
+            const id = "CV-" + String(b.cvId || "").replace(/\D/g, "").slice(0, 6);
+            const t = String(b.t || "");
+            const d = /^[a-f0-9]{32}$/.test(t) ? await apps().doc(id).get() : null;
+            if (!d || !d.exists || !d.data().notMeHash || !sameText(d.data().notMeHash, sha(id + ":" + t))) return fail("BAD_LINK", "This link is not valid.");
+            if (!d.data().notMe) {
+                const at = new Date(clock()).toISOString();
+                await apps().doc(id).update({ notMe: { at, comment: clean(b.comment, 500) },
+                    history: FieldValue.arrayUnion({ at, actor: nameOf(d.data()), actorEmail: d.data().email || "", role: "Candidate", action: "Candidate says they did NOT agree to this application", remarks: clean(b.comment, 500) }) });
+            }
+            return ok({ message: "Thank you. We have noted that you did not agree to this application. Our office will look into it." });
         },
 
         async forgotCvId(b) {
