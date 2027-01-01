@@ -20,7 +20,7 @@
             // signed in AS A STUDENT: all good. One browser holds one database sign-in for all its tabs, so a teacher /
             // admin login (or logout) in another tab replaces it: the page still shows the student but every read fails.
             if (u) {
-                try { const t = await u.getIdTokenResult(); if (t.claims && t.claims.student === true) return; }
+                try { const t = await u.getIdTokenResult(); if (t.claims && (t.claims.student === true || t.claims.demo === true)) return; }
                 catch (e) { return; }                        // offline: keep the page, nothing to decide
             }
             try {
