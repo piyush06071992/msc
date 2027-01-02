@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Minerva | My Attendance</title>
+    <script src="tailwind-engine.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="read-audit.js?v=2"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
+    <script src="staff-session-guard.js?v=3"></script>
+    <style>
+        body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+        #cam-wrap video { transform: scaleX(-1); }
+        .spin { width: 18px; height: 18px; border: 3px solid #cbd5e1; border-top-color: #4f46e5; border-radius: 50%; animation: sp 0.8s linear infinite; display: inline-block; vertical-align: middle; }
+        @keyframes sp { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="bg-slate-100 min-h-screen text-slate-800">
+    <!-- Staff geo attendance: check in / visit / check out with the phone's location (+ a face check when the admin turned it on).
+         The server (functions/staff-geo.js) decides the time, the distance to the branch and whether the face matches. -->
+    <header class="bg-indigo-700 text-white px-4 py-4 flex items-center gap-3 shadow">
+        <button onclick="location.href='teacher-portal.html'" class="bg-white/15 hover:bg-white/25 rounded-xl px-3 py-2 text-sm font-black">←</button>
+        <div class="flex-1 min-w-0">
+            <div class="text-lg font-black uppercase tracking-tight leading-none">📍 My Attendance</div>
+            <div id="who" class="text-[11px] font-bold text-indigo-100 uppercase tracking-widest mt-1 truncate">Loading…</div>
+        </div>
+        <span id="mode-badge" class="hidden text-[10px] font-black uppercase tracking-widest bg-white text-indigo-700 rounded-lg px-2 py-1"></span>
+    </header>
+
+    <main class="max-w-md mx-auto p-4 space-y-4">
+        <div id="msg" class="hidden rounded-2xl p-4 text-sm font-bold"></div>
+
+        <!-- face registration (once) -->
+        <section id="face-reg" class="hidden bg-white rounded-3xl shadow-sm border border-slate-200 p-5 space-y-3">
+            <h2 class="text-base font-black uppercase">😊 Register your face (once)</h2>
+            <p class="text-xs font-semibold text-slate-600">Your attendance is checked with your face. The phone makes a face code from a selfie. The code and a small photo are kept only by the institute's server, to check that it is you when you mark attendance. Selfies taken at each marking are deleted after 90 days. The admin can delete your registered face at any time.</p>
+            <label class="flex items-start gap-2 text-xs font-bold text-slate-700"><input type="checkbox" id="consent" class="mt-0.5 w-4 h-4"> I agree that my face photo and face code are used for my attendance as written above.</label>
+            <button onclick="startRegister()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl py-3 font-black uppercase tracking-widest text-sm">Register my face</button>
+        </section>
+        <div id="face-pending" class="hidden bg-amber-50 border border-amber-200 text-amber-800 rounded-2xl p-3 text-xs font-bold">⏳ Your face is registered and waits for the admin's approval. You can mark attendance meanwhile.</div>
+
+        <!-- actions -->
+        <section id="actions" class="hidden bg-white rounded-3xl shadow-sm border border-slate-200 p-5 space-y-3">
+            <div class="flex items-center justify-between">
+                <div class="text-xs font-black uppercase tracking-widest text-slate-500">Today · <span id="today"></span></div>
+                <div id="state" class="text-[10px] font-black uppercase tracking-widest"></div>
+            </div>
+            <div id="geo-line" class="text-[11px] font-bold text-slate-500"></div>
+            <button id="btn-in" onclick="doPunch('in')" class="hidden w-full bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl py-4 font-black uppercase tracking-widest">✅ Check in</button>
+            <div id="visit-box" class="hidden space-y-2">
+                <input id="visit-note" maxlength="200" placeholder="Place / school name (for a visit)" class="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm font-bold outline-none focus:border-indigo-500">
+                <button onclick="doPunch('visit')" class="w-full bg-sky-600 hover:bg-sky-700 text-white rounded-2xl py-3 font-black uppercase tracking-widest text-sm">📌 Mark a visit here</button>
+            </div>
+            <button id="btn-out" onclick="doPunch('out')" class="hidden w-full bg-rose-600 hover:bg-rose-700 text-white rounded-2xl py-4 font-black uppercase tracking-widest">🏁 Check out</button>
+        </section>
+
+        <section id="log" class="hidden bg-white rounded-3xl shadow-sm border border-slate-200 p-5">
+            <div class="text-xs font-black uppercase tracking-widest text-slate-500 mb-2">Today's markings</div>
+            <div id="log-list" class="space-y-2"></div>
+        </section>
+    </main>
+
+    <!-- the check window: location, then camera -->
+    <div id="sheet" class="hidden fixed inset-0 bg-slate-900/70 z-50 flex items-end sm:items-center justify-center p-3">
+        <div class="bg-white rounded-3xl w-full max-w-md p-5 space-y-3">
+            <div class="flex items-center justify-between">
+                <h3 id="sheet-title" class="text-base font-black uppercase"></h3>
+                <button onclick="closeSheet()" class="text-slate-400 hover:text-slate-700 font-black text-xl px-2">✕</button>
+            </div>
+            <div id="step-loc" class="text-sm font-bold text-slate-700"></div>
+            <div id="cam-wrap" class="hidden relative rounded-2xl overflow-hidden bg-black aspect-[3/4]">
+                <video id="video" autoplay playsinline muted class="w-full h-full object-cover"></video>
+                <div id="cam-hint" class="absolute bottom-0 inset-x-0 bg-black/60 text-white text-center text-sm font-black py-3 px-2"></div>
+            </div>
+            <div id="step-status" class="text-xs font-bold text-slate-500"></div>
+        </div>
+    </div>
+
+<script>
+    const firebaseConfig = { apiKey: "AIzaSyCSXjpko1RN6D4a3yYqFYdsZOfdxord-MQ", authDomain: "shop-portal-bbbbb.firebaseapp.com", projectId: "shop-portal-bbbbb", storageBucket: "shop-portal-bbbbb.firebasestorage.app", messagingSenderId: "701377739976", appId: "1:701377739976:web:99998220272090e56e79fd" };
+    if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+    const API = 'https://asia-south1-shop-portal-bbbbb.cloudfunctions.net/staffGeo';
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const $ = (id) => document.getElementById(id);
+    const isApp = /minerva|wv\)/i.test(navigator.userAgent) || !!window.Capacitor;
+    let ST = null, busy = false;
+
+    function showMsg(text, kind) {
+        const m = $('msg');
+        m.className = 'rounded-2xl p-4 text-sm font-bold ' + (kind === 'ok' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : kind === 'warn' ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-rose-50 text-rose-800 border border-rose-200');
+        m.textContent = text; m.classList.remove('hidden');
+    }
+    function hideMsg() { $('msg').classList.add('hidden'); }
+
+    // the signed-in staff account (staff-session-guard.js signs the page in); waits up to 15 s
+    function idToken() {
+        return new Promise((res, rej) => {
+            const u = firebase.auth().currentUser; if (u) return u.getIdToken().then(res, rej);
+            let off = null, done = false;
+            const stop = () => { done = true; clearTimeout(t); if (off) { off(); off = null; } };
+            const t = setTimeout(() => { stop(); rej(new Error('Not signed in. Please log in again.')); }, 15000);
+            off = firebase.auth().onAuthStateChanged(x => { if (x && !done) { stop(); x.getIdToken().then(res, rej); } });
+            if (done && off) { off(); off = null; }        // it answered at once
+        });
+    }
+    async function api(body) {
+        const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + await idToken() }, body: JSON.stringify(body) });
+        let j = {}; try { j = await r.json(); } catch (e) { }
+        if (r.status === 401) throw new Error(j.message || 'Please log in again.');
+        return j;
+    }
+
+    const MODE_TXT = { campus: '🏫 Campus', field: '🚗 Field', both: '🔀 Campus + field', off: 'Off' };
+    const TYPE_TXT = { in: '✅ Check in', out: '🏁 Check out', visit: '📌 Visit' };
+    const km = (m) => m >= 1000 ? (m / 1000).toFixed(1) + ' km' : m + ' m';
+    const tm = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' });
+
+    async function load() {
+        try {
+            ST = await api({ action: 'status' });
+            if (!ST.ok) return showMsg(ST.message || 'Could not load.');
+        } catch (e) { return showMsg(e.message); }
+        $('who').textContent = `${ST.name || ''} · ${ST.branchName || ST.center || ''}`;
+        $('today').textContent = new Date(ST.date + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+        const b = $('mode-badge'); b.textContent = MODE_TXT[ST.mode] + (ST.face ? ' · 😊' : ''); b.classList.remove('hidden');
+        if (ST.mode === 'off') { showMsg('Geo attendance is not turned on for you. Ask the admin if you need it.', 'warn'); return; }
+        hideMsg();
+        $('face-reg').classList.toggle('hidden', !(ST.face && ST.faceStatus === 'none'));
+        $('face-pending').classList.toggle('hidden', !(ST.face && ST.faceStatus === 'pending'));
+        const needFace = ST.face && ST.faceStatus === 'none';
+        $('actions').classList.toggle('hidden', needFace);
+        const lastIO = [...ST.punches].reverse().find(p => p.type !== 'visit');
+        const isIn = !!lastIO && lastIO.type === 'in';
+        $('btn-in').classList.toggle('hidden', isIn);
+        $('btn-out').classList.toggle('hidden', !isIn);
+        $('visit-box').classList.toggle('hidden', !(isIn && ST.mode !== 'campus'));
+        $('state').innerHTML = isIn ? '<span class="text-emerald-600">● Checked in</span>' : (ST.punches.length ? '<span class="text-slate-500">Checked out</span>' : '<span class="text-slate-400">Not marked</span>');
+        $('geo-line').textContent = ST.mode === 'campus' ? (ST.geo ? `Marking works within ${ST.geo.radiusM} m of the branch.` : '⚠️ The branch location is not set yet: ask the admin.')
+            : ST.mode === 'both' ? 'Inside the branch or outside: outside markings are shown to the admin as "outside".' : 'Mark anywhere: your place is saved with each marking.';
+        renderLog();
+    }
+    function renderLog() {
+        const L = ST.punches || [];
+        $('log').classList.toggle('hidden', !L.length);
+        $('log-list').innerHTML = L.map(p => `<div class="flex items-center justify-between gap-2 border border-slate-100 rounded-xl px-3 py-2">
+            <div><div class="text-sm font-black">${TYPE_TXT[p.type] || esc(p.type)} <span class="text-slate-500">${tm(p.atMs)}</span></div>
+            <div class="text-[10px] font-bold text-slate-500">${p.distM != null ? `${km(p.distM)} from branch · ` : ''}± ${p.accM} m${p.note ? ' · ' + esc(p.note) : ''}</div></div>
+            <div class="text-[10px] font-black uppercase">${p.outside ? '<span class="text-amber-600">Outside</span>' : p.inside ? '<span class="text-emerald-600">Inside</span>' : ''}${p.face ? ' <span class="text-indigo-600">😊</span>' : ''}</div></div>`).join('');
+    }
+
+    // ---------- location: the best reading within 15 s (stops early at ± 30 m) ----------
+    function readLocation(onProgress) {
+        return new Promise((res, rej) => {
+            if (!navigator.geolocation) return rej(new Error('This phone cannot give a location.'));
+            let best = null, done = false;
+            const finish = () => { if (done) return; done = true; navigator.geolocation.clearWatch(w); clearTimeout(t); best ? res(best) : rej(new Error('Location not found. Turn on location (GPS) and allow it for this app, then try again.')); };
+            const w = navigator.geolocation.watchPosition(p => {
+                const c = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
+                if (!best || c.acc < best.acc) { best = c; onProgress && onProgress(c); }
+                if (c.acc <= 30) finish();
+            }, e => {
+                if (e.code === 1) { done = true; navigator.geolocation.clearWatch(w); clearTimeout(t); rej(new Error('Location permission was refused. Allow location for this site / app in the phone settings.')); }
+            }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+            const t = setTimeout(finish, 15000);
+        });
+    }
+    function metres(a, b) { const R = 6371000, r = (x) => x * Math.PI / 180, dLat = r(b.lat - a.lat), dLng = r(b.lng - a.lng); const h = Math.sin(dLat / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(dLng / 2) ** 2; return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(h)))); }
+
+    // ---------- face: models from our own site (face/), blink check, face code ----------
+    let modelsP = null, stream = null;
+    function loadModels() {
+        if (!modelsP) modelsP = new Promise((res, rej) => {
+            const s = document.createElement('script'); s.src = 'face/face-api.js?v=1';
+            s.onload = async () => {
+                try {
+                    await Promise.all([faceapi.nets.tinyFaceDetector.loadFromUri('face'), faceapi.nets.faceLandmark68Net.loadFromUri('face'), faceapi.nets.faceRecognitionNet.loadFromUri('face')]);
+                    res();
+                } catch (e) { modelsP = null; rej(e); }
+            };
+            s.onerror = () => { modelsP = null; rej(new Error('The face checker did not load. Check the internet and try again.')); };
+            document.head.appendChild(s);
+        });
+        return modelsP;
+    }
+    async function openCamera() {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 640 } }, audio: false });
+        const v = $('video'); v.srcObject = stream; await v.play();
+        $('cam-wrap').classList.remove('hidden');
+    }
+    function closeCamera() { try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) { } stream = null; $('cam-wrap').classList.add('hidden'); }
+    const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    function eyeRatio(pts) { return (dist2(pts[1], pts[5]) + dist2(pts[2], pts[4])) / (2 * dist2(pts[0], pts[3])); }
+    function snapshot(v) {
+        const w = 240, h = Math.round(w * v.videoHeight / v.videoWidth) || 320, c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(v, 0, 0, w, h);
+        return c.toDataURL('image/jpeg', 0.7).replace(/^data:image\/jpeg;base64,/, '');
+    }
+    // watches the camera: one face, a blink (eyes open → closed → open), then face codes of open-eye frames
+    async function faceCheck(samples) {
+        const v = $('video'), hint = $('cam-hint');
+        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+        let base = 0, closed = false, blinked = false, got = [], photo = null;
+        const until = Date.now() + 40000;
+        hint.textContent = 'Look at the camera';
+        while (Date.now() < until && stream) {
+            const all = await faceapi.detectAllFaces(v, opts).withFaceLandmarks();
+            if (all.length !== 1) { hint.textContent = all.length ? 'Only one face, please' : 'Bring your face into the frame'; await new Promise(r => setTimeout(r, 120)); continue; }
+            const lm = all[0].landmarks, ear = (eyeRatio(lm.getLeftEye()) + eyeRatio(lm.getRightEye())) / 2;
+            if (!blinked) {
+                if (!closed) {
+                    base = Math.max(base * 0.97, ear);
+                    if (base > 0.18 && ear < base * 0.72) closed = true; else hint.textContent = '👁️ Now blink your eyes';
+                } else if (ear > base * 0.85) { blinked = true; hint.textContent = '✅ Hold still…'; }
+                continue;
+            }
+            if (ear < base * 0.8) continue;          // eyes open for the face code
+            const d = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor();
+            if (!d) continue;
+            got.push(Array.from(d.descriptor));
+            if (!photo) photo = snapshot(v);
+            if (got.length >= samples) break;
+        }
+        if (!blinked || got.length < samples) throw new Error('The face check did not finish. Try again in good light, facing the camera.');
+        const avg = got[0].map((_, i) => got.reduce((s, g) => s + g[i], 0) / got.length);
+        return { descriptor: avg, photo, blink: true };
+    }
+
+    function openSheet(title) { $('sheet-title').textContent = title; $('step-loc').textContent = ''; $('step-status').textContent = ''; $('sheet').classList.remove('hidden'); }
+    function closeSheet() { closeCamera(); $('sheet').classList.add('hidden'); busy = false; }
+
+    async function startRegister() {
+        if (busy) return;
+        if (!$('consent').checked) return showMsg('Please tick the consent box first.', 'warn');
+        busy = true; openSheet('😊 Register your face');
+        try {
+            $('step-status').innerHTML = '<span class="spin"></span> Starting the camera…';
+            await Promise.all([loadModels(), openCamera()]);
+            $('step-status').textContent = '';
+            const f = await faceCheck(3);
+            $('step-status').innerHTML = '<span class="spin"></span> Saving…';
+            const r = await api({ action: 'registerFace', consent: true, ...f });
+            closeSheet();
+            if (!r.ok) return showMsg(r.message || 'Not saved.');
+            showMsg('✅ Face registered. The admin will approve it.', 'ok');
+            await load();
+        } catch (e) { closeSheet(); showMsg(camError(e)); }
+    }
+    function camError(e) {
+        const n = e && e.name;
+        if (n === 'NotAllowedError') return 'Camera permission was refused. Allow the camera for this site / app in the phone settings.';
+        if (n === 'NotFoundError') return 'No camera found on this device.';
+        return (e && e.message) || 'Something went wrong.';
+    }
+
+    async function doPunch(type) {
+        if (busy || !ST) return;
+        busy = true; hideMsg(); openSheet(TYPE_TXT[type]);
+        try {
+            if (ST.face) { loadModels().catch(() => { }); }
+            $('step-loc').innerHTML = '<span class="spin"></span> Finding your location…';
+            const loc = await readLocation(c => {
+                const d = ST.geo ? ` · about ${km(metres(ST.geo, c))} from the branch` : '';
+                $('step-loc').innerHTML = `<span class="spin"></span> Location ± ${Math.round(c.acc)} m${d}`;
+            });
+            const d = ST.geo ? metres(ST.geo, loc) : null;
+            $('step-loc').textContent = `📍 Location ± ${Math.round(loc.acc)} m${d != null ? ` · about ${km(d)} from the branch` : ''}`;
+            if (ST.mode === 'campus' && ST.geo && d > ST.geo.radiusM + Math.min(loc.acc, 50)) {
+                closeSheet(); return showMsg(`You are about ${d} m from the branch (allowed ${ST.geo.radiusM} m). Marking works only inside the branch.`);
+            }
+            let f = {};
+            if (ST.face) {
+                $('step-status').innerHTML = '<span class="spin"></span> Starting the camera…';
+                await Promise.all([loadModels(), openCamera()]);
+                $('step-status').textContent = '';
+                f = await faceCheck(1);
+                closeCamera();
+            }
+            $('step-status').innerHTML = '<span class="spin"></span> Saving…';
+            const r = await api({ action: 'punch', type, lat: loc.lat, lng: loc.lng, acc: loc.acc, note: type === 'visit' ? $('visit-note').value : '', app: isApp, ua: navigator.userAgent.slice(0, 160), ...f });
+            closeSheet();
+            if (!r.ok) { if (r.needFace) await load(); return showMsg(r.message || 'Not saved.'); }
+            if (type === 'visit') $('visit-note').value = '';
+            ST.punches = r.punches; showMsg(`${TYPE_TXT[type]} saved at ${tm(r.punch.atMs)}${r.punch.outside ? ' (outside the branch)' : ''}.`, 'ok');
+            await load();
+        } catch (e) { closeSheet(); showMsg(camError(e)); }
+    }
+
+    window.onload = () => {
+        let me = null; try { me = JSON.parse(localStorage.getItem('minervaActiveStaff') || 'null'); } catch (e) { }
+        if (!me) return location.replace('staff-login.html');
+        load();
+    };
+</script>
+</body>
+</html>

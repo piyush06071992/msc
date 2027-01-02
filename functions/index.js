@@ -1635,3 +1635,27 @@ exports.splMonthsEnsure = onSchedule({ schedule: "every 60 minutes", timeZone: "
         catch (e) { console.error("[splMonths] build failed", p || "(main)", e); }
     }
 });
+
+// staff geo attendance: check in / out with location + face check (functions/staff-geo.js, staff-checkin.html,
+// admin-staff-leaves.html → 📍 Geo attendance)
+const staffGeoSrv = require("./staff-geo");
+let staffGeoHandle = null;
+const staffGeoMake = () => staffGeoHandle || (staffGeoHandle = staffGeoSrv.createStaffGeo({
+    db: admin.firestore(),
+    verifyIdToken: (t) => admin.auth().verifyIdToken(t, true),
+    serverTs: () => admin.firestore.FieldValue.serverTimestamp()
+}));
+exports.staffGeo = onRequest({ region: "asia-south1", memory: "256MiB", timeoutSeconds: 30, maxInstances: 10, concurrency: 40, cors: true }, async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send({ ok: false, message: "Use POST" }); return; }
+    const tok = String(req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+    let body = req.body || {};
+    if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
+    const r = await staffGeoMake().handle(tok, body);
+    res.set("Cache-Control", "no-store");
+    res.status(r.status).send(r.json);
+});
+// punch selfies are kept 90 days
+exports.staffGeoCleanup = require("firebase-functions/v2/scheduler").onSchedule({ schedule: "every day 03:10", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "256MiB", timeoutSeconds: 300, retryCount: 0 }, async () => {
+    const n = await staffGeoMake().cleanup();
+    if (n) console.log(`[staff-geo] ${n} old selfies deleted`);
+});
