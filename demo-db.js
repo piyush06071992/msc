@@ -27,8 +27,8 @@
     if (!M.isDemo(stu) || !window.firebase || !firebase.firestore) return;
     M.active = true;
 
-    const SUBJECTS = ["ENGLISH", "HINDI", "MATHEMATICS", "SCIENCE", "SOCIAL SCIENCE"];
-    const TEACHERS = { ENGLISH: "Ms. Sharma", HINDI: "Mr. Verma", MATHEMATICS: "Mr. Thakur", SCIENCE: "Ms. Kaushal", "SOCIAL SCIENCE": "Mr. Rana" };
+    const SUBJECTS = ["PHYSICS", "CHEMISTRY", "BIOLOGY"];
+    const TEACHERS = { PHYSICS: "Mr. Thakur", CHEMISTRY: "Ms. Sharma", BIOLOGY: "Ms. Kaushal" };
     const CLS = PROFILE.className, SEC = PROFILE.section, SID = PROFILE.id, STRUCT_ID = "DEMO_10_TESTING";
 
     const iso = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
@@ -84,11 +84,9 @@
 
     // syllabus: chapters per subject, the first ~60% covered in class
     const CHAPTERS = {
-        ENGLISH: ["A Letter to God", "Nelson Mandela", "Two Stories about Flying", "From the Diary of Anne Frank", "Grammar: Tenses"],
-        HINDI: ["Surdas ke Pad", "Ram-Lakshman-Parshuram Samvad", "Atmakathya", "Vyakaran: Sandhi", "Lekhan: Patra"],
-        MATHEMATICS: ["Real Numbers", "Polynomials", "Pair of Linear Equations", "Quadratic Equations", "Arithmetic Progressions", "Triangles"],
-        SCIENCE: ["Chemical Reactions and Equations", "Acids, Bases and Salts", "Life Processes", "Light: Reflection and Refraction", "Electricity"],
-        "SOCIAL SCIENCE": ["Rise of Nationalism in Europe", "Resources and Development", "Power Sharing", "Development", "Federalism"]
+        PHYSICS: ["Light: Reflection and Refraction", "The Human Eye and the Colourful World", "Electricity", "Magnetic Effects of Electric Current"],
+        CHEMISTRY: ["Chemical Reactions and Equations", "Acids, Bases and Salts", "Metals and Non-metals", "Carbon and its Compounds"],
+        BIOLOGY: ["Life Processes", "Control and Coordination", "How do Organisms Reproduce?", "Heredity", "Our Environment"]
     };
     SUBJECTS.forEach(sub => {
         const rows = [];
@@ -103,9 +101,9 @@
     put("mentorship_allocations", SID, {
         teacherEmail: "mentor@demo.local", teacherName: "Ms. Kaushal (Demo Mentor)",
         goals: [
-            { text: "Finish Mathematics chapter 4 practice questions", due: dayOff(7), status: "OPEN" },
-            { text: "Read one English story every week", due: dayOff(20), status: "OPEN" },
-            { text: "Complete Science revision notes for the unit test", due: dayOff(-5), status: "DONE" }
+            { text: "Finish Physics chapter 3 practice questions", due: dayOff(7), status: "OPEN" },
+            { text: "Revise one Biology diagram every day", due: dayOff(20), status: "OPEN" },
+            { text: "Complete Chemistry revision notes for the unit test", due: dayOff(-5), status: "DONE" }
         ]
     });
 
@@ -117,17 +115,17 @@
 
     // exams: two coming up (with seat), three past ones with results
     const EX1 = nextWorkday(4), EX2 = nextWorkday(6);
-    put("exam_schedules", "demo_ex1", { className: CLS, section: SEC, date: EX1, type: "UNIT TEST", subjects: ["MATHEMATICS", "SCIENCE"], mode: "Offline",
-        syllabi: { MATHEMATICS: "Real Numbers, Polynomials, Pair of Linear Equations", SCIENCE: "Chemical Reactions and Equations, Acids, Bases and Salts" } });
-    put("exam_schedules", "demo_ex2", { className: CLS, section: SEC, date: EX2, type: "UNIT TEST", subjects: ["ENGLISH", "SOCIAL SCIENCE"], mode: "Offline",
-        syllabi: { ENGLISH: "A Letter to God, Nelson Mandela, Grammar: Tenses", "SOCIAL SCIENCE": "Rise of Nationalism in Europe, Resources and Development" } });
+    put("exam_schedules", "demo_ex1", { className: CLS, section: SEC, date: EX1, type: "UNIT TEST", subjects: ["PHYSICS", "CHEMISTRY"], mode: "Offline",
+        syllabi: { PHYSICS: "Light: Reflection and Refraction, Electricity", CHEMISTRY: "Chemical Reactions and Equations, Acids, Bases and Salts" } });
+    put("exam_schedules", "demo_ex2", { className: CLS, section: SEC, date: EX2, type: "UNIT TEST", subjects: ["BIOLOGY"], mode: "Offline",
+        syllabi: { BIOLOGY: "Life Processes, Control and Coordination" } });
     [EX1, EX2].forEach((d, i) => put("exam_seating_rooms", "demo_room_" + i, { date: d, center: "GHUMARWIN", roomName: "Room 12",
         allocations: { [`Room 12-R${2 + i}-S${4 - i}`]: { id: SID, rollNo: PROFILE.rollNo, name: PROFILE.name, className: CLS, section: SEC } } }));
 
     const PAST = [
-        { id: "demo_r1", date: dayOff(-40), examType: "UNIT TEST", subjects: ["MATHEMATICS", "SCIENCE"], got: [52, 61], rank: 6 },
-        { id: "demo_r2", date: dayOff(-25), examType: "UNIT TEST", subjects: ["ENGLISH", "HINDI", "SOCIAL SCIENCE"], got: [64, 58, 55], rank: 4 },
-        { id: "demo_r3", date: dayOff(-10), examType: "MONTHLY TEST", subjects: ["MATHEMATICS", "SCIENCE", "ENGLISH"], got: [66, 63, 70], rank: 3 }
+        { id: "demo_r1", date: dayOff(-40), examType: "UNIT TEST", subjects: ["PHYSICS", "CHEMISTRY"], got: [52, 61], rank: 6 },
+        { id: "demo_r2", date: dayOff(-25), examType: "UNIT TEST", subjects: ["BIOLOGY"], got: [64], rank: 4 },
+        { id: "demo_r3", date: dayOff(-10), examType: "MONTHLY TEST", subjects: ["PHYSICS", "CHEMISTRY", "BIOLOGY"], got: [66, 63, 70], rank: 3 }
     ];
     PAST.forEach(p => put("exam_schedules", p.id, { className: CLS, section: SEC, date: p.date, type: p.examType, subjects: p.subjects, mode: "Offline" }));
     const MAXQ = 20, QMARK = 4;                          // 20 questions of 4 marks per subject = 80
