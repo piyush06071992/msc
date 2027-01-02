@@ -1671,10 +1671,15 @@ const rosterCache = createRosterCache({ admin });
 const rosterCacheOpts = { region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: false };
 exports.rosterCacheGhumarwin = onDocumentWritten({ document: "students/{id}", ...rosterCacheOpts }, (event) => rosterCache.onWrite("", event));
 exports.rosterCacheDharamshala = onDocumentWritten({ document: "dharamshala_students/{id}", ...rosterCacheOpts }, (event) => rosterCache.onWrite("dharamshala_", event));
-// one-time fill / self-heal, owner only: call once after deploy to populate the cache
+// on-demand fill / self-heal, owner only (rarely needed — the nightly job below does it automatically)
 exports.rosterCacheRebuild = onRequest({ region: "asia-south1", memory: "512MiB", timeoutSeconds: 180, cors: true }, async (req, res) => {
     const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
     const r = await rosterCache.rebuild(m ? m[1] : null);
     res.set("Cache-Control", "no-store");
     res.status(r.status).send(r.json);
 });
+// nightly: fill the cache the first time and self-heal any drift, with no manual step
+exports.rosterCacheNightly = require("firebase-functions/v2/scheduler").onSchedule(
+    { schedule: "every day 02:40", timeZone: "Asia/Kolkata", region: "asia-south1", memory: "512MiB", timeoutSeconds: 300, retryCount: 0 },
+    async () => { const c = await rosterCache.rebuildAll(); console.log("[roster-cache] nightly rebuild", JSON.stringify(c)); }
+);

@@ -66,18 +66,9 @@ function createRosterCache({ admin }) {
         await ref.set({ s: { [id]: slim(data) }, _updatedAt: Date.now() }, { merge: true });
     }
 
-    // full rebuild from the students collection (initial fill, or to self-heal). Owner only.
-    // This reads every student once (a one-off cost), then the triggers keep it fresh.
-    async function rebuild(idToken) {
-        let claims;
-        try { claims = await admin.auth().verifyIdToken(String(idToken || "")); }
-        catch (e) { return { status: 401, json: { ok: false, message: "Please log in again." } }; }
-        if (!claims || claims.firebase.sign_in_provider !== "password") {
-            return { status: 403, json: { ok: false, message: "Owner only." } };
-        }
-        const ownerDoc = await db.collection("owners").doc(claims.uid).get();
-        if (!ownerDoc.exists) return { status: 403, json: { ok: false, message: "Owner only." } };
-
+    // full rebuild from the students collection (initial fill, or to self-heal any drift).
+    // Reads every student once (a one-off cost); the triggers keep it fresh the rest of the time.
+    async function rebuildAll() {
         const counts = {};
         for (const prefix of BRANCHES) {
             const snap = await db.collection(`${prefix}students`).where("admissionStatus", "!=", "PENDING").get();
@@ -93,10 +84,24 @@ function createRosterCache({ admin }) {
             await batch.commit();
             counts[prefix || "ghumarwin"] = snap.size;
         }
+        return counts;
+    }
+
+    // owner-only HTTP wrapper around rebuildAll (for an on-demand fill if ever needed)
+    async function rebuild(idToken) {
+        let claims;
+        try { claims = await admin.auth().verifyIdToken(String(idToken || "")); }
+        catch (e) { return { status: 401, json: { ok: false, message: "Please log in again." } }; }
+        if (!claims || claims.firebase.sign_in_provider !== "password") {
+            return { status: 403, json: { ok: false, message: "Owner only." } };
+        }
+        const ownerDoc = await db.collection("owners").doc(claims.uid).get();
+        if (!ownerDoc.exists) return { status: 403, json: { ok: false, message: "Owner only." } };
+        const counts = await rebuildAll();
         return { status: 200, json: { ok: true, counts } };
     }
 
-    return { onWrite, rebuild, SHARDS, BRANCHES };
+    return { onWrite, rebuild, rebuildAll, SHARDS, BRANCHES };
 }
 
 module.exports = { createRosterCache };
