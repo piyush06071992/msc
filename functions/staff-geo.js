@@ -187,6 +187,8 @@ function createStaffGeo({ db, verifyIdToken, now = () => Date.now(), serverTs })
         if (set.face) {
             const f = await C("staff_geo_faces").doc(who.staffId).get();
             if (!f.exists) return fail("Register your face first.", 400, { needFace: true });
+            // a registered face counts only after the admin has checked its photo (someone else could have registered)
+            if (f.data().status !== "approved") return fail("Your face waits for the admin's approval. You can mark attendance once it is approved.", 403, { facePending: true });
             if (!goodDescriptor(b.descriptor)) return fail("The face was not read. Try again in good light.");
             if (b.blink !== true) return fail("Please blink when asked.");
             const jpeg = checkJpeg(b.photo); if (!jpeg) return fail("The photo was not taken. Try again.");
