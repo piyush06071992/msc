@@ -1659,3 +1659,22 @@ exports.staffGeoCleanup = require("firebase-functions/v2/scheduler").onSchedule(
     const n = await staffGeoMake().cleanup();
     if (n) console.log(`[staff-geo] ${n} old selfies deleted`);
 });
+
+// ============================================================================
+// ROSTER CACHE (Firebase cost fix — see roster-cache.js). Keeps a small sharded copy of
+// each branch's student roster so the heavy pages can read ~8 docs instead of ~2,800.
+// Only reads students and writes roster_cache; never writes students. Pages are switched
+// to read it in a later change, so this is safe to deploy on its own.
+// ============================================================================
+const { createRosterCache } = require("./roster-cache");
+const rosterCache = createRosterCache({ admin });
+const rosterCacheOpts = { region: "asia-south1", memory: "256MiB", timeoutSeconds: 60, retry: false };
+exports.rosterCacheGhumarwin = onDocumentWritten({ document: "students/{id}", ...rosterCacheOpts }, (event) => rosterCache.onWrite("", event));
+exports.rosterCacheDharamshala = onDocumentWritten({ document: "dharamshala_students/{id}", ...rosterCacheOpts }, (event) => rosterCache.onWrite("dharamshala_", event));
+// one-time fill / self-heal, owner only: call once after deploy to populate the cache
+exports.rosterCacheRebuild = onRequest({ region: "asia-south1", memory: "512MiB", timeoutSeconds: 180, cors: true }, async (req, res) => {
+    const m = String(req.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+    const r = await rosterCache.rebuild(m ? m[1] : null);
+    res.set("Cache-Control", "no-store");
+    res.status(r.status).send(r.json);
+});
