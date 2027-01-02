@@ -132,8 +132,9 @@ function createSeriesSeating({ admin, compile, now }) {
 
     // LOCKED date: the saved letters never change. The rooms are worked out with the saved letters kept (the room print
     // reads them the same way); a student who has no letter yet (newly seated) gets the one worked out now. A room that
-    // has no saved letters (everyone Series A when it locked) stays so; if it would now need other letters, or a saved
-    // letter is no longer an uploaded series of the room, nothing is changed and the rooms are listed for the admin.
+    // has no saved letters (everyone Series A when it locked) gets the letters the print gives it now (the print never
+    // stopped for it). A saved letter that is no longer an uploaded series of the room: nothing is changed and the rooms
+    // are listed for the admin.
     async function keepLocked(center, date, lock, stRef, oldDocs, why) {
         const prefix = center === "DHARAMSHALA" ? "dharamshala_" : "";
         const [qp, pg] = await Promise.all([
@@ -149,8 +150,16 @@ function createSeriesSeating({ admin, compile, now }) {
             const old = oldDocs.find((d) => d.id === id);
             const r = await compile(center, date, room, byRoom[room], "qp", undefined, { mode: "counts", seriesOnly: true, pre: { qp, pg } });
             const now = (r && r.series) || {};
-            if (!old) {                                         // everyone Series A at the lock: stays so
-                if (Object.values(now).some((x) => x !== "A")) skipRooms.add(room);
+            if (!old) {
+                // no letters saved for this room at the lock (everyone A then). The question-paper print does NOT stop
+                // here: it works each seat's letter out from the seat order (the same compile, same fixed room start),
+                // so papers may already be printed with B / C / D (Jan 2027, Dharamshala LH-2). Save exactly those
+                // letters, so the screen, the OMR sheets and OMR checking use what the papers carry. The saved letters of
+                // every other room are read by compile and never changed.
+                if (Object.values(now).some((x) => x !== "A")) {
+                    batch.set(fs().collection("exam_series_seats").doc(id), { date, center, room, seats: now, source: "seating", updatedAt: clock(), addedAfterLock: clock() });
+                    writes++; added += Object.keys(now).length; addRooms.add(room);
+                }
                 continue;
             }
             const seats = { ...(old.data().seats || {}) }, add = {};
