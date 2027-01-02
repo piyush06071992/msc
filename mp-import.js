@@ -31,8 +31,12 @@
         Object.keys(data).forEach(subj => {
             const secs = data[subj]; if (!secs || typeof secs !== 'object') return;
             const list = [];
-            Object.keys(secs).forEach(sec => { (Array.isArray(secs[sec]) ? secs[sec] : []).forEach(q => { if (q && typeof q === 'object' && q.questionText != null) list.push(q); }); });
-            list.sort((a, b) => (a.sectionOrder || 0) - (b.sectionOrder || 0) || (a.questionNumber || a.seq || 0) - (b.questionNumber || b.seq || 0));
+            // two shapes: { subject: { section: [questions] } } or { subject: [questions] } (Exam review without sections)
+            const groups = Array.isArray(secs) ? [secs] : Object.keys(secs).map(sec => secs[sec]);
+            groups.forEach(g => { (Array.isArray(g) ? g : []).forEach(q => { if (q && typeof q === 'object' && q.questionText != null) list.push(q); }); });
+            // keep mp's order when it gives no numbers (the sort is stable)
+            list.forEach((q, i) => { q.__i = i; });
+            list.sort((a, b) => (a.sectionOrder || 0) - (b.sectionOrder || 0) || (a.questionNumber || a.seq || 0) - (b.questionNumber || b.seq || 0) || a.__i - b.__i);
             if (list.length) bySubject[subj] = list;
         });
         if (!Object.keys(bySubject).length) throw new Error('No questions found in the copied answer.');
