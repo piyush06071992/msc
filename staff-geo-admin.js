@@ -146,51 +146,104 @@
     }
 
     // ---------------- settings ----------------
+    // Departments, each with its staff of this branch (opens when a mode is chosen). Ticked staff follow the
+    // department's mode; unticked staff are Off. A person can still get their own mode / face (the small selects).
+    // A person in two departments is one row in each: ticking / changing one changes both.
     function renderSettings() {
         const staff = branchStaff();
-        const depts = {}; (CFG.staff || []).forEach(s => s.depts.forEach(d => { depts[d] = depts[d] || { all: 0, here: 0 }; depts[d].all++; if (s.center === center()) depts[d].here++; }));
+        const depts = {}; (CFG.staff || []).forEach(s => s.depts.forEach(d => { depts[d] = depts[d] || { all: 0, here: [] }; depts[d].all++; if (s.center === center()) depts[d].here.push(s); }));
         const D = CFG.departments || {}, O = CFG.overrides || {};
         const br = (CFG.branches || []).find(b => b.code === center());
-        const opt = (val, cur) => Object.entries(MODES).map(([k, t]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${t}</option>`).join('');
+        const opt = (cur) => Object.entries(MODES).map(([k, t]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${t}</option>`).join('');
         const geoLine = br && br.geo ? `✅ Branch location saved: ${br.geo.lat.toFixed(5)}, ${br.geo.lng.toFixed(5)} · radius ${br.geo.radiusM} m · <a class="underline" target="_blank" rel="noopener" href="${map(br.geo)}">map</a>`
             : '⚠️ This branch has no location yet: Campus staff cannot mark. Set it in Manage Branches → edit the branch → Location (owner).';
+        const personRow = (s, dept) => {
+            const o = O[s.id] || {}, on = s.setting.mode !== 'off';
+            const ownMode = o.mode && o.mode !== 'off' ? o.mode : '';
+            return `<tr class="geo-srow border-b border-slate-100" data-name="${esc((s.name + ' ' + s.depts.join(' ')).toLowerCase())}">
+                <td class="p-2 w-8"><input type="checkbox" class="geo-tick w-4 h-4" data-sid="${esc(s.id)}" data-dept="${esc(dept)}" ${on ? 'checked' : ''} onchange="StaffGeoAdmin.sync(this)"></td>
+                <td class="p-2"><div class="font-black uppercase">${esc(s.name)}</div>${s.depts.length > 1 ? `<div class="text-[10px] text-slate-500 uppercase">${esc(s.depts.join(', '))}</div>` : ''}</td>
+                <td class="p-2 text-center whitespace-nowrap text-[10px] text-slate-500">now: ${MODES[s.setting.mode]}${s.setting.face ? ' 😊' : ''}</td>
+                <td class="p-2 text-center"><select data-sid="${esc(s.id)}" class="geo-smode border border-slate-300 rounded-lg px-2 py-1 text-[11px] font-bold" onchange="StaffGeoAdmin.sync(this)"><option value="">Mode: as department</option>${['campus', 'field', 'both'].map(k => `<option value="${k}" ${ownMode === k ? 'selected' : ''}>Own: ${MODES[k]}</option>`).join('')}</select></td>
+                <td class="p-2 text-center"><select data-sid="${esc(s.id)}" class="geo-sface border border-slate-300 rounded-lg px-2 py-1 text-[11px] font-bold" onchange="StaffGeoAdmin.sync(this)"><option value="">😊 as department</option><option value="on" ${o.face === true ? 'selected' : ''}>😊 On</option><option value="off" ${o.face === false ? 'selected' : ''}>😊 Off</option></select></td></tr>`;
+        };
         $('geo-body').innerHTML = `<div class="text-[11px] font-bold rounded-xl p-3 ${br && br.geo ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}">${geoLine}</div>
-            <div class="text-[11px] font-bold text-slate-500 mt-3">🏫 Campus: only inside the branch · 🚗 Field: anywhere, the place is saved · 🔀 Both: outside markings are allowed and shown as "outside" · 😊 Face: selfie + blink, checked against the registered face.</div>
-            <h4 class="font-black uppercase text-xs text-slate-700 mt-4 mb-2">1 · Departments <span class="text-slate-400">(all branches)</span></h4>
-            <div class="overflow-x-auto"><table class="w-full text-xs"><thead><tr class="bg-slate-100 text-[10px] font-black uppercase text-slate-600"><th class="p-2 text-left">Department</th><th class="p-2">Staff here / all</th><th class="p-2">Mode</th><th class="p-2">😊 Face</th></tr></thead><tbody>
-            ${Object.keys(depts).sort().map(d => { const c = D[d] || { mode: 'off' }; return `<tr class="border-b border-slate-100"><td class="p-2 font-black uppercase">${esc(d)}</td><td class="p-2 text-center">${depts[d].here} / ${depts[d].all}</td>
-                <td class="p-2 text-center"><select data-dept="${esc(d)}" class="geo-dmode border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold">${opt(null, c.mode)}</select></td>
-                <td class="p-2 text-center"><input type="checkbox" data-dept="${esc(d)}" class="geo-dface w-4 h-4" ${c.face ? 'checked' : ''}></td></tr>`; }).join('')}
-            </tbody></table></div>
-            <h4 class="font-black uppercase text-xs text-slate-700 mt-5 mb-2">2 · Single staff <span class="text-slate-400">(${esc(center())}; "As department" = no change)</span></h4>
-            <input id="geo-find" oninput="StaffGeoAdmin.filter()" placeholder="Search staff…" class="border border-slate-300 rounded-lg px-3 py-2 text-xs font-bold mb-2 w-full sm:w-64">
-            <div class="overflow-x-auto max-h-[420px] overflow-y-auto"><table class="w-full text-xs"><thead><tr class="bg-slate-100 text-[10px] font-black uppercase text-slate-600 sticky top-0"><th class="p-2 text-left">Staff</th><th class="p-2">Now</th><th class="p-2">Mode</th><th class="p-2">😊 Face</th></tr></thead><tbody>
-            ${staff.map(s => { const o = O[s.id] || {}; return `<tr class="geo-srow border-b border-slate-100" data-name="${esc((s.name + ' ' + s.depts.join(' ')).toLowerCase())}"><td class="p-2"><div class="font-black uppercase">${esc(s.name)}</div><div class="text-[10px] text-slate-500 uppercase">${esc(s.depts.join(', '))}</div></td>
-                <td class="p-2 text-center whitespace-nowrap">${MODES[s.setting.mode]}${s.setting.face ? ' 😊' : ''}</td>
-                <td class="p-2 text-center"><select data-sid="${esc(s.id)}" class="geo-smode border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold"><option value="">As department</option>${Object.entries(MODES).map(([k, t]) => `<option value="${k}" ${o.mode === k ? 'selected' : ''}>${t}</option>`).join('')}</select></td>
-                <td class="p-2 text-center"><select data-sid="${esc(s.id)}" class="geo-sface border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold"><option value="">As department</option><option value="on" ${o.face === true ? 'selected' : ''}>On</option><option value="off" ${o.face === false ? 'selected' : ''}>Off</option></select></td></tr>`; }).join('') || '<tr><td colspan="4" class="p-4 text-center text-slate-400 font-bold">No approved staff in this branch.</td></tr>'}
-            </tbody></table></div>
+            <div class="text-[11px] font-bold text-slate-500 mt-3">🏫 Campus: only inside the branch · 🚗 Field: anywhere, the place is saved · 🔀 Both: outside markings are allowed and shown as "outside" · 😊 Face: selfie + blink, checked against the registered face.<br>
+            Choose a department's mode: its staff open below it, all ticked. Untick the ones who should not use it (they stay Off). Department modes apply to all branches; the staff lists are this branch (${esc(center())}).</div>
+            <input id="geo-find" oninput="StaffGeoAdmin.filter()" placeholder="Search staff…" class="border border-slate-300 rounded-lg px-3 py-2 text-xs font-bold mt-3 w-full sm:w-64">
+            <div class="mt-3 space-y-2">
+            ${Object.keys(depts).sort().map(d => { const c = D[d] || { mode: 'off' }, here = depts[d].here; const onCount = here.filter(s => s.setting.mode !== 'off').length;
+                return `<div class="geo-dept border border-slate-200 rounded-2xl overflow-hidden" data-dept="${esc(d)}">
+                <div class="flex flex-wrap items-center gap-2 p-3 bg-slate-50">
+                    <button onclick="StaffGeoAdmin.toggle(this)" class="text-slate-500 font-black w-6">${c.mode !== 'off' ? '▾' : '▸'}</button>
+                    <div class="flex-1 min-w-[140px]"><div class="font-black uppercase text-xs">${esc(d)}</div><div class="text-[10px] font-bold text-slate-500">${here.length} here / ${depts[d].all} all · <span class="geo-oncount">${onCount}</span> on</div></div>
+                    <select data-dept="${esc(d)}" class="geo-dmode border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold" onchange="StaffGeoAdmin.deptMode(this)">${opt(c.mode)}</select>
+                    <label class="text-[11px] font-black text-slate-600 flex items-center gap-1">😊 <input type="checkbox" data-dept="${esc(d)}" class="geo-dface w-4 h-4" ${c.face ? 'checked' : ''}> Face</label>
+                </div>
+                <div class="geo-dlist ${c.mode !== 'off' ? '' : 'hidden'} p-2">
+                    ${here.length ? `<div class="flex gap-2 mb-2"><button onclick="StaffGeoAdmin.all(this, true)" class="bg-white border border-slate-300 px-3 py-1 rounded-lg text-[10px] font-black uppercase">☑ Select all</button><button onclick="StaffGeoAdmin.all(this, false)" class="bg-white border border-slate-300 px-3 py-1 rounded-lg text-[10px] font-black uppercase">☐ Deselect all</button></div>
+                    <div class="overflow-x-auto"><table class="w-full text-xs"><tbody>${here.map(s => personRow(s, d)).join('')}</tbody></table></div>`
+                    : '<div class="text-[11px] font-bold text-slate-400 p-2">No staff of this department in this branch.</div>'}
+                </div></div>`; }).join('')}
+            </div>
             <button onclick="StaffGeoAdmin.save()" class="mt-4 w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-3 rounded-xl text-xs font-black uppercase tracking-widest">💾 Save settings</button>`;
+    }
+    const box = (el) => el.closest('.geo-dept');
+    function countOn(b) { const c = b.querySelector('.geo-oncount'); if (c) c.textContent = b.querySelectorAll('.geo-tick:checked').length; }
+    function toggle(btn) { const l = box(btn).querySelector('.geo-dlist'); l.classList.toggle('hidden'); btn.textContent = l.classList.contains('hidden') ? '▸' : '▾'; }
+    // a department gets a mode: open its staff, all ticked; Off: untick them
+    function deptMode(sel) {
+        const b = box(sel), on = sel.value !== 'off';
+        b.querySelector('.geo-dlist').classList.toggle('hidden', !on);
+        b.querySelector('button').textContent = on ? '▾' : '▸';
+        b.querySelectorAll('.geo-tick').forEach(t => { t.checked = on; sync(t); });
+        countOn(b);
+    }
+    function all(btn, on) { const b = box(btn); b.querySelectorAll('.geo-tick').forEach(t => { if (t.closest('tr').style.display !== 'none') { t.checked = on; sync(t); } }); countOn(b); }
+    // the same person in another department: same tick / selects
+    function sync(el) {
+        const sid = el.dataset.sid, cls = el.classList.contains('geo-tick') ? 'geo-tick' : el.classList.contains('geo-smode') ? 'geo-smode' : 'geo-sface';
+        document.querySelectorAll(`.${cls}[data-sid="${CSS.escape(sid)}"]`).forEach(x => { if (x === el) return; if (cls === 'geo-tick') { x.checked = el.checked; x.dataset.from = el.dataset.dept; } else x.value = el.value; });
+        if (cls === 'geo-tick') el.dataset.from = el.dataset.dept;
+        document.querySelectorAll('.geo-dept').forEach(countOn);
     }
     function filter() {
         const q = ($('geo-find').value || '').toLowerCase().trim();
         document.querySelectorAll('.geo-srow').forEach(r => { r.style.display = !q || r.dataset.name.includes(q) ? '' : 'none'; });
+        if (q) document.querySelectorAll('.geo-dept').forEach(b => { const any = [...b.querySelectorAll('.geo-srow')].some(r => r.style.display !== 'none'); b.style.display = any ? '' : 'none'; if (any) b.querySelector('.geo-dlist').classList.remove('hidden'); });
+        else document.querySelectorAll('.geo-dept').forEach(b => { b.style.display = ''; });
     }
     async function save() {
         const departments = {};
         document.querySelectorAll('.geo-dmode').forEach(s => { departments[s.dataset.dept] = { mode: s.value, face: false }; });
         document.querySelectorAll('.geo-dface').forEach(c => { if (departments[c.dataset.dept]) departments[c.dataset.dept].face = c.checked; });
         Object.keys(departments).forEach(k => { if (departments[k].mode === 'off' && !departments[k].face) delete departments[k]; });
-        // single staff: this branch from the table, other branches kept as they are
+        // the department setting a person would follow (first of their departments with a mode), same as the server
+        const deptFor = (s) => { const d = s.depts.map(x => departments[x]).find(x => x && x.mode); return d || { mode: 'off', face: false }; };
+        // staff of other branches keep their own settings
         const staff = {};
         Object.entries(CFG.overrides || {}).forEach(([id, v]) => { if (!branchStaff().some(s => s.id === id)) staff[id] = v; });
-        document.querySelectorAll('.geo-smode').forEach(s => { if (s.value) (staff[s.dataset.sid] = staff[s.dataset.sid] || {}).mode = s.value; });
-        document.querySelectorAll('.geo-sface').forEach(s => { if (s.value) (staff[s.dataset.sid] = staff[s.dataset.sid] || {}).face = s.value === 'on'; });
+        const first = (cls, sid) => document.querySelector(`.${cls}[data-sid="${CSS.escape(sid)}"]`);
+        branchStaff().forEach(s => {
+            const tick = first('geo-tick', s.id); if (!tick) return;
+            const own = first('geo-smode', s.id).value, face = first('geo-sface', s.id).value;
+            const dep = deptFor(s), o = {};
+            if (!tick.checked) { if (dep.mode !== 'off') o.mode = 'off'; }      // unticked: Off (nothing to save when the department is Off too)
+            else if (own) o.mode = own;
+            else if (dep.mode === 'off') {
+                // ticked under a department whose mode comes second for this person: that department's mode
+                const from = departments[tick.dataset.from || tick.dataset.dept];
+                o.mode = from && from.mode !== 'off' ? from.mode : 'off';
+            } else if (tick.dataset.from && departments[tick.dataset.from] && departments[tick.dataset.from].mode !== dep.mode && departments[tick.dataset.from].mode !== 'off') o.mode = departments[tick.dataset.from].mode;
+            if (face) o.face = face === 'on';
+            if (Object.keys(o).length) staff[s.id] = o;
+        });
         try {
             const r = await api({ action: 'saveConfig', departments, staff });
             CFG = await api({ action: 'config' });
             renderSettings();
-            msg(r.departmentsSaved ? '✅ Saved.' : '✅ Saved for your branch staff. Department settings are changed by the owner only.', 'ok');
+            const on = branchStaff().filter(s => s.setting.mode !== 'off').length;
+            msg((r.departmentsSaved ? '✅ Saved.' : '✅ Saved for your branch staff. Department settings are changed by the owner only.') + ` ${on} staff of ${center()} now use geo attendance.`, 'ok');
         } catch (e) { msg(e.message); }
     }
 
@@ -213,5 +266,5 @@
         catch (e) { msg(e.message); }
     }
 
-    window.StaffGeoAdmin = { open, sub: showSub, report, excel, photo, save, filter, face };
+    window.StaffGeoAdmin = { open, sub: showSub, report, excel, photo, save, filter, face, toggle, deptMode, all, sync };
 })();
