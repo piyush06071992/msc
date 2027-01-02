@@ -32,16 +32,25 @@ function shardOf(id) {
     return h % SHARDS;
 }
 
-// only the fields the roster pages use — kept small on purpose. Add a field here if a
-// page that switches to the cache later needs one that is missing.
-const FIELDS = [
-    "name", "rollNo", "className", "section", "admissionStatus", "isActive",
-    "statusChangeDate", "center", "optionalSubject", "optionalPaper", "subjects",
-    "gender", "fatherName", "motherName", "contact", "phone", "dob"
-];
+// Cache-format version. A page will only trust the cache once EVERY shard has been fully
+// rebuilt in this format (see rebuildAll). Bump this if the stored shape ever changes, and
+// pages fall back to the live read until the next rebuild stamps the new version.
+const FORMAT = 2;
+
+// Store the full student record, minus any unexpectedly large field (e.g. a base64 photo),
+// so the cache is an exact drop-in for a live students read — the roster pages use many
+// fields (admNo, fMobile/mMobile, transferDate, seatId, optSubEffectiveDate, ...), so a
+// hand-picked subset would silently drop some. Staff can already read the students
+// collection directly under the existing rules, so this copies nothing they can't see.
+const MAX_FIELD_BYTES = 8000;
 function slim(data) {
     const out = {};
-    for (const k of FIELDS) if (data[k] !== undefined) out[k] = data[k];
+    for (const k of Object.keys(data || {})) {
+        const v = data[k];
+        if (v === undefined) continue;
+        try { if (JSON.stringify(v).length > MAX_FIELD_BYTES) continue; } catch (e) { continue; }
+        out[k] = v;
+    }
     return out;
 }
 
@@ -78,7 +87,7 @@ function createRosterCache({ admin }) {
             const at = Date.now();
             for (let i = 0; i < SHARDS; i++) {
                 batch.set(db.collection(cacheColl(prefix)).doc("shard_" + i), {
-                    s: shards[i], _updatedAt: at, _rebuiltAt: at, _count: Object.keys(shards[i]).length
+                    s: shards[i], _v: FORMAT, _updatedAt: at, _rebuiltAt: at, _count: Object.keys(shards[i]).length
                 });
             }
             await batch.commit();

@@ -1673,10 +1673,37 @@ async function bumpAttendanceMetadata(monthKey) {
 
       // The full student list is fetched once per page (admin view, exam rooms, the "not marked" list)
       const allStudentsOnce = {};
+      // Roster cache (Firebase cost fix): read ~8 small shard docs instead of the whole
+      // students collection. We trust the cache ONLY if every shard carries the current
+      // format version (i.e. it has been fully rebuilt by the cache function); otherwise we
+      // return null and the caller falls back to the normal live read. Safe by construction.
+      const ROSTER_CACHE_FORMAT = 2;
+      async function readRosterFromCache(prefix) {
+            try {
+                const snap = await db.collection(prefix + "roster_cache").get();
+                if (snap.empty) return null;
+                const byId = {};
+                for (const doc of snap.docs) {
+                    const d = doc.data() || {};
+                    if (d._v !== ROSTER_CACHE_FORMAT) return null; // not fully rebuilt in current format -> don't trust
+                    const s = d.s || {};
+                    for (const id of Object.keys(s)) byId[id] = { id, ...s[id] };
+                }
+                const arr = Object.values(byId);
+                return arr.length ? arr : null; // empty cache -> fall back to a live read
+            } catch (e) {
+                console.warn("Roster cache unavailable, using live read:", e);
+                return null;
+            }
+      }
       function fetchAllStudentsOnce(prefix) {
             if (!allStudentsOnce[prefix]) {
-                allStudentsOnce[prefix] = db.collection(prefix + "students").where("admissionStatus", "!=", "PENDING").get()
-                    .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                allStudentsOnce[prefix] = (async () => {
+                    const cached = await readRosterFromCache(prefix);
+                    if (cached) { console.log("📦 Roster served from cache:", cached.length); return cached; }
+                    const snap = await db.collection(prefix + "students").where("admissionStatus", "!=", "PENDING").get();
+                    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                })();
                 allStudentsOnce[prefix].catch(() => { delete allStudentsOnce[prefix]; });
             }
             return allStudentsOnce[prefix];
