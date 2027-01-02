@@ -359,12 +359,14 @@
                           </div>
                       </div>
                       <div class="flex gap-2 shrink-0 ml-2">
+                          <button onclick="evOpenDelegate()" id="btn-delegate-manual" title="Let another staff member enter these marks" class="hidden bg-white/10 hover:bg-white/20 border border-white/30 text-white px-3 sm:px-4 py-2 sm:py-3 rounded-xl text-[10px] sm:text-xs font-black uppercase tracking-widest">👥 <span class="hidden sm:inline">Delegate</span></button>
                           <button onclick="saveManualGrades()" id="btn-save-manual" class="bg-indigo-600 hover:bg-indigo-500 text-white px-4 sm:px-8 py-2 sm:py-3 rounded-xl text-[10px] sm:text-xs font-black uppercase tracking-widest shadow-md transition-all active:scale-95 flex items-center gap-2">
                               💾 <span class="hidden sm:inline">Save Scores</span><span class="sm:hidden">Save</span>
                           </button>
                       </div>
                   </div>
                   
+                  <div id="manual-deleg-bar" class="hidden"></div>
                   <!-- Toolbar -->
                   <div class="bg-white p-3 sm:p-4 border-b border-slate-200 shrink-0 flex flex-col sm:flex-row gap-3 justify-between sm:items-center shadow-sm z-10">
                  <div class="flex items-center gap-3 w-full sm:w-auto">
@@ -4099,6 +4101,7 @@ function getGroupForStudent(stu, dateStr) {
             const sel = document.getElementById('manual-date-select');
             try {
                 if (!isAdmin) await evEnsureTimetable();
+                await evLoadMyDelegations();          // 👥 papers other teachers delegated to me (fresh every time)
                 const prefix = evPrefix(activeCenter);
                 const snap = await db.collection(prefix + "exam_schedules").get();
                 let dates = new Set();
@@ -4141,10 +4144,12 @@ function getGroupForStudent(stu, dateStr) {
                         });
                     }
 
+                    if (!teachesHere && evMyDelegations.some(x => x.gid === d.id)) teachesHere = true;      // 👥 delegated to me
                     if (teachesHere) {
                         dates.add(data.date);
                     }
                 });
+                evMyDelegations.forEach(x => { if (x.date && !dates.has(x.date) && /^\d{4}-\d{2}-\d{2}$/.test(x.date)) dates.add(x.date); });   // optional papers delegated to me
 
                 const sorted = Array.from(dates).sort((a,b) => b.localeCompare(a));
                 if (sorted.length === 0) {
@@ -4200,6 +4205,7 @@ function getGroupForStudent(stu, dateStr) {
                     if (myOpt.length) return true;
                     
                     if (isAdmin) return true;
+                    if (evMyDelegations.some(x => x.gid === data.id)) return true;      // 👥 delegated to me
                     
                     const cNorm = smartMatch(data.className);
                     const sNorm = smartMatch(data.section);
@@ -4280,6 +4286,7 @@ function getGroupForStudent(stu, dateStr) {
                         (smartMatch(t.teacherName) === myName || smartMatch(t.teacher) === myName)
                     );
                     if (match) teachesThis = true;
+                    if (!teachesThis && evDelegatedTo(manualActiveGroup.id, sub, manualActiveSection)) teachesThis = true;      // 👥 delegated to me
                 }
 
                 if (teachesThis) validSubjects.push(sub);
@@ -4488,12 +4495,159 @@ function evOptPapersFor(cls, sec) {
 // The person who made the paper counts only for a one-subject optional paper (e.g. IT): a full paper
 // (Physics + Chemistry + ... for IT students) is marked subject by subject by each subject's own teacher.
 function evMayGradeOptional(p, cls, sec) {
+    if ((p.subjects || []).some(su => evDelegatedTo(p.id, su, sec))) return true;      // 👥 delegated to me
+    return evMayGradeOptionalOwn(p, cls, sec);
+}
+function evMayGradeOptionalOwn(p, cls, sec) {
     const sm = (val) => String(val || "").split('(')[0].replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
     const myName = activeStaff ? sm(activeStaff.name || activeStaff.email) : "admin";
     const full = p.__full || (window.OptPaperRule && window.OptPaperRule.isFull(p));
     if (!full && (p.subjects || []).length <= 1 && sm(p.coordinatorPerson) && sm(p.coordinatorPerson) === myName) return true;
     const subs = new Set((p.subjects || []).map(sm));      // a full optional paper has several subjects: a teacher of any of them
     return evTT(p.date).some(t => sm(t.className) === sm(cls) && sm(t.section || t.sectionName) === sm(sec) && subs.has(sm(t.subject || t.title)) && (sm(t.teacherName) === myName || sm(t.teacher) === myName));
+}
+// ---------- 👥 MARKS DELEGATION ----------
+// The timetable teacher of a section's subject (or admin) hands its marks entry to another staff member.
+// Kept on the paper's own marks record (exam_answer_keys, closed to students):
+//   exam_answer_keys/{paper}.delegations[SUB__SEC] = { to, toName, toDept, sub, sec, cls, date, byName, byEmail, at }
+//   exam_answer_keys/{paper}.delegateTo = [lower-case emails]   (a delegate finds their papers with one query)
+// The delegate enters and edits the marks like the teacher (same 4-day lock + unlock request); they cannot pass it on.
+// Their saves are recorded as "X for Y" in the marks entry record.
+let evMyDelegations = [];
+const evLow = (v) => String(v || '').trim().toLowerCase();
+const evDelKey = (sub, sec) => evMarksKey(sub, sec);
+async function evLoadMyDelegations() {
+    evMyDelegations = [];
+    if (isAdmin || !activeStaff || !activeStaff.email) return evMyDelegations;
+    try {
+        const snap = await db.collection('exam_answer_keys').where('delegateTo', 'array-contains', evLow(activeStaff.email)).get();
+        snap.forEach(d => Object.entries(d.data().delegations || {}).forEach(([k, v]) => {
+            if (v && evLow(v.to) === evLow(activeStaff.email)) evMyDelegations.push({ gid: d.id, key: k, ...v });
+        }));
+    } catch (e) { console.warn('delegations not read', e); }
+    return evMyDelegations;
+}
+function evDelegatedTo(gid, sub, sec) {
+    if (isAdmin || !gid) return null;
+    const k = evDelKey(sub, sec);
+    return evMyDelegations.find(d => d.gid === gid && d.key === k) || null;
+}
+// the signed-in teacher's own right (timetable) to this paper's subject, without delegation
+function evOwnsSubject(g, sub, sec) {
+    if (isAdmin) return true;
+    if (!g) return false;
+    if (g.__optional) return evMayGradeOptionalOwn({ ...g.__optional, subjects: [sub] }, (g.__base || g).className, sec);
+    const sm = (val) => String(val || "").split('(')[0].replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    const myName = activeStaff ? sm(activeStaff.name || activeStaff.email) : '';
+    return !!myName && evTT(g.date).some(t => sm(t.className) === sm(g.className) && sm(t.section || t.sectionName) === sm(sec)
+        && sm(t.subject || t.title) === sm(sub) && (sm(t.teacherName) === myName || sm(t.teacher) === myName));
+}
+// banner + 👥 button in the marks screen
+function evRenderDelegation() {
+    const bar = document.getElementById('manual-deleg-bar'), btn = document.getElementById('btn-delegate-manual');
+    if (!bar || !btn) return;
+    const g = manualActiveGroup, sub = manualActiveSubject, sec = manualActiveSection;
+    const cur = (((window._evKeyDoc || {}).delegations) || {})[evDelKey(sub, sec)];
+    const mine = evDelegatedTo(g && g.id, sub, sec);
+    const owner = g && !g.__classTest && evOwnsSubject(g, sub, sec);
+    btn.classList.toggle('hidden', !owner);
+    btn.innerHTML = cur ? '👥 <span class="hidden sm:inline">Delegated</span>' : '👥 <span class="hidden sm:inline">Delegate</span>';
+    if (mine && !owner) {
+        bar.className = 'bg-amber-50 border-b border-amber-200 px-4 py-2 text-[11px] font-bold text-amber-800 shrink-0';
+        bar.innerHTML = `👥 Delegated to you by <b>${evEsc(mine.byName || '—')}</b>. Enter and edit these marks (locks 4 days after the last save, like the teacher's).`;
+    } else if (cur && owner) {
+        bar.className = 'bg-indigo-50 border-b border-indigo-200 px-4 py-2 text-[11px] font-bold text-indigo-800 shrink-0 flex flex-wrap items-center gap-2';
+        bar.innerHTML = `<span class="flex-1">👥 Marks entry delegated to <b>${evEsc(cur.toName || cur.to)}</b>${cur.toDept ? ' (' + evEsc(cur.toDept) + ')' : ''} by ${evEsc(cur.byName || '—')}. You can still enter them too.</span>
+            <button onclick="evCancelDelegation()" class="bg-white border border-rose-300 text-rose-600 px-3 py-1 rounded-lg text-[10px] font-black uppercase">✖ Cancel delegation</button>`;
+    } else { bar.className = 'hidden'; bar.innerHTML = ''; }
+}
+let evDelStaff = null;
+async function evDelStaffList() {
+    if (evDelStaff) return evDelStaff;
+    const snap = await MinervaStaffCache.getApproved(db.collection("staff_applications"));
+    const nameOf = (det, email) => { const k = Object.keys(det).find(x => /full\s*name/i.test(x)) || Object.keys(det).find(x => /^name$/i.test(x.trim())) || Object.keys(det).find(x => /name/i.test(x) && !/father|mother|spouse|guardian/i.test(x)); return String((k && det[k]) || email || '').trim(); };
+    evDelStaff = snap.docs.map(doc => {
+        const d = doc.data(), det = d.details || {};
+        const ck = Object.keys(det).find(k => /cent|branch/i.test(k));
+        const dk = MinervaStaffCache.deptKey(det);
+        const depts = String((dk && det[dk]) || '').split(',').map(x => x.trim().toUpperCase()).filter(x => x && x !== 'UNDEFINED');
+        return { id: doc.id, email: evLow(d.email), name: nameOf(det, d.email), center: String((ck && det[ck]) || 'GHUMARWIN').trim().toUpperCase(), depts: depts.length ? depts : ['OTHER'] };
+    }).filter(s => s.email.includes('@'));
+    return evDelStaff;
+}
+async function evOpenDelegate() {
+    const g = manualActiveGroup, sub = manualActiveSubject, sec = manualActiveSection;
+    if (!g || !sub || !evOwnsSubject(g, sub, sec)) return;
+    let m = document.getElementById('deleg-modal');
+    if (!m) { m = document.createElement('div'); m.id = 'deleg-modal'; m.className = 'fixed inset-0 bg-slate-900/60 z-[260] flex items-center justify-center p-4'; document.body.appendChild(m); }
+    m.classList.remove('hidden');
+    m.innerHTML = `<div class="bg-white rounded-2xl p-5 w-full max-w-md shadow-2xl"><div class="text-center py-6"><span class="loader"></span></div></div>`;
+    let list;
+    try { list = await evDelStaffList(); } catch (e) { m.classList.add('hidden'); return alert('Could not load staff: ' + e.message); }
+    const meE = evLow(activeStaff && activeStaff.email);
+    const here = list.filter(s => s.center === String(activeCenter || '').toUpperCase() && s.email !== meE);
+    const depts = [...new Set(here.flatMap(s => s.depts))].sort();
+    const cur = (((window._evKeyDoc || {}).delegations) || {})[evDelKey(sub, sec)];
+    const base = g.__base || g;
+    m.innerHTML = `<div class="bg-white rounded-2xl p-5 w-full max-w-md shadow-2xl space-y-3">
+        <div class="flex justify-between items-start"><div><h3 class="font-black text-slate-800 uppercase tracking-widest text-sm">👥 Delegate marks entry</h3>
+        <p class="text-[11px] font-bold text-slate-500 mt-1">${evEsc(sub)} · Class ${evEsc(base.className)} · ${evEsc(sec)} · ${evEsc(base.date || '')}</p></div>
+        <button onclick="document.getElementById('deleg-modal').classList.add('hidden')" class="text-slate-400 font-black text-lg">✖</button></div>
+        ${cur ? `<div class="bg-indigo-50 border border-indigo-200 rounded-xl p-2 text-[11px] font-bold text-indigo-800">Now: ${evEsc(cur.toName || cur.to)}. Choosing someone else replaces them.</div>` : ''}
+        <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest">Department</label>
+        <select id="deleg-dept" onchange="evDelegDeptChange()" class="w-full border border-slate-300 rounded-xl p-2.5 text-sm font-bold"><option value="">-- Choose department --</option>${depts.map(d => `<option value="${evEsc(d)}">${evEsc(d)}</option>`).join('')}</select>
+        <label class="block text-[10px] font-black text-slate-500 uppercase tracking-widest">Staff</label>
+        <select id="deleg-staff" disabled class="w-full border border-slate-300 rounded-xl p-2.5 text-sm font-bold"><option value="">-- Choose department first --</option></select>
+        <p class="text-[10px] font-bold text-slate-500">They can enter and edit these marks only (4-day lock, like yours), and cannot pass it on. You keep your access and can cancel any time.</p>
+        <button id="deleg-save" onclick="evSaveDelegation()" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-3 rounded-xl text-xs font-black uppercase tracking-widest">💾 Delegate</button></div>`;
+    window.__delegHere = here;
+}
+function evDelegDeptChange() {
+    const d = document.getElementById('deleg-dept').value, sel = document.getElementById('deleg-staff');
+    const people = (window.__delegHere || []).filter(s => s.depts.includes(d)).sort((a, b) => a.name.localeCompare(b.name));
+    sel.disabled = !d;
+    sel.innerHTML = !d ? '<option value="">-- Choose department first --</option>'
+        : '<option value="">-- Choose staff --</option>' + people.map(s => `<option value="${evEsc(s.id)}">${evEsc(s.name)}</option>`).join('');
+}
+// delegateTo is rebuilt from the delegations map, so it never keeps a person who has nothing left
+function evDelegateToList(map) { return [...new Set(Object.values(map || {}).filter(Boolean).map(v => evLow(v.to)).filter(Boolean))]; }
+async function evSaveDelegation() {
+    const g = manualActiveGroup, sub = manualActiveSubject, sec = manualActiveSection;
+    const id = document.getElementById('deleg-staff').value, dept = document.getElementById('deleg-dept').value;
+    const s = (window.__delegHere || []).find(x => x.id === id);
+    if (!s) return alert('Please choose the staff member.');
+    if (!g || !evOwnsSubject(g, sub, sec)) return alert('Only the teacher of this subject (or admin) can delegate it.');
+    const btn = document.getElementById('deleg-save'); btn.disabled = true; btn.textContent = '⏳ Saving…';
+    try {
+        const base = g.__base || g, k = evDelKey(sub, sec), ref = db.collection('exam_answer_keys').doc(g.id);
+        const rec = { to: s.email, toName: s.name, toDept: dept, sub, sec: sec || '', cls: base.className || '', date: base.date || '',
+            byName: evWho(), byEmail: evLow(activeStaff && activeStaff.email), at: Date.now() };
+        const doc = await ref.get();
+        const map = { ...((doc.exists && doc.data().delegations) || {}), [k]: rec };
+        await ref.set({ delegations: { [k]: rec }, delegateTo: evDelegateToList(map) }, { merge: true });
+        window._evKeyDoc = { ...(window._evKeyDoc || {}), delegations: map };
+        try {
+            if (window.MinervaPush) MinervaPush.send({ kind: 'MARKS_DELEGATED', title: ('👥 Marks entry: ' + sub).slice(0, 60),
+                body: (`${evWho()} asked you to enter ${sub} marks of Class ${base.className} · ${sec} (${base.date || ''}). Evaluator → Manual entry.`).slice(0, 160),
+                link: 'evaluator.html', emails: [s.email] });
+        } catch (e) {}
+        document.getElementById('deleg-modal').classList.add('hidden');
+        evRenderDelegation();
+        alert(`✅ ${s.name} can now enter ${sub} marks of ${sec}.`);
+    } catch (e) { alert('Could not delegate: ' + e.message); btn.disabled = false; btn.textContent = '💾 Delegate'; }
+}
+async function evCancelDelegation() {
+    const g = manualActiveGroup, sub = manualActiveSubject, sec = manualActiveSection;
+    if (!g || !evOwnsSubject(g, sub, sec)) return;
+    if (!confirm('Cancel this delegation? The marks already saved stay.')) return;
+    try {
+        const k = evDelKey(sub, sec), ref = db.collection('exam_answer_keys').doc(g.id);
+        const doc = await ref.get();
+        const map = { ...((doc.exists && doc.data().delegations) || {}) }; delete map[k];
+        await ref.update({ ['delegations.' + k]: firebase.firestore.FieldValue.delete(), delegateTo: evDelegateToList(map) });
+        window._evKeyDoc = { ...(window._evKeyDoc || {}), delegations: map };
+        evRenderDelegation();
+    } catch (e) { alert('Could not cancel: ' + e.message); }
 }
 // phone alert (push-send.js) on the FINAL save of a subject's marks (not drafts): students of that section.
 // Told once per exam + subject on this device (a later correction of marks does not alert again).
@@ -4673,6 +4827,7 @@ async function loadManualGradingGrid() {
 
               const keysDoc = await db.collection("exam_answer_keys").doc(manualActiveGroup.id).get();
                 window._evKeyDoc = keysDoc.exists ? keysDoc.data() : {};
+                evRenderDelegation();
                 let existingMax = "";
                 if (keysDoc.exists && keysDoc.data().directMaxMarks && keysDoc.data().directMaxMarks[sub]) {
                     existingMax = keysDoc.data().directMaxMarks[sub];
@@ -4793,7 +4948,7 @@ async function loadManualGradingGrid() {
                                                 <input type="checkbox" data-roll="${roll}" class="na-checkbox accent-fuchsia-600 rounded" ${naChecked} onchange="toggleManualNA('${roll}', this)"> N/A (Exempt)
                                             </label>
                                         </div>
-                                        <input type="text" data-roll="${roll}" value="${exemptReason}" oninput="document.querySelectorAll('.na-reason-input[data-roll=\'${roll}\']').forEach(inp => { if(inp !== this) inp.value = this.value; })" class="na-reason-input w-full py-1 px-1.5 text-[10px] border border-amber-300 rounded outline-none bg-amber-50 text-amber-900 font-bold placeholder-amber-400" ${reasonDisplay} placeholder="Reason (e.g. Medical)">
+                                        <input type="text" data-roll="${roll}" value="${exemptReason}" oninput="document.querySelectorAll('.na-reason-input[data-roll=&quot;${roll}&quot;]').forEach(inp => { if(inp !== this) inp.value = this.value; })" class="na-reason-input w-full py-1 px-1.5 text-[10px] border border-amber-300 rounded outline-none bg-amber-50 text-amber-900 font-bold placeholder-amber-400" ${reasonDisplay} placeholder="Reason (e.g. Medical)">
                                     </div>
                                 `;
                                     
@@ -4910,6 +5065,7 @@ function closeManualGradingModal() {
             let unsubmittedCount = 0;
             let unmarkedCount = 0;
             let invalidMarksCount = 0;
+            let naNoReason = 0;
             
             // Bypass strict attendance validation for older historical exams
             const requireAttendanceCheck = manualActiveGroup.date >= "2026-09-01";
@@ -4935,7 +5091,11 @@ function closeManualGradingModal() {
                 if (isUnmarked && requireAttendanceCheck) {
                     unmarkedCount++;
                     inp.classList.add('border-rose-500', 'bg-rose-50');
+                } else if (isExempt && !reasonVal) {
+                    naNoReason++;
+                    if (reasonInp) reasonInp.classList.add('border-rose-500', 'bg-rose-50');
                 } else if (isExempt) {
+                    if (reasonInp) reasonInp.classList.remove('border-rose-500', 'bg-rose-50');
                     // Valid exemption case! Save as structured object
                     const exemptObj = { value: 'N/A', reason: reasonVal || 'Exempted' };
                     updates.push({ rollNo: roll, score: exemptObj });
@@ -4957,6 +5117,10 @@ function closeManualGradingModal() {
 
             if (unmarkedCount > 0) {
                 return alert(`🚨 Action Blocked: ${unmarkedCount} student(s) have UNMARKED attendance.\n\nPlease go to the Attendance Hub and mark their attendance (Present or Absent) before entering scores.`);
+            }
+
+            if (naNoReason > 0) {
+                return alert(`🚨 ${naNoReason} student(s) are ticked NA without a reason. Please type the reason (e.g. copy missing) in the highlighted box.`);
             }
 
             if (invalidMarksCount > 0) {
@@ -5012,8 +5176,12 @@ function closeManualGradingModal() {
                 const mKey = evMarksKey(manualActiveSubject, manualActiveSection);
                 const old = ((window._evKeyDoc || {}).marksEntry || {})[mKey] || {};
                 const absentN = [...document.querySelectorAll('tr.sm\\:table-row.manual-student-row')].filter(r => /\bABSENT\b/.test(r.querySelector('input') ? r.querySelector('input').value : '')).length;
-                const entry = { sub: manualActiveSubject, sec: manualActiveSection || '', cls: (manualActiveGroup.__base || manualActiveGroup).className || '', by: evWho(), byEmail: (activeStaff && activeStaff.email) || '',
-                    at: Date.now(), firstAt: old.firstAt || Date.now(), firstBy: old.firstBy || evWho(), n: updates.length, absent: absentN, total: (manualActiveStudents || []).length, draft: !!isDraftSave, src: 'manual' };
+                // 👥 a delegate's save is recorded as "X for Y" (Y = who delegated it)
+                const dlg = !evOwnsSubject(manualActiveGroup, manualActiveSubject, manualActiveSection) ? evDelegatedTo(manualActiveGroup.id, manualActiveSubject, manualActiveSection) : null;
+                const whoNow = dlg ? `${evWho()} for ${dlg.byName || '—'}` : evWho();
+                const entry = { sub: manualActiveSubject, sec: manualActiveSection || '', cls: (manualActiveGroup.__base || manualActiveGroup).className || '', by: whoNow, byEmail: (activeStaff && activeStaff.email) || '',
+                    ...(dlg ? { forName: dlg.byName || '', forEmail: dlg.byEmail || '', delegated: true } : {}),
+                    at: Date.now(), firstAt: old.firstAt || Date.now(), firstBy: old.firstBy || whoNow, n: updates.length, absent: absentN, total: (manualActiveStudents || []).length, draft: !!isDraftSave, src: 'manual' };
                 batch.set(keyRef, {
                     directMaxMarks: { [manualActiveSubject]: maxMarks },
                     marksEntry: { [mKey]: entry }
