@@ -142,6 +142,19 @@
                     <textarea id="branch-address" rows="2" placeholder="Full street address, landmark, city, district, PIN..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold text-slate-900 focus:border-sky-500 outline-none"></textarea>
                 </div>
 
+                <!-- Location for staff geo attendance -->
+                <div class="bg-indigo-50 rounded-2xl p-4 border border-indigo-200">
+                    <label class="block text-[11px] font-black uppercase tracking-widest text-indigo-800 mb-1">📍 Location (staff geo attendance)</label>
+                    <p class="text-[11px] font-semibold text-indigo-700 mb-2">Campus staff can mark attendance only within this distance of this point. Stand at the branch and press "Use my location", or paste it from Google Maps.</p>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 items-end">
+                        <input id="branch-geo-lat" type="number" step="any" placeholder="Latitude" class="px-3 py-2 rounded-xl border border-slate-300 text-sm font-semibold outline-none focus:border-indigo-500">
+                        <input id="branch-geo-lng" type="number" step="any" placeholder="Longitude" class="px-3 py-2 rounded-xl border border-slate-300 text-sm font-semibold outline-none focus:border-indigo-500">
+                        <input id="branch-geo-radius" type="number" min="30" max="5000" placeholder="Radius (m), e.g. 150" class="px-3 py-2 rounded-xl border border-slate-300 text-sm font-semibold outline-none focus:border-indigo-500">
+                        <button type="button" onclick="useMyLocationForBranch()" class="bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl px-3 py-2 text-[10px] font-black uppercase tracking-widest">Use my location</button>
+                    </div>
+                    <p id="branch-geo-note" class="text-[10px] font-bold text-slate-500 mt-1.5"></p>
+                </div>
+
                 <!-- Multiple Contact Numbers -->
                 <div class="bg-slate-50 rounded-2xl p-4 border border-slate-200">
                     <div class="flex items-center justify-between mb-3">
@@ -340,6 +353,8 @@
                 sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
                 // Permanent data prefix (set once, never changed; see minerva-context.js)
                 ...(typeof raw.dataPrefix === 'string' ? { dataPrefix: raw.dataPrefix } : {}),
+                // staff geo attendance: the branch's place + radius in metres (functions/staff-geo.js); null = not set
+                ...(raw.geo !== undefined ? { geo: raw.geo } : {}),
                 updatedAt: raw.updatedAt || Date.now()
             };
         }
@@ -591,6 +606,7 @@
                                     <p class="text-xs sm:text-sm font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-2xl p-3.5">
                                         ${escapeHtml(b.address || 'No address added yet.')}
                                     </p>
+                                    <p class="text-[10px] font-black uppercase tracking-widest mt-1.5 ${b.geo && b.geo.lat != null ? 'text-indigo-600' : 'text-slate-400'}">${b.geo && b.geo.lat != null ? `📍 Location set · ${escapeHtml(b.geo.radiusM)} m` : '📍 No location (geo attendance)'}</p>
                                 </div>
 
                                 <div>
@@ -651,6 +667,7 @@
                 document.getElementById('branch-code').value = '';
                 document.getElementById('branch-code').readOnly = false;
                 document.getElementById('branch-address').value = '';
+                setBranchGeoInputs(null);
                 addContactRow({ id: uid('cnt'), label: 'Main Office', phone: '' });
             } else {
                 const b = branches.find(item => item.id === branchId);
@@ -665,6 +682,7 @@
                 document.getElementById('branch-code').value = b.code || '';
                 document.getElementById('branch-code').readOnly = Boolean(b.isCore);
                 document.getElementById('branch-address').value = b.address || '';
+                setBranchGeoInputs(b.geo);
 
                 if (Array.isArray(b.contacts) && b.contacts.length > 0) {
                     b.contacts.forEach(c => addContactRow(c));
@@ -674,6 +692,40 @@
             }
 
             modal.classList.remove('hidden');
+        }
+
+        function setBranchGeoInputs(g) {
+            document.getElementById('branch-geo-lat').value = g && g.lat != null ? g.lat : '';
+            document.getElementById('branch-geo-lng').value = g && g.lng != null ? g.lng : '';
+            document.getElementById('branch-geo-radius').value = g && g.radiusM ? g.radiusM : '';
+            document.getElementById('branch-geo-note').textContent = g && g.lat != null ? '' : 'Not set: campus staff of this branch cannot mark geo attendance yet.';
+        }
+        // null = no location (all three empty); false = wrong values (message shown)
+        function readBranchGeoInputs() {
+            const la = document.getElementById('branch-geo-lat').value.trim(), ln = document.getElementById('branch-geo-lng').value.trim(), ra = document.getElementById('branch-geo-radius').value.trim();
+            if (!la && !ln && !ra) return null;
+            const lat = Number(la), lng = Number(ln), radiusM = Math.round(Number(ra || 150));
+            if (!la || !ln || !isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) { alert('Location: enter both latitude and longitude (e.g. 31.44 and 76.70), or leave all three empty.'); return false; }
+            if (!(radiusM >= 30 && radiusM <= 5000)) { alert('Location: the radius must be between 30 and 5000 metres.'); return false; }
+            return { lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, radiusM };
+        }
+        function useMyLocationForBranch() {
+            const note = document.getElementById('branch-geo-note');
+            if (!navigator.geolocation) return alert('This device cannot give a location.');
+            note.textContent = 'Finding your location… (stay still, near the middle of the branch)';
+            let best = null;
+            const w = navigator.geolocation.watchPosition(p => {
+                if (!best || p.coords.accuracy < best.accuracy) best = p.coords;
+                note.textContent = `Location ± ${Math.round(best.accuracy)} m…`;
+            }, e => { note.textContent = e.code === 1 ? 'Location permission refused.' : 'Location not found.'; }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+            setTimeout(() => {
+                navigator.geolocation.clearWatch(w);
+                if (!best) { note.textContent = 'Location not found. Turn on GPS and try again.'; return; }
+                document.getElementById('branch-geo-lat').value = best.latitude.toFixed(6);
+                document.getElementById('branch-geo-lng').value = best.longitude.toFixed(6);
+                if (!document.getElementById('branch-geo-radius').value) document.getElementById('branch-geo-radius').value = 150;
+                note.textContent = `✅ Filled (± ${Math.round(best.accuracy)} m). Press Save.`;
+            }, 12000);
         }
 
         function closeBranchModal() {
@@ -691,6 +743,8 @@
             const rawCode = document.getElementById('branch-code').value.trim();
             const code = (rawCode || name).toUpperCase().replace(/[^A-Z0-9_]/g, '_');
             const address = document.getElementById('branch-address').value.trim();
+            const geo = readBranchGeoInputs();
+            if (geo === false) return;
 
             const contacts = Array.from(document.querySelectorAll('#contacts-list .contact-row'))
                 .map(row => ({
@@ -709,7 +763,8 @@
                     stage,
                     status,
                     address,
-                    contacts
+                    contacts,
+                    geo
                 };
                 await persistSingleBranch(updated, 'Branch Updated');
             } else {
@@ -723,6 +778,7 @@
                     isCore: false,
                     address,
                     contacts,
+                    geo,
                     sessions: [],
                     updatedAt: Date.now()
                 };
