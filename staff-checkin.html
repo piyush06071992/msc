@@ -169,7 +169,7 @@
     }
     function metres(a, b) { const R = 6371000, r = (x) => x * Math.PI / 180, dLat = r(b.lat - a.lat), dLng = r(b.lng - a.lng); const h = Math.sin(dLat / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(dLng / 2) ** 2; return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(h)))); }
 
-    // ---------- face: models from our own site (face/), blink check, face code ----------
+    // ---------- face: models from our own site (face/ and face/mp/), blink check, face code ----------
     let modelsP = null, stream = null;
     function loadModels() {
         if (!modelsP) modelsP = new Promise((res, rej) => {
@@ -198,53 +198,81 @@
         c.getContext('2d').drawImage(v, 0, 0, w, h);
         return c.toDataURL('image/jpeg', 0.7).replace(/^data:image\/jpeg;base64,/, '');
     }
-    // Blink check: each person is compared with their OWN open-eye level (glasses, a laptop camera looking
-    // down, small eyes: no fixed number). A blink = the eye opening drops well below that level, then comes back.
-    // Pure function of the readings, so it is tested on its own (window.MinervaBlink).
+    // Blink check with Google MediaPipe Face Landmarker (face/mp/, Apache-2.0, kept on our own site): it scores how
+    // closed each eye is (eyeBlinkLeft / eyeBlinkRight, 0 = open, 1 = closed), glasses or not. (The face-api eye outline
+    // stays "open" with the eyes closed, so it cannot see a blink.) face-api still makes the face code.
+    // A blink = closed (score above 0.45) then open again (below 0.25). Pure function, tested on its own.
     function makeBlink() {
-        const hist = [];
-        let closedAt = 0, openAtClose = 0;
-        return function step(ear, t) {
-            hist.push({ t, ear });
-            while (hist.length && hist[0].t < t - 4000) hist.shift();
-            const top = hist.map(h => h.ear).sort((x, y) => y - x);
-            const open = top[Math.min(1, top.length - 1)];          // 2nd highest of the last 4 s: one odd reading does not count
-            const r = { open, ratio: open > 0 ? Math.min(1, ear / open) : 1, blinked: false, closed: !!closedAt };
-            if (hist.length < 4 || open < 0.08) return r;           // still learning the open-eye level
-            if (!closedAt) { if (ear < open * 0.78) { closedAt = t; openAtClose = open; r.closed = true; } }
-            else if (ear > openAtClose * 0.9) { r.blinked = true; }      // back to the open level of before the close
-            else if (t - closedAt > 4000) { closedAt = 0; r.closed = false; }      // eyes stayed shut / looked away: start again
-            return r;
+        let closed = false;
+        return function step(score) {
+            if (!closed) { if (score > 0.45) closed = true; return { closed, blinked: false }; }
+            if (score < 0.25) return { closed: false, blinked: true };
+            return { closed: true, blinked: false };
         };
     }
     window.MinervaBlink = makeBlink;
-    // watches the camera: one face, a blink (eyes open → closed → open), then face codes of open-eye frames
+    let blinkerP = null;
+    function loadBlinker() {
+        if (!blinkerP) blinkerP = new Promise((res, rej) => {
+            const s = document.createElement('script'); s.src = 'face/mp/vision_bundle.js?v=1';
+            s.onload = async () => {
+                try {
+                    const base = new URL('face/mp', location.href).href;
+                    const files = await Vision.FilesetResolver.forVisionTasks(base);
+                    const make = (delegate) => Vision.FaceLandmarker.createFromOptions(files, {
+                        baseOptions: { modelAssetPath: base + '/face_landmarker.task?v=1', delegate },
+                        runningMode: 'VIDEO', numFaces: 2, outputFaceBlendshapes: true });
+                    let lm;
+                    try { lm = await make('GPU'); } catch (e) { lm = await make('CPU'); }
+                    res(lm);
+                } catch (e) { blinkerP = null; rej(new Error('The blink check did not load. Check the internet and try again.')); }
+            };
+            s.onerror = () => { blinkerP = null; rej(new Error('The blink check did not load. Check the internet and try again.')); };
+            document.head.appendChild(s);
+        });
+        return blinkerP;
+    }
+    const centre = (pts) => ({ x: pts.reduce((s, p) => s + p.x, 0) / pts.length, y: pts.reduce((s, p) => s + p.y, 0) / pts.length });
+    function straight(lm) {      // face-api landmarks: the nose sits between the eyes (looking at the camera)
+        const a = centre(lm.getLeftEye()), b = centre(lm.getRightEye()), n = lm.getNose()[3], w = b.x - a.x;
+        if (Math.abs(w) < 1) return false;
+        const x = (n.x - a.x) / w;
+        return x > 0.3 && x < 0.7;
+    }
+    const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+    // watches the camera: one face, a blink (MediaPipe), then face codes (face-api) while looking straight
     async function faceCheck(samples) {
         const v = $('video'), hint = $('cam-hint'), bar = $('eye-bar');
-        const fast = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.45 });
+        const lmk = await loadBlinker();
         const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
-        const blink = makeBlink(), start = Date.now(), until = start + 45000;
-        let blinked = false, open = 0, got = [], photo = null;
-        hint.textContent = 'Look at the camera';
+        const blink = makeBlink(), until = Date.now() + 45000;
+        let blinked = false, got = [], photo = null, lastT = -1;
+        hint.textContent = '👁️ Now blink your eyes';
         $('eye-meter').classList.remove('hidden');
         try {
             while (Date.now() < until && stream) {
-                const all = await faceapi.detectAllFaces(v, blinked ? opts : fast).withFaceLandmarks();
-                if (all.length !== 1) { hint.textContent = all.length ? 'Only one face, please' : 'Bring your face into the frame'; await new Promise(r => setTimeout(r, 120)); continue; }
-                const lm = all[0].landmarks, ear = (eyeRatio(lm.getLeftEye()) + eyeRatio(lm.getRightEye())) / 2;
                 if (!blinked) {
-                    const r = blink(ear, Date.now());
-                    open = r.open;
-                    bar.style.width = Math.round(r.ratio * 100) + '%';
-                    bar.className = 'h-full rounded-full ' + (r.closed ? 'bg-amber-400' : 'bg-emerald-400');
-                    if (r.blinked) { blinked = true; hint.textContent = '✅ Hold still…'; continue; }
-                    hint.textContent = Date.now() - start > 8000 ? '👁️ Close your eyes for 1 second, then open them' : '👁️ Now blink your eyes';
+                    await nextFrame();
+                    if (v.readyState < 2) continue;
+                    let t = performance.now(); if (t <= lastT) t = lastT + 1; lastT = t;
+                    const r = lmk.detectForVideo(v, t);
+                    const n = (r.faceLandmarks || []).length;
+                    if (n !== 1) { hint.textContent = n ? 'Only one face, please' : 'Bring your face into the frame'; continue; }
+                    const cats = ((r.faceBlendshapes || [])[0] || {}).categories || [];
+                    const sc = (name) => { const c = cats.find(x => x.categoryName === name); return c ? c.score : 0; };
+                    const score = (sc('eyeBlinkLeft') + sc('eyeBlinkRight')) / 2;
+                    const b = blink(score);
+                    bar.style.width = Math.round((1 - Math.min(1, score)) * 100) + '%';
+                    bar.className = 'h-full rounded-full ' + (b.closed ? 'bg-amber-400' : 'bg-emerald-400');
+                    if (b.blinked) { blinked = true; hint.textContent = '✅ Hold still…'; }
+                    else hint.textContent = '👁️ Now blink your eyes';
                     continue;
                 }
-                if (ear < open * 0.85) continue;          // eyes open for the face code
-                const d = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor();
-                if (!d) continue;
-                got.push(Array.from(d.descriptor));
+                const all = await faceapi.detectAllFaces(v, opts).withFaceLandmarks().withFaceDescriptors();
+                if (all.length !== 1) { hint.textContent = all.length ? 'Only one face, please' : 'Bring your face into the frame'; await new Promise(r => setTimeout(r, 150)); continue; }
+                if (!straight(all[0].landmarks)) { hint.textContent = '🙂 Look straight at the camera'; continue; }
+                hint.textContent = '✅ Hold still…';
+                got.push(Array.from(all[0].descriptor));
                 if (!photo) photo = snapshot(v);
                 if (got.length >= samples) break;
             }
@@ -262,8 +290,8 @@
         if (!$('consent').checked) return showMsg('Please tick the consent box first.', 'warn');
         busy = true; openSheet('😊 Register your face');
         try {
-            $('step-status').innerHTML = '<span class="spin"></span> Starting the camera…';
-            await Promise.all([loadModels(), openCamera()]);
+            $('step-status').innerHTML = '<span class="spin"></span> Starting the camera… (the first time the face check loads, about 25 MB; then it is kept on the phone)';
+            await Promise.all([loadModels(), loadBlinker(), openCamera()]);
             $('step-status').textContent = '';
             const f = await faceCheck(3);
             $('step-status').innerHTML = '<span class="spin"></span> Saving…';
@@ -285,7 +313,7 @@
         if (busy || !ST) return;
         busy = true; hideMsg(); openSheet(TYPE_TXT[type]);
         try {
-            if (ST.face) { loadModels().catch(() => { }); }
+            if (ST.face) { loadModels().catch(() => { }); loadBlinker().catch(() => { }); }
             $('step-loc').innerHTML = '<span class="spin"></span> Finding your location…';
             const loc = await readLocation(c => {
                 const d = ST.geo ? ` · about ${km(metres(ST.geo, c))} from the branch` : '';
@@ -298,8 +326,8 @@
             }
             let f = {};
             if (ST.face) {
-                $('step-status').innerHTML = '<span class="spin"></span> Starting the camera…';
-                await Promise.all([loadModels(), openCamera()]);
+                $('step-status').innerHTML = '<span class="spin"></span> Starting the camera… (the first time the face check loads, about 25 MB; then it is kept on the phone)';
+                await Promise.all([loadModels(), loadBlinker(), openCamera()]);
                 $('step-status').textContent = '';
                 f = await faceCheck(1);
                 closeCamera();
