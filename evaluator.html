@@ -2439,6 +2439,35 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
             const have = new Set(globalStudentsData.map(s => (s.actualBranch || '') + '|' + s.id));
             snap.forEach(d => { const x = d.data(); if (x.admissionStatus === 'PENDING' || have.has(branch + '|' + d.id)) return; globalStudentsData.push({ id: d.id, ...x, actualBranch: branch }); });
         }
+        // Roster cache (Firebase cost fix): read ~8 small shard docs instead of the whole students
+        // collection. Trust the cache ONLY if every shard carries the current format version (i.e. it
+        // has been fully rebuilt by the cache function); otherwise return null and the caller falls back
+        // to the normal live read. Returns a snapshot-shaped object ({forEach}) so the existing readers
+        // (evAddStudents, fetchAllStudentsCrossBranch) work unchanged. Safe by construction.
+        const EV_ROSTER_CACHE_FORMAT = 2;
+        async function evReadRosterSnap(prefix) {
+            try {
+                const snap = await db.collection(prefix + "roster_cache").get();
+                if (snap.empty) return null;
+                const byId = {};
+                for (const doc of snap.docs) {
+                    const d = doc.data() || {};
+                    if (d._v !== EV_ROSTER_CACHE_FORMAT) return null; // not fully rebuilt in current format -> don't trust
+                    const s = d.s || {};
+                    for (const id of Object.keys(s)) byId[id] = s[id];
+                }
+                const ids = Object.keys(byId);
+                if (!ids.length) return null; // empty cache -> fall back to a live read
+                return { forEach: (cb) => ids.forEach(id => cb({ id, data: () => byId[id] })) };
+            } catch (e) { console.warn("Evaluator roster cache unavailable, using live read:", e); return null; }
+        }
+        // whole-branch roster: cache first, else the live read (a real QuerySnapshot). Both expose forEach.
+        async function evBranchRosterSnap(branch) {
+            const prefix = evPrefix(branch);
+            const cached = await evReadRosterSnap(prefix);
+            if (cached) { console.log("📦 Evaluator roster from cache:", prefix || "(main)"); return cached; }
+            return db.collection(prefix + "students").where("admissionStatus", "!=", "PENDING").get();
+        }
         // pairs: [{ branch, cls, sec }] (sec empty = whole class); each class read once per visit
         async function evEnsureStudents(pairs) {
             const todo = [];
@@ -2456,7 +2485,7 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
         async function evEnsureAllStudents(branch) {
             const b = String(branch || activeCenter).toUpperCase(); if (__evStuAll.has(b)) return;
             __evStuAll.add(b);
-            evAddStudents(b, await db.collection(evPrefix(b) + "students").where("admissionStatus", "!=", "PENDING").get());
+            evAddStudents(b, await evBranchRosterSnap(b));
         }
         // search by roll number (exact) or name (starts with), every branch; adds what it finds
         async function evSearchStudents(q) {
@@ -2527,7 +2556,7 @@ if (sd && typeof sd.obt === 'string' && sd.obt.startsWith('N/A')) {
         async function fetchAllStudentsCrossBranch() {
             try {
                 const codes = evBranchCodes();
-                const snaps = await Promise.all(codes.map(c => db.collection(evPrefix(c) + "students").where("admissionStatus", "!=", "PENDING").get()));
+                const snaps = await Promise.all(codes.map(c => evBranchRosterSnap(c)));
                 let stus = [];
                 codes.forEach((c, i) => snaps[i].forEach(d => stus.push({ id: d.id, ...d.data(), actualBranch: c })));
                 globalStudentsData = stus;
