@@ -201,10 +201,12 @@
             const unique = [...new Set((dates || []).filter(Boolean))];
             await Promise.all(unique.map(dateIso => {
                 if (!datePromises.has(dateIso)) {
-                    // the live timetable of that weekday too, when the date uses another (saved day / future / past master):
-                    // a possible substitute is busy if EITHER timetable gives them a class (subRows)
+                    // A date with its own saved timetable (daily override / exam day): that day ONLY decides who is busy
+                    // (the weekly classes it replaced do not count, e.g. a teacher whose weekly class became an exam is free).
+                    // A date that follows a master (future / past) also checks the live timetable of that weekday:
+                    // a possible substitute is busy if EITHER gives them a class (subRows).
                     const p = loadDate(dateIso).then(async r => {
-                        const live = r.source === "LIVE" ? null : await liveRows(dayNameOf(dateIso));
+                        const live = (r.source === "LIVE" || r.source === "OVERRIDE") ? null : await liveRows(dayNameOf(dateIso));
                         dayRowsByDate.set(dateIso, r.rows); sourceByDate.set(dateIso, r);
                         liveRowsByDate.set(dateIso, live ? forDay(live, dayNameOf(dateIso)) : []);
                     });
@@ -236,7 +238,8 @@
         }
 
         // Rows to check when asking "is this teacher free to substitute?": that date's timetable
-        // (saved day / master / live) PLUS the live timetable of that weekday when they differ.
+        // (saved day / master / live); for a master date PLUS the live timetable of that weekday when they differ
+        // (never for a saved day: the saved day alone is that date's plan).
         // Rows from the live timetable carry fromLive: true. Not for the absent teacher's own classes.
         function subRows(dateIso) {
             const rows = dayRows(dateIso);
